@@ -1,13 +1,19 @@
 """Frozen identity for one explicitly selected research-only Sol request."""
 
-from datetime import date, datetime
-from typing import Annotated, Literal
+from datetime import UTC, date, datetime, time
+from typing import Annotated, Final, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from nexus.jobs.models import job_input_hash
 from nexus.persistence.models.manual_paper import ManualPaperRequest
+
+OFF_SESSION_VERSION = 7
+OFF_SESSION_SCOPE: Final[Literal["off_session_single_sol_once_v1"]] = (
+    "off_session_single_sol_once_v1"
+)
+OFF_SESSION_ACTOR = "local-off-session-single-sol-v1"
 
 
 class SingleSolBinding(BaseModel):
@@ -51,23 +57,39 @@ class SingleMonitorSolBinding(BudgetedSingleSolBinding):
         )
 
 
+class OffSessionSingleSolBinding(SingleSolBinding):
+    admission_policy: Literal["off_session_shared_budget_v1"] = "off_session_shared_budget_v1"
+    authorization_scope: Literal["off_session_single_sol_once_v1"] = OFF_SESSION_SCOPE
+
+    @property
+    def intent_hash(self) -> str:
+        return job_input_hash({"contract": OFF_SESSION_SCOPE, **self.model_dump(mode="json")})
+
+
 class SingleSolOffer(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    binding: SingleMonitorSolBinding | BudgetedSingleSolBinding | SingleSolBinding
+    binding: (
+        OffSessionSingleSolBinding
+        | SingleMonitorSolBinding
+        | BudgetedSingleSolBinding
+        | SingleSolBinding
+    )
 
     intent_hash: str
 
 
 def binding_for(row: ManualPaperRequest) -> SingleSolBinding:
     if (
-        row.contract_version not in {4, 5, 6}
+        row.contract_version not in {4, 5, 6, OFF_SESSION_VERSION}
         or row.mode != ("research_and_monitor" if row.contract_version == 6 else "research_only")
         or row.research_profile is None
     ):
         raise ValueError("SINGLE_SOL_REQUEST_BINDING_INVALID")
     try:
         model = (
-            SingleMonitorSolBinding
+            OffSessionSingleSolBinding
+            if row.contract_version == OFF_SESSION_VERSION
+            else SingleMonitorSolBinding
             if row.contract_version == 6
             else BudgetedSingleSolBinding
             if row.contract_version == 5
@@ -82,12 +104,18 @@ def binding_for(row: ManualPaperRequest) -> SingleSolBinding:
             raise ValueError
         if binding.deadline.utcoffset() is None or binding.deadline.date() != binding.budget_day:
             raise ValueError
+        if isinstance(binding, OffSessionSingleSolBinding) and binding.deadline != datetime.combine(
+            binding.budget_day, time.max, UTC
+        ):
+            raise ValueError
         return binding
     except (ValueError, KeyError):
         raise ValueError("SINGLE_SOL_REQUEST_BINDING_INVALID") from None
 
 
 def research_identity(version: int) -> tuple[str, str]:
+    if version == OFF_SESSION_VERSION:
+        return OFF_SESSION_ACTOR, "off-session-single-sol"
     if version == 6:
         return "local-single-monitor-sol-v1", "single-monitor-sol"
     if version == 5:

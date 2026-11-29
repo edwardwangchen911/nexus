@@ -1414,3 +1414,12 @@ completed仅表示原生研究已终结。逐事件双审/采纳、按kind消费
 每笔 v5 请求须重新通过当日身份、账户、自然义务、预算和期限检查，拥有独立 Run/Job 与预留。同键切换政策或更改意图仍拒绝；已经排队的同键只读原回执。已知结案不自动启动后继，未知费用与预留保留，旧接受不覆盖新 v5 未知。自然槽优先、输出上限和共享额度均不变。
 
 回滚需使用理解 0117 与 v5 事实的维护镜像。维护模式拒绝新注册、派发和 Worker 调用，仅允许原事实读回及符合条件的原身份收尾；存在 v5 记录时禁止降级到 0116。镜像切换验收必须保留非空 v4/v5 及未知共存记录，核对正式→维护→正式的完整事实一致性，不能用空库或源码开关测试代替。
+
+0142 的 `off-session` 策略仅供已授权的一笔非交易日单股纯 Sol 研究。正式数据库的同一时点既要证明纽约当地日无交易，也要证明 UTC 账日没有自然槽。按原 $13 共享预算预留，原 once 及历史未知占用继续保留。
+
+```sh
+.venv/bin/nexus-engine-manual-paper inspect-single-sol-intent --admission-policy off-session --instrument-id <证券UUID>
+.venv/bin/nexus-engine-manual-paper start-single-sol --admission-policy off-session --instrument-id <同一证券UUID> --idempotency-key <同一次授权的唯一键> --expected-intent-hash <原摘要>
+```
+
+正式读回请求、单股 Run、Job 和账日预留后才算完成接单验收。结果不明时沿原键或请求 ID 核对；跨 UTC 日后只允许原已发送阶段收尾和结算。研究材料仅可供纯研究查阅。已有 0142 请求时（包括仅排队的请求），回退使用理解同一 schema 的禁发维护镜像。

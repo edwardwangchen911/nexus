@@ -30,6 +30,7 @@ from nexus.jobs.repository import (
     _lock_active_claim,
     execute_and_finalize_job,
 )
+from nexus.paper.single_sol_owner import OFF_SESSION_VERSION
 from nexus.persistence.models.agents import (
     AgentDailyBudgetReservationRecord,
     AgentModelConfigRecord,
@@ -342,7 +343,7 @@ class StagedProtocol:
                 from nexus.persistence.models.manual_paper import ManualPaperRequest
 
                 request = required(await session.get(ManualPaperRequest, route["scope_id"]))
-                if request.contract_version in {4, 5, 6}:
+                if request.contract_version in {4, 5, 6, OFF_SESSION_VERSION}:
                     from nexus.paper.single_sol_research import recheck_single_sol
 
                     if self.native_settings is None:

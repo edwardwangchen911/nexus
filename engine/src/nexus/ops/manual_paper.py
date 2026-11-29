@@ -243,11 +243,15 @@ def parser() -> argparse.ArgumentParser:
     single.add_argument("--idempotency-key", required=True)
     single.add_argument("--expected-intent-hash", required=True)
     single.add_argument(
-        "--admission-policy", choices=("daily-single", "shared-budget"), default="daily-single"
+        "--admission-policy",
+        choices=("daily-single", "shared-budget", "off-session"),
+        default="daily-single",
     )
     single_intent = commands.add_parser("inspect-single-sol-intent")
     single_intent.add_argument(
-        "--admission-policy", choices=("daily-single", "shared-budget"), default="daily-single"
+        "--admission-policy",
+        choices=("daily-single", "shared-budget", "off-session"),
+        default="daily-single",
     )
     single_intent.add_argument("--instrument-id", type=UUID, required=True)
     monitor_intent = commands.add_parser("inspect-single-monitor-sol-intent")
@@ -445,6 +449,7 @@ async def run(
                     or args.admission_policy == "shared-budget",
                     monitoring=args.action
                     in {"inspect-single-monitor-sol-intent", "start-single-monitor-sol"},
+                    off_session=getattr(args, "admission_policy", None) == "off-session",
                 )
                 return SingleSolOffer(binding=binding, intent_hash=binding.intent_hash)
         if args.action in {"start-single-sol", "start-single-monitor-sol"}:
@@ -462,6 +467,7 @@ async def run(
                     or args.admission_policy == "shared-budget",
                     monitoring=args.action
                     in {"inspect-single-monitor-sol-intent", "start-single-monitor-sol"},
+                    off_session=getattr(args, "admission_policy", None) == "off-session",
                 )
         if args.action in {
             "check-formal-admission",

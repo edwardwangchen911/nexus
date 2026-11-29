@@ -21,6 +21,7 @@ from nexus.paper.manual_request import (
     admit_manual_request,
     read_manual_request,
 )
+from nexus.paper.single_sol_owner import OFF_SESSION_VERSION
 from nexus.paper.target_service import lock_portfolio_account
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 from nexus.persistence.models.manual_paper import ManualPaperRequest
@@ -46,6 +47,8 @@ SAFE_ENTRY_CODES = (
             "SINGLE_SOL_NOT_BATCH_MEMBER",
             "SINGLE_SOL_BUDGET_SCOPE_ALREADY_EXISTS",
             "SINGLE_SOL_NATURAL_WINDOW_PROTECTED",
+            "OFF_SESSION_SOL_WINDOW_CLOSED",
+            "OFF_SESSION_SOL_ONCE_CONSUMED",
             "SINGLE_MONITOR_ONCE_CONSUMED",
             "MANUAL_IDEMPOTENCY_CONFLICT",
             "MANUAL_REQUEST_INVALID",
@@ -130,7 +133,7 @@ async def _read_presented_manual_request(
         return ManualRequestView.model_validate(
             {**view.model_dump(), "independent_disposition": disposition}
         )
-    if row.contract_version in {2, 3, 4, 5, 6}:
+    if row.contract_version in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}:
         return view
     from nexus.paper.current_preparation_acceptance import current_unknown_accepted
 
@@ -368,7 +371,7 @@ async def start_configured_manual_request(
     # A response lost in transport is a read of the original immutable intent,
     # including after disabling the entry or rotating its configured batch/model.
     if row is not None:
-        if row.mode != mode or row.contract_version in {4, 5, 6}:
+        if row.mode != mode or row.contract_version in {4, 5, 6, OFF_SESSION_VERSION}:
             raise ValueError("MANUAL_IDEMPOTENCY_CONFLICT")
         return await _read_presented_manual_request(session, row)
     batch_id, model_id, _ = await _configured_admission(
