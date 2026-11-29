@@ -1,7 +1,8 @@
-"""Normal local Sol price/profile registration and historical inspection.
+"""Normal local Sol price observation, profile registration and historical inspection.
 
-No provider/Key access, schedule mutation, research creation or budget release.
-Source evidence is the operator's verified archived document, not a live invoice.
+Public price checks use an unauthenticated documentation request. Existing
+profile registration still uses the operator's archived document. No model
+credential access, research creation or budget release.
 """
 
 import argparse
@@ -25,6 +26,11 @@ from nexus.agents.platform_schema import (
 )
 from nexus.ops.openai_local import local_settings
 from nexus.ops.platform_credentials import _private_bytes
+from nexus.ops.sol_pricing_refresh import (
+    _utc_database_clock,
+    read_sol_pricing_status,
+    refresh_sol_prices,
+)
 from nexus.persistence.session import session_factory
 
 
@@ -51,6 +57,17 @@ async def profile_command(root: Path, args: argparse.Namespace) -> dict[str, obj
         "dbname",
     }:
         raise ValueError("PLATFORM_PROFILE_LOCAL_DATABASE_REQUIRED")
+    if args.action in {"refresh-sol-prices", "inspect-sol-prices"}:
+        factory = session_factory(settings)
+        try:
+            if args.action == "refresh-sol-prices":
+                return await refresh_sol_prices(factory)
+            async with factory.begin() as session:
+                await session.execute(text("SET TRANSACTION READ ONLY"))
+                now = await _utc_database_clock(session)
+                return (await read_sol_pricing_status(session, now=now)).model_dump(mode="json")
+        finally:
+            await factory.kw["bind"].dispose()
     inspecting = args.action == "inspect-sol-profile"
     record, source = None, b""
     if not inspecting:

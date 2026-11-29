@@ -213,6 +213,9 @@ function IntegrationCard({ status, pendingAction, onTest, onModeChange }: Omit<I
         <Fact term="资源版本" value={String(status.version)} />
       </dl>
       <p className="integration-card__next">{integrationNextActionLabel(status.next_action)}</p>
+      {status.provider === "openai" && status.sol_pricing ? (
+        <SolPricing status={status.sol_pricing} />
+      ) : null}
       <div className="integration-card__actions">
         {status.provider === "fosun" && status.mode === "fixture" ? (
           <button className={`button ${reconciling ? "button--quiet" : "button--primary"}`} type="button" onClick={() => onTest(status)} disabled={testing}>
@@ -227,6 +230,36 @@ function IntegrationCard({ status, pendingAction, onTest, onModeChange }: Omit<I
           </button>
         ) : null}
       </div>
+    </section>
+  );
+}
+
+function SolPricing({ status }: { status: NonNullable<IntegrationStatus["sol_pricing"]> }): React.ReactElement {
+  const short = status.prices?.short_context;
+  return (
+    <section aria-label="Sol 官方费率">
+      <h3>Sol 官方费率</h3>
+      {status.verified_at ? <p>最近核验 {formatDate(status.verified_at)}</p> : null}
+      {status.failure_code || status.status === "unavailable" ? (
+        <p>{short ? "本次核验失败，显示最近成功核验的费率。" : "暂时无法核验官方费率。"}</p>
+      ) : status.status === "stale" ? (
+        <p>官方费率已超过 24 小时未核验。</p>
+      ) : status.status === "not_checked" ? (
+        <p>等待首次官方费率核验。</p>
+      ) : null}
+      {status.rate_change === "changed" ? <p>官网费率与上次不同，付费配置需单独核对。</p> : null}
+      {short ? (
+        <>
+          <p>Standard 短上下文 · 美元／百万 token</p>
+          <dl className="integration-card__facts">
+            <Fact term="输入" value={`$${short.input}`} />
+            <Fact term="输出" value={`$${short.output}`} />
+            <Fact term="缓存读" value={`$${short.cached_input}`} />
+            <Fact term="30 分钟缓存写" value={`$${short.cache_write_30m}`} />
+          </dl>
+        </>
+      ) : null}
+      <a href="https://developers.openai.com/api/docs/pricing">OpenAI 官方价目表</a>
     </section>
   );
 }

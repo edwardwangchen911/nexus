@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import IntegrationsPage, { IntegrationsPanel } from "../../../app/(protected)/integrations/page";
@@ -36,6 +36,25 @@ afterEach(() => {
 });
 
 describe("integrations vertical slice", () => {
+  it("keeps the last official Sol quote visible when a new observation fails", () => {
+    const rates = { input: "2", output: "10", cached_input: "0.1", cache_write_30m: "2.5", cache_write_12h: "5" };
+    const status: IntegrationStatus = {
+      ...fosunFixture,
+      provider: "openai",
+      mode: "disabled",
+      sol_pricing: {
+        status: "stale",
+        verified_at: "2026-08-22T12:00:00Z",
+        failure_code: "SOL_PRICE_SOURCE_UNAVAILABLE",
+        prices: { short_context: rates, long_context: rates },
+      },
+    };
+    render(<IntegrationsPanel state="partial" integrations={[status]} pendingAction={null} notice={null} onTest={vi.fn()} onModeChange={vi.fn()} />);
+    const quote = within(screen.getByRole("region", { name: "Sol 官方费率" }));
+    expect(quote.getByText("本次核验失败，显示最近成功核验的费率。")).toBeVisible();
+    expect(quote.getByText("$2.5")).toBeVisible();
+    expect(quote.queryByRole("button")).not.toBeInTheDocument();
+  });
   it.each(["fixture", "read_only"] as const)("does not label %s status time as market cutoff", (mode) => {
     render(<GlobalSystemStatusView state="ready" integrations={[{ ...fosunFixture, mode }]} refreshing={false} onRefresh={vi.fn()} />);
     fireEvent.click(screen.getByText("查看系统证据"));

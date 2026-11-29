@@ -629,6 +629,8 @@ def main() -> int:
     )
     inspect = sub.add_parser("inspect-sol-profile", help="Read one existing profile; no renewal")
     inspect.add_argument("--model-config-id", type=UUID, required=True)
+    sub.add_parser("refresh-sol-prices", help="Check official Sol prices if due; no model request")
+    sub.add_parser("inspect-sol-prices", help="Read the latest persisted official price check")
     check = sub.add_parser(
         "check", help="Check private manual evidence; does not dispatch or write DB"
     )
@@ -640,16 +642,22 @@ def main() -> int:
     check.add_argument("--experiment-id", type=UUID)
     check.add_argument("--input-hash", action="append")
     args = parser.parse_args()
+    price_action = args.action in {
+        "register-sol-profile",
+        "inspect-sol-profile",
+        "refresh-sol-prices",
+        "inspect-sol-prices",
+    }
     try:
         root = Path.cwd()
         if not (root / "engine/pyproject.toml").is_file():
             _reject("PLATFORM_REPOSITORY_ROOT_REQUIRED")
-        if args.action in {"register-sol-profile", "inspect-sol-profile"}:
+        if price_action:
             from nexus.ops.platform_profiles import profile_command
 
             profile_receipt = asyncio.run(profile_command(root, args))
             print(json.dumps(profile_receipt))
-            return 1 if profile_receipt["status"] == "unknown" else 0
+            return 1 if profile_receipt["status"] in {"unknown", "unavailable"} else 0
         result: dict[str, object] = {
             "dispatch_authority": False,
             "model_requests": 0,
@@ -712,7 +720,7 @@ def main() -> int:
             "PLATFORM_PROFILE_EXISTING_INVALID",
         }
         code = str(error) if isinstance(error, PlatformCredentialError) else "PLATFORM_CHECK_FAILED"
-        if args.action in {"register-sol-profile", "inspect-sol-profile"}:
+        if price_action:
             code = (
                 str(error)
                 if type(error) is ValueError and str(error) in profile_codes
