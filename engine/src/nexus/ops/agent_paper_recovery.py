@@ -109,16 +109,13 @@ async def inspect_monitor_replacement(
         await factory.kw["bind"].dispose()
 
 
-def _recovery_model_matches(
-    model: AgentModelConfigRecord | None, now: datetime, *, sol: bool
+def _recovery_model_identity_matches(
+    model: AgentModelConfigRecord, now: datetime, *, sol: bool
 ) -> bool:
-    if model is None or model.created_at > now:
+    if model.created_at > now:
         return False
     if sol:
-        return (
-            sol_business_model_matches(model)
-            and model.pricing_available_at <= now < model.pricing_expires_at
-        )
+        return sol_business_model_matches(model)
     return model.platform_profile is None
 
 
@@ -192,7 +189,8 @@ async def inspect_recovery_readiness(settings: EngineSettings) -> dict[str, obje
                     or batch is None
                     or batch.account_id != account.id
                     or batch.created_at > now
-                    or not _recovery_model_matches(model, now, sol=sol)
+                    or model is None
+                    or not _recovery_model_identity_matches(model, now, sol=sol)
                 ):
                     raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
                 stage, started = "daily_budget_scope", monotonic_ns()
@@ -224,6 +222,15 @@ async def inspect_recovery_readiness(settings: EngineSettings) -> dict[str, obje
                 # Known-but-unsettled costs still prohibit resuming new work.
                 stage, started = "research_accounting", monotonic_ns()
                 await require_research_accounting_clear(session)
+                # A proven monitor-only hold permits SEC capture under durable
+                # denial. Only a recovery that can admit paid work needs a live quote.
+                stage, started = "paid_price", monotonic_ns()
+                if (
+                    sol
+                    and not monitor_only
+                    and not (model.pricing_available_at <= now < model.pricing_expires_at)
+                ):
+                    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
                 stage, started = "database_close", monotonic_ns()
     except Exception as error:
         code = str(error) if isinstance(error, ValueError) else None
