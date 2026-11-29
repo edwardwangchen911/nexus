@@ -594,6 +594,7 @@ async def _require_formal_trigger_result(
         session,
         model_config_id=reservation.formal_model_config_id,
         now=cycle.decision_time,
+        frozen_owner=(cycle.decision_time, cycle.created_at),
     )
     if reservation.formal_model_hash != model.config_hash:
         raise ValueError("CODEX_FORMAL_CYCLE_PROFILE_INVALID")
@@ -763,7 +764,10 @@ async def _require_cycle_candidate_profile(
         if not isinstance(at, datetime):
             raise ValueError("CODEX_FORMAL_CYCLE_PROFILE_INVALID")
         formal_model = await require_formal_stage_model_profile(
-            session, model_config_id=formal_id, now=at
+            session,
+            model_config_id=formal_id,
+            now=at,
+            frozen_owner=(cycle.decision_time, cycle.created_at),
         )
         if facts.get("formal_model_hash") != formal_model.config_hash:
             raise ValueError("CODEX_FORMAL_CYCLE_PROFILE_INVALID")

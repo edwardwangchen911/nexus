@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -39,7 +40,12 @@ from nexus.agents.responses_budget import UsageSnapshot
 from nexus.agents.responses_request import send_response_stage
 from nexus.agents.responses_stream import ResponsesStreamFacts
 from nexus.agents.responses_transport import normalize_response
-from nexus.agents.synthesis_lifecycle import SYNTHESIS_HANDLER_SECONDS, SynthesisDeadline
+from nexus.agents.sol_price_authority import (
+    PRICE_ERRORS,
+    require_final_sol_price,
+    require_sol_paid_price,
+)
+from nexus.agents.synthesis_lifecycle import SynthesisDeadline
 from nexus.jobs.repository import ClaimedJob, _lock_active_claim
 from nexus.persistence.models.agents import (
     AgentModelConfigRecord,
@@ -194,8 +200,11 @@ class NativePortfolioTransport:
             or frozen.account_id != self.settings.agent_paper_account_id
         ):
             raise ValueError(INVALID_PROOF)
-        original_price(model).require_current(
-            now=now, deadline=now + timedelta(seconds=SYNTHESIS_HANDLER_SECONDS)
+        await require_sol_paid_price(
+            session,
+            model_id=model.id,
+            now=now,
+            owner_created_at=run.created_at,
         )
         if now >= frozen.expires_at:
             raise ValueError("PORTFOLIO_SYNTHESIS_SESSION_EXPIRED")
@@ -242,7 +251,7 @@ class NativePortfolioTransport:
                         raise _ScopeRejected(str(error)) from error
                 except ValueError as error:
                     if str(error) in {
-                        "PLATFORM_PRICE_WINDOW_INVALID",
+                        *PRICE_ERRORS,
                         "PLATFORM_HTTP_CREDENTIAL_CHANGED",
                         "PORTFOLIO_SYNTHESIS_SESSION_EXPIRED",
                     }:
@@ -304,6 +313,9 @@ class NativePortfolioTransport:
                 AgentModelConfigRecord, self.settings.agent_paper_formal_model_config_id
             )
             if prep is None or model is None or not self.supports(model):
+                raise ValueError(INVALID_PROOF)
+            run = await session.get(AgentPortfolioSynthesisRunRecord, UUID(prep["run_id"]))
+            if run is None or run.model_config_id != model.id:
                 raise ValueError(INVALID_PROOF)
             wire = compile_request(model, payload)
             if (
@@ -388,7 +400,14 @@ class NativePortfolioTransport:
             work_deadline=lifecycle.work_at,
             cleanup_deadline=lifecycle.cleanup_at,
             request_fence=SecRequestFence(
-                self.factory, None, account_id=self.settings.agent_paper_account_id
+                self.factory,
+                None,
+                account_id=self.settings.agent_paper_account_id,
+                price_check=partial(
+                    require_final_sol_price,
+                    model_id=model.id,
+                    owner_created_at=run.created_at,
+                ),
             ),
         )
         accepting_terminal = False

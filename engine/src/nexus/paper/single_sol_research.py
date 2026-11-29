@@ -121,11 +121,11 @@ async def inspect_single_sol(
     # This preview grants no credit for an obligation that might already be covered.
     full_session = natural + maximum + maximum  # batch research, synthesis, one increment
     checked_at = await database_now(session)
-    if (
-        checked_at.date() != day
-        or not model.pricing_available_at <= checked_at < model.pricing_expires_at
-    ):
+    if checked_at.date() != day:
         raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
+    from nexus.agents.sol_price_authority import require_sol_paid_price
+
+    await require_sol_paid_price(session, model_id=model.id, now=checked_at)
     digest = job_input_hash(
         {
             "contract": "single_sol_research_v1",
@@ -220,9 +220,14 @@ async def single_sol_authority(
         and checked
         + timedelta(seconds=BATCH_PREPARATION_HEADROOM_SECONDS + INCREMENT_ACTION_HEADROOM_SECONDS)
         >= deadline
-        or selection.pricing_expires_at <= calendar.market_close_at
     ):
         raise ValueError("SINGLE_SOL_NATURAL_WINDOW_PROTECTED")
+    from nexus.agents.sol_price_authority import require_sol_paid_price
+
+    model_id = settings.agent_paper_formal_model_config_id
+    if model_id is None:
+        raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
+    await require_sol_paid_price(session, model_id=model_id, now=checked)
     if not funded or post_slot:
         batch, _ = await validate_agent_paper_candidate_batch(
             session,
@@ -230,9 +235,6 @@ async def single_sol_authority(
             batch_id=settings.agent_paper_candidate_batch_id,
             as_of=checked,
         )
-        model_id = settings.agent_paper_formal_model_config_id
-        if model_id is None:
-            raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
         covered = await funded_obligations(
             session,
             now=checked,

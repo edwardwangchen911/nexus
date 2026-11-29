@@ -332,14 +332,13 @@ async def test_recovery_reads_versioned_identity_once_and_rechecks_the_next_acti
 
 
 @pytest.mark.asyncio
-async def test_expired_sol_price_blocks_paid_recovery_without_blocking_monitor_only(
+async def test_sol_recovery_uses_authority_and_preserves_monitor_only_hold(
     migrated_database_url, tmp_path, monkeypatch
 ):
     from uuid import uuid4
 
     from integration.test_sol_native_preparation_pg import scope
-    from integration.test_sol_profile_pg import current_record
-    from nexus.agents.platform_profile import sol_business_model_fields
+    from integration.test_sol_native_stage_pg import archived_price
     from nexus.ops import agent_paper_recovery as recovery
 
     factory, settings, store, _ = await scope(migrated_database_url, tmp_path)
@@ -351,17 +350,34 @@ async def test_expired_sol_price_blocks_paid_recovery_without_blocking_monitor_o
     try:
         assert (await recovery.inspect_recovery_readiness(host))["paid_dispatch_ready"] is True
 
-        price = await current_record(factory)
-        async with factory.begin() as session:
-            now = await session.scalar(text("SELECT clock_timestamp()"))
-            price["verified_at"] = (now - timedelta(days=2)).isoformat()
-            price["expires_at"] = (now - timedelta(days=1)).isoformat()
-            expired_id = uuid4()
-            session.add(AgentModelConfigRecord(id=expired_id, **sol_business_model_fields(price)))
-        expired = host.model_copy(update={"agent_paper_formal_model_config_id": expired_id})
-        denied = await recovery.inspect_recovery_readiness(expired)
-        assert denied["blocking_codes"] == ["AGENT_PAPER_RECOVERY_SCOPE_INVALID"]
+        unproven_id = await archived_price(factory, registration=False)
+        unproven = host.model_copy(update={"agent_paper_formal_model_config_id": unproven_id})
+        denied = await recovery.inspect_recovery_readiness(unproven)
+        assert denied["blocking_codes"] == ["PLATFORM_PRICE_SOURCE_MISSING"]
         assert denied["paid_dispatch_ready"] is False
+        # Registration covers the same frozen quote without extending its old window.
+        from nexus.audit.service import append_audit_event
+
+        async with factory.begin() as session:
+            model = await session.get(AgentModelConfigRecord, unproven_id)
+            now = await session.scalar(text("SELECT clock_timestamp()"))
+            await append_audit_event(
+                session,
+                actor_id="local:platform-profile",
+                action="platform.sol_profile_registered",
+                schema_version="platform-sol-business-v1",
+                occurred_at=now,
+                payload={
+                    "model_config_id": str(model.id),
+                    "config_hash": model.config_hash,
+                    "source_evidence_sha256": model.platform_profile["price_record"][
+                        "source_evidence_sha256"
+                    ],
+                },
+            )
+            assert model.pricing_expires_at < now
+        paid = await recovery.inspect_recovery_readiness(unproven)
+        assert paid["status"] == "ready" and paid["paid_dispatch_ready"] is True
 
         check_account = recovery.inspect_recovery_terminal_holds
 
@@ -372,11 +388,11 @@ async def test_expired_sol_price_blocks_paid_recovery_without_blocking_monitor_o
             return (uuid4(),)
 
         monkeypatch.setattr(recovery, "inspect_recovery_terminal_holds", known_terminal_hold)
-        monitor = await recovery.inspect_recovery_readiness(expired)
+        monitor = await recovery.inspect_recovery_readiness(unproven)
         assert monitor["status"] == "monitor_only"
         assert monitor["paid_dispatch_ready"] is False and monitor["external_requests"] == 0
 
-        missing = expired.model_copy(update={"agent_paper_formal_model_config_id": uuid4()})
+        missing = unproven.model_copy(update={"agent_paper_formal_model_config_id": uuid4()})
         invalid = await recovery.inspect_recovery_readiness(missing)
         assert invalid["blocking_codes"] == ["AGENT_PAPER_RECOVERY_SCOPE_INVALID"]
         assert invalid["paid_dispatch_ready"] is False

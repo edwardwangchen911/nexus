@@ -343,9 +343,14 @@ async def test_normal_increment_selects_sol_and_retains_exact_sdk_predecessor(
     *,
     daily_limit=Decimal("10"),
     before_slot=False,
+    aged_price=False,
 ):
     from helpers.paper_batch import CALENDAR_ID
-    from helpers.single_sol_clock import preopen_fixture_clock, preopen_target
+    from helpers.single_sol_clock import (
+        preopen_fixture_clock,
+        preopen_target,
+        set_test_price_cutover,
+    )
     from integration import test_candidate_multistock_path as candidates
     from integration import test_monitor_increment_pg as price_cases
     from integration import test_portfolio_same_day_research_pg as parent_fixture
@@ -384,9 +389,28 @@ async def test_normal_increment_selects_sol_and_retains_exact_sdk_predecessor(
         migrated_database_url, monkeypatch
     )
     original = (parent.model_config_id, parent.model_hash, parent.pricing_version)
-    record = await current_record(factory)
-    record["expires_at"] = (now + timedelta(days=6)).isoformat()
-    model_id = await register(factory, record)
+    async with factory.begin() as session:
+        # ready_trigger advances the parent/worker clock past the old lease.
+        # Advance this database's clock too so SQL triggers see the same instant.
+        wall = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+        delta = int((wall - at).total_seconds())
+        await session.execute(
+            text(
+                "CREATE OR REPLACE FUNCTION fixture_clock.clock_timestamp() RETURNS timestamptz "
+                "LANGUAGE sql VOLATILE AS $$ SELECT pg_catalog.clock_timestamp() "
+                f"- interval '{delta} seconds' $$"
+            )
+        )
+        if aged_price:
+            await set_test_price_cutover(session, at - timedelta(hours=12))
+    if aged_price:
+        from integration.test_sol_native_stage_pg import archived_price
+
+        model_id = await archived_price(factory, fixture_time=at)
+    else:
+        record = await current_record(factory)
+        record["expires_at"] = (now + timedelta(days=6)).isoformat()
+        model_id = await register(factory, record)
     settings = settings.model_copy(
         update=dict(
             agent_runtime_mode=AgentRuntimeMode.RESPONSES,
@@ -492,6 +516,15 @@ async def test_normal_increment_selects_sol_and_retains_exact_sdk_predecessor(
             )
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_expired_standard_rates_can_reserve_new_native_increment(
+    migrated_database_url, monkeypatch
+):
+    await test_normal_increment_selects_sol_and_retains_exact_sdk_predecessor(
+        migrated_database_url, monkeypatch, aged_price=True
+    )
 
 
 @pytest.mark.asyncio

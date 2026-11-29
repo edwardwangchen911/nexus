@@ -1253,10 +1253,13 @@ async def _admit_research_run(
         or model is None
         or model.version == "codex-sdk-strategy-rnd-v1"
         or model.version == PORTFOLIO_DECISION_CONFIG_VERSION
-        or model.pricing_available_at > now
-        or model.pricing_expires_at <= now
     ):
         raise ValueError("point-in-time data authority is invalid")
+    from nexus.agents.sol_price_authority import require_configured_model_price
+
+    await require_configured_model_price(
+        session, model, now=now, error="point-in-time data authority is invalid"
+    )
     if research_only or independent_monitor:
         from nexus.research.observation_identity_storage import read_observation_identity_bindings
 

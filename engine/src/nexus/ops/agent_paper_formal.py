@@ -106,7 +106,10 @@ async def resolve_formal_host_cycle_profile(
         if model_id is None or not _runtime_supported(settings):
             raise ValueError(_CODE)
         model = await require_formal_stage_model_profile(
-            session, model_config_id=model_id, now=cycle.decision_time
+            session,
+            model_config_id=model_id,
+            now=cycle.decision_time,
+            frozen_owner=(cycle.decision_time, cycle.created_at),
         )
         if sol_business_model_matches(model) != (
             settings.agent_runtime_mode is AgentRuntimeMode.RESPONSES

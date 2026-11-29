@@ -13,11 +13,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.audit.service import append_audit_event
 from nexus.domain.time import require_utc
 from nexus.monitoring.filing_archive import SOURCE as FILING_SOURCE
 from nexus.monitoring.filing_archive import VerifiedFilingContent, read_filing_content
 from nexus.monitoring.storage import lock_security
+from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.monitoring import (
     MonitorCheck,
@@ -150,7 +152,8 @@ async def _inputs(
                 ):
                     qualified_sources[plan.source_output_id] = qualified
             else:
-                # The historical proof is shared; live pricing validity is not.
+                # Sol reuses its frozen price proof. Other routes still
+                # require the existing live-price check on each use.
                 checked_at = await session.scalar(select(func.clock_timestamp()))
                 if (
                     not isinstance(checked_at, datetime)
@@ -158,15 +161,20 @@ async def _inputs(
                     or now > checked_at
                 ):
                     raise MaterialGap("MONITOR_SOURCE_INVALID")
-                try:
-                    model = await require_formal_stage_model_profile(
-                        session, model_config_id=qualified.run.model_config_id, now=checked_at
-                    )
-                except ValueError:
-                    raise MaterialGap("MONITOR_SOURCE_INVALID") from None
+                model = await session.get(AgentModelConfigRecord, qualified.run.model_config_id)
+                if model is None:
+                    raise MaterialGap("MONITOR_SOURCE_INVALID")
+                if not sol_business_model_matches(model):
+                    try:
+                        model = await require_formal_stage_model_profile(
+                            session, model_config_id=model.id, now=checked_at
+                        )
+                    except ValueError:
+                        raise MaterialGap("MONITOR_SOURCE_INVALID") from None
+                    if not model.pricing_available_at <= now < model.pricing_expires_at:
+                        raise MaterialGap("MONITOR_SOURCE_INVALID")
                 if (
                     model.created_at > now
-                    or not model.pricing_available_at <= now < model.pricing_expires_at
                     or qualified.run.model_hash != model.config_hash
                     or qualified.run.pricing_version != model.version
                 ):
@@ -320,8 +328,8 @@ async def _inputs(
         rule = await session.get(SecMonitorRule, expired_capture.rule_id)
         if rule is None or expired_members != len(batch.trigger_ids):
             raise ValueError(str(expired_capture))
-        latest = await latest_capture(session, rule, await _time(session))
-        if latest is None or latest.id != expired_capture.capture_id:
+        latest_snapshot = await latest_capture(session, rule, await _time(session))
+        if latest_snapshot is None or latest_snapshot.id != expired_capture.capture_id:
             raise ValueError(str(expired_capture))
         raise expired_capture
     if missing:

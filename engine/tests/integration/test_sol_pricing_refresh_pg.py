@@ -15,7 +15,7 @@ from nexus.ops import sol_pricing_refresh as pricing
 from nexus.persistence.session import session_factory
 from nexus.settings import EngineSettings
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSessionTransaction
 
 _HEADER = (
@@ -86,6 +86,89 @@ async def test_even_parseable_partial_http_document_is_rejected(monkeypatch, sta
     assert pricing.parse_standard_prices(_DOCUMENT).short_context.input == "2"
     with pytest.raises(ValueError, match="SOL_PRICE_SOURCE_UNRECOGNIZED"):
         await source.read_official_document()
+
+
+@pytest.mark.asyncio
+async def test_paid_price_uses_applicable_rates_and_remembers_last_authoritative_result(
+    migrated_database_url, monkeypatch
+):
+    from integration.test_sol_native_stage_pg import archived_price
+    from nexus.agents.sol_price_authority import require_sol_paid_price
+
+    url = DisposableClock.uncached_url(migrated_database_url)
+    factory = session_factory(EngineSettings(database_url=url))
+    clock = DisposableClock(url)
+    document = _DOCUMENT.replace("$15.00", "$18.00")
+
+    async def fetch():
+        if document is None:
+            raise httpx.ConnectError("synthetic price refresh outage")
+        return document
+
+    monkeypatch.setattr(pricing, "_read_official_document", fetch)
+    try:
+        model_id = await archived_price(factory)
+        async with factory() as session:
+            base = await session.scalar(text("SELECT clock_timestamp()"))
+        for day, body, expected in (
+            (1, document, None),
+            (2, None, None),
+            (3, "synthetic ambiguous table", "PLATFORM_PRICE_SCOPE_UNCONFIRMED"),
+            (4, None, "PLATFORM_PRICE_SCOPE_UNCONFIRMED"),
+            (5, _DOCUMENT, None),
+        ):
+            document = body
+            at = base + timedelta(days=day)
+            async with factory.begin() as session:
+                await clock.set(session, at, running=False)
+            await pricing.refresh_sol_prices(factory)
+            async with factory() as session:
+                if expected is None:
+                    await require_sol_paid_price(session, model_id=model_id, now=at)
+                else:
+                    with pytest.raises(ValueError, match=expected):
+                        await require_sol_paid_price(session, model_id=model_id, now=at)
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_price_publication_lock_orders_sender_and_even_legacy_writer(migrated_database_url):
+    from integration.test_sol_native_stage_pg import archived_price
+    from nexus.agents.sol_price_authority import require_final_sol_price
+    from nexus.audit.service import append_audit_event
+
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    key = "hashtextextended('nexus:sol-price-publication',0)"
+    try:
+        model_id = await archived_price(factory)
+        async with factory() as session:
+            now = await session.scalar(text("SELECT clock_timestamp()"))
+            before_policy = now - timedelta(days=3)
+        async with factory.begin() as sender:
+            await require_final_sol_price(sender, model_id=model_id, owner_created_at=before_policy)
+            async with factory.begin() as writer:
+                assert (
+                    await writer.scalar(text(f"SELECT pg_try_advisory_xact_lock({key})")) is False
+                )
+                with pytest.raises(DBAPIError, match="SOL_PRICE_PUBLICATION_BUSY"):
+                    async with writer.begin_nested():
+                        await append_audit_event(
+                            writer,
+                            actor_id="local:platform-profile",
+                            action="platform.sol_standard_price_checked",
+                            schema_version="sol_official_prices_v1",
+                            occurred_at=now,
+                            payload={},
+                        )
+        async with factory.begin() as writer, factory.begin() as sender:
+            assert await writer.scalar(text(f"SELECT pg_try_advisory_xact_lock({key})")) is True
+            with pytest.raises(ValueError, match="PLATFORM_PRICE_SCOPE_UNCONFIRMED"):
+                await require_final_sol_price(
+                    sender, model_id=model_id, owner_created_at=before_policy
+                )
+    finally:
+        await factory.kw["bind"].dispose()
 
 
 @pytest.mark.asyncio

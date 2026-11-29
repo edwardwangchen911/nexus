@@ -4,9 +4,11 @@ import hashlib
 import json
 from datetime import timedelta
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 from integration.test_sol_native_preparation_pg import admit, scope
+from integration.test_sol_profile_pg import current_record
 from nexus.agents.codex_formal_stage import formal_stage_job_qualified
 from nexus.agents.codex_versions import BOUNDED_STAGE_BUDGET_CONFIG_VERSION
 from nexus.agents.platform_native import native_prepared_material, read_native_allocation
@@ -15,6 +17,7 @@ from nexus.agents.research_stages.proof import read_terminal_proof
 from nexus.agents.research_stages.protocol import StagedProtocol, stage_evidence, usage_known
 from nexus.agents.research_stages.routes import VERSION
 from nexus.agents.research_usage import research_reserved_occupancy
+from nexus.audit.service import append_audit_event
 from nexus.jobs.models import QueueName
 from nexus.jobs.repository import claim_next_job
 from nexus.paper.research_request import prepare_research_request
@@ -30,6 +33,50 @@ from unit.agents.test_platform_usage import usage
 async def prepared_stage(url, tmp_path):
     factory, settings, store, _ = await scope(url, tmp_path)
     return await prepare_successor_stage(factory, settings, store)
+
+
+async def archived_price(factory, *, registration=True, fixture_time=None):
+    from nexus.agents.platform_pricing import sol_price_record
+    from nexus.agents.platform_profile import sol_business_model_fields
+
+    raw = await current_record(factory)
+    async with factory.begin() as session:
+        now = fixture_time or await session.scalar(text("SELECT clock_timestamp()"))
+        if fixture_time is None:
+            for table in (
+                "manual_paper_requests",
+                "agent_research_runs",
+                "agent_portfolio_synthesis_runs",
+            ):
+                # The base template otherwise timestamps rows before the migration.
+                await session.execute(
+                    text(
+                        f"ALTER TABLE {table} ALTER COLUMN created_at SET DEFAULT clock_timestamp()"
+                    )
+                )
+        price = sol_price_record(
+            raw
+            | {
+                "verified_at": (now - timedelta(days=2)).isoformat(),
+                "expires_at": (now - timedelta(days=1)).isoformat(),
+            }
+        )
+        model = AgentModelConfigRecord(id=uuid4(), **sol_business_model_fields(price))
+        session.add(model)
+        if registration:
+            await append_audit_event(
+                session,
+                actor_id="local:platform-profile",
+                action="platform.sol_profile_registered",
+                schema_version="platform-sol-business-v1",
+                occurred_at=now,
+                payload={
+                    "model_config_id": str(model.id),
+                    "config_hash": model.config_hash,
+                    "source_evidence_sha256": price.source_evidence_sha256,
+                },
+            )
+        return model.id
 
 
 async def prepare_successor_stage(factory, settings, store):
@@ -226,17 +273,36 @@ def install_sol_http(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("audit_veto", [False, True])
+@pytest.mark.parametrize("audit_veto, expired", [(False, False), (True, False), (False, True)])
 async def test_normal_worker_sends_native_sol_three_stages_and_settles_original_price(
-    migrated_database_url, tmp_path, monkeypatch, audit_veto
+    migrated_database_url, tmp_path, monkeypatch, audit_veto, expired
 ):
+    import asyncio
+
+    from alembic import command
+    from alembic.config import Config
     from nexus import worker
+    from sqlalchemy.exc import DBAPIError
 
     factory, settings, store, _ = await scope(migrated_database_url, tmp_path)
+    if expired:
+        settings = settings.model_copy(
+            update={
+                "agent_paper_formal_model_config_id": await archived_price(factory),
+                "agent_daily_budget_usd": Decimal("13"),
+            }
+        )
     request_id = await admit(factory, settings, store, two_flight=False)
     async with factory.begin() as session:
         session.info["sec_exhibit_store"] = store
         result = await prepare_research_request(session, settings, request_id=request_id)
+    if expired:
+        # Once an owner from the new policy is persisted, the old schema
+        # cannot be installed over its route even before the first send.
+        with pytest.raises(DBAPIError, match="SOL_PRICE_AUTHORITY_DOWNGRADE_FORBIDDEN"):
+            await asyncio.to_thread(
+                command.downgrade, Config("engine/alembic.ini"), "0140_sec_observation_only"
+            )
     requests, clients = install_sol_http(monkeypatch, store, audit_veto=audit_veto)
     try:
         for member in result.research.members:
@@ -316,6 +382,76 @@ async def test_normal_worker_sends_native_sol_three_stages_and_settles_original_
             )
         assert requests == ["research", "critique", "synthesis"] * 3
         assert len(clients) == 9 and all(c.is_closed for c in clients)
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rollback_clock", [False, True])
+async def test_relevant_price_change_after_authorization_stops_the_transport(
+    migrated_database_url, tmp_path, monkeypatch, rollback_clock
+):
+    from nexus import worker
+    from nexus.monitoring.durable_sec_permission import SecRequestFence
+
+    factory, settings, store, _ = await scope(migrated_database_url, tmp_path)
+    try:
+        settings = settings.model_copy(
+            update={
+                "agent_paper_formal_model_config_id": await archived_price(factory),
+                "agent_daily_budget_usd": Decimal("13"),
+            }
+        )
+        request_id = await admit(factory, settings, store, two_flight=False)
+        async with factory.begin() as session:
+            session.info["sec_exhibit_store"] = store
+            result = await prepare_research_request(session, settings, request_id=request_id)
+        member = result.research.members[0]
+        requests, _ = install_sol_http(monkeypatch, store)
+        original = SecRequestFence.acquire
+
+        async def changed(fence, request):
+            document = "synthetic official Standard price update"
+            async with factory.begin() as session:
+                now = await session.scalar(text("SELECT clock_timestamp()"))
+                if rollback_clock:
+                    # The current clock sees a previously committed observation
+                    # timestamped ahead, as it would after a wall-clock rollback.
+                    now += timedelta(minutes=1)
+                await append_audit_event(
+                    session,
+                    actor_id="local:platform-profile",
+                    occurred_at=now,
+                    action="platform.sol_standard_price_checked",
+                    schema_version="sol_official_prices_v1",
+                    payload={
+                        "failure_code": None,
+                        "source_url": "https://developers.openai.com/api/docs/pricing.md",
+                        "source_document": document,
+                        "source_sha256": hashlib.sha256(document.encode()).hexdigest(),
+                        "prices": {
+                            "short_context": {
+                                "input": "2",
+                                "output": "11",
+                                "cached_input": "0.1",
+                                "cache_write_30m": "2.5",
+                            }
+                        },
+                    },
+                )
+            await original(fence, request)
+
+        monkeypatch.setattr(SecRequestFence, "acquire", changed)
+        assert await worker.run_agent_worker_once(
+            settings, job_ids=(member.job_id,), formal_stage_capacity=True
+        )
+        assert requests == []
+        async with factory() as session:
+            rows = await stage_evidence(session, member.run_id)
+            assert len(rows) == 1
+            run = await session.get(AgentResearchRunRecord, member.run_id)
+            assert run.model_config_id == settings.agent_paper_formal_model_config_id
+            assert run.status == "failed"
     finally:
         await factory.kw["bind"].dispose()
 
@@ -1338,8 +1474,9 @@ async def _verify_native_portfolio_boundary(
             monkeypatch.setattr(AsyncSession, "scalar", historical_clock)
             from nexus.ops.agent_paper_formal import require_formal_host_trigger_profile
 
-            with pytest.raises(ValueError, match="CODEX_FORMAL_AUTHORITY_INVALID"):
-                await require_formal_host_trigger_profile(host, now=instant)
+            # The selected Standard rates remain usable for new preparation.
+            # This still cannot reopen the old synthesis claim or its hold.
+            await require_formal_host_trigger_profile(host, now=instant)
         async with factory.begin() as session:
             resumed = await resume_schwab_agent_paper_cycle(
                 session,

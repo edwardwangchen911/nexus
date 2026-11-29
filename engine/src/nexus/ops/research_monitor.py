@@ -11,6 +11,7 @@ from uuid import UUID
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
 
+from nexus.agents.sol_price_authority import PRICE_ERRORS
 from nexus.monitoring.installation import install_plan_from_output
 from nexus.monitoring.scanning import scan_account
 from nexus.ops.agent_paper_loop import _FileEngineSettings, load_agent_paper_service_environment
@@ -1142,7 +1143,9 @@ async def _run(
                         "MANUAL_PREPARATION_ACK_BLOCKED",
                     }
                     code = (
-                        str(error) if str(error) in safe_codes else "MONITOR_ADMISSION_UNCONFIRMED"
+                        str(error)
+                        if str(error) in safe_codes | PRICE_ERRORS
+                        else "MONITOR_ADMISSION_UNCONFIRMED"
                     )
                     for row in members:
                         row.status, row.reason = "blocked", reason
@@ -1272,7 +1275,9 @@ async def _run(
                         "MONITOR_EVIDENCE_SCOPE_INVALID",
                     }
                     code = (
-                        str(error) if str(error) in safe_codes else "MONITOR_ADMISSION_UNCONFIRMED"
+                        str(error)
+                        if str(error) in safe_codes | PRICE_ERRORS
+                        else "MONITOR_ADMISSION_UNCONFIRMED"
                     )
                     # The savepoint removed only failed admission, never its trigger/outbox.
                     await mark_trigger_blocked(

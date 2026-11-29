@@ -259,7 +259,7 @@ async def require_capacity(
         now=now,
         market_open_at=calendar.market_open_at,
         session_date=calendar.session,
-        pricing_expires_at=model.pricing_expires_at,
+        pricing_expires_at=None if sol_business_model_matches(model) else model.pricing_expires_at,
     )
     from nexus.paper.independent_priority import EXHAUSTED, INVALID, resolve
 
@@ -392,13 +392,15 @@ def execution_boundary(
     now: datetime,
     market_open_at: datetime,
     session_date: date,
-    pricing_expires_at: datetime,
+    pricing_expires_at: datetime | None,
 ) -> datetime:
     """Keep the next natural boundary without inventing an after-close embargo."""
     from nexus.paper.single_sol_obligations import original_slot
 
     budget_end = datetime.combine(now.date() + timedelta(days=1), datetime.min.time(), UTC)
-    protected = [budget_end, pricing_expires_at]
+    protected = [budget_end]
+    if pricing_expires_at is not None:
+        protected.append(pricing_expires_at)
     if market_open_at > now:
         protected.append(market_open_at)
     slot = original_slot(session_date)

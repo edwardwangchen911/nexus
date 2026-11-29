@@ -1047,7 +1047,7 @@ async def claim_manual_request(
         session, batch_id=row.candidate_batch_id, account_id=row.account_id, as_of=now
     )
     model = await require_formal_stage_model_profile(
-        session, model_config_id=row.model_config_id, now=now
+        session, model_config_id=row.model_config_id, now=now, owner_created_at=row.created_at
     )
     if batch.batch_hash != row.batch_hash or model.config_hash != row.model_hash:
         raise ValueError("MANUAL_RESULT_UNKNOWN")
@@ -1155,7 +1155,7 @@ async def require_preparing_manual_request(
         session, batch_id=batch_id, account_id=account_id, as_of=now
     )
     model = await require_formal_stage_model_profile(
-        session, model_config_id=model_config_id, now=now
+        session, model_config_id=model_config_id, now=now, owner_created_at=row.created_at
     )
     if batch.batch_hash != row.batch_hash or model.config_hash != row.model_hash:
         raise ValueError("MANUAL_RESULT_UNKNOWN")

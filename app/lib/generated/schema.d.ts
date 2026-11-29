@@ -8553,6 +8553,8 @@ export interface components {
         };
         /** SolPricingStatus */
         SolPricingStatus: {
+            /** Configured Price Age Warning */
+            configured_price_age_warning?: boolean | null;
             failure_code?: components["schemas"]["FailureCode"] | null;
             /** Last Attempt At */
             last_attempt_at?: string | null;

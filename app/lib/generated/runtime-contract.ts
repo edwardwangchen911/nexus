@@ -17836,6 +17836,17 @@ export const runtimeContractSchemas = {
   "SolPricingStatus": {
     "additionalProperties": false,
     "properties": {
+      "configured_price_age_warning": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Configured Price Age Warning"
+      },
       "failure_code": {
         "anyOf": [
           {

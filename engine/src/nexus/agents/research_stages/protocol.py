@@ -461,13 +461,20 @@ class StagedProtocol:
                 {"run": run.id, "prior": stage - 1},
             )
 
+            from nexus.agents.platform_profile import sol_business_model_matches
+
+            native_sol = sol_business_model_matches(model)
+
             def current_authority() -> datetime:
                 checked = self._now(now)
                 if self.local_stopped or checked >= cutoff:
                     raise ProtocolRejected("STOPPED_OR_DEADLINE")
                 if checked >= lease.expires_at:
                     raise LeaseLostError("job lease expired during authorization")
-                if not model.pricing_available_at <= checked < model.pricing_expires_at:
+                if (
+                    not native_sol
+                    and not model.pricing_available_at <= checked < model.pricing_expires_at
+                ):
                     raise ProtocolRejected("PRICING_EXPIRED")
                 return checked
 
@@ -501,6 +508,18 @@ class StagedProtocol:
                     await require_host_send(session, account_id)
             except HostSendBlocked as error:
                 raise ProtocolRejected(str(error)) from error
+            if native_sol:
+                from nexus.agents.sol_price_authority import require_sol_paid_price
+
+                try:
+                    await require_sol_paid_price(
+                        session,
+                        model_id=model.id,
+                        now=current_authority(),
+                        owner_created_at=run.created_at,
+                    )
+                except ValueError as error:
+                    raise ProtocolRejected(str(error)) from None
             now = current_authority()
             await session.execute(
                 text(f"INSERT INTO research_stage_authorization ({columns}) VALUES({values_sql})"),

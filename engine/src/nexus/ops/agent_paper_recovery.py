@@ -12,6 +12,7 @@ from sqlalchemy.exc import DBAPIError
 from nexus.agents.platform_native import native_runtime_matches
 from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.agents.research_usage import require_research_accounting_clear
+from nexus.agents.sol_price_authority import PRICE_ERRORS, require_sol_paid_price
 from nexus.backtest.universe import universe_definition_parse_scope
 from nexus.market.current_identity import identity_parse_scope
 from nexus.ops.agent_paper_once import _validate_local_database
@@ -45,6 +46,7 @@ _KNOWN_CODES = frozenset(
         "SINGLE_SOL_SERVICE_SCOPE_MISMATCH",
         "SINGLE_SOL_FROZEN_MODEL_CONFLICT",
         "SINGLE_SOL_BUDGET_SCOPE_INVALID",
+        *PRICE_ERRORS,
     }
 )
 
@@ -222,15 +224,10 @@ async def inspect_recovery_readiness(settings: EngineSettings) -> dict[str, obje
                 # Known-but-unsettled costs still prohibit resuming new work.
                 stage, started = "research_accounting", monotonic_ns()
                 await require_research_accounting_clear(session)
-                # A proven monitor-only hold permits SEC capture under durable
-                # denial. Only a recovery that can admit paid work needs a live quote.
+                # A proven monitor-only hold permits SEC capture under durable denial.
                 stage, started = "paid_price", monotonic_ns()
-                if (
-                    sol
-                    and not monitor_only
-                    and not (model.pricing_available_at <= now < model.pricing_expires_at)
-                ):
-                    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                if sol and not monitor_only:
+                    await require_sol_paid_price(session, model_id=model.id, now=now)
                 stage, started = "database_close", monotonic_ns()
     except Exception as error:
         code = str(error) if isinstance(error, ValueError) else None

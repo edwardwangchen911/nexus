@@ -248,6 +248,7 @@ function SolPricing({ status }: { status: NonNullable<IntegrationStatus["sol_pri
         <p>等待首次官方费率核验。</p>
       ) : null}
       {status.rate_change === "changed" ? <p>官网费率与上次不同，付费配置需单独核对。</p> : null}
+      {status.configured_price_age_warning ? <p>已选价档已超过原核验期限。付费准入仍会检查适用费率和剩余预算。</p> : null}
       {short ? (
         <>
           <p>Standard 短上下文 · 美元／百万 token</p>
