@@ -104,7 +104,7 @@ async def inspect_monitor_replacement(
             )
         if expected is not None and digest != expected:
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
-        return MonitorReplacement(attempt, worker, version, digest, source_schema)
+        return MonitorReplacement(attempt, worker, version, digest, source_schema, exited_at)
     finally:
         await factory.kw["bind"].dispose()
 

@@ -85,7 +85,7 @@ def published_monitor_replacement(
 
 def read_clean_monitor_stop(
     repo_root: Path, env_file: Path, *, pending: dict[str, object] | None = None
-) -> tuple[str, dict[str, object], str] | None:
+) -> tuple[str, dict[str, object], str, datetime] | None:
     if not (repo_root / ".secrets/nexus-agent-paper/recovery.json").is_file():
         return None
     service = _load_service(repo_root)
@@ -100,13 +100,13 @@ def read_clean_monitor_stop(
     if state.get("config_hash") != hashlib.sha256(env_file.read_bytes()).hexdigest():
         return None
     if pending is None:
-        status, _ = service._launchctl_inspection(
+        status, last_exit = service._launchctl_inspection(
             "launchctl", repo_root, env_file, "nexus-fosun-live"
         )
-        if status != "stopped":
-            return None
-    digest = manager.clean_monitor_stop(repo_root, state, pending=pending)
-    if digest is None:
+        proof = manager.stopped_monitor_proof(repo_root, state, status, last_exit)
+    else:
+        proof = manager.clean_monitor_stop(repo_root, state, pending=pending)
+    if proof is None:
         return None
     attempt = state["active_attempt"]
     revision = attempt["revision"]
@@ -134,7 +134,10 @@ def read_clean_monitor_stop(
         and isinstance(item.value, ast.Constant)
         and isinstance(item.value.value, str)
     ]
-    return digest, attempt, schema
+    digest, exited_ns = proof
+    seconds, nanoseconds = divmod(exited_ns, 1_000_000_000)
+    exited_at = datetime.fromtimestamp(seconds, tz=UTC).replace(microsecond=nanoseconds // 1000)
+    return digest, attempt, schema, exited_at
 
 
 def reconcile_managed_exit(

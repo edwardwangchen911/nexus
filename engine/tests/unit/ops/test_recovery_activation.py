@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import json
 import shutil
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event, Thread
 from uuid import uuid4
@@ -624,7 +625,8 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
     )
     target.write_text(json.dumps(document))
     checked = []
-    evidence = ("b" * 64, {"runtime_mode": "monitor_only"}, "old-schema")
+    exited_at = datetime(2026, 11, 25, tzinfo=UTC)
+    evidence = ("b" * 64, {"runtime_mode": "monitor_only"}, "old-schema", exited_at)
     proofs = iter((evidence, None)) if outcome == "changed_stop" else None
 
     monkeypatch.setattr(
@@ -653,8 +655,8 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
 
     monkeypatch.setattr(agent_paper_recovery, "inspect_recovery_readiness", inspect)
 
-    async def original(_settings, _attempt, *, source_schema, expected):
-        assert (source_schema, expected) == ("old-schema", "c" * 64)
+    async def original(_settings, _attempt, *, source_schema, exited_at, expected):
+        assert (source_schema, exited_at, expected) == ("old-schema", evidence[3], "c" * 64)
 
     monkeypatch.setattr(agent_paper_recovery, "inspect_monitor_replacement", original)
     guard = make_recovery_guard(

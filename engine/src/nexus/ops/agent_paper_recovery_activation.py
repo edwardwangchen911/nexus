@@ -8,6 +8,7 @@ import os
 import stat
 import subprocess
 from contextlib import AbstractContextManager
+from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic_ns
@@ -83,7 +84,7 @@ class RecoveryActivation:
         self.receipt_path = self.directory / f"recovery-activation-{attempt_id}.json"
         self.receipt: dict[str, object] | None = None
         self._monitor_config_hash: str | None = None
-        self._checked_clean_stop: tuple[str, dict[str, object], str, str] | None = None
+        self._checked_clean_stop: tuple[str, dict[str, object], str, datetime, str] | None = None
         self.monitor_replacement: MonitorReplacement | None = None
 
     def verify_monitor_runtime(self) -> None:
@@ -346,7 +347,8 @@ class RecoveryActivation:
                         effective,
                         clean_stop[1],
                         source_schema=clean_stop[2],
-                        expected=clean_stop[3],
+                        exited_at=clean_stop[3],
+                        expected=clean_stop[4],
                     )
             started = monotonic_ns()
             try:

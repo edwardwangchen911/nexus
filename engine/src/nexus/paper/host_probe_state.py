@@ -75,6 +75,7 @@ class MonitorReplacement(NamedTuple):
     version: str
     digest: str
     source_schema: str | None = None
+    exited_at: datetime | None = None
 
 
 def _actor(account_id: UUID) -> str:
@@ -372,6 +373,7 @@ async def publish_monitor_only_start(
             worker=replacement.worker,
             version=replacement.version,
             source_schema=replacement.source_schema,
+            exited_at=replacement.exited_at,
         )
         != replacement.digest
     ):

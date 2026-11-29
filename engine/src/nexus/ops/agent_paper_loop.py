@@ -5721,7 +5721,10 @@ def main(argv: list[str] | None = None) -> int:
                         ):
                             original = asyncio.run(
                                 inspect_monitor_replacement(
-                                    recovery_settings, clean_stop[1], source_schema=clean_stop[2]
+                                    recovery_settings,
+                                    clean_stop[1],
+                                    source_schema=clean_stop[2],
+                                    exited_at=clean_stop[3],
                                 )
                             )
                             result["clean_monitor_stop"] = clean_stop[0]
