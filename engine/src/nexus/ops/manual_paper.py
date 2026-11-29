@@ -36,6 +36,8 @@ from nexus.paper.formal_intraday_intent import IntentReceipt, intent_command
 from nexus.paper.history_seal import (
     HistorySealReceipt,
     ResearchProcessDiagnosticError,
+    read_verified_terminal_seal,
+    require_history_seal_day,
     seal_failed_research,
 )
 from nexus.paper.independent_priority import PriorityReceipt
@@ -291,6 +293,11 @@ def parser() -> argparse.ArgumentParser:
     seal.add_argument("--run-id", dest="run_ids", type=UUID, action="append", required=True)
     seal.add_argument("--accept-unknown-usage", action="store_true", required=True)
     seal.add_argument(
+        "--verified-terminal-history",
+        action="store_true",
+        help="Verify all account history before sealing one stopped native research Run",
+    )
+    seal.add_argument(
         "--with-reviewed-independent-history",
         action="store_true",
         help="Use the exact independently reviewed history scope for its approved same-day seal",
@@ -485,9 +492,36 @@ async def run(
         reviewed_seal = args.action == "seal-failed-research" and getattr(
             args, "with_reviewed_independent_history", False
         )
+        verified_seal = args.action == "seal-failed-research" and getattr(
+            args, "verified_terminal_history", False
+        )
+        if verified_seal:
+            if (
+                reviewed_seal
+                or args.expired_attempt
+                or len(args.run_ids) != 1
+                or not args.accept_unknown_usage
+                or settings.agent_paper_account_id is None
+            ):
+                raise ValueError("MANUAL_REQUEST_INVALID")
+            _require_maintenance_code(args.repo_root, settings.release_revision)
+            async with diagnostic.transaction(factory) as session:
+                await session.execute(text("SET TRANSACTION READ ONLY"))
+                now = await session.scalar(select(func.clock_timestamp()))
+                if not isinstance(now, datetime):
+                    raise ValueError("MANUAL_RESULT_UNKNOWN")
+                existing = await read_verified_terminal_seal(
+                    session,
+                    account_id=settings.agent_paper_account_id,
+                    cycle_id=args.cycle_id,
+                    run_id=args.run_ids[0],
+                    now=now,
+                )
+                if existing is not None:
+                    return existing
         if (
             args.action == "seal-failed-research"
-            and (getattr(args, "expired_attempt", False) or reviewed_seal)
+            and (getattr(args, "expired_attempt", False) or reviewed_seal or verified_seal)
         ) or args.action in {
             "check-synthesis-acceptance",
             "accept-failed-synthesis-usage",
@@ -509,7 +543,7 @@ async def run(
                     "AGENT_PAPER_SERVICE_CONTROL_LOCK_UNSAFE": "LOCK_UNSAFE",
                 }.get(str(error), "LOCK_UNAVAILABLE")
                 raise PreparationCloseDiagnosticError("service_control_lock", reason) from None
-        if reviewed_seal:
+        if reviewed_seal or verified_seal:
             from nexus.paper.manual_preparation_close import require_preparation_producers_stopped
 
             require_preparation_producers_stopped(
@@ -694,8 +728,11 @@ async def run(
                         same_day=getattr(args, "same_day", False),
                         expired_attempt=getattr(args, "expired_attempt", False),
                         **({"with_reviewed_independent_history": True} if reviewed_seal else {}),
+                        **({"verified_terminal_history": True} if verified_seal else {}),
                     )
                     _require_maintenance_code(args.repo_root, settings.release_revision)
+                    if verified_seal:
+                        await require_history_seal_day(session, now)
                     return receipt
                 from nexus.paper.manual_host_exit import valid_host_exit
 

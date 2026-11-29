@@ -12,7 +12,7 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
@@ -1079,6 +1079,31 @@ async def legacy_research_sealed(
     return True
 
 
+async def read_verified_terminal_seal(
+    session: AsyncSession, *, account_id: UUID, cycle_id: UUID, run_id: UUID, now: datetime
+) -> HistorySealReceipt | None:
+    cycle = await session.get(AgentPaperCycleRecord, cycle_id)
+    if cycle is None or cycle.account_id != account_id:
+        raise ValueError(_BLOCKED)
+    if await legacy_research_sealed(
+        session, cycle_id=cycle_id, run_id=run_id, now=now, read_only=True
+    ):
+        return HistorySealReceipt(sealed_research=1, replayed=True)
+    return None
+
+
+async def require_history_seal_day(session: AsyncSession, now: datetime) -> None:
+    actual = await session.scalar(text("SELECT clock_timestamp()"))
+    if (
+        not isinstance(actual, datetime)
+        or actual.utcoffset() is None
+        or now.utcoffset() is None
+        or actual < now
+        or actual.astimezone(UTC).date() != now.astimezone(UTC).date()
+    ):
+        raise ValueError(_BLOCKED)
+
+
 async def seal_failed_research(
     session: AsyncSession,
     *,
@@ -1090,12 +1115,18 @@ async def seal_failed_research(
     same_day: bool = False,
     expired_attempt: bool = False,
     with_reviewed_independent_history: bool = False,
+    verified_terminal_history: bool = False,
 ) -> HistorySealReceipt:
     if (
         accept_unknown_usage is not True
         or type(same_day) is not bool
         or type(expired_attempt) is not bool
         or type(with_reviewed_independent_history) is not bool
+        or type(verified_terminal_history) is not bool
+        or (
+            verified_terminal_history
+            and (with_reviewed_independent_history or expired_attempt or len(run_ids) != 1)
+        )
         or (expired_attempt and not same_day)
         or not 1 <= len(run_ids) <= 5
         or len(set(run_ids)) != len(run_ids)
@@ -1105,6 +1136,39 @@ async def seal_failed_research(
     cycle = await session.get(AgentPaperCycleRecord, cycle_id, with_for_update=True)
     if cycle is None or cycle.account_id != account_id:
         raise ValueError(_BLOCKED)
+    if verified_terminal_history:
+        from nexus.agents.research_usage import require_research_accounting_clear
+        from nexus.backtest.universe import universe_definition_parse_scope
+        from nexus.market.current_identity import identity_parse_scope
+        from nexus.paper.manual_request import inspect_recovery_terminal_holds
+        from nexus.research.artifact_read_scope import artifact_read_scope
+        from nexus.research.identity_sources import identity_source_parse_scope
+        from nexus.workbench.evidence_read_scope import evidence_read_scope
+
+        if await legacy_research_sealed(session, cycle_id=cycle_id, run_id=run_ids[0], now=now):
+            return HistorySealReceipt(sealed_research=1, replayed=True)
+        if (
+            await session.scalar(text("SHOW transaction_read_only")) != "off"
+            or await session.scalar(text("SHOW transaction_isolation")) != "read committed"
+        ):
+            raise ValueError(_BLOCKED)
+        await require_history_seal_day(session, now)
+        await _require_stopped_native_cycle_scope(
+            session, cycle_id=cycle_id, run_id=run_ids[0], read_only=False
+        )
+        with (
+            identity_parse_scope(),
+            identity_source_parse_scope(),
+            artifact_read_scope(session),
+            evidence_read_scope(session),
+            universe_definition_parse_scope(),
+        ):
+            holds = await inspect_recovery_terminal_holds(
+                session, account_id=account_id, now=now, read_only=False
+            )
+        if run_ids[0] not in holds:
+            raise ValueError(_BLOCKED)
+        await require_research_accounting_clear(session)
     reviewed: dict[str, dict[str, object]] | None = None
     if with_reviewed_independent_history:
         if (
@@ -1140,13 +1204,15 @@ async def seal_failed_research(
                 # A verified historical receipt does not require today's legitimate
                 # producer to stop. No closing, cancellation or new audit is done.
                 return HistorySealReceipt(sealed_research=len(run_ids), replayed=True)
-    manual = await _seal_manual_scope(
-        session, account_id=account_id, cycle_id=cycle_id, now=now, reviewed_history=reviewed
-    )
-    projection = await load_paper_projection(session, account_id=account_id, as_of=now)
-    await require_activation_projection_unoccupied(
-        session, account_id=account_id, projection=projection
-    )
+    manual = None
+    if not verified_terminal_history:
+        manual = await _seal_manual_scope(
+            session, account_id=account_id, cycle_id=cycle_id, now=now, reviewed_history=reviewed
+        )
+        projection = await load_paper_projection(session, account_id=account_id, as_of=now)
+        await require_activation_projection_unoccupied(
+            session, account_id=account_id, projection=projection
+        )
     require_research_processes_quiescent()
     if reviewed is not None:
         recorded_at = await session.scalar(text("SELECT clock_timestamp()"))
@@ -1168,6 +1234,10 @@ async def seal_failed_research(
             expired_attempt=expired_attempt,
         )
         if reviewed is not None and job_input_hash(proof) != _REVIEWED_SEAL_PROOF:
+            raise ValueError(_BLOCKED)
+        if verified_terminal_history and (
+            proof.get("usage") != "unknown" or proof.get("staged_protocol") != "research-stages-v1"
+        ):
             raise ValueError(_BLOCKED)
         seal = await append_audit_event(
             session,
@@ -1197,9 +1267,11 @@ async def seal_failed_research(
         # Native cancellation proves zero attempts/outputs/leases before writing
         # zero usage for untouched siblings. Any failure rolls back the seal too.
         await close_failed_manual_request(session, request_id=manual.id, cancel_unused=True)
-    if same_day:
+    if same_day or verified_terminal_history:
         # Recheck after proof/audit work, before returning to the CLI's commit fence.
         require_research_processes_quiescent()
+    if verified_terminal_history:
+        await require_history_seal_day(session, now)
     return HistorySealReceipt(sealed_research=len(run_ids), replayed=new == 0)
 
 
@@ -1239,6 +1311,27 @@ async def prove_recovery_terminal_hold(
 
     if await manual_request_for_cycle(session, cycle_id=cycle_id) is not None:
         raise ValueError(_BLOCKED)
+    await _require_stopped_native_cycle_scope(
+        session, cycle_id=cycle_id, run_id=run_id, read_only=read_only
+    )
+    cycle = await session.get(AgentPaperCycleRecord, cycle_id)
+    if cycle is None:
+        raise ValueError(_BLOCKED)
+    proof = await _proof(
+        session,
+        cycle_id=cycle_id,
+        run_id=run_id,
+        now=now,
+        same_day=cycle.decision_time.date() == now.date(),
+        read_only=read_only,
+    )
+    if proof.get("usage") != "unknown" or proof.get("staged_protocol") != "research-stages-v1":
+        raise ValueError(_BLOCKED)
+
+
+async def _require_stopped_native_cycle_scope(
+    session: AsyncSession, *, cycle_id: UUID, run_id: UUID, read_only: bool
+) -> None:
     statement = """
         SELECT s.id FROM research_stage_scope s
         WHERE s.id=:cycle AND s.cycle_id=s.id AND s.stopped
@@ -1261,17 +1354,4 @@ async def prove_recovery_terminal_hold(
             raise ValueError(_BLOCKED) from None
         raise
     if scope != cycle_id:
-        raise ValueError(_BLOCKED)
-    cycle = await session.get(AgentPaperCycleRecord, cycle_id)
-    if cycle is None:
-        raise ValueError(_BLOCKED)
-    proof = await _proof(
-        session,
-        cycle_id=cycle_id,
-        run_id=run_id,
-        now=now,
-        same_day=cycle.decision_time.date() == now.date(),
-        read_only=read_only,
-    )
-    if proof.get("usage") != "unknown" or proof.get("staged_protocol") != "research-stages-v1":
         raise ValueError(_BLOCKED)
