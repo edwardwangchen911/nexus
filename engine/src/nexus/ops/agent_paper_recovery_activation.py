@@ -459,7 +459,7 @@ class RecoveryActivation:
         from nexus.ops.agent_paper_research_only import ResearchHandoffUnpublished
 
         if self._research_only and isinstance(error, ResearchHandoffUnpublished):
-            self._save("rejected", "RESEARCH_HANDOFF_NOT_PUBLISHED")
+            self._save("rejected", "RESEARCH_HANDOFF_NOT_PUBLISHED", diagnostic=error.diagnostic)
             return
         code = (
             "AGENT_PAPER_LOOP_INTERRUPTED"

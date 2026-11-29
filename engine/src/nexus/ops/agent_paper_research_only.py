@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable
 from datetime import datetime
+from time import monotonic_ns
 from uuid import UUID
 
 from sqlalchemy import text
@@ -10,6 +11,7 @@ from sqlalchemy import text
 from nexus.agents.platform_native import native_runtime_matches
 from nexus.jobs.models import QueueName
 from nexus.jobs.repository import upsert_worker_heartbeat
+from nexus.ops.preparation_diagnostics import exception_code
 from nexus.paper.host_probe_state import (
     MonitorReplacement,
     latest_probe_state,
@@ -26,6 +28,14 @@ _BLOCKED = "AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED"
 
 class ResearchHandoffUnpublished(ValueError):
     """The first-heartbeat transaction did not reach the commit boundary."""
+
+    def __init__(self, stage: str, cause: Exception, started: int) -> None:
+        super().__init__(_BLOCKED)
+        self.diagnostic = {
+            "failed_stage": stage,
+            "safe_code": exception_code(cause),
+            "stage_elapsed_ms": (monotonic_ns() - started) // 1_000_000,
+        }
 
 
 async def start_research_only(
@@ -57,9 +67,11 @@ async def start_research_only(
     await asyncio.to_thread(verify_activation)
     factory = session_factory(settings)
     expected = None
+    stage, began = "research_handoff_transaction", monotonic_ns()
     try:
         try:
             async with asyncio.timeout(15), factory.begin() as session:
+                stage, began = "research_handoff_first_heartbeat", monotonic_ns()
                 await lock_portfolio_account(session, account_id)
                 await upsert_worker_heartbeat(
                     session,
@@ -70,6 +82,7 @@ async def start_research_only(
                     started_at=started_at,
                     seen_at=seen_at,
                 )
+                stage, began = "research_handoff_database_proof", monotonic_ns()
                 published = await publish_research_only_start(
                     session,
                     account_id=account_id,
@@ -80,13 +93,15 @@ async def start_research_only(
                     source=source,
                     model_id=model_id,
                 )
+                stage, began = "research_handoff_process_recheck", monotonic_ns()
                 await asyncio.to_thread(require_aapl_intake_processes_quiescent)
+                stage, began = "research_handoff_activation_recheck", monotonic_ns()
                 await asyncio.to_thread(verify_activation)
                 # Only failures after this point can be a lost commit acknowledgment.
                 expected = published
-        except Exception:
+        except Exception as error:
             if expected is None:
-                raise ResearchHandoffUnpublished(_BLOCKED) from None
+                raise ResearchHandoffUnpublished(stage, error, began) from None
         async with asyncio.timeout(5), factory.begin() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
             if expected is None or await latest_probe_state(session, account_id) != expected:
