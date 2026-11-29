@@ -5689,8 +5689,18 @@ def main(argv: list[str] | None = None) -> int:
                     assert env_file is not None
                     origin = published_monitor_replacement(recovery_settings, root, env_file)
                     clean_stop = read_clean_monitor_stop(root, env_file) if origin is None else None
+                    clean_replacement = None
                     if clean_stop is not None:
                         require_monitor_replacement_process_quiescence()
+                        clean_replacement = asyncio.run(
+                            inspect_monitor_replacement(
+                                recovery_settings,
+                                clean_stop[1],
+                                source_schema=clean_stop[2],
+                                exited_at=clean_stop[3],
+                                clean_stop=clean_stop[0],
+                            )
+                        )
                     elif origin is None:
                         require_recovery_process_quiescence()
                     else:
@@ -5701,7 +5711,14 @@ def main(argv: list[str] | None = None) -> int:
                             )
                         )
                     failure_code = "AGENT_PAPER_RECOVERY_UNAVAILABLE"
-                    result = asyncio.run(inspect_recovery_readiness(recovery_settings))
+                    result = asyncio.run(
+                        inspect_recovery_readiness(
+                            recovery_settings,
+                            sealed_monitor=clean_replacement
+                            if clean_replacement and clean_replacement.sealed_history
+                            else None,
+                        )
+                    )
                     if origin is not None:
                         if (
                             result.get("status") != "monitor_only"
@@ -5719,16 +5736,11 @@ def main(argv: list[str] | None = None) -> int:
                             result.get("status") == "monitor_only"
                             and result.get("paid_dispatch_ready") is False
                         ):
-                            original = asyncio.run(
-                                inspect_monitor_replacement(
-                                    recovery_settings,
-                                    clean_stop[1],
-                                    source_schema=clean_stop[2],
-                                    exited_at=clean_stop[3],
-                                )
-                            )
+                            assert clean_replacement is not None
                             result["clean_monitor_stop"] = clean_stop[0]
-                            result["clean_monitor_stop_hold"] = original.digest
+                            result["clean_monitor_stop_hold"] = clean_replacement.digest
+                            if clean_replacement.sealed_history is not None:
+                                result["clean_monitor_seal"] = clean_replacement.sealed_history
                         elif result.get("status") == "ready":
                             require_recovery_process_quiescence()
             except Exception as error:

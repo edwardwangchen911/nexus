@@ -20,6 +20,7 @@ from nexus.jobs.models import job_input_hash
 from nexus.paper.history_seal import (
     ResearchProcessDiagnosticError,
     _row_hash,
+    require_aapl_intake_processes_quiescent,
     require_research_processes_quiescent,
 )
 from nexus.paper.manual_entry import manual_host_scope
@@ -189,6 +190,7 @@ def require_preparation_producers_stopped(
     *,
     inspector_repo_root: Path | None = None,
     inspector_revision: str | None = None,
+    reviewed_aapl: bool = False,
 ) -> None:
     """Use the normal owner-aware status, never equate a stale heartbeat with exit."""
     if inspector_repo_root is not None:
@@ -231,7 +233,10 @@ def require_preparation_producers_stopped(
     if status.get("status") not in {"inactive", "stopped"}:
         raise PreparationCloseDiagnosticError("host_status", "HOST_NOT_INACTIVE")
     try:
-        require_research_processes_quiescent()
+        if reviewed_aapl:
+            require_aapl_intake_processes_quiescent()
+        else:
+            require_research_processes_quiescent()
     except ResearchProcessDiagnosticError as error:
         diagnostic = error.safe_diagnostics()
         code = diagnostic.get("diagnostic_code", "QUIESCENCE_UNCONFIRMED")

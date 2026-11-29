@@ -610,7 +610,9 @@ async def test_readiness_timeout_provenance_in_durable_rejection(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["monitor_only", "paid", "changed_stop"])
+@pytest.mark.parametrize(
+    "outcome", ["monitor_only", "paid", "changed_stop", "sealed", "wrong_seal"]
+)
 async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
     tmp_path, monkeypatch, outcome
 ):
@@ -623,6 +625,8 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
     document["attempt"].update(
         runtime_mode="monitor_only", clean_monitor_stop="b" * 64, clean_monitor_stop_hold="c" * 64
     )
+    if outcome in {"sealed", "wrong_seal"}:
+        document["attempt"]["clean_monitor_seal"] = "d" * 64
     target.write_text(json.dumps(document))
     checked = []
     exited_at = datetime(2026, 11, 25, tzinfo=UTC)
@@ -647,7 +651,11 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
         lambda: checked.append(True),
     )
 
-    async def inspect(_):
+    async def inspect(_, *, sealed_monitor=None):
+        if outcome == "sealed":
+            assert sealed_monitor.sealed_history == "d" * 64
+        else:
+            assert sealed_monitor is None
         return {
             "status": "ready" if outcome == "paid" else "monitor_only",
             "paid_dispatch_ready": outcome == "paid",
@@ -655,14 +663,19 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
 
     monkeypatch.setattr(agent_paper_recovery, "inspect_recovery_readiness", inspect)
 
-    async def original(_settings, _attempt, *, source_schema, exited_at, expected):
+    async def original(_settings, _attempt, *, source_schema, exited_at, expected, clean_stop=None):
+        from types import SimpleNamespace
+
         assert (source_schema, exited_at, expected) == ("old-schema", evidence[3], "c" * 64)
+        if outcome in {"sealed", "wrong_seal"}:
+            assert clean_stop == evidence[0]
+            return SimpleNamespace(sealed_history=("d" if outcome == "sealed" else "e") * 64)
 
     monkeypatch.setattr(agent_paper_recovery, "inspect_monitor_replacement", original)
     guard = make_recovery_guard(
         settings, repo_root=tmp_path, env_file=env, generation=generation, attempt_id=attempt
     )
-    if outcome == "monitor_only":
+    if outcome in {"monitor_only", "sealed"}:
         assert await guard(settings) == "monitor_only"
         assert checked == [True, True]
     else:

@@ -622,6 +622,7 @@ def clean_monitor_readiness(state, proof, checked):
     if not expects_clean_monitor:
         return checked.get("clean_monitor_stop") is None
     hold = checked.get("clean_monitor_stop_hold")
+    seal = checked.get("clean_monitor_seal")
     return (
         proof is not None
         and checked.get("clean_monitor_stop") == proof[0]
@@ -629,6 +630,7 @@ def clean_monitor_readiness(state, proof, checked):
         and checked.get("paid_dispatch_ready") is False
         and isinstance(hold, str)
         and re.fullmatch(r"[0-9a-f]{64}", hold) is not None
+        and (seal is None or isinstance(seal, str) and re.fullmatch(r"[0-9a-f]{64}", seal))
     )
 
 
@@ -1029,6 +1031,8 @@ def recover(service, root, env_file, project, *, report=True):
             return finish("BUSINESS_OR_DEPENDENCY_BLOCKED")
         attempt["clean_monitor_stop"] = clean_stop[0]
         attempt["clean_monitor_stop_hold"] = check["clean_monitor_stop_hold"]
+        if check.get("clean_monitor_seal") is not None:
+            attempt["clean_monitor_seal"] = check["clean_monitor_seal"]
     if reconciled:
         pointer = state["exit_reconciliation"]
         attempt["exit_reconciliation_sha256"] = pointer["evidence_sha256"]

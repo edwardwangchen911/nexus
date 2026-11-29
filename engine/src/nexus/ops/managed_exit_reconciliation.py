@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 from types import ModuleType
+from typing import cast
 from uuid import UUID
 
 from dotenv import dotenv_values
@@ -80,14 +81,39 @@ def published_monitor_replacement(
         allow_retirement_pending=True,
     ):
         raise ValueError(_PREFIX + "SCOPE_INVALID")
-    return origin
+    return cast("tuple[dict[str, object], str]", origin)
 
 
 def read_clean_monitor_stop(
-    repo_root: Path, env_file: Path, *, pending: dict[str, object] | None = None
+    repo_root: Path,
+    env_file: Path,
+    *,
+    pending: dict[str, object] | None = None,
+    same_boot: bool = False,
 ) -> tuple[str, dict[str, object], str, datetime] | None:
     if not (repo_root / ".secrets/nexus-agent-paper/recovery.json").is_file():
         return None
+    if (
+        same_boot
+        and subprocess.run(
+            (
+                "git",
+                "-C",
+                str(repo_root),
+                "diff",
+                "--quiet",
+                "HEAD",
+                "--",
+                "scripts/macos/agent-paper-loop-service.py",
+                "scripts/macos/agent-paper-recovery.py",
+            ),
+            capture_output=True,
+            timeout=5,
+            check=False,
+        ).returncode
+        != 0
+    ):
+        raise ValueError(_PREFIX + "SCOPE_INVALID")
     service = _load_service(repo_root)
     manager = service._recovery_module()
     state = manager.read(repo_root)
@@ -95,6 +121,8 @@ def read_clean_monitor_stop(
         state is None
         or state.get("root") != str(repo_root)
         or state.get("env_file") != str(env_file)
+        or same_boot
+        and state.get("boot") != manager.boot_id()
     ):
         return None
     if state.get("config_hash") != hashlib.sha256(env_file.read_bytes()).hexdigest():

@@ -76,6 +76,7 @@ class MonitorReplacement(NamedTuple):
     digest: str
     source_schema: str | None = None
     exited_at: datetime | None = None
+    sealed_history: str | None = None
 
 
 def _actor(account_id: UUID) -> str:
@@ -356,7 +357,7 @@ async def publish_monitor_only_start(
     from nexus.agents.research_usage import require_research_accounting_clear
     from nexus.backtest.universe import universe_definition_parse_scope
     from nexus.market.current_identity import identity_parse_scope
-    from nexus.paper.history_seal import terminal_proof_read_scope
+    from nexus.paper.history_seal import read_aapl_monitor_seal, terminal_proof_read_scope
     from nexus.paper.manual_request import inspect_recovery_terminal_holds
     from nexus.research.artifact_read_scope import artifact_read_scope
     from nexus.research.identity_sources import identity_source_parse_scope
@@ -392,9 +393,16 @@ async def publish_monitor_only_start(
         evidence_read_scope(session),
         universe_definition_parse_scope(),
     ):
-        if not await inspect_recovery_terminal_holds(
+        holds = await inspect_recovery_terminal_holds(
             session, account_id=account_id, now=now, read_only=False
-        ):
+        )
+        if replacement is not None and replacement.sealed_history is not None:
+            seal = await read_aapl_monitor_seal(
+                session, account_id=account_id, now=now, read_only=False
+            )
+            if holds or seal is None or seal.event_hash != replacement.sealed_history:
+                raise ValueError(INVALID)
+        elif not holds:
             raise ValueError(INVALID)
     await require_research_accounting_clear(session)
     state = MonitorOnlyState(

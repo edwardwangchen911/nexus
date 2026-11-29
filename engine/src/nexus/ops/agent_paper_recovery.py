@@ -71,8 +71,10 @@ async def inspect_monitor_replacement(
     expected: str | None = None,
     exited_at: datetime | None = None,
     source_schema: str | None = None,
+    clean_stop: str | None = None,
 ) -> MonitorReplacement:
     from nexus.ops.agent_paper_loop import agent_paper_host_identity
+    from nexus.paper.history_seal import read_aapl_monitor_seal, terminal_proof_read_scope
 
     account = settings.agent_paper_account_id
     revision = old_attempt.get("revision")
@@ -92,6 +94,7 @@ async def inspect_monitor_replacement(
         account_id=account,
     )
     factory = session_factory(settings)
+    sealed = None
     try:
         async with asyncio.timeout(5), factory.begin() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
@@ -104,9 +107,25 @@ async def inspect_monitor_replacement(
                 exited_at=exited_at,
                 source_schema=source_schema,
             )
+            if clean_stop is not None:
+                now = await session.scalar(select(func.clock_timestamp()))
+                if not isinstance(now, datetime):
+                    raise ValueError("AGENT_PAPER_RECOVERY_UNAVAILABLE")
+                with terminal_proof_read_scope(session):
+                    seal = await read_aapl_monitor_seal(
+                        session, account_id=account, now=now, read_only=True
+                    )
+                if seal is not None and (
+                    (seal.payload.get("clean_stop"), seal.payload.get("monitor_hold"))
+                    == (clean_stop, digest)
+                    or old_attempt.get("clean_monitor_seal") == seal.event_hash
+                ):
+                    sealed = seal.event_hash
         if expected is not None and digest != expected:
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
-        return MonitorReplacement(attempt, worker, version, digest, source_schema, exited_at)
+        return MonitorReplacement(
+            attempt, worker, version, digest, source_schema, exited_at, sealed
+        )
     finally:
         await factory.kw["bind"].dispose()
 
@@ -121,7 +140,9 @@ def _recovery_model_identity_matches(
     return model.platform_profile is None
 
 
-async def inspect_recovery_readiness(settings: EngineSettings) -> dict[str, object]:
+async def inspect_recovery_readiness(
+    settings: EngineSettings, *, sealed_monitor: MonitorReplacement | None = None
+) -> dict[str, object]:
     """Check cross-session occupancy without creating a heartbeat or invoking I/O producers.
 
     This is a current observation, not a permit: activation must run it again
@@ -202,7 +223,10 @@ async def inspect_recovery_readiness(settings: EngineSettings) -> dict[str, obje
                 # Existing acceptance/seal and consumed-lease proofs remain authoritative.
                 # Never replace them with a blanket historical cost/lease predicate.
                 stage, started = "account_occupancy", monotonic_ns()
-                from nexus.paper.history_seal import terminal_proof_read_scope
+                from nexus.paper.history_seal import (
+                    read_aapl_monitor_seal,
+                    terminal_proof_read_scope,
+                )
 
                 with (
                     terminal_proof_read_scope(session),
@@ -220,6 +244,18 @@ async def inspect_recovery_readiness(settings: EngineSettings) -> dict[str, obje
                             read_only=True,
                         )
                     )
+                    if sealed_monitor is not None:
+                        seal = await read_aapl_monitor_seal(
+                            session, account_id=account.id, now=now, read_only=True
+                        )
+                        if (
+                            monitor_only
+                            or sealed_monitor.sealed_history is None
+                            or seal is None
+                            or seal.event_hash != sealed_monitor.sealed_history
+                        ):
+                            raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                        monitor_only = True
                 # Experimental runs have no business request to enumerate above.
                 # Known-but-unsettled costs still prohibit resuming new work.
                 stage, started = "research_accounting", monotonic_ns()

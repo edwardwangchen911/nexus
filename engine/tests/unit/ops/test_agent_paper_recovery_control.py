@@ -78,7 +78,8 @@ def recovery_root(tmp_path, *, schema=CURRENT_MIGRATION_HEAD):
             "'paid_dispatch_ready':options.get('paid_dispatch_ready'), "
             "'execution_locked':True, 'external_requests':0, "
             "'clean_monitor_stop':options.get('clean_monitor_stop'), "
-            "'clean_monitor_stop_hold':options.get('clean_monitor_stop_hold')})); sys.exit(0)\n"
+            "'clean_monitor_stop_hold':options.get('clean_monitor_stop_hold'), "
+            "'clean_monitor_seal':options.get('clean_monitor_seal')})); sys.exit(0)\n"
             "if '--service-startup-preflight' in sys.argv:",
         )
     )
@@ -1170,6 +1171,8 @@ def test_prior_boot_reenable_rechecks_evidence_after_external_boundaries(tmp_pat
         "paid",
         "forged",
         "no_hold",
+        "verified_seal",
+        "bad_seal",
         "wrong_receipt",
         "unconfirmed_exit",
         "same_boot_reused_pid",
@@ -1237,18 +1240,22 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         paid_dispatch_ready=case == "paid",
         clean_monitor_stop="a" * 64 if case == "forged" else digest,
         clean_monitor_stop_hold=None if case == "no_hold" else "b" * 64,
+        clean_monitor_seal={"verified_seal": "d" * 64, "bad_seal": "wrong"}.get(case),
     )
     result = _invoke(root, env, "enable-recovery", "--project-name", "nexus-fosun-live")
     after = json.loads(target.read_text())
     assert receipt.read_bytes() == before_receipt
     assert after["stop_proof"] == state["stop_proof"]
     assert after["active_attempt"] == old
-    if case in {"valid", "reused_pid"}:
+    if case in {"valid", "reused_pid", "verified_seal"}:
         assert len(starts(root)) == 1, result.stdout + result.stderr
         assert after["attempt"]["runtime_mode"] == "monitor_only"
         assert after["attempt"]["boot"] == target_boot
         assert after["attempt"]["clean_monitor_stop"] == digest
         assert after["attempt"]["clean_monitor_stop_hold"] == "b" * 64
+        assert after["attempt"].get("clean_monitor_seal") == (
+            "d" * 64 if case == "verified_seal" else None
+        )
         _invoke(root, env, "recover", "--project-name", "nexus-fosun-live")
         assert len(starts(root)) == 1
         # A second reboot with the newly dispatched activation still pending
