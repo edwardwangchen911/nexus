@@ -444,7 +444,6 @@ async def execute_staged_claim(
                         require_final_sol_price,
                         model_id=run.model_config_id,
                         owner_created_at=run.created_at,
-                        deadline=stage_deadline,
                     ),
                 )
             elif platform_wire is not None:

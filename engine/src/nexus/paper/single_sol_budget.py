@@ -1,6 +1,6 @@
 """Protect remaining natural obligations in the native UTC-day allocation transaction."""
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -169,7 +169,6 @@ async def freeze_single_sol_budget(
         model_id=model.id,
         now=now,
         owner_created_at=source.created_at,
-        former_deadline=calendar.market_close_at + timedelta(microseconds=1),
     )
     maximum = model.worst_case_cost_usd
     covered = await funded_obligations(

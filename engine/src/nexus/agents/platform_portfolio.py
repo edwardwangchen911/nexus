@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -31,7 +31,6 @@ from nexus.agents.portfolio_synthesis_contracts import (
     PortfolioSynthesisIntentV1,
     canonical_portfolio_synthesis_hash,
 )
-from nexus.agents.synthesis_lifecycle import SYNTHESIS_HANDLER_SECONDS
 from nexus.audit.service import append_audit_event
 from nexus.persistence.models.agents import (
     AgentModelConfigRecord,
@@ -197,7 +196,6 @@ async def freeze_portfolio_request(
         model_id=model.id,
         now=now,
         owner_created_at=run.created_at,
-        former_deadline=now + timedelta(seconds=SYNTHESIS_HANDLER_SECONDS),
     )
     wire = compile_request(
         model,

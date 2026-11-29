@@ -277,7 +277,12 @@ def install_sol_http(
 async def test_normal_worker_sends_native_sol_three_stages_and_settles_original_price(
     migrated_database_url, tmp_path, monkeypatch, audit_veto, expired
 ):
+    import asyncio
+
+    from alembic import command
+    from alembic.config import Config
     from nexus import worker
+    from sqlalchemy.exc import DBAPIError
 
     factory, settings, store, _ = await scope(migrated_database_url, tmp_path)
     if expired:
@@ -291,6 +296,13 @@ async def test_normal_worker_sends_native_sol_three_stages_and_settles_original_
     async with factory.begin() as session:
         session.info["sec_exhibit_store"] = store
         result = await prepare_research_request(session, settings, request_id=request_id)
+    if expired:
+        # Once an owner from the new policy is persisted, the old schema
+        # cannot be installed over its route even before the first send.
+        with pytest.raises(DBAPIError, match="SOL_PRICE_AUTHORITY_DOWNGRADE_FORBIDDEN"):
+            await asyncio.to_thread(
+                command.downgrade, Config("engine/alembic.ini"), "0140_sec_observation_only"
+            )
     requests, clients = install_sol_http(monkeypatch, store, audit_veto=audit_veto)
     try:
         for member in result.research.members:
@@ -375,8 +387,9 @@ async def test_normal_worker_sends_native_sol_three_stages_and_settles_original_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rollback_clock", [False, True])
 async def test_relevant_price_change_after_authorization_stops_the_transport(
-    migrated_database_url, tmp_path, monkeypatch
+    migrated_database_url, tmp_path, monkeypatch, rollback_clock
 ):
     from nexus import worker
     from nexus.monitoring.durable_sec_permission import SecRequestFence
@@ -401,6 +414,10 @@ async def test_relevant_price_change_after_authorization_stops_the_transport(
             document = "synthetic official Standard price update"
             async with factory.begin() as session:
                 now = await session.scalar(text("SELECT clock_timestamp()"))
+                if rollback_clock:
+                    # The current clock sees a previously committed observation
+                    # timestamped ahead, as it would after a wall-clock rollback.
+                    now += timedelta(minutes=1)
                 await append_audit_event(
                     session,
                     actor_id="local:platform-profile",

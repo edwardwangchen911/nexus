@@ -25,11 +25,10 @@ async def require_sol_paid_price(
     model_id: UUID,
     now: datetime,
     owner_created_at: datetime | None = None,
-    former_deadline: datetime | None = None,
 ) -> None:
     result = await session.scalar(
-        text("SELECT public.nexus_sol_paid_price_status(:model,:at,:owner,:deadline)"),
-        dict(model=model_id, at=now, owner=owner_created_at, deadline=former_deadline),
+        text("SELECT public.nexus_sol_paid_price_status(:model,:at,:owner)"),
+        dict(model=model_id, at=now, owner=owner_created_at),
     )
     if result != "ok":
         raise ValueError(result if result in PRICE_ERRORS else "PLATFORM_PRICE_SCOPE_UNCONFIRMED")
@@ -68,9 +67,11 @@ async def frozen_sol_price_valid(
 
 
 async def require_final_sol_price(
-    session: AsyncSession, *, model_id: UUID, owner_created_at: datetime, deadline: datetime
+    session: AsyncSession, *, model_id: UUID, owner_created_at: datetime
 ) -> None:
     """Order the final send against publication of contradictory price evidence."""
+    if await session.scalar(text("SHOW transaction_isolation")) != "read committed":
+        raise ValueError("PLATFORM_PRICE_SCOPE_UNCONFIRMED")
     locked = await session.scalar(
         text(
             "SELECT pg_try_advisory_xact_lock_shared("
@@ -87,5 +88,4 @@ async def require_final_sol_price(
         model_id=model_id,
         now=now,
         owner_created_at=owner_created_at,
-        former_deadline=deadline,
     )

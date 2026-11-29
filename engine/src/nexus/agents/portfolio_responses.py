@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from functools import partial
 from typing import Any
 from uuid import UUID
@@ -45,7 +45,7 @@ from nexus.agents.sol_price_authority import (
     require_final_sol_price,
     require_sol_paid_price,
 )
-from nexus.agents.synthesis_lifecycle import SYNTHESIS_HANDLER_SECONDS, SynthesisDeadline
+from nexus.agents.synthesis_lifecycle import SynthesisDeadline
 from nexus.jobs.repository import ClaimedJob, _lock_active_claim
 from nexus.persistence.models.agents import (
     AgentModelConfigRecord,
@@ -205,7 +205,6 @@ class NativePortfolioTransport:
             model_id=model.id,
             now=now,
             owner_created_at=run.created_at,
-            former_deadline=now + timedelta(seconds=SYNTHESIS_HANDLER_SECONDS),
         )
         if now >= frozen.expires_at:
             raise ValueError("PORTFOLIO_SYNTHESIS_SESSION_EXPIRED")
@@ -408,7 +407,6 @@ class NativePortfolioTransport:
                     require_final_sol_price,
                     model_id=model.id,
                     owner_created_at=run.created_at,
-                    deadline=datetime.now(UTC) + timedelta(seconds=SYNTHESIS_HANDLER_SECONDS),
                 ),
             ),
         )

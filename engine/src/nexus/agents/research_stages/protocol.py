@@ -517,7 +517,6 @@ class StagedProtocol:
                         model_id=model.id,
                         now=current_authority(),
                         owner_created_at=run.created_at,
-                        former_deadline=cutoff,
                     )
                 except ValueError as error:
                     raise ProtocolRejected(str(error)) from None

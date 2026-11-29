@@ -136,7 +136,6 @@ async def freeze_native_route_binding(
         model_id=model.id,
         now=now,
         owner_created_at=run.created_at,
-        former_deadline=now + timedelta(seconds=3 * BOUNDED_RESEARCH_HANDLER_TIMEOUT_SECONDS + 7),
     )
     allocation = await native_run_allocation(session, run=run, model=model)
     return dict(
@@ -366,7 +365,6 @@ async def prepare_native_pool(
                 model_id=model.id,
                 now=at,
                 owner_created_at=member.created_at,
-                former_deadline=at + timedelta(seconds=max(0, deadline - monotonic()) + 7),
             )
             compiler, request, refs, inputs = await native_prepared_material(
                 session, run=member, model=model

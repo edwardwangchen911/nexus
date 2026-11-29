@@ -16,13 +16,12 @@ _PREDICATES = (
         "nexus_sol_native_route_guard()",
         "m.pricing_available_at<=clock_timestamp()\n"
         "            AND m.pricing_expires_at>=clock_timestamp()+interval '952 seconds'",
-        "public.nexus_sol_paid_price_status(m.id,clock_timestamp(),r.created_at,"
-        "clock_timestamp()+interval '952 seconds')='ok'",
+        "public.nexus_sol_paid_price_status(m.id,clock_timestamp(),r.created_at)='ok'",
     ),
     (
         "routine_budget_scope_guard()",
         "NOT(m.pricing_available_at<=NEW.created_at AND m.pricing_expires_at>NEW.created_at)",
-        "public.nexus_sol_paid_price_status(m.id,NEW.created_at,NULL,NULL)<>'ok'",
+        "public.nexus_sol_paid_price_status(m.id,clock_timestamp(),NULL)<>'ok'",
     ),
     (
         "routine_budget_owner_valid(uuid,text,uuid,numeric)",
@@ -74,11 +73,28 @@ def upgrade() -> None:
             AND schema_version='platform-sol-business-v1'
     """)
     op.execute("""
+        CREATE FUNCTION public.nexus_sol_lock_price_publication() RETURNS trigger
+        LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+        BEGIN
+          IF NOT pg_try_advisory_xact_lock(hashtextextended('nexus:sol-price-publication',0))
+          THEN RAISE EXCEPTION 'SOL_PRICE_PUBLICATION_BUSY' USING ERRCODE='55P03'; END IF;
+          RETURN NEW;
+        END $$;
+    """)
+    op.execute("""
+        CREATE TRIGGER sol_price_publication_guard BEFORE INSERT ON public.audit_events
+        FOR EACH ROW WHEN (
+             NEW.actor_id='local:platform-profile'
+         AND NEW.action='platform.sol_standard_price_checked'
+         AND NEW.schema_version='sol_official_prices_v1'
+        ) EXECUTE FUNCTION public.nexus_sol_lock_price_publication()
+    """)
+    op.execute("""
         CREATE FUNCTION public.nexus_sol_paid_price_status(
-            selected uuid, checked_at timestamptz,
-            owner_created_at timestamptz, former_deadline timestamptz
+            selected uuid, checked_at timestamptz, owner_created_at timestamptz
         ) RETURNS text LANGUAGE plpgsql STABLE SET search_path=pg_catalog,public AS $$
-        DECLARE m public.agent_model_configs; registered jsonb; quote jsonb; short_rate jsonb;
+        DECLARE m public.agent_model_configs; registered jsonb; quote jsonb;
+                short_rate jsonb; quote_at timestamptz; live_at timestamptz:=clock_timestamp();
         BEGIN
           SELECT * INTO m FROM public.agent_model_configs WHERE id=selected;
           IF m.id IS NULL OR checked_at IS NULL OR NOT public.nexus_sol_model_profile_valid(m)
@@ -86,23 +102,14 @@ def upgrade() -> None:
              OR owner_created_at>checked_at
           THEN RETURN 'PLATFORM_PRICE_SOURCE_MISSING'; END IF;
 
-          IF checked_at<public.nexus_sol_price_policy_cutover()
-             OR owner_created_at<public.nexus_sol_price_policy_cutover()
-          THEN
-            IF checked_at>=m.pricing_expires_at OR former_deadline>m.pricing_expires_at THEN
-              RETURN 'PLATFORM_PRICE_WINDOW_INVALID';
-            END IF;
-            IF checked_at<public.nexus_sol_price_policy_cutover() THEN RETURN 'ok'; END IF;
-          END IF;
-
           registered:=m.platform_profile->'price_record';
-          SELECT payload INTO quote FROM public.audit_events
+          SELECT payload,occurred_at INTO quote,quote_at FROM public.audit_events
           WHERE actor_id='local:platform-profile' AND action='platform.sol_standard_price_checked'
-            AND schema_version='sol_official_prices_v1' AND occurred_at<=checked_at
+            AND schema_version='sol_official_prices_v1'
             AND payload->>'failure_code' IS DISTINCT FROM 'SOL_PRICE_SOURCE_UNAVAILABLE'
           ORDER BY occurred_at DESC,event_seq DESC LIMIT 1;
           IF quote IS NOT NULL THEN
-            IF quote->>'failure_code' IS NOT NULL OR
+            IF quote_at>live_at OR quote->>'failure_code' IS NOT NULL OR
                quote->>'source_url' IS DISTINCT FROM
                  'https://developers.openai.com/api/docs/pricing.md' OR
                quote->>'source_sha256' IS DISTINCT FROM
@@ -120,7 +127,7 @@ def upgrade() -> None:
             THEN RETURN 'PLATFORM_PRICE_CHANGED'; END IF;
           ELSIF NOT EXISTS(SELECT 1 FROM public.audit_events
              WHERE actor_id='local:platform-profile' AND action='platform.sol_profile_registered'
-               AND schema_version='platform-sol-business-v1' AND occurred_at<=checked_at
+               AND schema_version='platform-sol-business-v1' AND occurred_at<=live_at
                AND payload->>'model_config_id'=m.id::text AND payload->>'config_hash'=m.config_hash
                AND payload->>'source_evidence_sha256'=registered->>'source_evidence_sha256')
           THEN RETURN 'PLATFORM_PRICE_SOURCE_MISSING'; END IF;
@@ -163,10 +170,10 @@ def downgrade() -> None:
     """)
     for signature, before, after in reversed(_PREDICATES):
         _replace(signature, after, before)
+    op.execute("DROP TRIGGER sol_price_publication_guard ON public.audit_events")
+    op.execute("DROP FUNCTION public.nexus_sol_lock_price_publication()")
     op.execute("DROP FUNCTION public.nexus_sol_frozen_price_valid(uuid,timestamptz,timestamptz)")
-    op.execute(
-        "DROP FUNCTION public.nexus_sol_paid_price_status(uuid,timestamptz,timestamptz,timestamptz)"
-    )
+    op.execute("DROP FUNCTION public.nexus_sol_paid_price_status(uuid,timestamptz,timestamptz)")
     op.execute("DROP FUNCTION public.nexus_sol_price_policy_cutover()")
     op.execute("DROP INDEX public.ix_sol_registered_price_authority")
     op.execute("DROP INDEX public.ix_sol_official_price_authority")
