@@ -3412,6 +3412,8 @@ export interface components {
             /** Retryable */
             retryable: components["schemas"]["RetryableJobSummary"][];
         };
+        /** @enum {string} */
+        FailureCode: "SOL_PRICE_SOURCE_UNRECOGNIZED" | "SOL_PRICE_SOURCE_UNAVAILABLE";
         /**
          * FailureReason
          * @enum {string}
@@ -3762,6 +3764,7 @@ export interface components {
              * @enum {string}
              */
             quality: "PASS" | "PARTIAL" | "FAIL";
+            sol_pricing?: components["schemas"]["SolPricingStatus"] | null;
             /** Version */
             version: number;
         };
@@ -8535,6 +8538,42 @@ export interface components {
         SnapshotStatus: "READY" | "PARTIAL" | "STALE" | "RECONCILIATION_REQUIRED";
         /** @enum {string} */
         SnapshotTimeBasis: "provider_event" | "gateway_observed" | "unknown";
+        /** SolContextPrices */
+        SolContextPrices: {
+            /** Cache Write 12H */
+            cache_write_12h: string;
+            /** Cache Write 30M */
+            cache_write_30m: string;
+            /** Cached Input */
+            cached_input: string;
+            /** Input */
+            input: string;
+            /** Output */
+            output: string;
+        };
+        /** SolPricingStatus */
+        SolPricingStatus: {
+            failure_code?: components["schemas"]["FailureCode"] | null;
+            /** Last Attempt At */
+            last_attempt_at?: string | null;
+            prices?: components["schemas"]["SolStandardPrices"] | null;
+            /** Rate Change */
+            rate_change?: ("initial" | "unchanged" | "changed") | null;
+            /** Source Sha256 */
+            source_sha256?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "not_checked" | "verified" | "stale" | "unavailable";
+            /** Verified At */
+            verified_at?: string | null;
+        };
+        /** SolStandardPrices */
+        SolStandardPrices: {
+            long_context: components["schemas"]["SolContextPrices"];
+            short_context: components["schemas"]["SolContextPrices"];
+        };
         /** StageInputIdentity */
         StageInputIdentity: {
             /** Frozen Inputs Hash */

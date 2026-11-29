@@ -1,6 +1,9 @@
 """HTTP API process entry point for the NEXUS engine."""
 
+import asyncio
 import gc
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -38,9 +41,27 @@ from nexus.diagnostics.artifacts import ArtifactByteReader
 from nexus.domain.ids import new_uuid7
 from nexus.market.ingestion import MarketObjectStore
 from nexus.market.object_store import S3ProviderEvidenceStore
+from nexus.ops.sol_pricing_refresh import run_sol_pricing_refresher
 from nexus.persistence.session import session_factory
 from nexus.readiness import ReadinessObjectStore, S3ReadinessObjectStore
 from nexus.settings import EngineSettings
+
+
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    settings = app.state.settings
+    if not settings.sol_pricing_refresh_enabled:
+        yield
+        return
+    factory = session_factory(settings)
+    refresh = asyncio.create_task(run_sol_pricing_refresher(factory))
+    try:
+        yield
+    finally:
+        refresh.cancel()
+        with suppress(asyncio.CancelledError):
+            await refresh
+        await factory.kw["bind"].dispose()
 
 
 def create_engine_app(
@@ -51,7 +72,7 @@ def create_engine_app(
     scenario_evidence_store: MarketObjectStore | None = None,
 ) -> FastAPI:
     """Create the stateless API application without probing dependencies."""
-    app = FastAPI(title="NEXUS Engine", version="0.1.0")
+    app = FastAPI(title="NEXUS Engine", version="0.1.0", lifespan=_lifespan)
     app.state.settings = settings or load_api_settings()
     app.state.session_factory = session_factory(app.state.settings)
     app.state.diagnostic_artifact_reader = (

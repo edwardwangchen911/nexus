@@ -5,6 +5,7 @@ from typing import Literal
 from uuid import UUID
 
 from nexus.api.errors import ErrorCode
+from nexus.ops.sol_pricing_refresh import SolPricingStatus
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 type ProviderName = Literal["fosun", "alpaca", "sec", "fred", "openai"]
@@ -26,6 +27,9 @@ class IntegrationStatusResponse(_StrictSchema):
     contract_hash: str | None
     next_action: str | None
     version: int = Field(ge=0)
+    sol_pricing: SolPricingStatus | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("as_of", "capability_expires_at")
     @classmethod

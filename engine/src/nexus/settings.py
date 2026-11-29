@@ -98,6 +98,9 @@ class EngineSettings(_SafeSettings):
         validation_alias="PORTFOLIO_DECISION_RUNTIME_MODE",
     )
     openai_api_key: SecretStr | None = Field(default=None, validation_alias="OPENAI_API_KEY")
+    sol_pricing_refresh_enabled: bool = Field(
+        default=False, validation_alias="NEXUS_SOL_PRICING_REFRESH_ENABLED"
+    )
     openai_extraction_model: str | None = Field(
         default=None,
         validation_alias=AliasChoices("OPENAI_EXTRACTION_MODEL", "AGENT_EXTRACTION_MODEL_ID"),

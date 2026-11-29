@@ -1,0 +1,183 @@
+"""Official-price observations never change a model binding or reserve funds."""
+
+import asyncio
+import hashlib
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+from helpers.durable_test_clock import DisposableClock
+from integration.test_integrations_api import _headers, _settings
+from nexus.main import create_engine_app
+from nexus.ops import sol_pricing_refresh as pricing
+from nexus.persistence.session import session_factory
+from nexus.settings import EngineSettings
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSessionTransaction
+
+_HEADER = (
+    "| Model | Short context input | Short context output | Short context cached input |"
+    " Short context 30m write | Short context 12h write | Long context input |"
+    " Long context output | Long context cached input | Long context 30m write |"
+    " Long context 12h write |\n"
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+)
+_ROW = (
+    "| gpt-6.1-sol | $2.00 | $10.00 | $0.10 | $2.50 | $5.00 |"
+    " $4.00 | $15.00 | $0.20 | $5.00 | $10.00 |"
+)
+_DOCUMENT = f"""# Pricing
+Flagship models
+Prices per 1M tokens.
+### Standard pricing data
+{_HEADER}
+{_ROW}
+
+### Flex pricing data
+{_HEADER}
+{_ROW.replace("$2.00", "$1.00")}
+Short context: ≤272K input tokens. Long context: >272K input tokens.
+"""
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        _DOCUMENT.replace("### Standard pricing data", "### Fast pricing data"),
+        _DOCUMENT.replace("Short context 30m write", "Short context 12h write", 1),
+        _DOCUMENT.replace(_ROW, _ROW + "\n" + _ROW),
+        _DOCUMENT.replace(_ROW, _ROW.replace("gpt-6.1-sol", "gpt-6.2-sol")),
+        _DOCUMENT.replace(_ROW, _ROW.replace("$2.50", "-")),
+        _DOCUMENT.replace("272K", "128K"),
+    ],
+)
+def test_rejects_ambiguous_or_changed_official_shape(source):
+    with pytest.raises(ValueError, match="SOL_PRICE_SOURCE_UNRECOGNIZED"):
+        pricing.parse_standard_prices(source)
+
+
+def test_exact_standard_model_and_cache_columns():
+    result = pricing.parse_standard_prices(_DOCUMENT)
+    assert result.short_context.input == "2"
+    assert result.short_context.cache_write_30m == "2.5"
+    assert result.long_context.output == "15"
+    assert result.long_context.cache_write_12h == "10"
+
+
+@pytest.mark.asyncio
+async def test_refresh_retains_last_success_and_never_changes_frozen_models(
+    migrated_database_url, monkeypatch
+):
+    url = DisposableClock.uncached_url(migrated_database_url)
+    factory = session_factory(EngineSettings(database_url=url))
+    clock = DisposableClock(url)
+    at = datetime(2026, 11, 29, 12, 5, tzinfo=UTC)
+    document = _DOCUMENT
+    calls = 0
+
+    async def fetch():
+        nonlocal calls
+        calls += 1
+        if document is None:
+            raise httpx.ConnectError("synthetic pricing network failure")
+        return document
+
+    monkeypatch.setattr(pricing, "_read_official_document", fetch)
+
+    async def set_clock(day):
+        async with factory.begin() as session:
+            await clock.set(session, at + timedelta(days=day), running=False)
+
+    async def read_status():
+        async with factory.begin() as session:
+            return await pricing.read_sol_pricing_status(session, now=clock.now())
+
+    async def counts():
+        async with factory.begin() as session:
+            return tuple(
+                [
+                    await session.scalar(text(f"SELECT count(*) FROM {table}"))
+                    for table in ("agent_model_configs", "agent_daily_budget_reservations", "jobs")
+                ]
+            )
+
+    try:
+        await set_clock(0)
+        before = await counts()
+        await asyncio.gather(*[pricing.refresh_sol_prices(factory) for _ in range(2)])
+        assert calls == 1
+        first = await read_status()
+        assert first.status == "verified" and first.verified_at == at
+        assert first.rate_change == "initial"
+        assert first.prices is not None and first.prices.short_context.output == "10"
+        async with factory.begin() as session:
+            evidence = await session.scalar(
+                text("""
+                SELECT payload FROM audit_events WHERE action='platform.sol_standard_price_checked'
+            """)
+            )
+        assert evidence["source_document"] == _DOCUMENT
+        assert evidence["publisher_effective_at"] is None
+        assert first.source_sha256 == hashlib.sha256(_DOCUMENT.encode()).hexdigest()
+
+        await set_clock(1)
+        await pricing.refresh_sol_prices(factory)
+        assert calls == 2
+        same = await read_status()
+        assert same.verified_at == at + timedelta(days=1) and same.prices == first.prices
+        assert same.rate_change == "unchanged"
+
+        await set_clock(2)
+        document = None
+        await pricing.refresh_sol_prices(factory)
+        after_error = await read_status()
+        assert after_error.failure_code == "SOL_PRICE_SOURCE_UNAVAILABLE"
+        assert after_error.verified_at == same.verified_at and after_error.prices == same.prices
+
+        await set_clock(3)
+        document = _DOCUMENT.replace(_ROW, _ROW.replace("$2.50", "$2.75"))
+        await pricing.refresh_sol_prices(factory)
+        changed = await read_status()
+        assert changed.failure_code is None and changed.prices is not None
+        assert changed.prices.short_context.cache_write_30m == "2.75"
+        assert changed.rate_change == "changed"
+
+        await set_clock(4)
+        commit = AsyncSessionTransaction.commit
+
+        async def lost_ack(transaction):
+            await commit(transaction)
+            raise SQLAlchemyError("synthetic lost commit acknowledgement")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncSessionTransaction, "commit", lost_ack)
+            uncertain = await pricing.refresh_sol_prices(factory)
+        assert uncertain["status"] == "unknown"
+        assert (await read_status()).verified_at == at + timedelta(days=4)
+        duplicate = await pricing.refresh_sol_prices(factory)
+        assert duplicate == {"status": "already_checked", "public_source_requests": 0}
+        assert calls == 5
+        assert await counts() == before
+
+        app = create_engine_app(
+            _settings(url).model_copy(update={"sol_pricing_refresh_enabled": True})
+        )
+        app.state.utc_clock = clock.now
+        path = "/internal/v1/integrations"
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            ) as client:
+                response = await client.get(path, headers=_headers("GET", path))
+            assert response.status_code == 200
+            sources = response.json()["data"]
+            sol = next(row for row in sources if row["provider"] == "openai")["sol_pricing"]
+            assert sol["status"] == "verified" and "source_document" not in sol
+            assert sol["prices"]["short_context"]["cache_write_30m"] == "2.75"
+            assert all("sol_pricing" not in row for row in sources if row["provider"] != "openai")
+            assert calls == 5
+        finally:
+            await app.state.session_factory.kw["bind"].dispose()
+    finally:
+        await factory.kw["bind"].dispose()

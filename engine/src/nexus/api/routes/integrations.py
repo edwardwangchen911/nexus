@@ -1,11 +1,12 @@
 """HTTP wiring for authenticated deterministic integration status routes."""
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, Header, Request, Response
 from nexus.api.auth import VerifiedServiceActor
-from nexus.api.dependencies import require_service_actor, transactional_session
+from nexus.api.dependencies import get_settings, require_service_actor, transactional_session
 from nexus.api.errors import ErrorCode, NexusError
 from nexus.api.schemas.integrations import (
     IntegrationConnectivityTestRequest,
@@ -19,6 +20,9 @@ from nexus.api.schemas.integrations import (
 )
 from nexus.domain.time import require_utc
 from nexus.integrations.service import IntegrationStatusService
+from nexus.ops.sol_pricing_refresh import SolPricingStatus, read_sol_pricing_status
+from nexus.settings import EngineSettings
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter()
@@ -46,14 +50,24 @@ async def list_integration_statuses(
     actor: VerifiedServiceActor = Depends(require_service_actor),
     session: AsyncSession = Depends(transactional_session),
     now: datetime = Depends(_utc_now),
+    settings: EngineSettings = Depends(get_settings),
 ) -> IntegrationStatusListEnvelope:
     """List baseline status, overridden only by admitted persisted modes."""
     service = IntegrationStatusService(session, now)
     persisted = await service.all_statuses()
     capabilities = await service.capabilities()
+    sol_pricing = None
+    if settings.sol_pricing_refresh_enabled:
+        try:
+            async with asyncio.timeout(1), session.begin_nested():
+                sol_pricing = await read_sol_pricing_status(session, now=now)
+        except (SQLAlchemyError, TimeoutError, ValueError):
+            sol_pricing = SolPricingStatus(status="unavailable")
     return IntegrationStatusListEnvelope(
         data=[
-            service.response(provider, persisted.get(provider), capabilities[provider])
+            service.response(provider, persisted.get(provider), capabilities[provider]).model_copy(
+                update={"sol_pricing": sol_pricing} if provider == "openai" else {}
+            )
             for provider in service.providers
         ],
         meta=_success_meta(actor, now),
@@ -73,9 +87,7 @@ async def test_integration_connectivity(
     provider: ProviderName,
     http_request: Request,
     response: Response,
-    idempotency_key: Annotated[
-        str, Header(alias="Idempotency-Key", min_length=1, max_length=255)
-    ],
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=255)],
     if_match: Annotated[str, Header(alias="If-Match", min_length=1, max_length=64)],
     _: IntegrationConnectivityTestRequest = Body(
         default_factory=IntegrationConnectivityTestRequest
@@ -134,9 +146,7 @@ async def change_integration_mode(
     request: IntegrationModeChangeRequest,
     http_request: Request,
     response: Response,
-    idempotency_key: Annotated[
-        str, Header(alias="Idempotency-Key", min_length=1, max_length=255)
-    ],
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=255)],
     if_match: Annotated[str, Header(alias="If-Match", min_length=1, max_length=64)],
     actor: VerifiedServiceActor = Depends(require_service_actor),
     session: AsyncSession = Depends(transactional_session),

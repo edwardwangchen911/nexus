@@ -5410,6 +5410,13 @@ export const runtimeContractSchemas = {
     "title": "FailedJobSummary",
     "type": "object"
   },
+  "FailureCode": {
+    "enum": [
+      "SOL_PRICE_SOURCE_UNRECOGNIZED",
+      "SOL_PRICE_SOURCE_UNAVAILABLE"
+    ],
+    "type": "string"
+  },
   "FailureReason": {
     "enum": [
       "UNKNOWN",
@@ -5983,6 +5990,16 @@ export const runtimeContractSchemas = {
         ],
         "title": "Quality",
         "type": "string"
+      },
+      "sol_pricing": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/SolPricingStatus"
+          },
+          {
+            "type": "null"
+          }
+        ]
       },
       "version": {
         "minimum": 0,
@@ -17776,6 +17793,154 @@ export const runtimeContractSchemas = {
       "unknown"
     ],
     "type": "string"
+  },
+  "SolContextPrices": {
+    "additionalProperties": false,
+    "properties": {
+      "cache_write_12h": {
+        "pattern": "^(0|[1-9][0-9]{0,11})(\\.[0-9]{1,6})?$",
+        "title": "Cache Write 12H",
+        "type": "string"
+      },
+      "cache_write_30m": {
+        "pattern": "^(0|[1-9][0-9]{0,11})(\\.[0-9]{1,6})?$",
+        "title": "Cache Write 30M",
+        "type": "string"
+      },
+      "cached_input": {
+        "pattern": "^(0|[1-9][0-9]{0,11})(\\.[0-9]{1,6})?$",
+        "title": "Cached Input",
+        "type": "string"
+      },
+      "input": {
+        "pattern": "^(0|[1-9][0-9]{0,11})(\\.[0-9]{1,6})?$",
+        "title": "Input",
+        "type": "string"
+      },
+      "output": {
+        "pattern": "^(0|[1-9][0-9]{0,11})(\\.[0-9]{1,6})?$",
+        "title": "Output",
+        "type": "string"
+      }
+    },
+    "required": [
+      "input",
+      "output",
+      "cached_input",
+      "cache_write_30m",
+      "cache_write_12h"
+    ],
+    "title": "SolContextPrices",
+    "type": "object"
+  },
+  "SolPricingStatus": {
+    "additionalProperties": false,
+    "properties": {
+      "failure_code": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/FailureCode"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "last_attempt_at": {
+        "anyOf": [
+          {
+            "format": "date-time",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Last Attempt At"
+      },
+      "prices": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/SolStandardPrices"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "rate_change": {
+        "anyOf": [
+          {
+            "enum": [
+              "initial",
+              "unchanged",
+              "changed"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Rate Change"
+      },
+      "source_sha256": {
+        "anyOf": [
+          {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Source Sha256"
+      },
+      "status": {
+        "enum": [
+          "not_checked",
+          "verified",
+          "stale",
+          "unavailable"
+        ],
+        "title": "Status",
+        "type": "string"
+      },
+      "verified_at": {
+        "anyOf": [
+          {
+            "format": "date-time",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Verified At"
+      }
+    },
+    "required": [
+      "status"
+    ],
+    "title": "SolPricingStatus",
+    "type": "object"
+  },
+  "SolStandardPrices": {
+    "additionalProperties": false,
+    "properties": {
+      "long_context": {
+        "$ref": "#/components/schemas/SolContextPrices"
+      },
+      "short_context": {
+        "$ref": "#/components/schemas/SolContextPrices"
+      }
+    },
+    "required": [
+      "short_context",
+      "long_context"
+    ],
+    "title": "SolStandardPrices",
+    "type": "object"
   },
   "StageInputIdentity": {
     "additionalProperties": false,
