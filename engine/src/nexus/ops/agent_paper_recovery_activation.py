@@ -304,6 +304,7 @@ class RecoveryActivation:
             inspect_recovery_readiness,
             require_monitor_replacement_process_quiescence,
             require_recovery_process_quiescence,
+            require_research_bark_disabled,
         )
         from nexus.paper.history_seal import require_aapl_intake_processes_quiescent
 
@@ -357,6 +358,8 @@ class RecoveryActivation:
                 os.fsync(stream.fileno())
             started = monotonic_ns()
             try:
+                if research_only:
+                    require_research_bark_disabled(self.env_file)
                 require_process_quiet()
             except (OSError, RuntimeError, ValueError):
                 reject("process_before_check", "PROCESS_QUIESCENCE_UNCONFIRMED", started)
@@ -408,6 +411,8 @@ class RecoveryActivation:
                     )
             started = monotonic_ns()
             try:
+                if research_only:
+                    require_research_bark_disabled(self.env_file)
                 require_process_quiet()
             except (OSError, RuntimeError, ValueError):
                 reject("process_after_check", "PROCESS_QUIESCENCE_UNCONFIRMED", started)

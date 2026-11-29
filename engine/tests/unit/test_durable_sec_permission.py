@@ -153,7 +153,7 @@ async def test_native_request_checks_research_permission_again_at_headers(monkey
     monkeypatch.setattr(routes, "stage_send_account", AsyncMock(return_value=account))
     monkeypatch.setattr(host_probe_state, "require_host_send", acquire)
     monkeypatch.setattr(host_probe_state, "check_host_send_state", headers)
-    fence = permission.SecRequestFence(lambda: session, UUID(int=1))
+    fence = permission.SecRequestFence(lambda: session, UUID(int=1), native_research=True)
     request = SimpleNamespace(extensions={})
     await fence.acquire(request)
     acquire.assert_awaited_once_with(session, account, native_research=True)

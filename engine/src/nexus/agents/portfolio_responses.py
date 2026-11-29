@@ -403,6 +403,7 @@ class NativePortfolioTransport:
                 self.factory,
                 None,
                 account_id=self.settings.agent_paper_account_id,
+                native_research=True,
                 price_check=partial(
                     require_final_sol_price,
                     model_id=model.id,

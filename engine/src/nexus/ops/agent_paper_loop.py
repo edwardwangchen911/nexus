@@ -5724,6 +5724,7 @@ def main(argv: list[str] | None = None) -> int:
                 inspect_recovery_readiness,
                 require_monitor_replacement_process_quiescence,
                 require_recovery_process_quiescence,
+                require_research_bark_disabled,
             )
             from nexus.ops.managed_exit_reconciliation import (
                 published_monitor_replacement,
@@ -5749,6 +5750,9 @@ def main(argv: list[str] | None = None) -> int:
                     clean_replacement = None
                     if clean_stop is not None:
                         if research_only:
+                            failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
+                            require_research_bark_disabled(env_file)
+                            failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
                             require_aapl_intake_processes_quiescent()
                         else:
                             require_monitor_replacement_process_quiescence()

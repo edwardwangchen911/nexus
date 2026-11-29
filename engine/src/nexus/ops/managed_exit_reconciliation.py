@@ -84,6 +84,20 @@ def published_monitor_replacement(
     return cast("tuple[dict[str, object], str]", origin)
 
 
+def _same_config_or_bark_disabled(
+    contents: bytes, old_digest: object, *, clean_stopped: bool
+) -> bool:
+    if hashlib.sha256(contents).hexdigest() == old_digest:
+        return True
+    assignments = re.findall(rb"(?m)^[ \t]*(?:export[ \t]+)?NEXUS_BARK_ENABLED[ \t]*=", contents)
+    if not clean_stopped or len(assignments) != 1:
+        return False
+    original, count = re.subn(
+        rb"(?m)^NEXUS_BARK_ENABLED=false(\r?)$", rb"NEXUS_BARK_ENABLED=true\1", contents
+    )
+    return count == 1 and hashlib.sha256(original).hexdigest() == old_digest
+
+
 def read_clean_monitor_stop(
     repo_root: Path,
     env_file: Path,
@@ -125,18 +139,24 @@ def read_clean_monitor_stop(
         and state.get("boot") != manager.boot_id()
     ):
         return None
-    if state.get("config_hash") != hashlib.sha256(env_file.read_bytes()).hexdigest():
-        return None
+    stopped_same_boot = False
     if pending is None:
         status, last_exit = service._launchctl_inspection(
             "launchctl", repo_root, env_file, "nexus-fosun-live"
         )
         proof = manager.stopped_monitor_proof(repo_root, state, status, last_exit)
+        stopped_same_boot = proof is not None and state.get("boot") == manager.boot_id()
         if proof is None and not same_boot:
             proof = manager.unpublished_research_stop(repo_root, state, status, last_exit)
     else:
         proof = manager.clean_monitor_stop(repo_root, state, pending=pending)
     if proof is None:
+        return None
+    if not _same_config_or_bark_disabled(
+        env_file.read_bytes(),
+        state.get("config_hash"),
+        clean_stopped=stopped_same_boot,
+    ):
         return None
     attempt = state["active_attempt"]
     revision = attempt["revision"]

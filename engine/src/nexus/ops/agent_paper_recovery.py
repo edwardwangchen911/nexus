@@ -1,8 +1,12 @@
 """Read-only admission for a new service process, never recovery of old work."""
 
 import asyncio
+import json
 import re
+import shutil
+import subprocess
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from time import monotonic_ns
 from uuid import UUID
 
@@ -62,6 +66,43 @@ def require_monitor_replacement_process_quiescence() -> None:
     from nexus.paper.history_seal import require_monitor_replacement_processes_quiescent
 
     require_monitor_replacement_processes_quiescent()
+
+
+def require_research_bark_disabled(env_file: Path) -> None:
+    """The old notifier must also stay disabled when started from its saved container."""
+    contents = env_file.read_bytes()
+    assignments = re.findall(rb"(?m)^[ \t]*(?:export[ \t]+)?NEXUS_BARK_ENABLED[ \t]*=", contents)
+    if len(assignments) != 1 or re.search(rb"(?m)^NEXUS_BARK_ENABLED=false\r?$", contents) is None:
+        raise ValueError("AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED")
+    docker = shutil.which("docker") or "/Applications/Docker.app/Contents/Resources/bin/docker"
+    rows = subprocess.check_output(
+        [
+            docker,
+            "ps",
+            "-aq",
+            "--filter",
+            "label=com.docker.compose.project=nexus-fosun-live",
+            "--filter",
+            "label=com.docker.compose.service=bark-notifications",
+        ],
+        text=True,
+        timeout=5,
+    ).splitlines()
+    for identity in rows:
+        if re.fullmatch(r"[a-f0-9]{6,64}", identity) is None:
+            raise ValueError("AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED")
+        (target,) = json.loads(
+            subprocess.check_output([docker, "inspect", identity], text=True, timeout=5)
+        )
+        flags = [
+            value for value in target["Config"]["Env"] if value.startswith("NEXUS_BARK_ENABLED=")
+        ]
+        if (
+            flags != ["NEXUS_BARK_ENABLED=false"]
+            or target["State"]["Running"] is not False
+            or target["HostConfig"]["RestartPolicy"]["Name"] not in {"", "no"}
+        ):
+            raise ValueError("AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED")
 
 
 async def inspect_monitor_replacement(
