@@ -1272,6 +1272,14 @@ async def seal_failed_research(
         from nexus.workbench.evidence_read_scope import evidence_read_scope
 
         if await legacy_research_sealed(session, cycle_id=cycle_id, run_id=run_ids[0], now=now):
+            if (
+                aapl_monitor_origin is not None
+                and await read_aapl_monitor_seal(
+                    session, account_id=account_id, now=now, read_only=False
+                )
+                is None
+            ):
+                raise ValueError(_BLOCKED)
             return HistorySealReceipt(sealed_research=1, replayed=True)
         if (
             await session.scalar(text("SHOW transaction_read_only")) != "off"
