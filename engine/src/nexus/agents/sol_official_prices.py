@@ -97,7 +97,9 @@ async def read_official_document() -> str:
     ):
         response.raise_for_status()
         if (
-            response.headers.get("content-type", "").split(";", 1)[0] != "text/markdown"
+            response.status_code != 200
+            or "content-range" in response.headers
+            or response.headers.get("content-type", "").split(";", 1)[0] != "text/markdown"
             or response.headers.get("content-encoding", "identity") != "identity"
         ):
             raise ValueError(_INVALID)

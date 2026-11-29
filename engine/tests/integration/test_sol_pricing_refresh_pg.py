@@ -8,6 +8,8 @@ import httpx
 import pytest
 from helpers.durable_test_clock import DisposableClock
 from integration.test_integrations_api import _headers, _settings
+from nexus.agents import sol_official_prices as source
+from nexus.api.routes import integrations as integration_routes
 from nexus.main import create_engine_app
 from nexus.ops import sol_pricing_refresh as pricing
 from nexus.persistence.session import session_factory
@@ -63,6 +65,27 @@ def test_exact_standard_model_and_cache_columns():
     assert result.short_context.cache_write_30m == "2.5"
     assert result.long_context.output == "15"
     assert result.long_context.cache_write_12h == "10"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, content_range", [(206, None), (200, "bytes 0-100/200")])
+async def test_even_parseable_partial_http_document_is_rejected(monkeypatch, status, content_range):
+    client = httpx.AsyncClient
+
+    def serve(_request):
+        headers = {"content-type": "text/markdown"}
+        if content_range is not None:
+            headers["content-range"] = content_range
+        return httpx.Response(status, text=_DOCUMENT, headers=headers)
+
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **options: client(transport=httpx.MockTransport(serve), **options),
+    )
+    assert pricing.parse_standard_prices(_DOCUMENT).short_context.input == "2"
+    with pytest.raises(ValueError, match="SOL_PRICE_SOURCE_UNRECOGNIZED"):
+        await source.read_official_document()
 
 
 @pytest.mark.asyncio
@@ -177,6 +200,26 @@ async def test_refresh_retains_last_success_and_never_changes_frozen_models(
             assert sol["prices"]["short_context"]["cache_write_30m"] == "2.75"
             assert all("sol_pricing" not in row for row in sources if row["provider"] != "openai")
             assert calls == 5
+
+            async def query_timeout(session, **_):
+                await session.execute(text("SELECT pg_sleep(10)"))
+
+            async def invalidated_connection(session, **_):
+                connection = await session.connection()
+                await connection.invalidate()
+                raise SQLAlchemyError("synthetic error after physical connection invalidation")
+
+            for failure in (query_timeout, invalidated_connection):
+                with monkeypatch.context() as patch:
+                    patch.setattr(integration_routes, "read_sol_pricing_status", failure)
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+                    ) as client:
+                        response = await client.get(path, headers=_headers("GET", path))
+                assert response.status_code == 200
+                providers = {row["provider"]: row for row in response.json()["data"]}
+                assert providers["openai"]["sol_pricing"]["status"] == "unavailable"
+                assert providers["fosun"]["mode"] == "fixture"
         finally:
             await app.state.session_factory.kw["bind"].dispose()
     finally:
