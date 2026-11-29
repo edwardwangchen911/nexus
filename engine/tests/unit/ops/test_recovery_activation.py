@@ -611,13 +611,23 @@ async def test_readiness_timeout_provenance_in_durable_rejection(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "outcome", ["monitor_only", "paid", "changed_stop", "sealed", "wrong_seal"]
+    "outcome",
+    [
+        "monitor_only",
+        "paid",
+        "changed_stop",
+        "sealed",
+        "wrong_seal",
+        "research_only",
+        "research_wrong_seal",
+    ],
 )
 async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
     tmp_path, monkeypatch, outcome
 ):
     from nexus.ops import agent_paper_recovery, managed_exit_reconciliation
     from nexus.ops.agent_paper_recovery_activation import make_recovery_guard
+    from nexus.paper import history_seal
 
     env, generation, attempt, target = state(tmp_path)
     settings = EngineSettings(release_revision="a" * 40)
@@ -625,7 +635,10 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
     document["attempt"].update(
         runtime_mode="monitor_only", clean_monitor_stop="b" * 64, clean_monitor_stop_hold="c" * 64
     )
-    if outcome in {"sealed", "wrong_seal"}:
+    research = outcome.startswith("research_")
+    if research:
+        document["attempt"]["runtime_mode"] = "research_only"
+    if outcome in {"sealed", "wrong_seal"} or research:
         document["attempt"]["clean_monitor_seal"] = "d" * 64
     target.write_text(json.dumps(document))
     checked = []
@@ -633,11 +646,11 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
     evidence = ("b" * 64, {"runtime_mode": "monitor_only"}, "old-schema", exited_at)
     proofs = iter((evidence, None)) if outcome == "changed_stop" else None
 
-    monkeypatch.setattr(
-        managed_exit_reconciliation,
-        "read_clean_monitor_stop",
-        lambda *_a, **_kw: evidence if proofs is None else next(proofs),
-    )
+    def read_stop(*_args, **options):
+        assert options.get("same_boot", False) is research
+        return evidence if proofs is None else next(proofs)
+
+    monkeypatch.setattr(managed_exit_reconciliation, "read_clean_monitor_stop", read_stop)
 
     def forbid_paid_process_check():
         pytest.fail("the clean monitor-only path cannot use the paid process policy")
@@ -648,17 +661,25 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
     monkeypatch.setattr(
         agent_paper_recovery,
         "require_monitor_replacement_process_quiescence",
-        lambda: checked.append(True),
+        lambda: checked.append("monitor"),
+    )
+    monkeypatch.setattr(
+        history_seal, "require_aapl_intake_processes_quiescent", lambda: checked.append("research")
     )
 
-    async def inspect(_, *, sealed_monitor=None):
-        if outcome == "sealed":
+    async def inspect(_, *, sealed_monitor=None, research_only=False):
+        assert research_only is research
+        if outcome in {"sealed", "research_only"}:
             assert sealed_monitor.sealed_history == "d" * 64
         else:
             assert sealed_monitor is None
         return {
-            "status": "ready" if outcome == "paid" else "monitor_only",
-            "paid_dispatch_ready": outcome == "paid",
+            "status": "research_only"
+            if research
+            else "ready"
+            if outcome == "paid"
+            else "monitor_only",
+            "paid_dispatch_ready": outcome == "paid" or research,
         }
 
     monkeypatch.setattr(agent_paper_recovery, "inspect_recovery_readiness", inspect)
@@ -667,19 +688,22 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
         from types import SimpleNamespace
 
         assert (source_schema, exited_at, expected) == ("old-schema", evidence[3], "c" * 64)
-        if outcome in {"sealed", "wrong_seal"}:
+        if outcome in {"sealed", "wrong_seal"} or research:
             assert clean_stop == evidence[0]
-            return SimpleNamespace(sealed_history=("d" if outcome == "sealed" else "e") * 64)
+            return SimpleNamespace(
+                sealed_history=("d" if outcome in {"sealed", "research_only"} else "e") * 64
+            )
 
     monkeypatch.setattr(agent_paper_recovery, "inspect_monitor_replacement", original)
     guard = make_recovery_guard(
         settings, repo_root=tmp_path, env_file=env, generation=generation, attempt_id=attempt
     )
-    if outcome in {"monitor_only", "sealed"}:
-        assert await guard(settings) == "monitor_only"
-        assert checked == [True, True]
+    mode = "research" if research else "monitor"
+    if outcome in {"monitor_only", "sealed", "research_only"}:
+        assert await guard(settings) == ("research_only" if research else "monitor_only")
+        assert checked == [mode, mode]
     else:
         with pytest.raises(ValueError, match="RECOVERY_ACTIVATION_BLOCKED"):
             await guard(settings)
-        assert checked == [True]
+        assert checked == [mode]
         assert json.loads(guard.receipt_path.read_text())["phase"] != "activated"

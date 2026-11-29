@@ -432,7 +432,11 @@ async def run_agent_worker_once(
                 try:
                     account = await stage_send_account(session, stage_route["run_id"])
                     if account is not None:
-                        await require_host_send(session, account)
+                        await require_host_send(
+                            session,
+                            account,
+                            native_research=stage_route.get("platform_binding") is not None,
+                        )
                 except HostSendBlocked:
                     return False
                 return True

@@ -132,6 +132,8 @@ def read_clean_monitor_stop(
             "launchctl", repo_root, env_file, "nexus-fosun-live"
         )
         proof = manager.stopped_monitor_proof(repo_root, state, status, last_exit)
+        if proof is None and not same_boot:
+            proof = manager.unpublished_research_stop(repo_root, state, status, last_exit)
     else:
         proof = manager.clean_monitor_stop(repo_root, state, pending=pending)
     if proof is None:

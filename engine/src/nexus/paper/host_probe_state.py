@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql.selectable import Exists
 
 from nexus.jobs.models import job_input_hash
 from nexus.ops.pending_probe import STAGES, ReadProbeDeadline
@@ -19,6 +20,8 @@ ROUTE = "agent-paper-host-read-probe-v1"
 SCHEMA = "host_read_probe_v1"
 DENY_SCHEMA = "host_read_probe_deny_v1"
 MONITOR_SCHEMA = "host_monitor_only_v1"
+RESEARCH_SCHEMA = "host_research_only_v1"
+BARK_HOLD_ROUTE = "agent-paper-bark-hold-v1"
 MONITOR_REASON: Literal["RESEARCH_SETTLEMENT_HOLD"] = "RESEARCH_SETTLEMENT_HOLD"
 DENY_REASON: Literal["READ_PROBE_PAUSE_UNCONFIRMED"] = "READ_PROBE_PAUSE_UNCONFIRMED"
 INVALID = "HOST_READ_PROBE_STATE_INVALID"
@@ -38,6 +41,7 @@ class HostSendHeld(HostSendBlocked):
 
 
 _SEND_SCOPE = "agent-paper-host-send:"
+_BARK_SEND_SCOPE = "agent-paper-bark-send"
 
 
 class ProbeState(BaseModel):
@@ -69,6 +73,18 @@ class MonitorOnlyState(ProbeState):
     admitting: Literal[False]
 
 
+class ResearchOnlyState(ProbeState):
+    """An activation can admit native research while every Bark boundary remains closed."""
+
+    operation_id: str
+    recorded_at: str
+    clean_stop: str = Field(pattern=r"^[a-f0-9]{64}$")
+    source_hold: str = Field(pattern=r"^[a-f0-9]{64}$")
+    sealed_history: str = Field(pattern=r"^[a-f0-9]{64}$")
+    notifications_allowed: Literal[False]
+    pause_outcome: Literal["rejected", "commit_unknown"] | None = None
+
+
 class MonitorReplacement(NamedTuple):
     attempt: UUID
     worker: str
@@ -77,6 +93,8 @@ class MonitorReplacement(NamedTuple):
     source_schema: str | None = None
     exited_at: datetime | None = None
     sealed_history: str | None = None
+    clean_stop: str | None = None
+    source_is_research: bool = False
 
 
 def _actor(account_id: UUID) -> str:
@@ -114,13 +132,46 @@ def _validated(record: IdempotencyRecord) -> ProbeState:
                 or record.response_payload.get("admitting") is not False
             ):
                 raise ValueError(INVALID)
+        elif record.schema_version == RESEARCH_SCHEMA:
+            state = ResearchOnlyState.model_validate(record.response_payload)
+            if (
+                str(UUID(state.operation_id)) != state.operation_id
+                or not state.worker.startswith(f"agent-paper-loop-{state.operation_id}:manual:")
+                or datetime.fromisoformat(state.recorded_at).utcoffset() != timedelta()
+                or datetime.fromisoformat(state.recorded_at) < datetime.fromisoformat(state.started)
+                or record.response_payload.get("notifications_allowed") is not False
+                or (
+                    state.stage == "research_only_startup"
+                    and (state.consecutive or state.total or state.reason != "RESEARCH_ONLY_ACTIVE")
+                )
+                or (
+                    state.pause_outcome is None
+                    and state.stage in STAGES
+                    and state.reason != "READ_PROBE_DEADLINE"
+                )
+                or (
+                    state.pause_outcome is not None
+                    and (
+                        state.stage not in STAGES
+                        or state.consecutive == 0
+                        or state.reason != DENY_REASON
+                    )
+                )
+            ):
+                raise ValueError(INVALID)
         else:
             raise ValueError(INVALID)
     except (TypeError, ValueError):
         raise ValueError(INVALID) from None
     if (
         state.worker != record.idempotency_key
-        or (record.schema_version != MONITOR_SCHEMA and state.stage not in STAGES)
+        or (
+            record.schema_version != MONITOR_SCHEMA
+            and state.stage not in STAGES
+            and not (
+                record.schema_version == RESEARCH_SCHEMA and state.stage == "research_only_startup"
+            )
+        )
         or (record.schema_version == SCHEMA and state.reason != "READ_PROBE_DEADLINE")
         or state.total < state.consecutive
         or state.stage_ms > state.elapsed_ms
@@ -153,6 +204,8 @@ async def monitor_only_origin_hash(
     version: str,
     exited_at: datetime | None = None,
     source_schema: str | None = None,
+    source_is_research: bool = False,
+    source_seal: str | None = None,
 ) -> str:
     """Read the old monitoring denial and its last heartbeat without granting recovery."""
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -164,7 +217,10 @@ async def monitor_only_origin_hash(
         raise ValueError(INVALID)
     state = await latest_probe_state(session, account_id)
     if (
-        not isinstance(state, MonitorOnlyState)
+        not isinstance(state, ResearchOnlyState | MonitorOnlyState)
+        or isinstance(state, ResearchOnlyState) != source_is_research
+        or isinstance(state, ResearchOnlyState)
+        and state.sealed_history != source_seal
         or state.operation_id != str(operation_id)
         or state.worker != worker
         or state.version != version
@@ -241,9 +297,13 @@ async def require_host_admitting(session: AsyncSession, account_id: UUID) -> Non
     state = await latest_probe_state(session, account_id)
     if state is not None and state.consecutive:
         raise ValueError(PAUSED)
+    if isinstance(state, ResearchOnlyState):
+        await verify_research_only_binding(session, state)
 
 
-async def require_host_send(session: AsyncSession, account_id: UUID) -> None:
+async def require_host_send(
+    session: AsyncSession, account_id: UUID, *, native_research: bool = False
+) -> None:
     """Retain a shared hold through send submission without the portfolio lock."""
     if (
         await session.scalar(text("SHOW transaction_isolation")) != "read committed"
@@ -254,16 +314,50 @@ async def require_host_send(session: AsyncSession, account_id: UUID) -> None:
         is not True
     ):
         raise HostSendBlocked(INVALID)
-    await check_host_send_state(session, account_id)
+    await check_host_send_state(session, account_id, native_research=native_research)
 
 
-async def check_host_send_state(session: AsyncSession, account_id: UUID) -> None:
+def bark_hold_exists(*, sealed_history: str | None = None) -> Exists:
+    query = select(IdempotencyRecord.id).where(IdempotencyRecord.route == BARK_HOLD_ROUTE)
+    if sealed_history is not None:
+        query = query.where(
+            IdempotencyRecord.schema_version == "host_bark_hold_v1",
+            IdempotencyRecord.response_payload["seal"].as_string() == sealed_history,
+            func.jsonb_typeof(IdempotencyRecord.response_payload["notifications_allowed"])
+            == "boolean",
+            IdempotencyRecord.response_payload["notifications_allowed"].as_boolean().is_(False),
+        )
+    return query.exists()
+
+
+async def require_bark_send(session: AsyncSession) -> None:
+    """Fence even account-independent notices such as session summaries and diagnostics."""
+    if (
+        await session.scalar(text("SHOW transaction_isolation")) != "read committed"
+        or await session.scalar(
+            text("SELECT pg_try_advisory_xact_lock_shared(hashtextextended(:scope, 0))"),
+            {"scope": _BARK_SEND_SCOPE},
+        )
+        is not True
+        or await session.scalar(select(bark_hold_exists())) is not False
+    ):
+        raise HostSendBlocked(PAUSED)
+
+
+async def check_host_send_state(
+    session: AsyncSession, account_id: UUID, *, native_research: bool = False
+) -> None:
     """Recheck the current marker after acquiring the shared send fence."""
     try:
         state = await latest_probe_state(session, account_id)
     except ValueError as error:
         raise HostSendBlocked(INVALID) from error
-    if state is not None and state.consecutive:
+    if isinstance(state, ResearchOnlyState) and native_research and not state.consecutive:
+        try:
+            await verify_research_only_binding(session, state)
+        except ValueError as error:
+            raise HostSendBlocked(INVALID) from error
+    elif isinstance(state, ResearchOnlyState) or (state is not None and state.consecutive):
         raise HostSendHeld(account_id, state)
 
 
@@ -297,6 +391,24 @@ async def _verified_host(
     return now
 
 
+async def verify_research_only_binding(session: AsyncSession, state: ResearchOnlyState) -> None:
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+
+    await _verified_host(
+        session,
+        worker=state.worker,
+        started=datetime.fromisoformat(state.started),
+        version=state.version,
+    )
+    if (
+        await session.scalar(text("SELECT version_num FROM alembic_version"))
+        != CURRENT_MIGRATION_HEAD
+        or await session.scalar(select(bark_hold_exists(sealed_history=state.sealed_history)))
+        is not True
+    ):
+        raise ValueError(INVALID)
+
+
 async def publish_probe_state(
     session: AsyncSession,
     *,
@@ -319,6 +431,8 @@ async def publish_probe_state(
     same = old is not None and old.model_dump(include=set(identity)) == identity
     if old is not None and not same and datetime.fromisoformat(old.started) >= started:
         raise ValueError(INVALID)
+    if isinstance(old, ResearchOnlyState) and (not same or old.pause_outcome is not None):
+        raise ValueError(INVALID)
     if deadline is None and (old is None or not old.consecutive):
         raise ValueError(INVALID)
     if deadline is not None:
@@ -331,15 +445,25 @@ async def publish_probe_state(
     else:
         assert old is not None
         diagnostic = old.model_dump(include={"reason", "stage", "stage_ms", "elapsed_ms"})
-    state = ProbeState.model_validate(
-        {
-            **identity,
-            **diagnostic,
-            "total": (old.total if same and old else 0) + int(deadline is not None),
-            "consecutive": ((old.consecutive if same and old else 0) + 1) if deadline else 0,
-        }
+    data = {
+        **identity,
+        **diagnostic,
+        "total": (old.total if same and old else 0) + int(deadline is not None),
+        "consecutive": ((old.consecutive if same and old else 0) + 1) if deadline else 0,
+    }
+    state = (
+        ResearchOnlyState.model_validate({**old.model_dump(), **data})
+        if isinstance(old, ResearchOnlyState)
+        else ProbeState.model_validate(data)
     )
-    await _store_state(session, account_id, state, SCHEMA, same=same, expected=old)
+    await _store_state(
+        session,
+        account_id,
+        state,
+        RESEARCH_SCHEMA if isinstance(state, ResearchOnlyState) else SCHEMA,
+        same=same,
+        expected=old,
+    )
     return state
 
 
@@ -375,6 +499,8 @@ async def publish_monitor_only_start(
             version=replacement.version,
             source_schema=replacement.source_schema,
             exited_at=replacement.exited_at,
+            source_is_research=replacement.source_is_research,
+            source_seal=replacement.sealed_history,
         )
         != replacement.digest
     ):
@@ -382,7 +508,7 @@ async def publish_monitor_only_start(
     prior = await latest_probe_state(session, account_id)
     if prior is not None and (
         datetime.fromisoformat(prior.started) >= started
-        or (prior.consecutive and not isinstance(prior, MonitorOnlyState))
+        or (prior.consecutive and not isinstance(prior, MonitorOnlyState | ResearchOnlyState))
     ):
         raise ValueError(INVALID)
     with (
@@ -418,6 +544,129 @@ async def publish_monitor_only_start(
         admitting=False,
     )
     await _store_state(session, account_id, state, MONITOR_SCHEMA, same=False, expected=prior)
+    return state
+
+
+async def publish_research_only_start(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    worker: str,
+    started: datetime,
+    version: str,
+    operation_id: UUID,
+    source: MonitorReplacement,
+    model_id: UUID,
+) -> ResearchOnlyState:
+    from nexus.agents.research_usage import require_research_accounting_clear
+    from nexus.agents.sol_price_authority import require_sol_paid_price
+    from nexus.backtest.universe import universe_definition_parse_scope
+    from nexus.market.current_identity import identity_parse_scope
+    from nexus.paper.history_seal import read_aapl_monitor_seal, terminal_proof_read_scope
+    from nexus.paper.manual_request import inspect_recovery_terminal_holds
+    from nexus.research.artifact_read_scope import artifact_read_scope
+    from nexus.research.identity_sources import identity_source_parse_scope
+    from nexus.workbench.evidence_read_scope import evidence_read_scope
+
+    await lock_portfolio_account(session, account_id)
+    now = await _verified_host(session, worker=worker, started=started, version=version)
+    prior = await latest_probe_state(session, account_id)
+    if (
+        prior is None
+        or datetime.fromisoformat(prior.started) >= started
+        or source.clean_stop is None
+        or source.sealed_history is None
+        or source.exited_at is None
+        or source.attempt == operation_id
+        or await monitor_only_origin_hash(
+            session,
+            account_id=account_id,
+            operation_id=source.attempt,
+            worker=source.worker,
+            version=source.version,
+            exited_at=source.exited_at,
+            source_schema=source.source_schema,
+            source_is_research=source.source_is_research,
+            source_seal=source.sealed_history,
+        )
+        != source.digest
+    ):
+        raise ValueError(INVALID)
+    with (
+        terminal_proof_read_scope(session),
+        identity_parse_scope(),
+        identity_source_parse_scope(),
+        artifact_read_scope(session),
+        evidence_read_scope(session),
+        universe_definition_parse_scope(),
+    ):
+        seal = await read_aapl_monitor_seal(
+            session, account_id=account_id, now=now, read_only=False
+        )
+        if (
+            seal is None
+            or seal.event_hash != source.sealed_history
+            or await inspect_recovery_terminal_holds(
+                session,
+                account_id=account_id,
+                now=now,
+                read_only=False,
+            )
+        ):
+            raise ValueError(INVALID)
+    await require_research_accounting_clear(session)
+    await require_sol_paid_price(session, model_id=model_id, now=now)
+    if (
+        await session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope, 0))"),
+            {"scope": _BARK_SEND_SCOPE},
+        )
+        is not True
+        or await session.scalar(
+            text(
+                "SELECT EXISTS (SELECT FROM outbox_delivery_attempts WHERE outcome = 'delivering')"
+            )
+        )
+        is not False
+    ):
+        raise ValueError(INVALID)
+    if (
+        await session.scalar(select(bark_hold_exists(sealed_history=source.sealed_history)))
+        is not True
+    ):
+        notification_hold = {
+            "account_id": str(account_id),
+            "attempt_id": str(operation_id),
+            "seal": source.sealed_history,
+            "notifications_allowed": False,
+        }
+        session.add(
+            IdempotencyRecord(
+                actor_id=_actor(account_id),
+                route=BARK_HOLD_ROUTE,
+                idempotency_key=str(operation_id),
+                request_hash=job_input_hash(notification_hold),
+                schema_version="host_bark_hold_v1",
+                response_payload=notification_hold,
+            )
+        )
+    state = ResearchOnlyState(
+        **_identity(worker, started, version),
+        consecutive=0,
+        total=0,
+        reason="RESEARCH_ONLY_ACTIVE",
+        stage="research_only_startup",
+        stage_ms=0,
+        elapsed_ms=0,
+        operation_id=str(operation_id),
+        recorded_at=now.astimezone(UTC).isoformat(),
+        clean_stop=source.clean_stop,
+        source_hold=source.digest,
+        sealed_history=source.sealed_history,
+        notifications_allowed=False,
+        pause_outcome=None,
+    )
+    await _store_state(session, account_id, state, RESEARCH_SCHEMA, same=False, expected=prior)
     return state
 
 
@@ -566,17 +815,40 @@ async def publish_probe_denial(
     deadline: ReadProbeDeadline,
     operation_id: UUID,
     pause_outcome: Literal["rejected", "commit_unknown"],
-) -> DeniedProbeState:
+) -> DeniedProbeState | ResearchOnlyState:
     """Persist denial under the existing lock without claiming monitoring is idle."""
     await lock_portfolio_account(session, account_id)
     now = await _verified_host(session, worker=worker, started=started, version=version)
     old = await latest_probe_state(session, account_id)
-    if old != previous or isinstance(old, DeniedProbeState):
+    if (
+        old != previous
+        or isinstance(old, DeniedProbeState)
+        or (isinstance(old, ResearchOnlyState) and old.pause_outcome is not None)
+    ):
         raise ValueError(INVALID)
     identity = _identity(worker, started, version)
     same = old is not None and old.model_dump(include=set(identity)) == identity
     if old is not None and not same and datetime.fromisoformat(old.started) >= started:
         raise ValueError(INVALID)
+    if isinstance(old, ResearchOnlyState):
+        if not same:
+            raise ValueError(INVALID)
+        research_denial = ResearchOnlyState.model_validate(
+            {
+                **old.model_dump(),
+                "consecutive": old.consecutive + 1,
+                "total": old.total + 1,
+                "reason": DENY_REASON,
+                "stage": deadline.stage,
+                "stage_ms": deadline.stage_ms,
+                "elapsed_ms": deadline.elapsed_ms,
+                "pause_outcome": pause_outcome,
+            }
+        )
+        await _store_state(
+            session, account_id, research_denial, RESEARCH_SCHEMA, same=True, expected=old
+        )
+        return research_denial
     state = DeniedProbeState(
         **identity,
         consecutive=(old.consecutive if same and old else 0) + 1,

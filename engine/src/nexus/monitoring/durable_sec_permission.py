@@ -110,7 +110,7 @@ class SecRequestFence:
                 else await stage_send_account(session, self.run_id)
             )
             if account is not None:
-                await require_host_send(session, account)
+                await require_host_send(session, account, native_research=True)
             if not active and account is None and self.price_check is None:
                 await self.release()
                 return
@@ -147,7 +147,7 @@ class SecRequestFence:
                     self._require_deadline()
                     await self._validate(self.session)
                     if account is not None:
-                        await check_host_send_state(self.session, account)
+                        await check_host_send_state(self.session, account, native_research=True)
                     self._require_deadline()
 
             request.extensions["trace"] = traced

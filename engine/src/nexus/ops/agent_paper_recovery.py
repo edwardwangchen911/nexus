@@ -78,10 +78,12 @@ async def inspect_monitor_replacement(
 
     account = settings.agent_paper_account_id
     revision = old_attempt.get("revision")
+    source_is_research = old_attempt.get("runtime_mode") == "research_only"
     if (
         account is None
         or not native_runtime_matches(settings)
-        or old_attempt.get("runtime_mode") != "monitor_only"
+        or old_attempt.get("runtime_mode") not in {"monitor_only", "research_only"}
+        or (source_is_research and clean_stop is None)
         or not isinstance(revision, str)
         or re.fullmatch(r"[0-9a-f]{40}", revision) is None
     ):
@@ -106,6 +108,10 @@ async def inspect_monitor_replacement(
                 version=version,
                 exited_at=exited_at,
                 source_schema=source_schema,
+                source_is_research=source_is_research,
+                source_seal=str(old_attempt.get("clean_monitor_seal"))
+                if source_is_research
+                else None,
             )
             if clean_stop is not None:
                 now = await session.scalar(select(func.clock_timestamp()))
@@ -124,7 +130,15 @@ async def inspect_monitor_replacement(
         if expected is not None and digest != expected:
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
         return MonitorReplacement(
-            attempt, worker, version, digest, source_schema, exited_at, sealed
+            attempt,
+            worker,
+            version,
+            digest,
+            source_schema,
+            exited_at,
+            sealed,
+            clean_stop if sealed is not None else None,
+            source_is_research,
         )
     finally:
         await factory.kw["bind"].dispose()
@@ -141,7 +155,10 @@ def _recovery_model_identity_matches(
 
 
 async def inspect_recovery_readiness(
-    settings: EngineSettings, *, sealed_monitor: MonitorReplacement | None = None
+    settings: EngineSettings,
+    *,
+    sealed_monitor: MonitorReplacement | None = None,
+    research_only: bool = False,
 ) -> dict[str, object]:
     """Check cross-session occupancy without creating a heartbeat or invoking I/O producers.
 
@@ -166,6 +183,15 @@ async def inspect_recovery_readiness(
             or settings.agent_paper_candidate_batch_id is None
             or settings.agent_paper_formal_model_config_id is None
             or re.fullmatch(r"[0-9a-f]{40}", settings.release_revision or "") is None
+            or research_only
+            and (
+                not sol
+                or sealed_monitor is None
+                or sealed_monitor.clean_stop is None
+                or not settings.agent_paper_manual_enabled
+                or settings.formal_budget_protection_enabled
+                or settings.agent_daily_budget_usd != 13
+            )
         ):
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
         stage, started = "database_session", monotonic_ns()
@@ -255,7 +281,7 @@ async def inspect_recovery_readiness(
                             or seal.event_hash != sealed_monitor.sealed_history
                         ):
                             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
-                        monitor_only = True
+                        monitor_only = not research_only
                 # Experimental runs have no business request to enumerate above.
                 # Known-but-unsettled costs still prohibit resuming new work.
                 stage, started = "research_accounting", monotonic_ns()
@@ -293,7 +319,11 @@ async def inspect_recovery_readiness(
             await factory.kw["bind"].dispose()
     return {
         **diagnostic,
-        "status": ("monitor_only" if monitor_only else "ready") if code is None else "blocked",
+        "status": (
+            ("research_only" if research_only else "monitor_only" if monitor_only else "ready")
+            if code is None
+            else "blocked"
+        ),
         "paid_dispatch_ready": code is None and not monitor_only,
         "blocking_codes": [] if code is None else [code],
         "checked_at": checked_at.isoformat(),

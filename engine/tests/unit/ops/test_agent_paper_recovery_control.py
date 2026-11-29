@@ -71,7 +71,7 @@ def recovery_root(tmp_path, *, schema=CURRENT_MIGRATION_HEAD):
             f"options.get('health_revision',revision),'migration_head':{schema!r}}}\n"
             "    print(json.dumps({'heartbeat': heartbeat, 'preflight':{'status':'ready'}})); "
             "sys.exit(0)\n"
-            "if '--service-recovery-check' in sys.argv:\n"
+            "if {'--service-recovery-check','--service-research-only-check'} & set(sys.argv):\n"
             "    print(json.dumps({'status':options.get('recovery_status','ready'), "
             f"'migration_head':{schema!r}, "
             "'blocking_codes':options.get('blocking_codes',[]), "
@@ -1177,6 +1177,11 @@ def test_prior_boot_reenable_rechecks_evidence_after_external_boundaries(tmp_pat
         "unconfirmed_exit",
         "same_boot_reused_pid",
         "newer_attempt",
+        "explicit_research",
+        "research_other_boot",
+        "research_missing_seal",
+        "research_unpublished",
+        "research_commit_unknown",
     ),
 )
 def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, case):
@@ -1208,7 +1213,14 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         "generation": state["generation"],
     }
     target_boot = "22222222-2222-2222-2222-222222222222"
-    if case == "same_boot_reused_pid":
+    research = case == "explicit_research" or case.startswith("research_")
+    if case in {
+        "same_boot_reused_pid",
+        "explicit_research",
+        "research_missing_seal",
+        "research_unpublished",
+        "research_commit_unknown",
+    }:
         target_boot = state["boot"]
         _executable(tmp_path / "bin/sysctl", f"print({target_boot!r})\n")
     if case == "wrong_boot":
@@ -1236,25 +1248,84 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
     ).hexdigest()
     options(
         root,
-        recovery_status="ready" if case == "paid" else "monitor_only",
-        paid_dispatch_ready=case == "paid",
+        recovery_status="research_only"
+        if research
+        else "ready"
+        if case == "paid"
+        else "monitor_only",
+        paid_dispatch_ready=case == "paid" or research,
         clean_monitor_stop="a" * 64 if case == "forged" else digest,
         clean_monitor_stop_hold=None if case == "no_hold" else "b" * 64,
-        clean_monitor_seal={"verified_seal": "d" * 64, "bad_seal": "wrong"}.get(case),
+        clean_monitor_seal={
+            "verified_seal": "d" * 64,
+            "explicit_research": "d" * 64,
+            "research_other_boot": "d" * 64,
+            "research_unpublished": "d" * 64,
+            "research_commit_unknown": "d" * 64,
+            "bad_seal": "wrong",
+        }.get(case),
     )
-    result = _invoke(root, env, "enable-recovery", "--project-name", "nexus-fosun-live")
+    action = ("start", "--resume-research-only") if research else ("enable-recovery",)
+    result = _invoke(root, env, *action, "--project-name", "nexus-fosun-live")
     after = json.loads(target.read_text())
     assert receipt.read_bytes() == before_receipt
     assert after["stop_proof"] == state["stop_proof"]
     assert after["active_attempt"] == old
-    if case in {"valid", "reused_pid", "verified_seal"}:
+    if case in {"research_unpublished", "research_commit_unknown"}:
         assert len(starts(root)) == 1, result.stdout + result.stderr
-        assert after["attempt"]["runtime_mode"] == "monitor_only"
+        failed = after["attempt"]
+        proof = receipt.with_name(f"recovery-activation-{failed['id']}.json")
+        known = case == "research_unpublished"
+        proof.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "attempt_id": failed["id"],
+                    "generation": failed["generation"],
+                    "revision": failed["revision"],
+                    "boot": failed["boot"],
+                    "pid": 917213,
+                    "process_started": "test exit",
+                    "phase": "rejected" if known else "exited",
+                    "reason": "RESEARCH_HANDOFF_NOT_PUBLISHED" if known else "unclassified",
+                }
+            )
+        )
+        proof.chmod(0o600)
+        after["next_start_at"] = 0
+        target.write_text(json.dumps(after))
+        launchd = root.parent / "state"
+        registered = json.loads(launchd.read_text())
+        registered.update(state="inactive", exit=1)
+        registered.pop("pid", None)
+        launchd.write_text(json.dumps(registered))
+        options(
+            root,
+            recovery_status="monitor_only",
+            paid_dispatch_ready=False,
+            clean_monitor_stop=digest,
+            clean_monitor_stop_hold="b" * 64,
+            clean_monitor_seal="d" * 64,
+        )
+        _invoke(root, env, "recover", "--project-name", "nexus-fosun-live")
+        final = json.loads(target.read_text())
+        assert receipt.read_bytes() == before_receipt and proof.is_file()
+        assert len(starts(root)) == (2 if known else 1)
+        if known:
+            assert final["attempt"]["runtime_mode"] == "monitor_only"
+            assert final["attempts"][-3:] == [old, failed, final["attempt"]]
+            assert final["attempt"]["clean_monitor_stop"] == digest
+        else:
+            assert final["reason"] == "START_RESULT_UNKNOWN"
+            assert final["attempt"] == failed
+    elif case in {"valid", "reused_pid", "verified_seal", "explicit_research"}:
+        assert len(starts(root)) == 1, result.stdout + result.stderr
+        assert after["attempt"]["runtime_mode"] == ("research_only" if research else "monitor_only")
         assert after["attempt"]["boot"] == target_boot
         assert after["attempt"]["clean_monitor_stop"] == digest
         assert after["attempt"]["clean_monitor_stop_hold"] == "b" * 64
         assert after["attempt"].get("clean_monitor_seal") == (
-            "d" * 64 if case == "verified_seal" else None
+            "d" * 64 if case in {"verified_seal", "explicit_research"} else None
         )
         _invoke(root, env, "recover", "--project-name", "nexus-fosun-live")
         assert len(starts(root)) == 1

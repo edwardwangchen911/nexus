@@ -177,7 +177,9 @@ from nexus.worker import run_agent_worker_once
 
 
 class _RecoveryLoopArguments(TypedDict, total=False):
-    recovery_guard: Callable[[EngineSettings], Awaitable[Literal["monitor_only"] | None]]
+    recovery_guard: Callable[
+        [EngineSettings], Awaitable[Literal["monitor_only", "research_only"] | None]
+    ]
 
 
 _RELEASE_REVISION = re.compile(r"^[0-9a-f]{40}$")
@@ -2971,7 +2973,11 @@ async def confirm_agent_paper_shutdown(
 
 
 async def read_initial_probe_pause(settings: EngineSettings, account_id: UUID | None) -> bool:
-    from nexus.paper.host_probe_state import latest_probe_state
+    from nexus.paper.host_probe_state import (
+        ResearchOnlyState,
+        latest_probe_state,
+        verify_research_only_binding,
+    )
     from nexus.persistence.session import session_factory
 
     if account_id is None:
@@ -2983,6 +2989,8 @@ async def read_initial_probe_pause(settings: EngineSettings, account_id: UUID | 
         async with factory.begin() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
             state = await latest_probe_state(session, account_id)
+            if isinstance(state, ResearchOnlyState):
+                await verify_research_only_binding(session, state)
             if state and state.consecutive and not settings.agent_paper_manual_enabled:
                 raise ValueError("HOST_READ_PROBE_STATE_INVALID")
             return bool(state and state.consecutive)
@@ -2999,7 +3007,9 @@ async def run_local_agent_paper_loop(
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     clock: Callable[[], datetime] = _utc_now,
     monotonic: Callable[[], float] = monotonic_clock,
-    recovery_guard: Callable[[EngineSettings], Awaitable[Literal["monitor_only"] | None]]
+    recovery_guard: Callable[
+        [EngineSettings], Awaitable[Literal["monitor_only", "research_only"] | None]
+    ]
     | None = None,
 ) -> AgentPaperLoopAction:
     """Run the concrete local loop through persisted inspection and scoped actions."""
@@ -3091,6 +3101,33 @@ async def run_local_agent_paper_loop(
                     clock=clock,
                     shutdown=shutdown,
                     wait_sleep=wait_sleep,
+                )
+
+            verify_research_activation = None
+            if runtime_mode == "research_only":
+                from nexus.ops.agent_paper_research_only import start_research_only
+
+                attempt = getattr(recovery_guard, "attempt_id", None)
+                source = getattr(recovery_guard, "monitor_replacement", None)
+                verify_research_activation = getattr(
+                    recovery_guard, "verify_research_runtime", None
+                )
+                if (
+                    not isinstance(attempt, str)
+                    or source is None
+                    or not callable(verify_research_activation)
+                ):
+                    raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+                worker_id = f"agent-paper-loop-{attempt}"
+                await start_research_only(
+                    settings,
+                    account_id=account_id,
+                    worker_id=worker_id,
+                    started_at=started_at,
+                    seen_at=clock(),
+                    attempt=UUID(attempt),
+                    source=source,
+                    verify_activation=verify_research_activation,
                 )
 
             from nexus.monitoring.host import PriceMonitorCoordinator
@@ -3301,6 +3338,8 @@ async def run_local_agent_paper_loop(
             confirmed_hold: ProbeState | None = None
 
             async def heartbeat(seen_at: datetime) -> None:
+                if verify_research_activation is not None:
+                    await asyncio.to_thread(verify_research_activation)
                 await heartbeat_agent_paper_loop(
                     settings,
                     worker_id=worker_id,
@@ -3349,6 +3388,7 @@ async def run_local_agent_paper_loop(
                         started=started_at,
                         version=version,
                         deadline=deadline,
+                        **({"allow_denial": True} if runtime_mode == "research_only" else {}),
                     )
                     return confirmed_hold is not None
                 finally:
@@ -5522,12 +5562,18 @@ async def read_agent_paper_service_heartbeat(
                 if account_id is not None and result["status"] == "fresh":
                     from nexus.paper.host_probe_state import (
                         MonitorOnlyState,
+                        ResearchOnlyState,
                         latest_probe_state,
                         verify_monitor_only_binding,
+                        verify_research_only_binding,
                     )
 
                     state = await latest_probe_state(session, account_id)
                     result["dispatch_ready"] = not (state and state.consecutive)
+                    if isinstance(state, ResearchOnlyState):
+                        await verify_research_only_binding(session, state)
+                        result["research_only_attempt_id"] = state.operation_id
+                        result["notifications_allowed"] = False
                     if state is not None and state.consecutive:
                         result["dispatch_reason"] = state.reason
                         result["intake_hold_current"] = (
@@ -5552,6 +5598,7 @@ def main(argv: list[str] | None = None) -> int:
     diagnostics.add_argument("--service-preflight", action="store_true")
     diagnostics.add_argument("--service-startup-preflight", action="store_true")
     diagnostics.add_argument("--service-recovery-check", action="store_true")
+    diagnostics.add_argument("--service-research-only-check", action="store_true")
     diagnostics.add_argument("--service-status", action="store_true")
     diagnostics.add_argument("--service-exit-reconciliation", choices=("check", "apply"))
     parser.add_argument("--service-project-name")
@@ -5582,6 +5629,7 @@ def main(argv: list[str] | None = None) -> int:
                 or args.service_preflight
                 or args.service_startup_preflight
                 or args.service_recovery_check
+                or args.service_research_only_check
                 or args.service_status
                 or args.service_exit_reconciliation
             )
@@ -5601,6 +5649,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.env_file is not None
         or args.service_status
         or args.service_recovery_check
+        or args.service_research_only_check
         or args.service_exit_reconciliation
     ):
         try:
@@ -5669,7 +5718,7 @@ def main(argv: list[str] | None = None) -> int:
                 if result["status"] in {"eligible_at_check", "reconciled", "already_reconciled"}
                 else 1
             )
-        if args.service_recovery_check:
+        if args.service_recovery_check or args.service_research_only_check:
             from nexus.ops.agent_paper_recovery import (
                 inspect_monitor_replacement,
                 inspect_recovery_readiness,
@@ -5680,18 +5729,29 @@ def main(argv: list[str] | None = None) -> int:
                 published_monitor_replacement,
                 read_clean_monitor_stop,
             )
+            from nexus.paper.history_seal import require_aapl_intake_processes_quiescent
 
             failure_code = "AGENT_PAPER_RECOVERY_SCOPE_INVALID"
+            research_only = args.service_research_only_check
             try:
                 recovery_settings = _FileEngineSettings.model_validate(environment)
                 failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
                 with acquire_agent_paper_lock():
                     assert env_file is not None
                     origin = published_monitor_replacement(recovery_settings, root, env_file)
-                    clean_stop = read_clean_monitor_stop(root, env_file) if origin is None else None
+                    clean_stop = (
+                        read_clean_monitor_stop(root, env_file, same_boot=research_only)
+                        if origin is None
+                        else None
+                    )
+                    if research_only and (clean_stop is None or origin is not None):
+                        raise ValueError(failure_code)
                     clean_replacement = None
                     if clean_stop is not None:
-                        require_monitor_replacement_process_quiescence()
+                        if research_only:
+                            require_aapl_intake_processes_quiescent()
+                        else:
+                            require_monitor_replacement_process_quiescence()
                         clean_replacement = asyncio.run(
                             inspect_monitor_replacement(
                                 recovery_settings,
@@ -5717,6 +5777,7 @@ def main(argv: list[str] | None = None) -> int:
                             sealed_monitor=clean_replacement
                             if clean_replacement and clean_replacement.sealed_history
                             else None,
+                            **({"research_only": True} if research_only else {}),
                         )
                     )
                     if origin is not None:
@@ -5730,11 +5791,15 @@ def main(argv: list[str] | None = None) -> int:
                         result["monitor_only_origin"] = origin[1]
                     if clean_stop is not None:
                         failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
-                        if read_clean_monitor_stop(root, env_file) != clean_stop:
+                        if (
+                            read_clean_monitor_stop(root, env_file, same_boot=research_only)
+                            != clean_stop
+                        ):
                             raise ValueError(failure_code)
                         if (
-                            result.get("status") == "monitor_only"
-                            and result.get("paid_dispatch_ready") is False
+                            result.get("status")
+                            == ("research_only" if research_only else "monitor_only")
+                            and result.get("paid_dispatch_ready") is research_only
                         ):
                             assert clean_replacement is not None
                             result["clean_monitor_stop"] = clean_stop[0]
@@ -5757,7 +5822,7 @@ def main(argv: list[str] | None = None) -> int:
                     "external_requests": 0,
                 }
             print(json.dumps(result, sort_keys=True))
-            return 0 if result["status"] in {"ready", "monitor_only"} else 1
+            return 0 if result["status"] in {"ready", "monitor_only", "research_only"} else 1
         if args.service_startup_preflight:
             try:
                 result = agent_paper_service_startup_preflight(environment, repo_root=root)

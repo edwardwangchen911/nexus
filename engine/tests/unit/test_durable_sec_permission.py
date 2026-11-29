@@ -7,7 +7,11 @@ from nexus.monitoring import durable_sec_permission as permission
 
 
 @pytest.fixture
-def session():
+def session(monkeypatch):
+    from nexus.agents.research_stages import routes
+
+    # These transport trace cases do not exercise native stage owner resolution.
+    monkeypatch.setattr(routes, "stage_send_account", AsyncMock(return_value=None))
     return SimpleNamespace(
         scalar=AsyncMock(return_value=None),
         begin=AsyncMock(),
@@ -134,4 +138,26 @@ async def test_prior_trace_callback_cannot_cross_final_work_deadline(monkeypatch
     with pytest.raises(TimeoutError, match="RESPONSES_WORK_DEADLINE"):
         await request.extensions["trace"]("http11.send_request_headers.started", {})
     assert gate.await_count == 1
+    await fence.release()
+
+
+@pytest.mark.asyncio
+async def test_native_request_checks_research_permission_again_at_headers(monkeypatch, session):
+    from nexus.agents.research_stages import routes
+    from nexus.paper import host_probe_state
+
+    account = UUID(int=2)
+    acquire = AsyncMock()
+    headers = AsyncMock(side_effect=host_probe_state.HostSendBlocked("MANUAL_HOST_NOT_READY"))
+    monkeypatch.setattr(permission, "require_new_send", AsyncMock(return_value=True))
+    monkeypatch.setattr(routes, "stage_send_account", AsyncMock(return_value=account))
+    monkeypatch.setattr(host_probe_state, "require_host_send", acquire)
+    monkeypatch.setattr(host_probe_state, "check_host_send_state", headers)
+    fence = permission.SecRequestFence(lambda: session, UUID(int=1))
+    request = SimpleNamespace(extensions={})
+    await fence.acquire(request)
+    acquire.assert_awaited_once_with(session, account, native_research=True)
+    with pytest.raises(host_probe_state.HostSendBlocked):
+        await request.extensions["trace"]("http11.send_request_headers.started", {})
+    headers.assert_awaited_once_with(session, account, native_research=True)
     await fence.release()

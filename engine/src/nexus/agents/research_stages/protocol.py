@@ -505,7 +505,7 @@ class StagedProtocol:
             try:
                 account_id = await stage_send_account(session, run.id)
                 if account_id is not None:
-                    await require_host_send(session, account_id)
+                    await require_host_send(session, account_id, native_research=native_sol)
             except HostSendBlocked as error:
                 raise ProtocolRejected(str(error)) from error
             if native_sol:

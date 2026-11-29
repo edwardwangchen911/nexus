@@ -204,3 +204,198 @@ async def test_monitor_claim_without_known_closure_blocks_pause(
                     await require_monitor_probe_idle(s, account)
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_ack", [False, True])
+async def test_research_handoff_requires_and_preserves_independent_bark_hold(
+    migrated_database_url, monkeypatch, lost_ack
+):
+    from contextlib import asynccontextmanager
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nexus.agents import research_usage, sol_price_authority
+    from nexus.jobs.models import job_input_hash
+    from nexus.notifications.durable_sec_gate import DurableSecPublisher, notice_claim_guard
+    from nexus.ops import agent_paper_research_only
+    from nexus.ops.agent_paper_loop import agent_paper_host_identity
+    from nexus.paper import history_seal, manual_request
+    from nexus.paper.host_probe_state import (
+        BARK_HOLD_ROUTE,
+        MONITOR_SCHEMA,
+        ROUTE,
+        HostSendBlocked,
+        MonitorOnlyState,
+        MonitorReplacement,
+        ResearchOnlyState,
+        monitor_only_origin_hash,
+        require_bark_send,
+        require_host_admitting,
+        require_host_send,
+    )
+    from nexus.paper.manual_host_exit import record_host_exit
+    from nexus.persistence.models.runtime import IdempotencyRecord
+    from pydantic import SecretStr
+
+    account, old_attempt, attempt = uuid4(), uuid4(), uuid4()
+    settings = EngineSettings(
+        database_url=migrated_database_url,
+        release_revision="a" * 40,
+        agent_paper_account_id=account,
+        agent_paper_formal_model_config_id=uuid4(),
+        agent_paper_candidate_batch_id=uuid4(),
+        agent_paper_cycle_enabled=True,
+        agent_paper_manual_enabled=True,
+        agent_runtime_mode="responses",
+        agent_daily_budget_usd=13,
+        openai_api_key=SecretStr("sk-proj-" + "synthetic-only" * 5),
+        openai_extraction_model="gpt-6.1-sol",
+        openai_reasoning_model="gpt-6.1-sol",
+    )
+    factory = session_factory(settings)
+    old_worker, version = agent_paper_host_identity(
+        settings, worker_id=f"agent-paper-loop-{old_attempt}", account_id=account
+    )
+    worker = f"agent-paper-loop-{attempt}"
+    seal = "c" * 64
+    monkeypatch.setattr(history_seal, "require_aapl_intake_processes_quiescent", lambda: None)
+    monkeypatch.setattr(
+        history_seal,
+        "read_aapl_monitor_seal",
+        AsyncMock(return_value=SimpleNamespace(event_hash=seal)),
+    )
+    monkeypatch.setattr(
+        manual_request, "inspect_recovery_terminal_holds", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(research_usage, "require_research_accounting_clear", AsyncMock())
+    monkeypatch.setattr(sol_price_authority, "require_sol_paid_price", AsyncMock())
+
+    class Factory:
+        kw = factory.kw
+        calls = 0
+
+        @asynccontextmanager
+        async def begin(self):
+            self.calls += 1
+            lose_this_commit = lost_ack and self.calls == 1
+            async with factory.begin() as session:
+                yield session
+            if lose_this_commit:
+                raise OSError("synthetic lost acknowledgment after commit")
+
+    try:
+        async with factory.begin() as session:
+            now = await session.scalar(select(func.clock_timestamp()))
+            started = now - timedelta(minutes=2)
+            session.add(
+                WorkerHeartbeat(
+                    queue="agent_paper",
+                    worker_id=old_worker,
+                    process_version=version,
+                    migration_head=CURRENT_MIGRATION_HEAD,
+                    started_at=started,
+                    seen_at=started,
+                )
+            )
+            old = MonitorOnlyState(
+                worker=old_worker,
+                version=version,
+                started=started.isoformat(),
+                total=1,
+                consecutive=1,
+                reason="RESEARCH_SETTLEMENT_HOLD",
+                stage="monitor_only_startup",
+                stage_ms=0,
+                elapsed_ms=0,
+                operation_id=str(old_attempt),
+                recorded_at=started.isoformat(),
+                admitting=False,
+            )
+            actor = f"host-read-probe:{account}"
+            session.add(
+                IdempotencyRecord(
+                    actor_id=actor,
+                    route=ROUTE,
+                    idempotency_key=old_worker,
+                    request_hash=job_input_hash(
+                        {
+                            "actor": actor,
+                            "worker": old_worker,
+                            "version": version,
+                            "started": old.started,
+                        }
+                    ),
+                    schema_version=MONITOR_SCHEMA,
+                    response_payload=old.model_dump(),
+                )
+            )
+            await session.flush()
+            await record_host_exit(
+                session, worker_id=old_worker, started_at=started, process_version=version
+            )
+            digest = await monitor_only_origin_hash(
+                session,
+                account_id=account,
+                operation_id=old_attempt,
+                worker=old_worker,
+                version=version,
+                exited_at=now,
+            )
+        source = MonitorReplacement(
+            old_attempt, old_worker, version, digest, CURRENT_MIGRATION_HEAD, now, seal, "d" * 64
+        )
+        monkeypatch.setattr(agent_paper_research_only, "session_factory", lambda _: Factory())
+        await agent_paper_research_only.start_research_only(
+            settings,
+            account_id=account,
+            worker_id=worker,
+            started_at=now,
+            seen_at=now,
+            attempt=attempt,
+            source=source,
+            verify_activation=lambda: None,
+        )
+        async with factory.begin() as session:
+            state = await latest_probe_state(session, account)
+            assert isinstance(state, ResearchOnlyState) and state.operation_id == str(attempt)
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(IdempotencyRecord)
+                    .where(IdempotencyRecord.route == BARK_HOLD_ROUTE)
+                )
+                == 1
+            )
+            await require_host_admitting(session, account)
+            await require_host_send(session, account, native_research=True)
+            with pytest.raises(HostSendBlocked):
+                await require_host_send(session, account)
+            with pytest.raises(HostSendBlocked):
+                await require_bark_send(session)
+            assert await notice_claim_guard(session, SimpleNamespace()) is False
+        publish_notice = AsyncMock()
+        with pytest.raises(HostSendBlocked):
+            await DurableSecPublisher(factory, publish_notice)(SimpleNamespace())
+        publish_notice.assert_not_awaited()
+        identity = dict(
+            account_id=account,
+            worker=state.worker,
+            version=state.version,
+            started=datetime.fromisoformat(state.started).astimezone(UTC),
+        )
+        async with factory.begin() as session:
+            await publish_probe_state(
+                session, **identity, deadline=ReadProbeDeadline("independent_proof", 900, 1000)
+            )
+        async with factory.begin() as session:
+            with pytest.raises(HostSendBlocked):
+                await require_host_send(session, account, native_research=True)
+            resumed = await publish_probe_state(session, **identity, deadline=None)
+            assert isinstance(resumed, ResearchOnlyState) and resumed.operation_id == str(attempt)
+            await require_host_send(session, account, native_research=True)
+            with pytest.raises(HostSendBlocked):
+                await require_bark_send(session)
+    finally:
+        await factory.kw["bind"].dispose()

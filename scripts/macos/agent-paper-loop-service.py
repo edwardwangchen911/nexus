@@ -286,13 +286,20 @@ def _write_service_plist(
     return path
 
 
-def _start_managed(root: Path, env_file: Path, project: str) -> int:
+def _start_managed(root: Path, env_file: Path, project: str, *, research_only: bool = False) -> int:
     service = sys.modules[__name__]
     recovery = _recovery_module()
     unconfirmed = {"error_code": "AGENT_PAPER_RECOVERY_START_UNCONFIRMED"}
     try:
         before, _ = _launchctl_inspection("launchctl", root, env_file, project)
-        recovery.enable(service, root, env_file, project, report=False)
+        recovery.enable(
+            service,
+            root,
+            env_file,
+            project,
+            report=False,
+            **({"research_only": True} if research_only else {}),
+        )
         after, last_exit = _launchctl_inspection("launchctl", root, env_file, project)
     except (RuntimeError, subprocess.TimeoutExpired) as error:
         if (
@@ -702,6 +709,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--env-file", type=Path, required=True)
     parser.add_argument("--project-name", required=True)
     parser.add_argument("--acknowledge-unconfirmed", action="store_true")
+    parser.add_argument("--resume-research-only", action="store_true")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--target-model-config-id")
     parser.add_argument("--record-original-nvda-proof")
@@ -712,6 +720,7 @@ def main(argv: list[str] | None = None) -> int:
             and args.action != "reconcile-exit"
         )
         or (args.acknowledge_unconfirmed and args.action != "stop")
+        or (args.resume_research_only and args.action != "start")
         or (
             args.record_original_nvda_proof is not None
             and (
@@ -808,7 +817,14 @@ def main(argv: list[str] | None = None) -> int:
         try:
             with _service_control_lock():
                 if _has_recovery(root):
-                    return _start_managed(root, env_file, args.project_name)
+                    return _start_managed(
+                        root,
+                        env_file,
+                        args.project_name,
+                        **({"research_only": True} if args.resume_research_only else {}),
+                    )
+                if args.resume_research_only:
+                    raise ValueError("AGENT_PAPER_RECOVERY_EXIT_UNCONFIRMED")
                 return _start(root, env_file, args.project_name)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             code = str(error)
