@@ -467,11 +467,31 @@ async def test_new_keys_cannot_bypass_account_serialization(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("aged_price", [False, True])
 async def test_new_request_cannot_spend_remaining_natural_obligations(
-    migrated_database_url, tmp_path, monkeypatch, capsys
+    migrated_database_url, tmp_path, monkeypatch, capsys, aged_price
 ):
     from nexus.agents.persistence import reserve_daily_budget
     from nexus.persistence.models.agents import AgentResearchRunRecord
+
+    if aged_price:
+        from helpers.single_sol_clock import set_test_price_cutover
+        from integration.test_sol_native_stage_pg import archived_price
+
+        default_scope = legacy.base.scope
+
+        async def aged_scope(*args, **kwargs):
+            factory, defaults, store, instruments = await default_scope(*args, **kwargs)
+            # The normal pre-open fixture backdates the clock after migrations
+            # have run. Put only this isolated DB's cutoff on that test clock.
+            async with factory.begin() as db:
+                cutover = await db.scalar(text("SELECT clock_timestamp()-interval '12 hours'"))
+                await set_test_price_cutover(db, cutover)
+            model_id = await archived_price(factory)
+            settings = defaults.model_copy(update={"agent_paper_formal_model_config_id": model_id})
+            return factory, settings, store, instruments
+
+        monkeypatch.setattr(legacy.base, "scope", aged_scope)
 
     settings, _, ids = await completed_predecessor(
         migrated_database_url, tmp_path, monkeypatch, capsys

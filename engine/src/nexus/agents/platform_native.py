@@ -129,10 +129,14 @@ async def freeze_native_route_binding(
     now = await session.scalar(text("SELECT clock_timestamp()"))
     if not isinstance(now, datetime):
         raise ValueError("PLATFORM_PRICE_WINDOW_INVALID")
-    # Three bounded stock handlers may run serially. This reserves price validity,
-    # not extra execution time; every original handler/lease deadline remains.
-    price.require_current(
-        now=now, deadline=now + timedelta(seconds=3 * BOUNDED_RESEARCH_HANDLER_TIMEOUT_SECONDS + 7)
+    from nexus.agents.sol_price_authority import require_sol_paid_price
+
+    await require_sol_paid_price(
+        session,
+        model_id=model.id,
+        now=now,
+        owner_created_at=run.created_at,
+        former_deadline=now + timedelta(seconds=3 * BOUNDED_RESEARCH_HANDLER_TIMEOUT_SECONDS + 7),
     )
     allocation = await native_run_allocation(session, run=run, model=model)
     return dict(
@@ -355,8 +359,14 @@ async def prepare_native_pool(
             assert model.platform_profile is not None
             price = sol_price_record(model.platform_profile["price_record"])
             at = await session.scalar(text("SELECT clock_timestamp()"))
-            price.require_current(
-                now=at, deadline=at + timedelta(seconds=max(0, deadline - monotonic()) + 7)
+            from nexus.agents.sol_price_authority import require_sol_paid_price
+
+            await require_sol_paid_price(
+                session,
+                model_id=model.id,
+                now=at,
+                owner_created_at=member.created_at,
+                former_deadline=at + timedelta(seconds=max(0, deadline - monotonic()) + 7),
             )
             compiler, request, refs, inputs = await native_prepared_material(
                 session, run=member, model=model

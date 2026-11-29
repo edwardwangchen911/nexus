@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.agents.sol_price_authority import PRICE_ERRORS
 from nexus.jobs.models import job_input_hash
 from nexus.paper.agent_cycle_authority import select_agent_paper_service_calendar_authority
 from nexus.paper.independent_history_scope import SAFE_CODES as HISTORY_SCOPE_CODES
@@ -30,31 +31,35 @@ from nexus.settings import AgentRuntimeMode, EngineSettings
 # Disabled or incompletely bound hosts keep the scheduled-only protocol.
 MANUAL_HOST_PROTOCOL = "nexus-manual-paper-v1"
 
-SAFE_ENTRY_CODES = HISTORY_SCOPE_CODES | frozenset(
-    {
-        "MANUAL_ENTRY_DISABLED",
-        "MANUAL_CONFIGURATION_UNAVAILABLE",
-        "MANUAL_HOST_NOT_READY",
-        "MANUAL_HOST_EXIT_UNCONFIRMED",
-        "MANUAL_SESSION_UNAVAILABLE",
-        "MANUAL_BUDGET_PROTECTED",
-        "MANUAL_NOT_FOUND",
-        "SINGLE_SOL_NOT_BATCH_MEMBER",
-        "SINGLE_SOL_BUDGET_SCOPE_ALREADY_EXISTS",
-        "SINGLE_MONITOR_ONCE_CONSUMED",
-        "MANUAL_IDEMPOTENCY_CONFLICT",
-        "MANUAL_REQUEST_INVALID",
-        "FORMAL_INTENT_ALREADY_REGISTERED",
-        "FORMAL_INTENT_CONVERSION_UNCONFIRMED",
-        "RESEARCH_MAINTENANCE",
-        "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN",
-        "MANUAL_RESULT_UNKNOWN",
-        "MANUAL_PREPARATION_CLOSE_BLOCKED",
-        "MANUAL_PREPARATION_RECOVERY_BLOCKED",
-        "MANUAL_PREPARATION_ACK_BLOCKED",
-        "SCHEDULED_UNKNOWN_ACCEPTANCE_BLOCKED",
-        "INDEPENDENT_UNKNOWN_ACCEPTANCE_BLOCKED",
-    }
+SAFE_ENTRY_CODES = (
+    HISTORY_SCOPE_CODES
+    | PRICE_ERRORS
+    | frozenset(
+        {
+            "MANUAL_ENTRY_DISABLED",
+            "MANUAL_CONFIGURATION_UNAVAILABLE",
+            "MANUAL_HOST_NOT_READY",
+            "MANUAL_HOST_EXIT_UNCONFIRMED",
+            "MANUAL_SESSION_UNAVAILABLE",
+            "MANUAL_BUDGET_PROTECTED",
+            "MANUAL_NOT_FOUND",
+            "SINGLE_SOL_NOT_BATCH_MEMBER",
+            "SINGLE_SOL_BUDGET_SCOPE_ALREADY_EXISTS",
+            "SINGLE_MONITOR_ONCE_CONSUMED",
+            "MANUAL_IDEMPOTENCY_CONFLICT",
+            "MANUAL_REQUEST_INVALID",
+            "FORMAL_INTENT_ALREADY_REGISTERED",
+            "FORMAL_INTENT_CONVERSION_UNCONFIRMED",
+            "RESEARCH_MAINTENANCE",
+            "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN",
+            "MANUAL_RESULT_UNKNOWN",
+            "MANUAL_PREPARATION_CLOSE_BLOCKED",
+            "MANUAL_PREPARATION_RECOVERY_BLOCKED",
+            "MANUAL_PREPARATION_ACK_BLOCKED",
+            "SCHEDULED_UNKNOWN_ACCEPTANCE_BLOCKED",
+            "INDEPENDENT_UNKNOWN_ACCEPTANCE_BLOCKED",
+        }
+    )
 )
 
 

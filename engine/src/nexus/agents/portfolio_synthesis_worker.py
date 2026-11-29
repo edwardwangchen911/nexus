@@ -328,9 +328,29 @@ async def formal_synthesis_job_qualified(
         or not formal_preparation_model_matches(model)
         or run.model_hash != model.config_hash
         or run.pricing_version != model.version
-        or model.pricing_available_at > now
-        or model.pricing_expires_at <= now
     ):
+        return False
+    from nexus.agents.platform_profile import sol_business_model_matches
+    from nexus.agents.sol_price_authority import (
+        frozen_sol_price_valid,
+        require_configured_model_price,
+    )
+
+    try:
+        if expired_recovery and sol_business_model_matches(model):
+            if not await frozen_sol_price_valid(
+                session, model.id, decision_at=run.decision_time, owner_created_at=run.created_at
+            ):
+                return False
+        else:
+            await require_configured_model_price(
+                session,
+                model,
+                now=now,
+                owner_created_at=run.created_at,
+                error="PORTFOLIO_SYNTHESIS_AUTHORITY_INVALID",
+            )
+    except ValueError:
         return False
     bound_jobs = tuple(
         await session.scalars(
@@ -712,8 +732,6 @@ async def _run_synthesis_job_once(
             or model.version != run.pricing_version
             or not transport.supports(model)
             or model.created_at > frozen.admitted_at
-            or model.pricing_available_at > clock()
-            or model.pricing_expires_at <= clock()
             or clock() >= frozen.expires_at
             or frozen.tool_hash != SYNTHESIS_TOOL_HASH
             or frozen.intent_schema_hash
@@ -724,6 +742,15 @@ async def _run_synthesis_job_once(
             or reserve.reserved_usd != model.worst_case_cost_usd
         ):
             raise ValueError("PORTFOLIO_SYNTHESIS_AUTHORITY_INVALID")
+        from nexus.agents.sol_price_authority import require_configured_model_price
+
+        await require_configured_model_price(
+            session,
+            model,
+            now=clock(),
+            owner_created_at=run.created_at,
+            error="PORTFOLIO_SYNTHESIS_AUTHORITY_INVALID",
+        )
         limits = (min(model.max_input_tokens, MAX_INPUT_TOKENS), model.max_output_tokens)
         payload = {
             "instructions": prompt.content,

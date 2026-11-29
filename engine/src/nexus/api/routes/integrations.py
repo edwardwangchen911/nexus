@@ -26,6 +26,7 @@ from nexus.api.schemas.integrations import (
 from nexus.domain.time import require_utc
 from nexus.integrations.service import IntegrationStatusService
 from nexus.ops.sol_pricing_refresh import SolPricingStatus, read_sol_pricing_status
+from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.settings import EngineSettings
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -69,6 +70,16 @@ async def list_integration_statuses(
             async with asyncio.timeout(1), price_sessions.begin() as price_session:
                 await price_session.execute(text("SET TRANSACTION READ ONLY"))
                 sol_pricing = await read_sol_pricing_status(price_session, now=now)
+                if settings.agent_paper_formal_model_config_id is not None:
+                    model = await price_session.get(
+                        AgentModelConfigRecord, settings.agent_paper_formal_model_config_id
+                    )
+                    from nexus.agents.platform_profile import sol_business_model_matches
+
+                    if model is not None and sol_business_model_matches(model):
+                        sol_pricing = sol_pricing.model_copy(
+                            update={"configured_price_age_warning": model.pricing_expires_at <= now}
+                        )
         except (SQLAlchemyError, TimeoutError, ValueError):
             sol_pricing = SolPricingStatus(status="unavailable")
     return IntegrationStatusListEnvelope(

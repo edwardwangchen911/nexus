@@ -190,7 +190,15 @@ async def freeze_portfolio_request(
     if not sol_business_model_matches(model):
         raise ValueError(INVALID_PROOF)
     price = original_price(model)
-    price.require_current(now=now, deadline=now + timedelta(seconds=SYNTHESIS_HANDLER_SECONDS))
+    from nexus.agents.sol_price_authority import require_sol_paid_price
+
+    await require_sol_paid_price(
+        session,
+        model_id=model.id,
+        now=now,
+        owner_created_at=run.created_at,
+        former_deadline=now + timedelta(seconds=SYNTHESIS_HANDLER_SECONDS),
+    )
     wire = compile_request(
         model,
         {

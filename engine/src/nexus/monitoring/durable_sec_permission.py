@@ -1,6 +1,7 @@
 """New-send permission only; never used by observation, usage verification or cleanup."""
 
 from asyncio import get_running_loop
+from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
@@ -67,15 +68,25 @@ async def require_new_send(session: AsyncSession, run_id: UUID) -> bool:
 class SecRequestFence:
     """Hold request-send locks until headers, before observation or budget verification."""
 
-    def __init__(self, factory: Any, run_id: UUID | None, *, account_id: UUID | None = None):
+    def __init__(
+        self,
+        factory: Any,
+        run_id: UUID | None,
+        *,
+        account_id: UUID | None = None,
+        price_check: Callable[[AsyncSession], Awaitable[None]] | None = None,
+    ):
         self.factory, self.run_id = factory, run_id
         self.account_id = account_id
+        self.price_check = price_check
         self.session: AsyncSession | None = None
         self.work_deadline: float | None = None
 
     async def _validate(self, session: AsyncSession) -> bool:
         from nexus.monitoring.original_occupancy import require_for_account_send, require_for_send
 
+        if self.price_check is not None:
+            await self.price_check(session)
         if self.run_id is None:
             return await require_for_account_send(session, self.account_id, fenced_transport=True)
         occupancy = await require_for_send(
@@ -100,7 +111,7 @@ class SecRequestFence:
             )
             if account is not None:
                 await require_host_send(session, account)
-            if not active and account is None:
+            if not active and account is None and self.price_check is None:
                 await self.release()
                 return
             original = request.extensions.get("trace")

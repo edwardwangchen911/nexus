@@ -37,6 +37,7 @@ async def inspect_reviewed_content(
                 "0138_sec_accepted_cutoff",
                 "0139_sec_audit_lookup",
                 "0140_sec_observation_only",
+                "0141_sol_price_authority",
             }:
                 raise ValueError("MONITOR_SCHEMA_UNAVAILABLE")
             now = await db.scalar(text("SELECT clock_timestamp()"))

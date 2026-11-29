@@ -41,6 +41,8 @@ from nexus.agents.responses_stream import ResponsesStreamFacts
 from nexus.agents.responses_transport import normalize_response
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
     from nexus.agents.platform_wire import PlatformStageWire
     from nexus.ops.platform_credentials import PlatformCredential
 
@@ -119,6 +121,7 @@ async def invoke_http_stage(
     platform_credential: PlatformCredential | None = None,
     platform_wire: PlatformStageWire | None = None,
     platform_pre_send: Callable[[], Awaitable[PlatformCredential]] | None = None,
+    platform_price_check: Callable[[AsyncSession], Awaitable[None]] | None = None,
 ) -> tuple[str, UsageSnapshot]:
     """Consume one fresh native ticket; no retries, refreshed grants or deadlines.
 
@@ -320,7 +323,7 @@ async def invoke_http_stage(
             before_send=before_send,
             on_terminal=terminal,
             request_fence=(
-                SecRequestFence(protocol.factory, ticket.run_id)
+                SecRequestFence(protocol.factory, ticket.run_id, price_check=platform_price_check)
                 if getattr(protocol, "factory", None) is not None
                 else None
             ),

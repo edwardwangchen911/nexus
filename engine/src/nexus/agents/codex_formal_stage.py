@@ -121,7 +121,6 @@ async def formal_stage_job_qualified(
     if (
         model is None
         or not isinstance(checked_at, datetime)
-        or not model.pricing_available_at <= checked_at < model.pricing_expires_at
         or not formal_preparation_model_matches(model)
         or run.model_hash != model.config_hash
         or run.pricing_version != model.version
@@ -129,6 +128,18 @@ async def formal_stage_job_qualified(
         or job.scope_id != str(run.instrument_id)
         or job.effective_at != run.decision_time
     ):
+        return False
+    from nexus.agents.sol_price_authority import require_configured_model_price
+
+    try:
+        await require_configured_model_price(
+            session,
+            model,
+            now=checked_at,
+            owner_created_at=run.created_at,
+            error="CODEX_FORMAL_AUTHORITY_INVALID",
+        )
+    except ValueError:
         return False
     return job.input_hash == _formal_stage_job_hash(run)
 
@@ -142,19 +153,36 @@ async def require_formal_stage_model_profile(
     *,
     model_config_id: UUID | None,
     now: datetime,
+    owner_created_at: datetime | None = None,
+    frozen_owner: tuple[datetime, datetime] | None = None,
 ) -> AgentModelConfigRecord:
     model = (
         None
         if not isinstance(model_config_id, UUID)
         else await session.get(AgentModelConfigRecord, model_config_id, populate_existing=True)
     )
-    if (
-        model is None
-        or not formal_preparation_model_matches(model)
-        or model.created_at > now
-        or not model.pricing_available_at <= now < model.pricing_expires_at
-    ):
+    if model is None or not formal_preparation_model_matches(model) or model.created_at > now:
         raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
+    from nexus.agents.platform_profile import sol_business_model_matches
+    from nexus.agents.sol_price_authority import (
+        frozen_sol_price_valid,
+        require_configured_model_price,
+    )
+
+    if frozen_owner is not None and sol_business_model_matches(model):
+        decision_at, created_at = frozen_owner
+        if not await frozen_sol_price_valid(
+            session, model.id, decision_at=decision_at, owner_created_at=created_at
+        ):
+            raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
+    else:
+        await require_configured_model_price(
+            session,
+            model,
+            now=now,
+            owner_created_at=owner_created_at,
+            error="CODEX_FORMAL_AUTHORITY_INVALID",
+        )
     return model
 
 
@@ -184,19 +212,9 @@ def formal_preparation_model_matches(model: AgentModelConfigRecord) -> bool:
 async def require_formal_preparation_model_profile(
     session: AsyncSession, *, model_config_id: UUID | None, now: datetime
 ) -> AgentModelConfigRecord:
-    model = (
-        None
-        if not isinstance(model_config_id, UUID)
-        else await session.get(AgentModelConfigRecord, model_config_id, populate_existing=True)
+    return await require_formal_stage_model_profile(
+        session, model_config_id=model_config_id, now=now
     )
-    if (
-        model is None
-        or not formal_preparation_model_matches(model)
-        or model.created_at > now
-        or not model.pricing_available_at <= now < model.pricing_expires_at
-    ):
-        raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
-    return model
 
 
 async def formal_stage_output_qualified(
@@ -226,12 +244,20 @@ async def formal_stage_output_qualified(
         or not formal_preparation_model_matches(model)
         or decision_time > checked_at
         or model.created_at > decision_time
-        or not model.pricing_available_at <= decision_time < model.pricing_expires_at
-        or not model.pricing_available_at <= checked_at < model.pricing_expires_at
+        or model.pricing_available_at > decision_time
+        or not platform
+        and checked_at >= model.pricing_expires_at
         or run.model_hash != model.config_hash
         or run.pricing_version != model.version
     ):
         return False
+    if platform:
+        from nexus.agents.sol_price_authority import frozen_sol_price_valid
+
+        if not await frozen_sol_price_valid(
+            session, model.id, decision_at=run.decision_time, owner_created_at=run.created_at
+        ):
+            return False
     if platform or run.pricing_version in {
         FULL_INPUT_CAPACITY_CONFIG_VERSION,
         BOUNDED_STAGE_BUDGET_CONFIG_VERSION,

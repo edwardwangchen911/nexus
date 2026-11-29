@@ -614,14 +614,17 @@ async def admit_portfolio_synthesis(
         or len(model_ids) != 1
         or model is None
         or model.created_at > now
-        or model.pricing_available_at > now
-        or model.pricing_expires_at <= now
         or any(
             row.model_hash != model.config_hash or row.pricing_version != model.version
             for row in runs
         )
     ):
         raise ValueError("PORTFOLIO_SYNTHESIS_MODEL_INVALID")
+    from nexus.agents.sol_price_authority import require_configured_model_price
+
+    await require_configured_model_price(
+        session, model, now=now, error="PORTFOLIO_SYNTHESIS_MODEL_INVALID"
+    )
     frozen = PortfolioSynthesisInputV1(
         schema_version="portfolio_synthesis_input_v1",
         cycle_id=cycle.id,

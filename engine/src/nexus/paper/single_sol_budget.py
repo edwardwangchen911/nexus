@@ -1,6 +1,6 @@
 """Protect remaining natural obligations in the native UTC-day allocation transaction."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
@@ -151,7 +151,6 @@ async def freeze_single_sol_budget(
         or reservation.state != "reserved"
         or reservation.settled_usd is not None
         or reservation.reserved_usd != model.worst_case_cost_usd
-        or not model.pricing_available_at <= now < model.pricing_expires_at
     ):
         raise ValueError("SINGLE_SOL_BUDGET_SCOPE_INVALID")
     calendar = await load_agent_paper_service_calendar_authority(
@@ -160,10 +159,18 @@ async def freeze_single_sol_budget(
     if (
         calendar.session != day
         or not calendar.market_open_at <= slot < calendar.market_close_at
-        or model.pricing_expires_at <= calendar.market_close_at
         or await has_guard(session, day)
     ):
         raise ValueError("SINGLE_SOL_BUDGET_SCOPE_INVALID")
+    from nexus.agents.sol_price_authority import require_sol_paid_price
+
+    await require_sol_paid_price(
+        session,
+        model_id=model.id,
+        now=now,
+        owner_created_at=source.created_at,
+        former_deadline=calendar.market_close_at + timedelta(microseconds=1),
+    )
     maximum = model.worst_case_cost_usd
     covered = await funded_obligations(
         session,

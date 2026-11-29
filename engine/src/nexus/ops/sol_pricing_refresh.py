@@ -40,6 +40,7 @@ class SolPricingStatus(BaseModel):
     verified_at: datetime | None = None
     failure_code: FailureCode | None = None
     rate_change: Literal["initial", "unchanged", "changed"] | None = None
+    configured_price_age_warning: bool | None = None
     source_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     prices: SolStandardPrices | None = None
 
@@ -164,6 +165,9 @@ async def _check_due_price(session: AsyncSession) -> dict[str, object]:
             prices=snapshot,
             rate_change=change,
         )
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended('nexus:sol-price-publication',0))")
+    )
     finished = await _utc_database_clock(session)
     if finished < now:
         raise ValueError("SOL_PRICE_CLOCK_INVALID")

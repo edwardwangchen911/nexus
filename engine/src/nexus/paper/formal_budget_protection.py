@@ -324,6 +324,9 @@ async def apply_protection(
         )
     ).one_or_none()
     prompts = await load_complete_prompt_authority(session)
+    from nexus.agents.platform_profile import sol_business_model_matches
+    from nexus.agents.sol_price_authority import require_sol_paid_price
+
     model: AgentModelConfigRecord | None
     if formal_model_config_id is not None:
         from nexus.agents.codex_formal_stage import require_formal_stage_model_profile
@@ -331,7 +334,7 @@ async def apply_protection(
         model = await require_formal_stage_model_profile(
             session, model_config_id=formal_model_config_id, now=now
         )
-        if model.pricing_expires_at <= slot:
+        if not sol_business_model_matches(model) and model.pricing_expires_at <= slot:
             raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
     else:
         model = await session.scalar(
@@ -371,9 +374,11 @@ async def apply_protection(
             or model.version != source.pricing_version
             or model.created_at > now
             or model.pricing_available_at > now
-            or model.pricing_expires_at <= slot
+            or (not sol_business_model_matches(model) and model.pricing_expires_at <= slot)
         ):
             raise ValueError("FORMAL_BUDGET_SOURCE_UNAVAILABLE")
+        if sol_business_model_matches(model):
+            await require_sol_paid_price(session, model_id=model.id, now=now)
     if (
         calendar is None
         or prompts is None

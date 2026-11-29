@@ -574,6 +574,7 @@ async def _rebuild_portfolio_proposal(
             session,
             model_config_id=formal_model_id,
             now=frozen.admitted_at if now is None else now,
+            frozen_owner=(run.decision_time, run.created_at),
         )
         if (
             run.model_config_id != formal_model_id

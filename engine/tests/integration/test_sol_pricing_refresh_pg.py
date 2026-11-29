@@ -89,6 +89,50 @@ async def test_even_parseable_partial_http_document_is_rejected(monkeypatch, sta
 
 
 @pytest.mark.asyncio
+async def test_paid_price_uses_applicable_rates_and_remembers_last_authoritative_result(
+    migrated_database_url, monkeypatch
+):
+    from integration.test_sol_native_stage_pg import archived_price
+    from nexus.agents.sol_price_authority import require_sol_paid_price
+
+    url = DisposableClock.uncached_url(migrated_database_url)
+    factory = session_factory(EngineSettings(database_url=url))
+    clock = DisposableClock(url)
+    document = _DOCUMENT.replace("$15.00", "$18.00")
+
+    async def fetch():
+        if document is None:
+            raise httpx.ConnectError("synthetic price refresh outage")
+        return document
+
+    monkeypatch.setattr(pricing, "_read_official_document", fetch)
+    try:
+        model_id = await archived_price(factory)
+        async with factory() as session:
+            base = await session.scalar(text("SELECT clock_timestamp()"))
+        for day, body, expected in (
+            (1, document, None),
+            (2, None, None),
+            (3, "synthetic ambiguous table", "PLATFORM_PRICE_SCOPE_UNCONFIRMED"),
+            (4, None, "PLATFORM_PRICE_SCOPE_UNCONFIRMED"),
+            (5, _DOCUMENT, None),
+        ):
+            document = body
+            at = base + timedelta(days=day)
+            async with factory.begin() as session:
+                await clock.set(session, at, running=False)
+            await pricing.refresh_sol_prices(factory)
+            async with factory() as session:
+                if expected is None:
+                    await require_sol_paid_price(session, model_id=model_id, now=at)
+                else:
+                    with pytest.raises(ValueError, match=expected):
+                        await require_sol_paid_price(session, model_id=model_id, now=at)
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
 async def test_refresh_retains_last_success_and_never_changes_frozen_models(
     migrated_database_url, monkeypatch
 ):

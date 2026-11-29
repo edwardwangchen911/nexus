@@ -7,6 +7,7 @@ import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import timedelta
+from functools import partial
 from typing import Any, cast
 
 from sqlalchemy import select, text
@@ -387,7 +388,6 @@ async def execute_staged_claim(
                     != native_binding["credential_binding_hash"]
                 ):
                     raise ProtocolRejected("PLATFORM_HTTP_CREDENTIAL_CHANGED")
-                native_price.require_current(now=clock(), deadline=stage_deadline)
             elif platform_wire is not None:
                 from nexus.agents.platform_funding import require_funding_binding
 
@@ -423,6 +423,7 @@ async def execute_staged_claim(
             )
             platform_options: dict[str, Any] = {}
             if native:
+                from nexus.agents.sol_price_authority import require_final_sol_price
 
                 async def native_pre_send() -> Any:
                     from nexus.agents.platform_native import credential_for_preparation
@@ -439,6 +440,12 @@ async def execute_staged_claim(
                     platform_credential=native_credential,
                     platform_wire=platform_wire,
                     platform_pre_send=native_pre_send,
+                    platform_price_check=partial(
+                        require_final_sol_price,
+                        model_id=run.model_config_id,
+                        owner_created_at=run.created_at,
+                        deadline=stage_deadline,
+                    ),
                 )
             elif platform_wire is not None:
                 from nexus.agents.platform_funding import require_platform_funding

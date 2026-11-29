@@ -6,6 +6,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.agents.sol_price_authority import PRICE_ERRORS
 from nexus.audit.service import append_audit_event
 from nexus.jobs.repository import job_lease_consumed
 from nexus.paper.independent_history_scope import SAFE_CODES as HISTORY_SCOPE_CODES
@@ -21,18 +22,21 @@ from nexus.persistence.models.agents import (
 from nexus.persistence.models.manual_paper import ManualPaperRequest
 from nexus.persistence.models.runtime import Job, JobAttempt, JobLease
 
-PLATFORM_PRECLAIM_CODES = HISTORY_SCOPE_CODES | frozenset(
-    {
-        "PLATFORM_HTTP_CREDENTIAL_CHANGED",
-        "PLATFORM_PRICE_WINDOW_INVALID",
-        "PLATFORM_NATIVE_INPUT_CHANGED",
-        "PLATFORM_NATIVE_ROUTE_INVALID",
-        "PLATFORM_NATIVE_MODEL_BINDING_INVALID",
-        "PLATFORM_NATIVE_POOL_NOT_READY",
-        "PLATFORM_NATIVE_INPUT_REQUIRED",
-        "PLATFORM_CREDENTIAL_REQUIRED",
-        "CODEX_TOOL_CITATION_BINDING_INVALID",
-    }
+PLATFORM_PRECLAIM_CODES = (
+    HISTORY_SCOPE_CODES
+    | PRICE_ERRORS
+    | frozenset(
+        {
+            "PLATFORM_HTTP_CREDENTIAL_CHANGED",
+            "PLATFORM_NATIVE_INPUT_CHANGED",
+            "PLATFORM_NATIVE_ROUTE_INVALID",
+            "PLATFORM_NATIVE_MODEL_BINDING_INVALID",
+            "PLATFORM_NATIVE_POOL_NOT_READY",
+            "PLATFORM_NATIVE_INPUT_REQUIRED",
+            "PLATFORM_CREDENTIAL_REQUIRED",
+            "CODEX_TOOL_CITATION_BINDING_INVALID",
+        }
+    )
 )
 
 PRECLAIM_CODES = PLATFORM_PRECLAIM_CODES | frozenset(

@@ -14,6 +14,21 @@ def preopen_target(wall):
     return target.astimezone(UTC)
 
 
+async def set_test_price_cutover(session, target):
+    """Align policy activation with an isolated fixture's dated clock."""
+    from nexus.agents.codex_candidate import require_candidate_database
+
+    await require_candidate_database(session)
+    assert target.tzinfo == UTC
+    await session.execute(
+        text(
+            "CREATE OR REPLACE FUNCTION public.nexus_sol_price_policy_cutover() "
+            "RETURNS timestamptz LANGUAGE sql IMMUTABLE SET search_path=pg_catalog,public "
+            f"AS $$ SELECT '{target.isoformat()}'::timestamptz $$"
+        )
+    )
+
+
 async def preopen_fixture_clock(url, monkeypatch, *, target=None):
     """One synthetic morning for archives, DB inserts, claims and model-local clocks."""
     from helpers import current_identity

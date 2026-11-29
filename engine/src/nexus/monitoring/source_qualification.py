@@ -31,6 +31,7 @@ from nexus.agents.persistence import _schema_hash
 from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.agents.portfolio_context import read_portfolio_context
 from nexus.agents.research_only import require_formal_research
+from nexus.agents.sol_price_authority import frozen_sol_price_valid
 from nexus.agents.synthesis import domain_evidence, synthesize_intent
 from nexus.api.research_stages import validate_stage_trace
 from nexus.domain.evidence import EvidenceRef
@@ -134,24 +135,26 @@ async def _qualify_source(
             raise ValueError(invalid)
         context = paper[0]
     model = await session.get(AgentModelConfigRecord, run.model_config_id)
-    # Completed, exactly bound Sol parents keep their original price evidence.
-    # This read never grants a new child admission: its selected model must
-    # still pass the current-price gate in the normal admission path.
-    historical_sol_parent = (
-        isinstance(context, IndependentMonitorContext | MixedMonitorContext)
-        and model is not None
-        and sol_business_model_matches(model)
+    # A completed Sol parent keeps its frozen evidence. A new child checks
+    # the applicable rates independently when it seeks admission.
+    native_sol = model is not None and sol_business_model_matches(model)
+    price_valid = model is not None and (
+        await frozen_sol_price_valid(
+            session, model.id, decision_at=run.decision_time, owner_created_at=run.created_at
+        )
+        if native_sol
+        else model.pricing_available_at <= now < model.pricing_expires_at
     )
-    price_at = run.decision_time if historical_sol_parent else now
     if isinstance(context, IndependentMonitorContext):
         checked_at = await session.scalar(select(func.clock_timestamp()))
         if (
             model is None
             or not isinstance(checked_at, datetime)
             or now > checked_at
-            or not model.pricing_available_at
-            <= (run.decision_time if historical_sol_parent else checked_at)
-            < model.pricing_expires_at
+            or (
+                not native_sol
+                and not model.pricing_available_at <= checked_at < model.pricing_expires_at
+            )
         ):
             raise ValueError(invalid)
     jobs = tuple(
@@ -175,7 +178,7 @@ async def _qualify_source(
         or not formal_preparation_model_matches(model)
         or model.config_hash != run.model_hash
         or model.version != run.pricing_version
-        or not model.pricing_available_at <= price_at < model.pricing_expires_at
+        or not price_valid
         or model.created_at > run.decision_time
         or run.status != "completed"
         or run.retry_count != 0

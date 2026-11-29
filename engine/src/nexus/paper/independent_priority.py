@@ -470,6 +470,8 @@ async def authorize(
     if await capture(session, account_id=account, model_config_id=model_id, now=now) is None:
         raise ValueError(INVALID)
     calendar = await select_agent_paper_service_calendar_authority(session, now=now)
+    from nexus.agents.platform_profile import sol_business_model_matches
+
     grant = Grant(
         account_id=account,
         key_hash=key_hash,
@@ -483,7 +485,9 @@ async def authorize(
             now=now,
             market_open_at=calendar.market_open_at,
             session_date=calendar.session,
-            pricing_expires_at=model.pricing_expires_at,
+            pricing_expires_at=None
+            if sol_business_model_matches(model)
+            else model.pricing_expires_at,
         ),
         daily_limit=LIMIT,
         root_maximum=3 * model.worst_case_cost_usd,
