@@ -402,8 +402,11 @@ def enable(service, root, env_file, project, *, report=True):
             }.items()
         ):
             raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+        clean_stop = stopped_monitor_proof(root, previous, status, last_exit)
         checked = engine_check(service, root, env_file, "--service-recovery-check")
-        if not ready_to_start(checked):
+        if not ready_to_start(checked) or not clean_monitor_readiness(
+            previous, clean_stop, checked
+        ):
             raise ValueError("AGENT_PAPER_RECOVERY_DEPENDENCY_BLOCKED")
         if not isinstance(checked.get("migration_head"), str):
             raise ValueError("AGENT_PAPER_RECOVERY_DEPENDENCY_BLOCKED")
@@ -451,6 +454,15 @@ def enable(service, root, env_file, project, *, report=True):
                 raise ValueError("AGENT_PAPER_RECOVERY_EXIT_UNCONFIRMED")
         if prior_active is not None:
             recheck_prior_boot_active(service, root, env_file, project, prior_active)
+        if clean_stop is not None:
+            observed_status, observed_exit = service._launchctl_inspection(
+                "launchctl", root, env_file, project
+            )
+            if (
+                stopped_monitor_proof(root, read(root), observed_status, observed_exit)
+                != clean_stop
+            ):
+                raise ValueError("AGENT_PAPER_RECOVERY_EXIT_UNCONFIRMED")
         if prior_boot_unused:
             # Preserve reentry through installation, backoff and dependency failures.
             # recover archives only with the first new attempt, after full admission.
@@ -535,6 +547,91 @@ def disable(root, *, maintenance=False):
         write(root, state)
 
 
+def clean_monitor_stop(root, state, *, pending=None):
+    """Revalidate the original clean exit without conferring paid readiness."""
+    attempt = state.get("active_attempt")
+    owner = state.get("instance")
+    proof = state.get("stop_proof")
+    history = state["attempts"]
+    target_boot = boot_id()
+    if (
+        state.get("project") != "nexus-fosun-live"
+        or any(
+            state.get(k) is not None
+            for k in ("unconfirmed_exit", "exit_reconciliation", "rejected_start")
+        )
+        or state.get("attempt") != pending
+        or not isinstance(owner, dict)
+        or not isinstance(proof, dict)
+        or proof.get("boot") != state.get("boot")
+        or proof.get("instance") != owner
+        or proof.get("exit") != 0
+        or not isinstance(attempt, dict)
+        or (history[-1:] != [attempt] if pending is None else history[-2:] != [attempt, pending])
+        or attempt.get("runtime_mode") != "monitor_only"
+        or attempt.get("boot") != state.get("boot")
+        # A reused numeric PID on a new boot is not the original host. The
+        # registered current service and current process guard are checked separately.
+        or (state["boot"] == target_boot and process(owner["pid"]) is not None)
+        or (pending is None and state.get("stopped_confirmed") is not True)
+        or (
+            pending is not None
+            and (
+                pending.get("old_instance") != owner
+                or pending.get("boot") != target_boot
+                or pending.get("runtime_mode") != "monitor_only"
+            )
+        )
+    ):
+        return None
+    source = activation_receipt(root, state, attempt, include_file_identity=True)
+    if source is None:
+        return None
+    receipt, file_identity = source
+    if (
+        receipt.get("phase") != "exited"
+        or receipt.get("reason") != "stop_requested"
+        or receipt.get("pid") != owner["pid"]
+        or receipt.get("process_started") != owner["started"]
+    ):
+        return None
+    digest = hashlib.sha256(
+        json.dumps([attempt, proof, receipt, file_identity, target_boot], sort_keys=True).encode()
+    ).hexdigest()
+    return digest, file_identity[2]
+
+
+def stopped_monitor_proof(root, state, status, last_exit):
+    if state is None or status != "stopped" or last_exit is not None:
+        return None
+    if state.get("stopped_confirmed") is not True:
+        return None
+    active = state.get("active_attempt")
+    if not isinstance(active, dict) or active.get("runtime_mode") != "monitor_only":
+        return None
+    return clean_monitor_stop(root, state)
+
+
+def clean_monitor_readiness(state, proof, checked):
+    active = state.get("active_attempt") or {}
+    expects_clean_monitor = (
+        state.get("project") == "nexus-fosun-live"
+        and state.get("stopped_confirmed") is True
+        and active.get("runtime_mode") == "monitor_only"
+    )
+    if not expects_clean_monitor:
+        return checked.get("clean_monitor_stop") is None
+    hold = checked.get("clean_monitor_stop_hold")
+    return (
+        proof is not None
+        and checked.get("clean_monitor_stop") == proof[0]
+        and checked.get("status") == "monitor_only"
+        and checked.get("paid_dispatch_ready") is False
+        and isinstance(hold, str)
+        and re.fullmatch(r"[0-9a-f]{64}", hold) is not None
+    )
+
+
 def record_stop(service, root, *, observed_clean_exit):
     state = read(root)
     if state is None:
@@ -597,7 +694,11 @@ def summary(root):
     }
 
 
-def activation_receipt(root, state, attempt):
+def _receipt_file_identity(info):
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+
+
+def activation_receipt(root, state, attempt, *, include_file_identity=False):
     target = path(root).parent / f"recovery-activation-{attempt['id']}.json"
     pending = target.with_suffix(".write-pending")
     if pending.exists() or pending.is_symlink():
@@ -627,6 +728,11 @@ def activation_receipt(root, state, attempt):
         raise ValueError("AGENT_PAPER_RECOVERY_STATE_INVALID")
     if pending.exists() or pending.is_symlink():
         raise ValueError("AGENT_PAPER_RECOVERY_EXIT_WRITE_UNCONFIRMED")
+    if include_file_identity:
+        identity = _receipt_file_identity(info)
+        if _receipt_file_identity(target.lstat()) != identity:
+            raise ValueError("AGENT_PAPER_RECOVERY_EXIT_WRITE_UNCONFIRMED")
+        return receipt, identity
     return receipt
 
 
@@ -833,7 +939,11 @@ def recover(service, root, env_file, project, *, report=True):
         )
     )
     qualified_exit = qualified_exit or reconciled
-    if pending is not None and not qualified_exit and not pending_prior_boot:
+    if (
+        pending is not None
+        and not qualified_exit
+        and (not pending_prior_boot or pending.get("clean_monitor_stop") is not None)
+    ):
         return finish("START_RESULT_UNKNOWN")
     if current_boot == state["boot"]:
         old = state.get("instance")
@@ -850,11 +960,16 @@ def recover(service, root, env_file, project, *, report=True):
     recent = [item for item in state["attempts"] if item["at"] > now - 3600]
     if len(recent) >= 3 or now < state.get("next_start_at", 0):
         return finish("RATE_LIMITED")
+    clean_stop = stopped_monitor_proof(root, state, status, last_exit)
     try:
         check = engine_check(service, root, env_file, "--service-recovery-check")
     except (OSError, ValueError, subprocess.SubprocessError):
         return finish("INSPECTION_UNAVAILABLE")
-    if not ready_to_start(check) or check.get("migration_head") != state["schema"]:
+    if (
+        not ready_to_start(check)
+        or check.get("migration_head") != state["schema"]
+        or not clean_monitor_readiness(state, clean_stop, check)
+    ):
         return finish("BUSINESS_OR_DEPENDENCY_BLOCKED")
     if reconciled:
         if read(root) != state:
@@ -906,6 +1021,14 @@ def recover(service, root, env_file, project, *, report=True):
     }
     if check.get("status") == "monitor_only":
         attempt["runtime_mode"] = "monitor_only"
+    if clean_stop is not None:
+        observed_status, observed_exit = service._launchctl_inspection(
+            "launchctl", root, env_file, project
+        )
+        if stopped_monitor_proof(root, read(root), observed_status, observed_exit) != clean_stop:
+            return finish("BUSINESS_OR_DEPENDENCY_BLOCKED")
+        attempt["clean_monitor_stop"] = clean_stop[0]
+        attempt["clean_monitor_stop_hold"] = check["clean_monitor_stop_hold"]
     if reconciled:
         pointer = state["exit_reconciliation"]
         attempt["exit_reconciliation_sha256"] = pointer["evidence_sha256"]

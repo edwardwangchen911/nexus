@@ -74,7 +74,11 @@ def recovery_root(tmp_path, *, schema=CURRENT_MIGRATION_HEAD):
             "if '--service-recovery-check' in sys.argv:\n"
             "    print(json.dumps({'status':options.get('recovery_status','ready'), "
             f"'migration_head':{schema!r}, "
-            "'blocking_codes':options.get('blocking_codes',[])})); sys.exit(0)\n"
+            "'blocking_codes':options.get('blocking_codes',[]), "
+            "'paid_dispatch_ready':options.get('paid_dispatch_ready'), "
+            "'execution_locked':True, 'external_requests':0, "
+            "'clean_monitor_stop':options.get('clean_monitor_stop'), "
+            "'clean_monitor_stop_hold':options.get('clean_monitor_stop_hold')})); sys.exit(0)\n"
             "if '--service-startup-preflight' in sys.argv:",
         )
     )
@@ -1153,3 +1157,109 @@ def test_prior_boot_reenable_rechecks_evidence_after_external_boundaries(tmp_pat
     assert starts(root) == [] and after["attempts"] == before["attempts"]
     assert after["active_attempt"] == before["active_attempt"]
     assert after["desired"] == ("maintenance" if boundary == "admission" else "disabled")
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "valid",
+        "reused_pid",
+        "wrong_boot",
+        "bad_exit",
+        "late_pending",
+        "paid",
+        "forged",
+        "no_hold",
+        "wrong_receipt",
+        "unconfirmed_exit",
+        "same_boot_reused_pid",
+        "newer_attempt",
+    ),
+)
+def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, case):
+    import hashlib
+    from uuid import uuid4
+
+    root, env = recovery_root(tmp_path)
+    target, receipt = prior_boot_maintenance(root, env, tmp_path)
+    state = json.loads(target.read_text())
+    old = state["active_attempt"]
+    old["runtime_mode"] = "monitor_only"
+    state["attempts"][-1] = old
+    state["desired"] = "disabled"
+    state["project"] = "nexus-fosun-live"
+    # The first fixture uses its ordinary test project. Isolate the formal-label
+    # equivalent of a boot whose supervision registration has not loaded yet.
+    (tmp_path / "recovery-registration").unlink(missing_ok=True)
+    for plist in tmp_path.rglob("com.nexus.agent-paper-recovery.plist"):
+        plist.unlink()
+    state["stopped_confirmed"] = True
+    evidence = json.loads(receipt.read_text())
+    evidence.update(phase="exited", reason="stop_requested")
+    if case in {"reused_pid", "same_boot_reused_pid"}:
+        state["instance"]["pid"] = evidence["pid"] = os.getpid()
+    state["stop_proof"] = {
+        "boot": state["boot"],
+        "instance": state["instance"],
+        "exit": 0,
+        "generation": state["generation"],
+    }
+    target_boot = "22222222-2222-2222-2222-222222222222"
+    if case == "same_boot_reused_pid":
+        target_boot = state["boot"]
+        _executable(tmp_path / "bin/sysctl", f"print({target_boot!r})\n")
+    if case == "wrong_boot":
+        # The same proof cannot authorize any other destination boot.
+        _executable(tmp_path / "bin/sysctl", "print('33333333-3333-3333-3333-333333333333')\n")
+    if case == "bad_exit":
+        state["stop_proof"]["exit"] = 75
+    if case == "late_pending":
+        state["attempt"] = old
+    if case == "wrong_receipt":
+        evidence["process_started"] = "wrong"
+    if case == "unconfirmed_exit":
+        state["unconfirmed_exit"] = {"exit": 75}
+    if case == "newer_attempt":
+        state["attempts"].append({**old, "id": str(uuid4()), "boot": target_boot})
+    target.write_text(json.dumps(state))
+    receipt.write_text(json.dumps(evidence))
+    before_receipt = receipt.read_bytes()
+    info = receipt.stat()
+    stat_binding = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+    digest = hashlib.sha256(
+        json.dumps(
+            [old, state["stop_proof"], evidence, stat_binding, target_boot], sort_keys=True
+        ).encode()
+    ).hexdigest()
+    options(
+        root,
+        recovery_status="ready" if case == "paid" else "monitor_only",
+        paid_dispatch_ready=case == "paid",
+        clean_monitor_stop="a" * 64 if case == "forged" else digest,
+        clean_monitor_stop_hold=None if case == "no_hold" else "b" * 64,
+    )
+    result = _invoke(root, env, "enable-recovery", "--project-name", "nexus-fosun-live")
+    after = json.loads(target.read_text())
+    assert receipt.read_bytes() == before_receipt
+    assert after["stop_proof"] == state["stop_proof"]
+    assert after["active_attempt"] == old
+    if case in {"valid", "reused_pid"}:
+        assert len(starts(root)) == 1, result.stdout + result.stderr
+        assert after["attempt"]["runtime_mode"] == "monitor_only"
+        assert after["attempt"]["boot"] == target_boot
+        assert after["attempt"]["clean_monitor_stop"] == digest
+        assert after["attempt"]["clean_monitor_stop_hold"] == "b" * 64
+        _invoke(root, env, "recover", "--project-name", "nexus-fosun-live")
+        assert len(starts(root)) == 1
+        # A second reboot with the newly dispatched activation still pending
+        # is not another chance to consume the original clean stop.
+        _executable(tmp_path / "bin/sysctl", "print('44444444-4444-4444-4444-444444444444')\n")
+        (root.parent / "state").write_text("{}")
+        _invoke(root, env, "recover", "--project-name", "nexus-fosun-live")
+        final = json.loads(target.read_text())
+        assert final["reason"] == "START_RESULT_UNKNOWN"
+        assert final["attempt"] == after["attempt"]
+        assert len(starts(root)) == 1
+    else:
+        assert not starts(root)
+        assert after["attempt"] == state["attempt"]
