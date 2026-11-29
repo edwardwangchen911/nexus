@@ -74,7 +74,9 @@ def research_snapshot_uses_database_clock(monkeypatch):
     monkeypatch.setattr(snapshots, "prepare_research_snapshot", prepare)
 
 
-async def prepare_scope(url, tmp_path, *, bounded=False, account=None):
+async def prepare_scope(
+    url, tmp_path, *, bounded=False, account=None, symbols=("AAPL", "NVDA", "AVGO")
+):
     account = account or await seed_paper_batch(url)
     settings = EngineSettings(database_url=url, agent_runtime_mode="codex_sdk").model_copy(
         update={
@@ -102,7 +104,7 @@ async def prepare_scope(url, tmp_path, *, bounded=False, account=None):
         ),
     )
     ids = []
-    for index, symbol in enumerate(("AAPL", "NVDA", "AVGO"), 1):
+    for index, symbol in enumerate(symbols, 1):
         instrument = await seed(factory, symbol=symbol)
         ids.append(instrument)
         # The source helper defaults to now minus two minutes, which crosses NY
@@ -129,15 +131,13 @@ async def prepare_scope(url, tmp_path, *, bounded=False, account=None):
             document = (
                 {
                     "fields": ["cik", "name", "ticker", "exchange"],
-                    "data": [
-                        [123456, "Synthetic", ticker, "NYSE"] for ticker in ("AAPL", "NVDA", "AVGO")
-                    ],
+                    "data": [[123456, "Synthetic", ticker, "NYSE"] for ticker in symbols],
                 }
                 if name == "directory"
                 else {
                     "cik": "123456",
-                    "tickers": ["AAPL", "NVDA", "AVGO"],
-                    "exchanges": ["NYSE"] * 3,
+                    "tickers": list(symbols),
+                    "exchanges": ["NYSE"] * len(symbols),
                 }
             )
             raw = json.dumps(document).encode()
