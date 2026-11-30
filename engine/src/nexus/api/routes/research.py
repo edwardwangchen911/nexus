@@ -414,6 +414,14 @@ async def _latest_output(session: AsyncSession, run_id: UUID) -> AgentResearchOu
     )
 
 
+def _research_usage_unavailable() -> NexusError:
+    return NexusError(
+        ErrorCode.DATA_PARTIAL,
+        "Research usage evidence is incomplete.",
+        status_code=409,
+    )
+
+
 async def _hydrate_response(
     session: AsyncSession,
     run: AgentResearchRunRecord,
@@ -432,26 +440,42 @@ async def _hydrate_response(
         evidence_read_scope(session),
         artifact_read_scope(session),
     ):
-        evidence_records: tuple[AgentResearchOutputEvidenceRecord, ...] = ()
-        if output is not None:
-            evidence_records = tuple(
-                await session.scalars(
-                    select(AgentResearchOutputEvidenceRecord)
-                    .where(AgentResearchOutputEvidenceRecord.output_id == output.id)
-                    .order_by(AgentResearchOutputEvidenceRecord.evidence_ref_id)
-                )
+        from nexus.agents.platform_profile import SOL_BUSINESS_CONTRACT
+        from nexus.api.research_failure import verify_original_increment_failure
+
+        try:
+            original_failure = run.status == "failed" and await verify_original_increment_failure(
+                session,
+                run_id=run.id,
+                now=observation_reader.read_at if observation_reader is not None else utc_now(),
             )
-        if _declares_current_trends(run) and not await load_frozen_evidence(
-            session, run, allow_fixture_evidence=False
-        ):
-            # A saved conclusion cannot outlive the exact supplemental source it declares.
-            # _response turns the now-unbound output into the existing safe abstained view.
-            evidence_records = ()
-        context = await read_portfolio_context(
-            session, run.data_snapshot_id, run.instrument_id, run.decision_time
-        )
+        except ValueError as error:
+            raise _research_usage_unavailable() from error
+
+        evidence_records: tuple[AgentResearchOutputEvidenceRecord, ...] = ()
+        context = None
+        if not original_failure:
+            if output is not None:
+                evidence_records = tuple(
+                    await session.scalars(
+                        select(AgentResearchOutputEvidenceRecord)
+                        .where(AgentResearchOutputEvidenceRecord.output_id == output.id)
+                        .order_by(AgentResearchOutputEvidenceRecord.evidence_ref_id)
+                    )
+                )
+            if _declares_current_trends(run) and not await load_frozen_evidence(
+                session, run, allow_fixture_evidence=False
+            ):
+                # A saved conclusion cannot outlive the exact supplemental source it declares.
+                # _response turns the now-unbound output into the existing safe abstained view.
+                evidence_records = ()
+            context = await read_portfolio_context(
+                session, run.data_snapshot_id, run.instrument_id, run.decision_time
+            )
         reader = observation_reader or ObservationReadback(session, read_at=utc_now())
-        observation_verified = await reader.verified(run, output, evidence_records)
+        observation_verified = not original_failure and await reader.verified(
+            run, output, evidence_records
+        )
         response = _response(
             run,
             output,
@@ -459,9 +483,13 @@ async def _hydrate_response(
             portfolio_context=context,
             observation_verified=observation_verified,
         )
-        from nexus.agents.platform_profile import SOL_BUSINESS_CONTRACT
-
-        if run.pricing_version.startswith(SOL_BUSINESS_CONTRACT + "-") and run.status in {
+        if original_failure:
+            # The exact disposition validates the frozen failed output and proves
+            # there are no stage authorizations or observations to reassemble.
+            if response.intent is not None:
+                raise _research_usage_unavailable()
+            response = response.model_copy(update={"billing_mode": "platform_responses"})
+        elif run.pricing_version.startswith(SOL_BUSINESS_CONTRACT + "-") and run.status in {
             "completed",
             "abstained",
             "failed",
@@ -469,8 +497,6 @@ async def _hydrate_response(
             from nexus.agents.platform_native import native_platform_semantics
             from nexus.agents.platform_profile import read_sol_business_profile
             from nexus.agents.research_stages.proof import read_terminal_proof
-            from nexus.agents.research_stages.protocol import ProtocolRejected
-            from nexus.api.research_failure import verify_original_increment_failure
 
             try:
                 model = await read_sol_business_profile(
@@ -478,34 +504,14 @@ async def _hydrate_response(
                 )
                 if model is None or not await native_platform_semantics(session, run, model):
                     raise ValueError("PLATFORM_NATIVE_SYNTHESIS_AUTHORITY_INVALID")
-                try:
-                    proof = await read_terminal_proof(session, run_id=run.id, now=reader.read_at)
-                except ProtocolRejected:
-                    if (
-                        response.status != "failed"
-                        or response.intent is not None
-                        or response.evidence
-                        or not await verify_original_increment_failure(
-                            session, run_id=run.id, now=reader.read_at
-                        )
-                    ):
-                        raise
-                    proof = None
-                else:
-                    if proof is None or (
-                        run.settled_cost_usd is not None and not proof.budget_settled
-                    ):
-                        raise ValueError("STAGED_TERMINAL_PROOF_INVALID")
+                proof = await read_terminal_proof(session, run_id=run.id, now=reader.read_at)
+                if proof is None or (run.settled_cost_usd is not None and not proof.budget_settled):
+                    raise ValueError("STAGED_TERMINAL_PROOF_INVALID")
             except ValueError as error:
-                raise NexusError(
-                    ErrorCode.DATA_PARTIAL,
-                    "Research usage evidence is incomplete.",
-                    status_code=409,
-                ) from error
+                raise _research_usage_unavailable() from error
             response = response.model_copy(update={"billing_mode": "platform_responses"})
             if (
-                proof is not None
-                and response.status == "failed"
+                response.status == "failed"
                 and response.abstention_reason == "model_research_stopped"
             ):
                 from nexus.api.research_failure import read_output_limit_reason
@@ -540,7 +546,7 @@ async def _hydrate_response(
                     include_collection=include_sec_collection,
                     include_preparation=include_sec_preparation,
                 ),
-                "stage_trace": await read_stage_trace(session, run),
+                "stage_trace": None if original_failure else await read_stage_trace(session, run),
                 "inputs": await read_research_inputs(
                     session,
                     snapshot_id=run.data_snapshot_id,
