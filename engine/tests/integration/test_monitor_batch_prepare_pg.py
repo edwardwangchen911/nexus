@@ -343,6 +343,69 @@ async def test_source_overflow_and_existing_unknown_account_cannot_claim_collect
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("after_collection", [False, True])
+async def test_blocked_preparation_audits_safe_failure_details(
+    migrated_database_url, monkeypatch, tmp_path, after_collection
+):
+    from nexus.ops import monitor_batch_prepare as preparation
+
+    factory, settings, store, captured, batch_id, jobs = await setup(
+        migrated_database_url, monkeypatch, tmp_path
+    )
+    calls = mocked_collector(monkeypatch, store, captured)
+    if after_collection:
+        real_collect = preparation.collect_filing_content
+
+        async def fail_material(*args, **kwargs):
+            raise ValueError("untrusted filing text belongs outside the audit")
+
+        async def collect(*args, **kwargs):
+            collected = await real_collect(*args, **kwargs)
+            monkeypatch.setattr(preparation, "prepare_batch_inputs", fail_material)
+            return collected
+
+        monkeypatch.setattr(preparation, "collect_filing_content", collect)
+        expected_phase = "material_after_collection"
+        expected_code = "MONITOR_PREPARATION_UNCLASSIFIED"
+    else:
+        settings = settings.model_copy(update={"agent_paper_candidate_batch_id": None})
+        expected_phase = "eligibility_before_collection"
+        expected_code = "CANDIDATE_BATCH_REQUIRED"
+
+    result = await preparation.prepare_pending_batch(
+        settings, batch_id=batch_id, repo_root=tmp_path, sec_contact="test@example.invalid"
+    )
+    assert result["status"] == "blocked"
+    assert result["reason"] == "MONITOR_PREPARATION_INELIGIBLE"
+    assert bool(calls) is after_collection
+    assert result["provider_requests"] == len(calls)
+    assert result["model_requests"] == 0
+    assert result["job_created"] is False
+    assert result["preparation_phase"] == expected_phase
+    assert result["preparation_failure_code"] == expected_code
+
+    async with factory() as session:
+        rows = await session.scalars(
+            select(AuditEvent)
+            .where(AuditEvent.action.in_((preparation.CLAIM, preparation.RESULT)))
+            .order_by(AuditEvent.event_seq)
+        )
+        records = list(rows)
+        assert [row.action for row in records] == (
+            [preparation.CLAIM, preparation.RESULT] if after_collection else [preparation.RESULT]
+        )
+        assert records[-1].payload["preparation_phase"] == expected_phase
+        assert records[-1].payload["preparation_failure_code"] == expected_code
+        assert "untrusted filing text" not in str(records[-1].payload)
+        assert await session.scalar(select(func.count()).select_from(Job)) == jobs
+        assert await preparation.inspect_batch_preparation(session, batch_id) == "blocked"
+
+    again = await preparation.prepare_pending_batch(settings, batch_id=batch_id, repo_root=tmp_path)
+    assert again["reason"] == "MONITOR_PREPARATION_BLOCKED"
+    assert len(calls) == result["provider_requests"]
+
+
+@pytest.mark.asyncio
 async def test_account_preflight_rechecks_after_lease_expiry_before_first_collection(
     migrated_database_url, monkeypatch, tmp_path
 ):
