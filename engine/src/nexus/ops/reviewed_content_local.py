@@ -6,6 +6,7 @@ from uuid import UUID
 from sqlalchemy import text
 
 from nexus.monitoring.filing_adopted_content import build_adopted_archive
+from nexus.monitoring.filing_material import REVIEW_MATERIAL_SCHEMA_REVISIONS
 from nexus.ops.agent_paper_once import _validate_local_database
 from nexus.persistence.migrations import SCHEMA_ADMISSION_LOCK_KEY
 from nexus.persistence.session import session_factory
@@ -29,16 +30,7 @@ async def inspect_reviewed_content(
                 {"key": SCHEMA_ADMISSION_LOCK_KEY},
             )
             schema = await db.scalar(text("SELECT version_num FROM alembic_version"))
-            if schema not in {
-                "0134_sec_foundation",
-                "0135_routine_budget",
-                "0136_sec_adopted_content",
-                "0137_linear_json_canonical",
-                "0138_sec_accepted_cutoff",
-                "0139_sec_audit_lookup",
-                "0140_sec_observation_only",
-                "0141_sol_price_authority",
-            }:
+            if schema not in REVIEW_MATERIAL_SCHEMA_REVISIONS:
                 raise ValueError("MONITOR_SCHEMA_UNAVAILABLE")
             now = await db.scalar(text("SELECT clock_timestamp()"))
             if not isinstance(now, datetime):

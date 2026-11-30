@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.audit.service import append_audit_event
 from nexus.domain.time import require_utc
-from nexus.monitoring.filing_material import rebuild_material
+from nexus.monitoring.filing_material import REVIEW_MATERIAL_SCHEMA_REVISIONS, rebuild_material
 from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.runtime import AuditEvent
 from nexus.persistence.models.sec_monitor import SecMonitorRule
@@ -76,16 +76,7 @@ async def verify_material(
 ) -> UUID:
     material = designation.material
     prepared = require_utc(datetime.fromisoformat(str(material["prepared_at"])))
-    if prepared > as_of or material.get("database_schema") not in {
-        "0134_sec_foundation",
-        "0135_routine_budget",
-        "0136_sec_adopted_content",
-        "0137_linear_json_canonical",
-        "0138_sec_accepted_cutoff",
-        "0139_sec_audit_lookup",
-        "0140_sec_observation_only",
-        "0141_sol_price_authority",
-    }:
+    if prepared > as_of or material.get("database_schema") not in REVIEW_MATERIAL_SCHEMA_REVISIONS:
         raise ValueError(ERROR)
     snapshot_id = UUID(str(material["original_snapshot_id"]))
     rebuilt, _ = await rebuild_material(

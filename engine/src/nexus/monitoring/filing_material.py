@@ -12,6 +12,22 @@ from nexus.monitoring.filing_originals import OriginalArchive, _read_pairs, read
 from nexus.monitoring.filing_relations import OriginalRelations, _prove
 from nexus.monitoring.filing_review import ERROR, observe_html_dependencies
 
+# These revisions retain the same archive, review and approval contracts.
+REVIEW_MATERIAL_SCHEMA_REVISIONS = frozenset(
+    {
+        "0134_sec_foundation",
+        "0135_routine_budget",
+        "0136_sec_adopted_content",
+        "0137_linear_json_canonical",
+        "0138_sec_accepted_cutoff",
+        "0139_sec_audit_lookup",
+        "0140_sec_observation_only",
+        "0141_sol_price_authority",
+        "0142_off_session_single_sol",
+        "0143_frozen_sol_reserve",
+    }
+)
+
 
 async def rebuild_material(
     db: AsyncSession, *, snapshot_id: UUID, prepared_at: datetime, schema: str
