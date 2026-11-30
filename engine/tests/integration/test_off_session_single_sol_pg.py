@@ -17,6 +17,7 @@ from nexus.agents.persistence import (
     reserve_daily_budget,
 )
 from nexus.agents.platform_usage import platform_reservation_usd
+from nexus.api.durable_sec import _account as read_discovery_account
 from nexus.monitoring import auto_increment_policy, source_qualification
 from nexus.ops import manual_paper
 from nexus.ops.agent_paper_loop import AgentPaperLoopSnapshot
@@ -585,6 +586,19 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
                 now = await db.scalar(text("SELECT clock_timestamp()"))
                 (candidate,) = await research_candidates(db, row, view, read_at=now)
                 assert candidate.run_id == member.run_id and candidate.read_status == "verified"
+                run = await db.get(AgentResearchRunRecord, member.run_id)
+                assert run is not None
+                assert await read_discovery_account(db, run, now) == row.account_id
+                # A run that copies the same materials has no ownership without membership.
+                detached = AgentResearchRunRecord(
+                    id=uuid4(),
+                    data_snapshot_id=run.data_snapshot_id,
+                    evidence_manifest=run.evidence_manifest,
+                    instrument_id=run.instrument_id,
+                    decision_time=run.decision_time,
+                    actor_id=run.actor_id,
+                )
+                assert await read_discovery_account(db, detached, now) is None
                 with pytest.raises(ActionableResearchError):
                     await load_actionable_research_output(
                         db, run_id=member.run_id, decision_time=now
