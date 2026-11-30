@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 from types import ModuleType
+from typing import cast
 from uuid import UUID
 
 from dotenv import dotenv_values
@@ -80,7 +81,7 @@ def published_monitor_replacement(
         allow_retirement_pending=True,
     ):
         raise ValueError(_PREFIX + "SCOPE_INVALID")
-    return origin
+    return cast("tuple[dict[str, object], str]", origin)
 
 
 def read_clean_monitor_stop(
