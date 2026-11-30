@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from nexus.ops.alpaca_actions_local import collect_actions
 from nexus.ops.fosun_local import load_local_environment
 from nexus.ops.local_recovery import write_private
+from nexus.ops.preparation_diagnostics import exception_code
 from nexus.persistence.models.backtest import (
     ExchangeCalendarAuthorityRecord,
     ExchangeCalendarSessionRecord,
@@ -32,7 +33,12 @@ from nexus.persistence.models.paper import (
     PAPER_SCHWAB_DECISION_SOURCE_POLICY_ID,
 )
 from nexus.providers.corporate_actions.alpaca_http import CorporateActionsRequest
-from nexus.providers.http import AllowedOrigin, FixedOriginHttpClient, HttpRequestPolicy
+from nexus.providers.http import (
+    AllowedOrigin,
+    FixedOriginHttpClient,
+    HttpPolicyError,
+    HttpRequestPolicy,
+)
 from nexus.providers.news import validate_symbol
 from nexus.research.alpaca_actions_archive import load_action_collection
 from nexus.risk.authority import (
@@ -71,6 +77,23 @@ class _SharedNasdaqSources:
     halt_received: datetime
 
 
+def _record_batch_failure(output_dir: Path, stage: str, error: BaseException) -> None:
+    http_error = error if isinstance(error, HttpPolicyError) else None
+    receipt = {
+        "schema": "nexus_risk_source_failure_v1",
+        "observed_at": datetime.now(UTC).isoformat(),
+        "stage": stage,
+        "failure_code": exception_code(error),
+        "http_status": http_error.http_status if http_error is not None else None,
+        "timeout_phase": http_error.timeout_phase if http_error is not None else None,
+    }
+    try:
+        write_private(output_dir / "risk-source-failure.json", _json_bytes(receipt))
+    except OSError:
+        # Failure to archive a diagnostic must not replace the original error.
+        pass
+
+
 async def collect_source_proofs_batch(
     *,
     candidates: tuple[RiskCandidate, ...],
@@ -95,6 +118,7 @@ async def collect_source_proofs_batch(
         output_dir.mkdir(mode=0o700)
     except OSError as error:
         raise ValueError("AGENT_RISK_NEW_OUTPUT_REQUIRED") from error
+    stage = "nasdaq_listing_fetch"
     try:
         async with httpx.AsyncClient(follow_redirects=False, timeout=30, trust_env=False) as http:
             client = FixedOriginHttpClient(
@@ -105,6 +129,7 @@ async def collect_source_proofs_batch(
             )
             listing = await client.get_bytes(("dynamic", "SymDir", "nasdaqlisted.txt"), (), ())
             listing_received = datetime.now(UTC)
+            stage = "nasdaq_listing_archive"
             write_private(output_dir / "nasdaqlisted.txt", listing)
             write_private(
                 output_dir / "nasdaqlisted.receipt.json",
@@ -115,8 +140,10 @@ async def collect_source_proofs_batch(
                     received_at=listing_received,
                 ),
             )
+            stage = "nasdaq_halt_fetch"
             halt = await client.get_bytes(("rss.aspx",), (("feed", "tradehalts"),), ())
             halt_received = datetime.now(UTC)
+            stage = "nasdaq_halt_archive"
             write_private(output_dir / "tradehalts.xml", halt)
             write_private(
                 output_dir / "tradehalts.receipt.json",
@@ -127,10 +154,12 @@ async def collect_source_proofs_batch(
                     received_at=halt_received,
                 ),
             )
+        stage = "nasdaq_cutoff"
         if cutoff_at is not None and max(listing_received, halt_received) > cutoff_at:
             raise ValueError("AGENT_RISK_COLLECTION_WINDOW_INVALID")
         shared = _SharedNasdaqSources(listing, listing_received, halt, halt_received)
         result = {}
+        stage = "instrument_risk_proofs"
         for candidate in sorted(candidates, key=lambda c: c.instrument_id.int):
             result[candidate.instrument_id] = await collect_source_proofs(
                 symbol=candidate.symbol,
@@ -144,6 +173,7 @@ async def collect_source_proofs_batch(
             )
         return result
     except (Exception, KeyboardInterrupt) as error:
+        _record_batch_failure(output_dir, stage, error)
         if isinstance(error, ValueError) and str(error) == "AGENT_RISK_COLLECTION_WINDOW_INVALID":
             raise
         raise ValueError("AGENT_RISK_SOURCE_COLLECTION_FAILED") from error

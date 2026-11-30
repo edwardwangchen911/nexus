@@ -332,6 +332,68 @@ def test_cli_invalid_date_returns_fixed_code_without_echoing_input(
     assert secret_input not in captured.out + captured.err
 
 
+@pytest.mark.parametrize(
+    ("failed_path", "status", "stage", "timeout_phase"),
+    [
+        ("/dynamic/SymDir/nasdaqlisted.txt", 403, "nasdaq_listing_fetch", None),
+        ("/rss.aspx", 503, "nasdaq_halt_fetch", None),
+        (
+            "/dynamic/SymDir/nasdaqlisted.txt",
+            None,
+            "nasdaq_listing_fetch",
+            "before_response_headers",
+        ),
+    ],
+)
+def test_batch_preserves_provider_rejection_without_retry(
+    tmp_path, monkeypatch, failed_path, status, stage, timeout_phase
+):
+    requested = []
+
+    async def respond(request):
+        requested.append(request.url.path)
+        if request.url.path == failed_path:
+            if status is None:
+                raise httpx.ReadTimeout("untrusted provider exception", request=request)
+            return httpx.Response(status, text="untrusted provider body")
+        return httpx.Response(200, content=b"listing fixture")
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        cli.httpx,
+        "AsyncClient",
+        lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(respond)),
+    )
+    output = tmp_path / "batch"
+    with pytest.raises(ValueError, match="^AGENT_RISK_SOURCE_COLLECTION_FAILED$"):
+        asyncio.run(
+            cli.collect_source_proofs_batch(
+                candidates=(cli.RiskCandidate("AAPL", UUID(int=1)),),
+                decision_session=date(2026, 11, 30),
+                key_id=SecretStr("synthetic-key"),
+                secret=SecretStr("synthetic-secret"),
+                output_dir=output,
+                cutoff_at=None,
+            )
+        )
+    path = output / "risk-source-failure.json"
+    raw = path.read_text()
+    receipt = json.loads(raw)
+    assert receipt["stage"] == stage
+    assert receipt["failure_code"] == "HTTP_POLICY_REJECTED"
+    assert receipt["http_status"] == status
+    assert receipt["timeout_phase"] == timeout_phase
+    assert "untrusted" not in raw and "synthetic" not in raw
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert requested == (
+        ["/dynamic/SymDir/nasdaqlisted.txt", "/rss.aspx"]
+        if failed_path == "/rss.aspx"
+        else [failed_path]
+    )
+    assert (output / "nasdaqlisted.receipt.json").exists() == (failed_path == "/rss.aspx")
+    assert not (output / "tradehalts.receipt.json").exists()
+
+
 def test_batch_fetches_shared_nasdaq_once_and_actions_once_per_instrument(tmp_path, monkeypatch):
     published = datetime.now(UTC) - timedelta(seconds=5)
     decision_session = published.astimezone(ZoneInfo("America/New_York")).date()
