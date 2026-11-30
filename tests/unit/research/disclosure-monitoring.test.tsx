@@ -18,6 +18,9 @@ describe("SEC saved monitoring readback", () => {
     render(panel({ state }));
     const pane = screen.getByRole("region", { name: "SEC 披露监控记录" });
     expect(within(pane).getByText(label)).toBeVisible();
+    const expiredNote = "这份研究的投资判断待更新。";
+    if (state === "expired") expect(within(pane).getByText(expiredNote)).toBeVisible();
+    else expect(within(pane).queryByText(expiredNote)).not.toBeInTheDocument();
     expect(within(pane).getByText(/8-K · 8-K\/A/)).toBeVisible();
     expect(within(pane).getByText(/不是经营影响结论/)).toBeVisible();
     expect(within(pane).getByText(/不代表监控进程当前在线/)).toBeVisible();

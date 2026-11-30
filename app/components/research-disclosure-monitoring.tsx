@@ -28,6 +28,7 @@ export function ResearchDisclosureMonitoring({ monitoring, instrumentId }: { mon
         <div><p className="eyebrow">研究之后 · 只读监控记录</p><h2>SEC 研究监控条件</h2></div>
         <Badge>{stateLabels[monitoring.state]}</Badge>
       </header>
+      {monitoring.state === "expired" ? <p role="note">这份研究的投资判断待更新。</p> : null}
       <p>读取时点：<time className="numeric-data" dateTime={monitoring.observed_at}>{formatDisplayTime(monitoring.observed_at)}</time>。冻结研究内容保持原样。</p>
       <p>公告按披露事件核对；这里不按五分钟推算应有公告数。</p>
       <p role="note">计划状态不代表监控进程当前在线。官方 SEC 披露触发仅表示收录变化，不是经营影响结论；交易保持锁定。</p>
