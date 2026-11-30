@@ -553,6 +553,7 @@ async def execute_staged_claim(
                 and str(error)
                 in PRECLAIM_CODES
                 | {
+                    "DURABLE_SEC_SDK_FENCE_UNSUPPORTED",
                     "RESEARCH_BUDGET_SEND_REFUSED",
                     "PLATFORM_PROFILE_INVALID",
                     "PLATFORM_WIRE_CHANGED",

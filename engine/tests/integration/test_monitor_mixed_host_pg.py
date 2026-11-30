@@ -72,6 +72,63 @@ async def ready_host_batch(url, monkeypatch, root, *, sec_only=False):
 
 
 @pytest.mark.asyncio
+async def test_sec_sdk_refusal_records_reason_without_authorizing_send(
+    migrated_database_url, monkeypatch, tmp_path
+):
+    from nexus.agents import codex_staged
+    from nexus.agents.research_stages.protocol import stage_evidence
+    from nexus.ops.monitor_dispatch import dispatch_configured_once
+
+    factory, settings, _, _, batch_id, _ = await ready_host_batch(
+        migrated_database_url, monkeypatch, tmp_path
+    )
+    sdk_calls = []
+
+    async def unexpected_sdk_send(*args, **kwargs):
+        sdk_calls.append(True)
+        raise AssertionError("SEC increment reached the SDK send boundary")
+
+    monkeypatch.setattr(codex_staged, "invoke_codex", unexpected_sdk_send)
+    async with factory() as session:
+        trigger_id = await session.scalar(
+            select(MonitorTrigger.id)
+            .where(MonitorTrigger.batch_id == batch_id)
+            .order_by(MonitorTrigger.id)
+        )
+    result = await dispatch_configured_once(
+        settings, trigger_id=trigger_id, calendar_authority_id=CALENDAR_ID
+    )
+    assert result["status"] == "unconfirmed"
+    assert sdk_calls == []
+
+    async with factory() as session:
+        member = (
+            await session.scalars(
+                select(MonitorIncrement).where(MonitorIncrement.batch_id == batch_id)
+            )
+        ).one()
+        audit = (
+            await session.scalars(
+                select(AuditEvent).where(
+                    AuditEvent.action == "research.stage_failure",
+                    AuditEvent.payload["run_id"].astext == str(member.run_id),
+                )
+            )
+        ).one()
+        assert audit.payload["failure_phase"] == "compile"
+        assert audit.payload["failure_code"] == "DURABLE_SEC_SDK_FENCE_UNSUPPORTED"
+        assert not await stage_evidence(session, member.run_id)
+        hold = (
+            await session.scalars(
+                select(AgentDailyBudgetReservationRecord).where(
+                    AgentDailyBudgetReservationRecord.run_id == member.run_id
+                )
+            )
+        ).one()
+        assert hold.state == "reserved" and hold.settled_usd is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["success", "unknown", "sec_only", "noncanonical"])
 async def test_normal_host_selects_prepared_typed_batch_and_never_replays_it(
     migrated_database_url, monkeypatch, tmp_path, mode
