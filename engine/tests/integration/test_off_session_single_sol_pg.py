@@ -10,7 +10,7 @@ from alembic.config import Config
 from integration.test_single_sol_request_pg import single_scope
 from integration.test_sol_native_stage_pg import install_sol_http
 from nexus.agents import execution
-from nexus.agents.budget import ResearchAccountingBusy
+from nexus.agents.budget import BudgetExhausted, ResearchAccountingBusy
 from nexus.agents.persistence import (
     ActionableResearchError,
     load_actionable_research_output,
@@ -54,7 +54,7 @@ from sqlalchemy.exc import DBAPIError
         (False, False, None, "unknown_transport"),
         (False, False, None, "missing_material"),
         (False, False, None, "lost_prepare_ack"),
-        (False, False, None, "prepare_in_flight"),
+        (False, True, None, "prepare_in_flight"),
         (False, True, None, "quote_below_fixed_maximum"),
     ],
 )
@@ -134,6 +134,7 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
                     "inspect-single-sol-intent", "--admission-policy", "shared-budget", *selection
                 )
         offer = await call("inspect-single-sol-intent", *off_session)
+        competing_run_id = None
         if trading_utc_day:
             assert target.astimezone(ny).date().weekday() == (6 if revised_open is None else 0)
             assert offer.binding.deadline == datetime.combine(
@@ -166,24 +167,29 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
                     evidence_manifest=[{"synthetic": True}],
                     tool_hash="a" * 64,
                     input_hash="a" * 64,
-                    reserved_cost_usd=Decimal("0.30"),
+                    reserved_cost_usd=Decimal("2.3904" if fault == "prepare_in_flight" else "0.30"),
                     pricing_version=model.version,
                 )
                 db.add(run)
                 await db.flush()
-                await reserve_daily_budget(
-                    db,
-                    run_id=run.id,
-                    now=current,
-                    daily_limit_usd=Decimal(13),
-                    worst_case_usd=run.reserved_cost_usd,
-                    pricing_version=model.version,
-                    pricing_fresh=True,
-                )
-                with pytest.raises(ValueError, match="SINGLE_SOL_NATURAL_BUDGET_PROTECTED"):
-                    await single_sol_authority(db, settings, instrument_id=ids[0], off_session=True)
-                if fault != "quote_below_fixed_maximum":
-                    await db.rollback()
+                if fault == "prepare_in_flight":
+                    competing_run_id = run.id
+                else:
+                    await reserve_daily_budget(
+                        db,
+                        run_id=run.id,
+                        now=current,
+                        daily_limit_usd=Decimal(13),
+                        worst_case_usd=run.reserved_cost_usd,
+                        pricing_version=model.version,
+                        pricing_fresh=True,
+                    )
+                    with pytest.raises(ValueError, match="SINGLE_SOL_NATURAL_BUDGET_PROTECTED"):
+                        await single_sol_authority(
+                            db, settings, instrument_id=ids[0], off_session=True
+                        )
+                    if fault != "quote_below_fixed_maximum":
+                        await db.rollback()
         submit = ("start-single-sol", *off_session, "--expected-intent-hash", offer.intent_hash)
         key = ("--idempotency-key", "authorized-off-session")
         if fault == "quote_below_fixed_maximum":
@@ -343,12 +349,33 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
 
             monkeypatch.setattr(accounting, "platform_authorization_binding", legacy_version)
         elif fault in {"lost_prepare_ack", "prepare_in_flight"}:
+            from nexus.ops import agent_paper_once
+            from nexus.paper.target_service import try_lock_portfolio_account
             from sqlalchemy.ext.asyncio import AsyncSessionTransaction
 
             prepare = research_request.prepare_research_request
             transaction_exit = AsyncSessionTransaction.__aexit__
+            worker_entry = agent_paper_once.run_cycle_job_once
+            competitor = None
+
+            async def race_for_budget(started: asyncio.Future[int]):
+                async with factory.begin() as db:
+                    competing = await db.get(AgentResearchRunRecord, competing_run_id)
+                    assert competing is not None
+                    db.info["engine_settings"] = settings
+                    started.set_result(await db.scalar(text("SELECT pg_backend_pid()")))
+                    await reserve_daily_budget(
+                        db,
+                        run_id=competing.id,
+                        now=target,
+                        daily_limit_usd=Decimal(13),
+                        worst_case_usd=competing.reserved_cost_usd,
+                        pricing_version=competing.pricing_version,
+                        pricing_fresh=True,
+                    )
 
             async def pause_or_mark(session, *args, **kwargs):
+                nonlocal competitor
                 result = await prepare(session, *args, **kwargs)
                 if fault == "prepare_in_flight":
                     async with factory.begin() as observer:
@@ -365,9 +392,29 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
                             )
                             == 0
                         )
+                        # The scheduled path cannot take its account lock while
+                        # manual preparation owns it. Another ledger consumer
+                        # waits on the independent, shared budget lock.
+                        assert not await try_lock_portfolio_account(
+                            observer, settings.agent_paper_account_id
+                        )
+                        started = asyncio.get_running_loop().create_future()
+                        competitor = asyncio.create_task(race_for_budget(started))
+                        pid = await asyncio.wait_for(started, 5)
+                        async with asyncio.timeout(5):
+                            while not await observer.scalar(
+                                text("SELECT cardinality(pg_blocking_pids(:pid))>0"), {"pid": pid}
+                            ):
+                                await asyncio.sleep(0.01)
                 else:
                     session.info["isolated_lose_prepare_ack"] = True
                 return result
+
+            async def worker_after_budget_race(*args, **kwargs):
+                assert competitor is not None
+                with pytest.raises(BudgetExhausted, match="ROUTINE_NATURAL_BUDGET_PROTECTED"):
+                    await asyncio.wait_for(competitor, 10)
+                return await worker_entry(*args, **kwargs)
 
             async def lost_prepare_exit(transaction, exc_type, exc, tb):
                 committed = not transaction.nested and transaction.session.info.pop(
@@ -379,6 +426,10 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
 
             monkeypatch.setattr(research_request, "prepare_research_request", pause_or_mark)
             monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", lost_prepare_exit)
+            if fault == "prepare_in_flight":
+                monkeypatch.setattr(
+                    agent_paper_once, "run_cycle_job_once", worker_after_budget_race
+                )
         elif fault == "lost_authorization_ack":
             from nexus.agents.research_stages.protocol import StagedProtocol
 
@@ -424,6 +475,26 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
             assert await dispatch_pure_research_request(
                 settings, request_id=receipt.request_id, calendar_authority_id=calendar
             )
+        if fault == "unknown_transport":
+            from nexus.agents import research_maintenance
+            from nexus.ops.agent_paper_once import run_cycle_job_once
+
+            assert await dispatch_pure_research_request(
+                settings, request_id=receipt.request_id, calendar_authority_id=calendar
+            )
+            assert sent == ["research"]
+            (durable_member,) = (
+                await call("read", "--request-id", str(receipt.request_id))
+            ).research.members
+            with monkeypatch.context() as patch:
+                patch.setattr(research_maintenance, "IMAGE_MAINTENANCE", True)
+                readback = await call("read", "--request-id", str(receipt.request_id))
+                assert readback.research.members == [durable_member]
+                with pytest.raises(ValueError, match="RESEARCH_MAINTENANCE"):
+                    await run_cycle_job_once(
+                        settings, job_id=durable_member.job_id, formal_stage_capacity=True
+                    )
+            assert sent == ["research"]
         async with factory.begin() as db:
             row = await db.get(ManualPaperRequest, receipt.request_id)
             assert row.contract_version == OFF_SESSION_VERSION
