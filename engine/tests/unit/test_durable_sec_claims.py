@@ -104,7 +104,12 @@ async def test_new_notice_is_audited_before_return(monkeypatch):
     audit = AsyncMock()
     monkeypatch.setattr(claims, "audit_fact", audit)
     s = session()
-    s.scalar.side_effect = [None, None, SimpleNamespace(id=UUID(int=10)), None]
+    s.scalar.side_effect = [
+        None,
+        None,
+        SimpleNamespace(id=UUID(int=10), observation_receipt_id=None),
+        None,
+    ]
     assert await notice(s)
     row = s.add.call_args.args[0]
     assert (row.event_key, row.outbox_id, row.legacy_trigger_id) == (KEY, OUTBOX, TRIGGER)
@@ -219,7 +224,7 @@ async def test_unproven_or_conflicted_durable_event_cannot_notice(monkeypatch, c
     monkeypatch.setattr(claims, "_rule_state", AsyncMock(return_value=(object(), True)))
     s = session()
     s.scalar.side_effect = (
-        [None, None, SimpleNamespace(id=UUID(int=10)), UUID(int=11)]
+        [None, None, SimpleNamespace(id=UUID(int=10), observation_receipt_id=None), UUID(int=11)]
         if conflict
         else [None, None, None]
     )

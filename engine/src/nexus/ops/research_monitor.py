@@ -1112,15 +1112,20 @@ async def _run(
                         for row in members
                     ):
                         raise
+                    failure_code = str(error)
                     reason = (
-                        "SINGLE_MONITOR_INCREMENT_ONCE_CONSUMED"
-                        if str(error) == "SINGLE_MONITOR_INCREMENT_ONCE_CONSUMED"
+                        failure_code
+                        if failure_code
+                        in {
+                            "SINGLE_MONITOR_INCREMENT_ONCE_CONSUMED",
+                            "DURABLE_SEC_DAY_ALREADY_CLAIMED",
+                        }
                         else "MONITOR_DAILY_LIMIT_REACHED"
-                        if str(error) == "MONITOR_DAILY_CALL_LIMIT"
+                        if failure_code == "MONITOR_DAILY_CALL_LIMIT"
                         else "MONITOR_BUDGET_UNAVAILABLE"
                         if isinstance(error, BudgetExhausted)
                         else "MONITOR_ACCOUNT_OCCUPIED"
-                        if str(error)
+                        if failure_code
                         in {
                             "MONITOR_ACCOUNT_BUSY_OR_UNKNOWN",
                             "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN",
@@ -1131,6 +1136,7 @@ async def _run(
                     safe_codes = {
                         "MONITOR_DAILY_CALL_LIMIT",
                         "SINGLE_MONITOR_INCREMENT_ONCE_CONSUMED",
+                        "DURABLE_SEC_DAY_ALREADY_CLAIMED",
                         "MONITOR_CURRENT_INPUTS_UNAVAILABLE",
                         "MONITOR_MARKET_CLOSED",
                         "MONITOR_SOURCE_INVALID",
@@ -1143,8 +1149,8 @@ async def _run(
                         "MANUAL_PREPARATION_ACK_BLOCKED",
                     }
                     code = (
-                        str(error)
-                        if str(error) in safe_codes | PRICE_ERRORS
+                        failure_code
+                        if failure_code in safe_codes | PRICE_ERRORS
                         else "MONITOR_ADMISSION_UNCONFIRMED"
                     )
                     for row in members:
@@ -1240,15 +1246,20 @@ async def _run(
                         now=now,
                     )
                 except (ValueError, BudgetExhausted) as error:
+                    failure_code = str(error)
                     reason = (
-                        "SINGLE_MONITOR_INCREMENT_ONCE_CONSUMED"
-                        if str(error) == "SINGLE_MONITOR_INCREMENT_ONCE_CONSUMED"
+                        failure_code
+                        if failure_code
+                        in {
+                            "SINGLE_MONITOR_INCREMENT_ONCE_CONSUMED",
+                            "DURABLE_SEC_DAY_ALREADY_CLAIMED",
+                        }
                         else "MONITOR_DAILY_LIMIT_REACHED"
-                        if str(error) == "MONITOR_DAILY_CALL_LIMIT"
+                        if failure_code == "MONITOR_DAILY_CALL_LIMIT"
                         else "MONITOR_BUDGET_UNAVAILABLE"
                         if isinstance(error, BudgetExhausted)
                         else "MONITOR_ACCOUNT_OCCUPIED"
-                        if str(error)
+                        if failure_code
                         in {
                             "MONITOR_ACCOUNT_BUSY_OR_UNKNOWN",
                             "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN",
@@ -1262,6 +1273,7 @@ async def _run(
                         "MONITOR_PENDING_CONDITION_UNRESOLVED",
                         "MONITOR_DAILY_CALL_LIMIT",
                         "SINGLE_MONITOR_INCREMENT_ONCE_CONSUMED",
+                        "DURABLE_SEC_DAY_ALREADY_CLAIMED",
                         "MONITOR_CURRENT_INPUTS_UNAVAILABLE",
                         "MONITOR_SOURCE_INVALID",
                         "MONITOR_CONTEXT_INVALID",
@@ -1275,8 +1287,8 @@ async def _run(
                         "MONITOR_EVIDENCE_SCOPE_INVALID",
                     }
                     code = (
-                        str(error)
-                        if str(error) in safe_codes | PRICE_ERRORS
+                        failure_code
+                        if failure_code in safe_codes | PRICE_ERRORS
                         else "MONITOR_ADMISSION_UNCONFIRMED"
                     )
                     # The savepoint removed only failed admission, never its trigger/outbox.
@@ -1555,6 +1567,7 @@ def main(argv: list[str] | None = None) -> int:
             "MONITOR_PREPARED_INPUTS_CHANGED",
             "MONITOR_DAILY_CALL_LIMIT",
             "SINGLE_MONITOR_INCREMENT_ONCE_CONSUMED",
+            "DURABLE_SEC_DAY_ALREADY_CLAIMED",
             "MONITOR_ACCOUNT_BUSY_OR_UNKNOWN",
             "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN",
             "MANUAL_PREPARATION_ACK_BLOCKED",
