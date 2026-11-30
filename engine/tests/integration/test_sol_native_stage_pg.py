@@ -667,7 +667,7 @@ async def test_native_worker_failure_never_retries_or_falls_back_and_preserves_a
 
     monkeypatch.setattr(platform_native, "native_http_client", client)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_, **__: store
     )
     if fault == "verification_ack_lost":
         original = StagedProtocol.verify
@@ -805,7 +805,7 @@ async def test_native_preclaim_rejects_changed_authority_without_claim_or_send(
         session.info["sec_exhibit_store"] = store
         result = await prepare_research_request(session, settings, request_id=request_id)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_, **__: store
     )
 
     def forbidden():
