@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, date, datetime
@@ -339,6 +340,24 @@ def _require_research_processes_quiescent(
     desktop = candidates(host)
     verified: set[int] = set()
     aperitif: dict[int, tuple[str, _ProcessMapping]] = {}
+    pinned_processes: dict[int, str] = {}
+
+    def pinned_mappings() -> dict[int, tuple[str, _ProcessMapping]]:
+        def verify(item: tuple[int, str]) -> tuple[int, tuple[str, _ProcessMapping]]:
+            pid, executable = item
+            return pid, (
+                executable,
+                _verify_aperitif_process(
+                    output, pid, executable, pinned_identity=_AAPL_PROCESSES[executable]
+                ),
+            )
+
+        # Each PID keeps its ordered mapping and signature checks. Independent
+        # PIDs share neither proof nor subprocess, and each pass completes before
+        # the next observation boundary.
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            return dict(workers.map(verify, pinned_processes.items()))
+
     for pid in desktop:
         parent = host.get(host[pid][0])
         ancestor = None if parent is None else host.get(parent[0])
@@ -414,7 +433,10 @@ def _require_research_processes_quiescent(
             if row[3] != executable:
                 raise identity_error("EXECUTABLE_MISMATCH")
             ancestors.add(pid)
-            if aapl_intake or aperitif_chain or monitor_replacement and len(chain) == 2:
+            if aapl_intake:
+                pinned_processes[pid] = executable
+                verified.add(pid)
+            elif aperitif_chain or monitor_replacement and len(chain) == 2:
                 if pid not in aperitif:
                     aperitif[pid] = (
                         executable,
@@ -423,7 +445,6 @@ def _require_research_processes_quiescent(
                             pid,
                             executable,
                             release_independent=monitor_replacement,
-                            pinned_identity=_AAPL_PROCESSES[executable] if aapl_intake else None,
                         ),
                     )
                 verified.add(pid)
@@ -438,6 +459,8 @@ def _require_research_processes_quiescent(
                     raise ResearchProcessDiagnosticError("HOST_MAPPING_UNCONFIRMED")
                 verified.add(pid)
             pid = row[0]
+    if pinned_processes:
+        aperitif = pinned_mappings()
     if desktop and not aperitif:
         after = snapshot()
         if candidates(after) != desktop or any(after.get(pid) != host[pid] for pid in verified):
@@ -478,7 +501,9 @@ def _require_research_processes_quiescent(
                 or "codex_cli_bin" in parts[1]
             ):
                 raise ResearchProcessDiagnosticError("CONTAINER_PROCESSES_UNCONFIRMED")
-    if aperitif:
+    if pinned_processes and pinned_mappings() != aperitif:
+        raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
+    if aperitif and not pinned_processes:
         for pid, (executable, before) in aperitif.items():
             if (
                 _verify_aperitif_process(
@@ -486,11 +511,11 @@ def _require_research_processes_quiescent(
                     pid,
                     executable,
                     release_independent=monitor_replacement,
-                    pinned_identity=_AAPL_PROCESSES[executable] if aapl_intake else None,
                 )
                 != before
             ):
                 raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
+    if aperitif:
         after = snapshot()
         if candidates(after) != desktop or any(after.get(pid) != host[pid] for pid in verified):
             raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
