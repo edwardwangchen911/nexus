@@ -15,6 +15,7 @@ from nexus.audit.service import append_audit_event
 from nexus.monitoring.admission import require_increment_binding
 from nexus.monitoring.batch_inputs import SOURCE, prepare_batch_inputs, read_batch_inputs
 from nexus.monitoring.daily_consumption import not_daily_covered
+from nexus.monitoring.durable_sec_research import CurrentSecCaptureExpired
 from nexus.monitoring.mixed_readback import not_mixed_consumed
 from nexus.monitoring.storage import lock_security
 from nexus.ops.agent_paper_once import _validate_local_database
@@ -42,6 +43,33 @@ _ACCOUNT_BUSY = "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"
 _SEC_CAPTURE_EXPIRED = "DURABLE_SEC_CURRENT_CAPTURE_EXPIRED"
 _ACCOUNT_WAIT_AFTER_SEC_EXPIRY = "MONITOR_ACCOUNT_WAIT_AFTER_SEC_EXPIRY"
 _SEC_DEFERRAL_REASONS = (_SEC_CAPTURE_EXPIRED, _ACCOUNT_WAIT_AFTER_SEC_EXPIRY)
+_PREPARATION_INELIGIBLE = "MONITOR_PREPARATION_INELIGIBLE"
+_PREPARATION_FAILURE_CODES = frozenset(
+    {
+        _ACCOUNT_BUSY,
+        "CANDIDATE_BATCH_REQUIRED",
+        "CANDIDATE_BATCH_INVALID",
+        "DURABLE_SEC_RESEARCH_BATCH_SUPERSEDED",
+        "DURABLE_SEC_RESEARCH_EVIDENCE_INVALID",
+        "DURABLE_SEC_RULE_INACTIVE",
+        "MONITOR_AWAITING_RECONCILIATION",
+        "MONITOR_BATCH_UNAVAILABLE",
+        "MONITOR_CLOCK_UNAVAILABLE",
+        "MONITOR_CONTEXT_INVALID",
+        "MONITOR_PENDING_OVERFLOW",
+        "MONITOR_SCOPE_INVALID",
+        "MONITOR_TRIGGER_UNAVAILABLE",
+        "MONITOR_ACCOUNT_BUSY_OR_UNKNOWN",
+    }
+)
+
+
+def _preparation_failure_code(error: ValueError) -> str:
+    if isinstance(error, CurrentSecCaptureExpired):
+        return _SEC_CAPTURE_EXPIRED
+    # Unknown exception text can contain external input or local configuration.
+    code = str(error)
+    return code if code in _PREPARATION_FAILURE_CODES else "MONITOR_PREPARATION_UNCLASSIFIED"
 
 
 def _result(
@@ -340,8 +368,10 @@ async def prepare_pending_batch(
             state = await inspect_batch_preparation(session, batch_id)
             if state in {"blocked", "unknown"}:
                 return _result(batch_id, state, "MONITOR_PREPARATION_" + state.upper())
+            phase = "eligibility_before_collection"
             try:
                 members = await _eligible(session, settings, batch, now)
+                phase = "material_before_collection"
                 result = await prepare_batch_inputs(
                     session, account_id=account_id, batch_id=batch_id, now=now
                 )
@@ -350,8 +380,10 @@ async def prepare_pending_batch(
                     or result.get("reason") != "MONITOR_CONTENT_MISSING"
                 ):
                     result = {"reason": None, **result}
+                    phase = "audit_before_collection"
                     await _record(session, batch, operation, result, now)
                     return result
+                phase = "collection_preflight"
                 missing = result.get("missing_event_ids")
                 if not isinstance(missing, list) or not missing:
                     raise ValueError("MONITOR_CONTEXT_INVALID")
@@ -372,8 +404,6 @@ async def prepare_pending_batch(
                 _contact(sec_contact or "")
                 archive = _archive_root(repo_root) / str(operation)
             except ValueError as error:
-                from nexus.monitoring.durable_sec_research import CurrentSecCaptureExpired
-
                 code = str(error)
                 expired_capture = isinstance(error, CurrentSecCaptureExpired)
                 if code == _ACCOUNT_BUSY or expired_capture:
@@ -385,9 +415,7 @@ async def prepare_pending_batch(
                     )
                     if expired_capture:
                         # Older readers can retain this receipt as an ordinary blocked result.
-                        code = (
-                            _SEC_CAPTURE_EXPIRED if can_defer else "MONITOR_PREPARATION_INELIGIBLE"
-                        )
+                        code = _SEC_CAPTURE_EXPIRED if can_defer else _PREPARATION_INELIGIBLE
                     result = _result(batch_id, "blocked", code)
                     if can_defer and code == _ACCOUNT_BUSY:
                         if latest is not None and latest.get("reason") in _SEC_DEFERRAL_REASONS:
@@ -404,8 +432,11 @@ async def prepare_pending_batch(
                         "SEC_MONITOR_CONTACT_REQUIRED",
                         "MONITOR_COLLECTION_DIRECTORY_INVALID",
                     }:
-                        code = "MONITOR_PREPARATION_INELIGIBLE"
+                        code = _PREPARATION_INELIGIBLE
                     result = _result(batch_id, "blocked", code)
+                if code == _PREPARATION_INELIGIBLE:
+                    result["preparation_phase"] = phase
+                    result["preparation_failure_code"] = _preparation_failure_code(error)
                 await _record(session, batch, operation, result, now)
                 return result
             await append_audit_event(
@@ -475,8 +506,10 @@ async def prepare_pending_batch(
                 return result
         async with factory() as session, session.begin():
             batch, now = await _lock_scope(session, account_id, batch_id)
+            phase = "eligibility_after_collection"
             try:
                 await _eligible(session, settings, batch, now)
+                phase = "material_after_collection"
                 result = await prepare_batch_inputs(
                     session, account_id=account_id, batch_id=batch_id, now=now
                 )
@@ -490,12 +523,14 @@ async def prepare_pending_batch(
                     "collection_evidence_ref_id": collected["evidence_ref_id"],
                     "collection_hash": collected["canonical_hash"],
                 }
-            except ValueError:
+            except ValueError as error:
                 result = _result(
                     batch_id,
                     "blocked",
-                    "MONITOR_PREPARATION_INELIGIBLE",
+                    _PREPARATION_INELIGIBLE,
                     provider_requests=collected["provider_requests"],
+                    preparation_phase=phase,
+                    preparation_failure_code=_preparation_failure_code(error),
                 )
             await _record(session, batch, operation, result, now)
             return result
