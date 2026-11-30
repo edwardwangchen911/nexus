@@ -1,5 +1,7 @@
 import asyncio
 from datetime import UTC, datetime, time, timedelta
+from decimal import Decimal
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -9,7 +11,11 @@ from integration.test_single_sol_request_pg import single_scope
 from integration.test_sol_native_stage_pg import install_sol_http
 from nexus.agents import execution
 from nexus.agents.budget import ResearchAccountingBusy
-from nexus.agents.persistence import ActionableResearchError, load_actionable_research_output
+from nexus.agents.persistence import (
+    ActionableResearchError,
+    load_actionable_research_output,
+    reserve_daily_budget,
+)
 from nexus.monitoring import auto_increment_policy, source_qualification
 from nexus.ops import manual_paper
 from nexus.ops.agent_paper_loop import AgentPaperLoopSnapshot
@@ -20,6 +26,11 @@ from nexus.ops.manual_paper_host import (
 from nexus.paper import research_request
 from nexus.paper.manual_request import read_manual_request
 from nexus.paper.single_sol_owner import OFF_SESSION_VERSION
+from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
+from nexus.persistence.models.backtest import (
+    ExchangeCalendarAuthorityRecord,
+    ExchangeCalendarSessionRecord,
+)
 from nexus.persistence.models.manual_paper import ManualPaperRequest
 from nexus.workbench.research_summary import research_candidates
 from sqlalchemy import text
@@ -27,17 +38,36 @@ from sqlalchemy.exc import DBAPIError
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cross_at_headers", [False, True])
+@pytest.mark.parametrize(
+    ("cross_at_headers", "trading_utc_day", "revised_open"),
+    [
+        (False, False, None),
+        (True, False, None),
+        (False, True, None),
+        (True, True, None),
+        (False, True, time(7, 59)),
+        (False, True, time(9)),
+    ],
+)
 async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
-    migrated_database_url, tmp_path, monkeypatch, cross_at_headers
+    migrated_database_url, tmp_path, monkeypatch, cross_at_headers, trading_utc_day, revised_open
 ):
+    ny = ZoneInfo("America/New_York")
     today = datetime.now(UTC).date()
     sunday = today - timedelta(days=(today.weekday() + 1) % 7)
-    target = datetime.combine(sunday, time(15), UTC)
+    target = datetime.combine(
+        sunday + timedelta(days=int(trading_utc_day)), time(1 if trading_utc_day else 15), UTC
+    )
+    if revised_open is not None:
+        target = datetime.combine(target.date(), time(8), ny).astimezone(UTC)
     if target >= datetime.now(UTC):
         target -= timedelta(days=7)
     factory, settings, store, ids, calendar, _ = await single_scope(
-        migrated_database_url, tmp_path, monkeypatch, target=target
+        migrated_database_url,
+        tmp_path,
+        monkeypatch,
+        "overnight" if trading_utc_day else "complete",
+        target=target,
     )
 
     async def call(*args):
@@ -83,11 +113,62 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
                     account_id=settings.agent_paper_account_id,
                     candidate_batch_id=settings.agent_paper_candidate_batch_id,
                 )
-        with pytest.raises(ValueError, match="SINGLE_SOL_NATURAL_WINDOW_PROTECTED"):
-            await call(
-                "inspect-single-sol-intent", "--admission-policy", "shared-budget", *selection
-            )
+        if not trading_utc_day:
+            with pytest.raises(ValueError, match="SINGLE_SOL_NATURAL_WINDOW_PROTECTED"):
+                await call(
+                    "inspect-single-sol-intent", "--admission-policy", "shared-budget", *selection
+                )
         offer = await call("inspect-single-sol-intent", *off_session)
+        if trading_utc_day:
+            assert target.astimezone(ny).date().weekday() == (6 if revised_open is None else 0)
+            assert offer.binding.deadline == datetime.combine(
+                target.date(), time(9, 30), ZoneInfo("America/New_York")
+            )
+            from nexus.paper.single_sol_research import single_sol_authority
+
+            async with factory() as db, db.begin():
+                db.info["engine_settings"] = settings
+                current = await db.scalar(text("SELECT clock_timestamp()"))
+                model = await db.get(
+                    AgentModelConfigRecord, settings.agent_paper_formal_model_config_id
+                )
+                run = AgentResearchRunRecord(
+                    instrument_id=ids[0],
+                    data_snapshot_id=await db.scalar(text("SELECT id FROM data_snapshots LIMIT 1")),
+                    prompt_version_id=await db.scalar(
+                        text("SELECT id FROM agent_prompt_versions LIMIT 1")
+                    ),
+                    model_config_id=model.id,
+                    decision_time=current,
+                    actor_id="other-budget-owner",
+                    idempotency_key="budget-competition",
+                    status="prepared",
+                    schema_hash="a" * 64,
+                    model_hash=model.config_hash,
+                    prompt_hash="a" * 64,
+                    prompt_manifest={},
+                    evidence_hash="a" * 64,
+                    evidence_manifest=[{"synthetic": True}],
+                    tool_hash="a" * 64,
+                    input_hash="a" * 64,
+                    reserved_cost_usd=Decimal("0.30"),
+                    pricing_version=model.version,
+                )
+                db.add(run)
+                await db.flush()
+                await reserve_daily_budget(
+                    db,
+                    run_id=run.id,
+                    now=current,
+                    daily_limit_usd=Decimal(13),
+                    worst_case_usd=run.reserved_cost_usd,
+                    pricing_version=model.version,
+                    pricing_fresh=True,
+                )
+                with pytest.raises(ValueError, match="SINGLE_SOL_NATURAL_BUDGET_PROTECTED"):
+                    await single_sol_authority(db, settings, instrument_id=ids[0], off_session=True)
+                # Remove only this test transaction's competing reservation.
+                await db.rollback()
         submit = ("start-single-sol", *off_session, "--expected-intent-hash", offer.intent_hash)
         key = ("--idempotency-key", "authorized-off-session")
         concurrent = await asyncio.gather(
@@ -108,7 +189,7 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
         with pytest.raises(ValueError, match="OFF_SESSION_SOL_ONCE_CONSUMED"):
             await call(*submit, "--idempotency-key", "another-key")
 
-        if not cross_at_headers:
+        if not cross_at_headers and revised_open is None:
             config = Config("engine/alembic.ini")
             with pytest.raises(DBAPIError, match="OFF_SESSION_SOL_DOWNGRADE_FORBIDDEN"):
                 await asyncio.to_thread(command.downgrade, config, "0141_sol_price_authority")
@@ -146,9 +227,50 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
 
         async def at_headers(request, payload):
             trace = request.extensions["trace"]
+            if revised_open is not None and payload["stage"] == "research":
+                latest = uuid4()
+                day = target.date()
+                start = datetime.combine(day, revised_open, ny).astimezone(UTC)
+                close = datetime.combine(day, time(16), ny).astimezone(UTC)
+                async with factory.begin() as db:
+                    current = await db.scalar(text("SELECT clock_timestamp()"))
+                    db.add(
+                        ExchangeCalendarAuthorityRecord(
+                            id=latest,
+                            exchange="XNYS",
+                            version=str(latest),
+                            source="fixture",
+                            range_start=day,
+                            range_end=day,
+                            query_parameters={},
+                            completeness_status="complete",
+                            content_hash="d" * 64,
+                            published_at=current,
+                        )
+                    )
+                    await db.flush()
+                    db.add(
+                        ExchangeCalendarSessionRecord(
+                            calendar_authority_id=latest,
+                            session=day,
+                            market_open_at=start,
+                            market_close_at=close,
+                            decision_at=close,
+                        )
+                    )
+                    await db.flush()
+                    observed = (
+                        await db.execute(
+                            text("""SELECT calendar_id
+                        FROM public.off_session_sol_window(clock_timestamp())""")
+                        )
+                    ).scalar_one_or_none()
+                    assert observed == (None if start < current else latest)
             if cross_at_headers and payload["stage"] == "critique":
 
                 async def after_midnight(_db):
+                    if trading_utc_day:
+                        return offer.binding.deadline
                     return datetime.combine(target.date() + timedelta(days=1), time.min, UTC)
 
                 with monkeypatch.context() as patch:
@@ -188,17 +310,19 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
             assert await db.scalar(text("SELECT count(*) FROM agent_paper_cycles")) == 0
             reserve = (
                 await db.execute(
-                    text("""SELECT b.business_date,b.state,b.reserved_usd,g.maximum,g.daily_limit
+                    text("""SELECT b.business_date,b.state,b.reserved_usd,g.maximum,g.daily_limit,
+                g.day_is_session
                 FROM agent_daily_budget_reservations b
                 JOIN routine_budget_scopes g ON g.budget_day=b.business_date
-                WHERE b.run_id=:run AND NOT g.day_is_session"""),
+                WHERE b.run_id=:run"""),
                     {"run": member.run_id},
                 )
             ).one()
             assert reserve.business_date == target.date()
+            assert reserve.day_is_session is trading_utc_day
             assert reserve.reserved_usd == reserve.maximum
             assert reserve.daily_limit == 13
-            if cross_at_headers:
+            if cross_at_headers or revised_open is not None:
                 assert view.status in {"failed", "unknown", "unavailable"}
                 assert reserve.state in {"reserved", "settled"}
             else:
@@ -223,19 +347,26 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
                     await source_qualification.load_qualified_source(
                         db, account_id=settings.agent_paper_account_id, output_id=output, now=now
                     )
-        assert sent == (["research"] if cross_at_headers else ["research", "critique", "synthesis"])
+        if revised_open is not None:
+            assert sent == []
+        else:
+            assert sent == (
+                ["research"] if cross_at_headers else ["research", "critique", "synthesis"]
+            )
         assert all(client.is_closed for client in clients)
     finally:
         await factory.kw["bind"].dispose()
 
 
 @pytest.mark.asyncio
-async def test_utc_trading_day_is_protected_while_new_york_is_still_sunday(
-    migrated_database_url, tmp_path, monkeypatch
+@pytest.mark.parametrize("when", [time(9, 25), time(9, 30), time(12)])
+async def test_trading_session_and_inadequate_preopen_headroom_stay_protected(
+    migrated_database_url, tmp_path, monkeypatch, when
 ):
     today = datetime.now(UTC).date()
     monday = today - timedelta(days=today.weekday())
-    target = datetime.combine(monday, time(1), UTC)
+    ny = ZoneInfo("America/New_York")
+    target = datetime.combine(monday, when, ny).astimezone(UTC)
     if target >= datetime.now(UTC):
         target -= timedelta(days=7)
     factory, settings, _, ids, _, now = await single_scope(
@@ -243,7 +374,7 @@ async def test_utc_trading_day_is_protected_while_new_york_is_still_sunday(
     )
     try:
         assert now.date().weekday() == 0
-        assert now.astimezone(ZoneInfo("America/New_York")).date().weekday() == 6
+        assert now.astimezone(ny).date().weekday() == 0
         args = manual_paper.parser().parse_args(
             [
                 "inspect-single-sol-intent",
@@ -258,5 +389,73 @@ async def test_utc_trading_day_is_protected_while_new_york_is_still_sunday(
         async with factory.begin() as db:
             assert await db.scalar(text("SELECT count(*) FROM manual_paper_requests")) == 0
             assert await db.scalar(text("SELECT count(*) FROM routine_budget_scopes")) == 0
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_window_uses_published_early_close_and_requires_next_open(
+    migrated_database_url, tmp_path, monkeypatch
+):
+    ny = ZoneInfo("America/New_York")
+    today = datetime.now(UTC).date()
+    day = today - timedelta(days=today.weekday() + 7)
+    target = datetime.combine(day, time(10), ny).astimezone(UTC)
+    factory, _, _, _, _, _ = await single_scope(
+        migrated_database_url, tmp_path, monkeypatch, target=target
+    )
+    close = datetime.combine(day, time(13), ny).astimezone(UTC)
+
+    async def publish(db, *, publish_at, include_next):
+        calendar = uuid4()
+        db.add(
+            ExchangeCalendarAuthorityRecord(
+                id=calendar,
+                exchange="XNYS",
+                version=str(calendar),
+                source="fixture",
+                range_start=day,
+                range_end=day + timedelta(days=8),
+                query_parameters={},
+                completeness_status="complete",
+                content_hash="c" * 64,
+                published_at=publish_at,
+            )
+        )
+        await db.flush()
+        for offset in range(2 if include_next else 1):
+            session = day + timedelta(days=offset)
+            open_at = datetime.combine(session, time(9, 30), ny).astimezone(UTC)
+            shut_at = close + timedelta(days=offset)
+            db.add(
+                ExchangeCalendarSessionRecord(
+                    calendar_authority_id=calendar,
+                    session=session,
+                    market_open_at=open_at,
+                    market_close_at=shut_at,
+                    decision_at=shut_at,
+                )
+            )
+        return calendar
+
+    async def window(db, instant):
+        return (
+            await db.execute(
+                text("SELECT * FROM public.off_session_sol_window(:at)"), {"at": instant}
+            )
+        ).one_or_none()
+
+    try:
+        async with factory.begin() as db:
+            fresh = await db.scalar(text("SELECT clock_timestamp()"))
+            first = await publish(db, publish_at=fresh, include_next=True)
+        async with factory.begin() as db:
+            assert await window(db, close - timedelta(microseconds=1)) is None
+            observed = await window(db, close)
+            assert observed.calendar_id == first and observed.day_is_session
+            assert observed.deadline == datetime.combine(day, time.max, UTC)
+            await publish(db, publish_at=fresh + timedelta(hours=2), include_next=False)
+        async with factory.begin() as db:
+            assert await window(db, close) is None
     finally:
         await factory.kw["bind"].dispose()

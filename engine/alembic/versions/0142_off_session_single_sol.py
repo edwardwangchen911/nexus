@@ -29,7 +29,7 @@ _MANIFEST_V7 = """
             AND rt.kind='independent' AND rt.scope_id=r.id AND rt.platform_binding IS NOT NULL
             AND b.reserved_usd=a.reserved_cost_usd AND b.reserved_usd=g.maximum
             AND b.pricing_version=a.pricing_version
-            AND NOT g.day_is_session AND g.account_id=r.account_id
+            AND g.account_id=r.account_id
             AND g.model_id=r.model_config_id AND g.batch_id=r.candidate_batch_id
             AND g.budget_day::text=r.research_profile#>>'{single_sol,budget_day}'
             AND g.calendar_id::text=r.research_profile#>>'{single_sol,calendar_id}'
@@ -97,14 +97,46 @@ def upgrade() -> None:
     _request_constraint(forward=True)
     op.execute("""CREATE UNIQUE INDEX uq_off_session_single_sol_account
       ON public.manual_paper_requests(account_id) WHERE contract_version=7""")
+    op.execute("""CREATE FUNCTION public.off_session_sol_window(checked timestamptz)
+    RETURNS TABLE(calendar_id uuid, deadline timestamptz, day_is_session boolean)
+    LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
+      WITH dates AS (
+        SELECT (checked AT TIME ZONE 'UTC')::date AS utc_day,
+               (checked AT TIME ZONE 'America/New_York')::date AS ny_day
+      ), authority AS (
+        SELECT a.*,d.utc_day,d.ny_day FROM exchange_calendar_authorities a CROSS JOIN dates d
+        WHERE a.exchange='XNYS' AND a.completeness_status='complete'
+          AND a.range_start<=d.ny_day AND a.range_end>=d.ny_day
+          AND a.created_at<=checked AND a.published_at<=checked
+        ORDER BY a.published_at DESC,a.id DESC LIMIT 1
+      )
+      SELECT a.id,LEAST(upcoming.market_open_at,
+          ((a.utc_day+1)::timestamp AT TIME ZONE 'UTC')-interval '1 microsecond'),
+        EXISTS (SELECT FROM exchange_calendar_sessions s
+          WHERE s.calendar_authority_id=a.id AND s.session=a.utc_day AND s.created_at<=checked
+            AND s.market_open_at<=((a.utc_day+time '10:00') AT TIME ZONE 'America/New_York')
+            AND s.market_close_at>((a.utc_day+time '10:00') AT TIME ZONE 'America/New_York'))
+      FROM authority a JOIN LATERAL (
+        SELECT s.session,s.market_open_at,s.market_close_at FROM exchange_calendar_sessions s
+        WHERE s.calendar_authority_id=a.id AND s.session>=a.ny_day AND s.created_at<=checked
+          AND s.market_open_at>checked
+        ORDER BY s.market_open_at,s.session LIMIT 1
+      ) upcoming ON true
+      WHERE a.range_start<=LEAST(a.utc_day,a.ny_day)
+        AND a.range_end>=GREATEST(a.utc_day,a.ny_day,upcoming.session)
+        AND NOT EXISTS (SELECT FROM exchange_calendar_sessions s
+          WHERE s.calendar_authority_id=a.id AND s.created_at<=checked
+            AND ((s.market_open_at<=checked AND checked<s.market_close_at)
+              OR (s.session<>upcoming.session AND s.market_open_at<upcoming.market_close_at
+                  AND upcoming.market_open_at<s.market_close_at)))
+    $$""")
     op.execute("""CREATE FUNCTION public.off_session_single_sol_request_guard() RETURNS trigger
     LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
-    DECLARE bound jsonb; checked timestamptz; utc_day date; ny_day date;
+    DECLARE bound jsonb; checked timestamptz; utc_day date;
     BEGIN
       IF NEW.contract_version<>7 THEN RETURN NEW; END IF;
       checked := clock_timestamp();
       utc_day := (checked AT TIME ZONE 'UTC')::date;
-      ny_day := (checked AT TIME ZONE 'America/New_York')::date;
       bound := NEW.research_profile->'single_sol';
       IF (
         NEW.mode='research_only' AND NEW.research_profile->>'runtime_mode'='responses'
@@ -121,20 +153,17 @@ def upgrade() -> None:
         AND COALESCE(bound->>'scheduled_proof','') ~ '^([0-9a-f]{64})?$'
         AND COALESCE(bound->>'preparation_proof','') ~ '^([0-9a-f]{64})?$'
         AND bound->>'budget_day'=utc_day::text AND (NEW.requested_at AT TIME ZONE 'UTC')::date=utc_day
-        AND NEW.requested_at<=checked AND bound->>'deadline'=utc_day::text||'T23:59:59.999999Z'
+        AND NEW.requested_at<=checked
+        AND bound->>'deadline' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{6})?Z$'
         AND EXISTS (SELECT FROM routine_budget_scopes g
           JOIN agent_paper_candidate_batches b ON b.id=g.batch_id
-          JOIN exchange_calendar_authorities a ON a.id=g.calendar_id
-          WHERE g.budget_day=utc_day AND g.daily_limit=13 AND NOT g.day_is_session
+          JOIN public.off_session_sol_window(checked) w ON w.calendar_id=g.calendar_id
+          WHERE g.budget_day=utc_day AND g.daily_limit=13 AND g.day_is_session=w.day_is_session
             AND g.account_id=NEW.account_id AND g.batch_id=NEW.candidate_batch_id
             AND g.model_id=NEW.model_config_id AND g.calendar_id::text=bound->>'calendar_id'
             AND b.batch_hash=NEW.batch_hash AND EXISTS (SELECT FROM unnest(b.candidate_instrument_ids) AS x(id)
                 WHERE x.id::text=bound->>'instrument_id')
-            AND a.exchange='XNYS' AND a.completeness_status='complete'
-            AND a.created_at<=checked AND a.published_at<=checked
-            AND a.range_start<=LEAST(utc_day,ny_day) AND a.range_end>=GREATEST(utc_day,ny_day)
-            AND NOT EXISTS (SELECT FROM exchange_calendar_sessions s WHERE s.calendar_authority_id=a.id
-              AND s.session IN (utc_day,ny_day) AND s.created_at<=checked))
+            AND w.deadline>checked AND w.deadline=(bound->>'deadline')::timestamptz)
       ) IS NOT TRUE THEN
         RAISE EXCEPTION 'OFF_SESSION_SOL_REQUEST_BINDING_INVALID' USING ERRCODE='23514';
       END IF;
@@ -155,5 +184,6 @@ def downgrade() -> None:
     _owner_functions(forward=False)
     op.execute("DROP TRIGGER off_session_single_sol_request_guard ON public.manual_paper_requests")
     op.execute("DROP FUNCTION public.off_session_single_sol_request_guard()")
+    op.execute("DROP FUNCTION public.off_session_sol_window(timestamptz)")
     op.execute("DROP INDEX public.uq_off_session_single_sol_account")
     _request_constraint(forward=False)

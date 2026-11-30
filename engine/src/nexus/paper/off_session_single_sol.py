@@ -1,10 +1,10 @@
-"""Non-session allocation and send cutoff for one authorized pure research request."""
+"""Off-session allocation and send cutoff for one authorized pure research request."""
 
-from datetime import UTC, datetime, time, timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import text
+from sqlalchemy import RowMapping, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.monitoring.host import (
@@ -12,7 +12,7 @@ from nexus.monitoring.host import (
     INCREMENT_ACTION_HEADROOM_SECONDS,
 )
 from nexus.paper import preparation_unknown_ack, scheduled_unknown_acceptance
-from nexus.paper.routine_budget import ensure_scope, require_capacity, scope
+from nexus.paper.routine_budget import ensure_scope, remaining, require_capacity, scope
 from nexus.paper.single_sol_budget import has_guard
 from nexus.paper.single_sol_owner import (
     OFF_SESSION_ACTOR,
@@ -24,27 +24,19 @@ from nexus.persistence.models.manual_paper import ManualPaperRequest
 from nexus.settings import EngineSettings
 
 
-async def _eligible_calendar(session: AsyncSession, now: datetime) -> UUID:
-    from nexus.paper.agent_cycle_authority import select_agent_paper_service_calendar_authority
-
-    calendar = await select_agent_paper_service_calendar_authority(session, now=now)
-    eligible = await session.scalar(
-        text("""SELECT EXISTS(SELECT FROM exchange_calendar_authorities a WHERE a.id=:calendar
-         AND a.range_start<=LEAST(CAST(:utc_day AS date),CAST(:ny_day AS date))
-         AND a.range_end>=GREATEST(CAST(:utc_day AS date),CAST(:ny_day AS date))
-         AND NOT EXISTS (SELECT FROM exchange_calendar_sessions s
-          WHERE s.calendar_authority_id=a.id AND s.session IN (:utc_day,:ny_day)
-            AND s.created_at<=:as_of))"""),
-        dict(
-            calendar=calendar.calendar_authority_id,
-            utc_day=now.date(),
-            ny_day=calendar.local_date,
-            as_of=now,
-        ),
+async def _require_window(session: AsyncSession, now: datetime) -> RowMapping:
+    window = (
+        (
+            await session.execute(
+                text("SELECT * FROM public.off_session_sol_window(:checked)"), {"checked": now}
+            )
+        )
+        .mappings()
+        .one_or_none()
     )
-    if eligible is not True:
+    if window is None:
         raise ValueError("OFF_SESSION_SOL_WINDOW_CLOSED")
-    return calendar.calendar_authority_id
+    return window
 
 
 async def offer(
@@ -61,7 +53,7 @@ async def offer(
     from nexus.paper.single_sol_research import inspect_single_sol
 
     selection = await inspect_single_sol(session, settings, instrument_id=instrument_id)
-    now, day = selection.checked_at, selection.budget_day
+    day = selection.budget_day
     if await session.scalar(
         text("""SELECT EXISTS(SELECT FROM manual_paper_requests WHERE account_id=:account
           AND contract_version=:version AND id IS DISTINCT FROM CAST(:request AS uuid))"""),
@@ -72,9 +64,9 @@ async def offer(
         raise ValueError("OFF_SESSION_SOL_ONCE_CONSUMED")
     if await held_pair_budget(session, business_date=day) or await has_guard(session, day):
         raise ValueError("SINGLE_SOL_ECONOMIC_SCOPE_CONFLICT")
-    calendar_id = await _eligible_calendar(session, now)
-    deadline = datetime.combine(day, time.max, UTC)
     checked = await database_now(session)
+    window = await _require_window(session, checked)
+    deadline = window["deadline"]
     required = (
         0 if funded else BATCH_PREPARATION_HEADROOM_SECONDS + INCREMENT_ACTION_HEADROOM_SECONDS
     )
@@ -88,8 +80,8 @@ async def offer(
     if ((initialize_budget or request_id is not None) and guard is None) or (
         guard is not None
         and (
-            guard["day_is_session"] is not False
-            or guard["calendar_id"] != calendar_id
+            guard["day_is_session"] is not window["day_is_session"]
+            or guard["calendar_id"] != window["calendar_id"]
             or guard["model_id"] != settings.agent_paper_formal_model_config_id
             or guard["account_id"] != settings.agent_paper_account_id
             or guard["batch_id"] != settings.agent_paper_candidate_batch_id
@@ -98,14 +90,23 @@ async def offer(
         )
     ):
         raise ValueError("SINGLE_SOL_BUDGET_SCOPE_INVALID")
-    amount = Decimal(0) if funded else selection.single_maximum_usd
-    if selection.daily_limit_usd != Decimal(13) or selection.used_usd + amount > Decimal(13):
+    if guard is None:
+        # Before initialization no credit is proven. Preserve all original tasks.
+        outstanding = selection.batch_member_count + 2 if window["day_is_session"] else 0
+    else:
+        unclaimed, _ = await remaining(session, guard, now=checked)
+        outstanding = len(unclaimed)
+    projected = selection.used_usd + (outstanding + int(not funded)) * selection.single_maximum_usd
+    if selection.daily_limit_usd != Decimal(13) or projected > selection.daily_limit_usd:
         raise ValueError("SINGLE_SOL_NATURAL_BUDGET_PROTECTED")
+    fresh = await database_now(session)
+    if fresh.date() != day or fresh + timedelta(seconds=required) >= deadline:
+        raise ValueError("OFF_SESSION_SOL_WINDOW_CLOSED")
     return OffSessionSingleSolBinding(
         instrument_id=instrument_id,
         selection_hash=selection.selection_hash,
         budget_day=day,
-        calendar_id=calendar_id,
+        calendar_id=window["calendar_id"],
         deadline=deadline,
         preparation_proof=selection.history_proofs.get(preparation_unknown_ack.ACTION),
         scheduled_proof=selection.history_proofs.get(scheduled_unknown_acceptance.ACTION),
@@ -150,6 +151,8 @@ async def require_transport_window(
         now.date() != binding.budget_day
         or now >= work_deadline
         or not work_deadline < cleanup_deadline < binding.deadline
-        or await _eligible_calendar(session, now) != binding.calendar_id
     ):
+        raise ValueError("OFF_SESSION_SOL_WINDOW_CLOSED")
+    window = await _require_window(session, now)
+    if (window["calendar_id"], window["deadline"]) != (binding.calendar_id, binding.deadline):
         raise ValueError("OFF_SESSION_SOL_WINDOW_CLOSED")

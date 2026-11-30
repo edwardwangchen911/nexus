@@ -1,6 +1,6 @@
 """Frozen identity for one explicitly selected research-only Sol request."""
 
-from datetime import UTC, date, datetime, time
+from datetime import date, datetime, timedelta
 from typing import Annotated, Final, Literal
 from uuid import UUID
 
@@ -104,8 +104,8 @@ def binding_for(row: ManualPaperRequest) -> SingleSolBinding:
             raise ValueError
         if binding.deadline.utcoffset() is None or binding.deadline.date() != binding.budget_day:
             raise ValueError
-        if isinstance(binding, OffSessionSingleSolBinding) and binding.deadline != datetime.combine(
-            binding.budget_day, time.max, UTC
+        if isinstance(binding, OffSessionSingleSolBinding) and (
+            binding.deadline.utcoffset() != timedelta(0) or row.requested_at >= binding.deadline
         ):
             raise ValueError
         return binding

@@ -1415,11 +1415,11 @@ completed仅表示原生研究已终结。逐事件双审/采纳、按kind消费
 
 回滚需使用理解 0117 与 v5 事实的维护镜像。维护模式拒绝新注册、派发和 Worker 调用，仅允许原事实读回及符合条件的原身份收尾；存在 v5 记录时禁止降级到 0116。镜像切换验收必须保留非空 v4/v5 及未知共存记录，核对正式→维护→正式的完整事实一致性，不能用空库或源码开关测试代替。
 
-0142 的 `off-session` 策略仅供已授权的一笔非交易日单股纯 Sol 研究。正式数据库的同一时点既要证明纽约当地日无交易，也要证明 UTC 账日没有自然槽。按原 $13 共享预算预留，原 once 及历史未知占用继续保留。
+0142 的 `off-session` 策略仅供已授权的一笔盘外单股纯 Sol 研究。正式时段以完整 XNYS 权威的实际开收盘为准，研究截止冻结为下一次开盘和原 UTC 日结束两者中较早的时点。按原 $13 共享预算预留，并保护 UTC 账日仍未覆盖的自然义务，包括一次自然增量。原 once 及历史未知占用继续保留。
 
 ```sh
 .venv/bin/nexus-engine-manual-paper inspect-single-sol-intent --admission-policy off-session --instrument-id <证券UUID>
 .venv/bin/nexus-engine-manual-paper start-single-sol --admission-policy off-session --instrument-id <同一证券UUID> --idempotency-key <同一次授权的唯一键> --expected-intent-hash <原摘要>
 ```
 
-正式读回请求、单股 Run、Job 和账日预留后才算完成接单验收。结果不明时沿原键或请求 ID 核对；跨 UTC 日后只允许原已发送阶段收尾和结算。研究材料仅可供纯研究查阅。已有 0142 请求时（包括仅排队的请求），回退使用理解同一 schema 的禁发维护镜像。
+正式读回请求、单股 Run、Job 和账日预留后才算完成接单验收。结果不明时沿原键或请求 ID 核对。开盘或跨 UTC 日后禁止新发送，已发送阶段按原编号收尾和结算。研究材料仅可供纯研究查阅。已有 0142 请求时（包括仅排队的请求），回退使用理解同一 schema 的禁发维护镜像。
