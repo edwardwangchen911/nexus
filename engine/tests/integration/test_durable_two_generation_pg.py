@@ -49,6 +49,7 @@ from nexus.research.durable_sec_index_storage import persist_durable_index_archi
 from nexus.settings import AgentRuntimeMode
 from pydantic import SecretStr
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
@@ -638,6 +639,31 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 )
                 return
             if index:
+                # These two sessions predate the migration installed in this database.
+                # The historical tariff binding still rejects an expired price, even
+                # though the current admission check treats its age as informational.
+                decision_at = controller.now()
+                async with factory() as db:
+                    pricing = (
+                        await db.execute(
+                            text("""
+                                SELECT public.nexus_sol_price_policy_cutover(),
+                                       public.nexus_sol_paid_price_status(:model,:at,NULL),
+                                       public.nexus_sol_frozen_price_valid(:model,:at,:at),
+                                       public.nexus_sol_frozen_price_valid(
+                                           :model,:at,public.nexus_sol_price_policy_cutover()
+                                       )
+                                """),
+                            {"model": original_model.id, "at": decision_at},
+                        )
+                    ).one()
+                cutover_at, admission_price_status, historical_valid, current_valid = pricing
+                assert decision_at < cutover_at
+                assert (admission_price_status, historical_valid, current_valid) == (
+                    "ok",
+                    False,
+                    True,
+                )
 
                 async def row_counts():
                     async with factory() as counts_db:
@@ -654,24 +680,21 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                         )
 
                 before_expired = await row_counts()
-                expired = await run(
-                    settings.model_copy(
-                        update={"agent_paper_formal_model_config_id": original_model.id}
-                    ),
-                    argparse.Namespace(
-                        action="admit-batch",
-                        batch_id=batch.id,
-                        materials_snapshot_id=UUID(material["snapshot_id"]),
-                        calendar_authority_id=CALENDAR_ID,
-                    ),
-                )
-                assert expired["status"] == "blocked", expired
+                before_expired_calls = list(calls)
+                with pytest.raises(DBAPIError, match="ROUTINE_BUDGET_CREDIT_UNPROVEN"):
+                    await run(
+                        settings.model_copy(
+                            update={"agent_paper_formal_model_config_id": original_model.id}
+                        ),
+                        argparse.Namespace(
+                            action="admit-batch",
+                            batch_id=batch.id,
+                            materials_snapshot_id=UUID(material["snapshot_id"]),
+                            calendar_authority_id=CALENDAR_ID,
+                        ),
+                    )
                 assert await row_counts() == before_expired
-                print(
-                    "EXPIRED_CHILD_PRICE_ZERO_ROWS="
-                    + json.dumps(dict(result=expired, counts=before_expired)),
-                    flush=True,
-                )
+                assert calls == before_expired_calls
             if budget_pressure is True:
                 # Two unrelated original reservations occupy this UTC day. They
                 # never receive a route or transport; the isolated ledger is real.
