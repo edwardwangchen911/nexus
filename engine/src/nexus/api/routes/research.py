@@ -469,6 +469,8 @@ async def _hydrate_response(
             from nexus.agents.platform_native import native_platform_semantics
             from nexus.agents.platform_profile import read_sol_business_profile
             from nexus.agents.research_stages.proof import read_terminal_proof
+            from nexus.agents.research_stages.protocol import ProtocolRejected
+            from nexus.api.research_failure import verify_original_increment_failure
 
             try:
                 model = await read_sol_business_profile(
@@ -476,9 +478,24 @@ async def _hydrate_response(
                 )
                 if model is None or not await native_platform_semantics(session, run, model):
                     raise ValueError("PLATFORM_NATIVE_SYNTHESIS_AUTHORITY_INVALID")
-                proof = await read_terminal_proof(session, run_id=run.id, now=reader.read_at)
-                if proof is None or (run.settled_cost_usd is not None and not proof.budget_settled):
-                    raise ValueError("STAGED_TERMINAL_PROOF_INVALID")
+                try:
+                    proof = await read_terminal_proof(session, run_id=run.id, now=reader.read_at)
+                except ProtocolRejected:
+                    if (
+                        response.status != "failed"
+                        or response.intent is not None
+                        or response.evidence
+                        or not await verify_original_increment_failure(
+                            session, run_id=run.id, now=reader.read_at
+                        )
+                    ):
+                        raise
+                    proof = None
+                else:
+                    if proof is None or (
+                        run.settled_cost_usd is not None and not proof.budget_settled
+                    ):
+                        raise ValueError("STAGED_TERMINAL_PROOF_INVALID")
             except ValueError as error:
                 raise NexusError(
                     ErrorCode.DATA_PARTIAL,
@@ -487,7 +504,8 @@ async def _hydrate_response(
                 ) from error
             response = response.model_copy(update={"billing_mode": "platform_responses"})
             if (
-                response.status == "failed"
+                proof is not None
+                and response.status == "failed"
                 and response.abstention_reason == "model_research_stopped"
             ):
                 from nexus.api.research_failure import read_output_limit_reason

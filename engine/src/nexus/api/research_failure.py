@@ -1,13 +1,31 @@
 """Refine a failed read view from verified frozen facts, without changing accounting."""
 
 import json
+from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.research_stages.proof import TerminalProof
 from nexus.agents.research_stages.protocol import evidence_digest
+from nexus.monitoring import original_occupancy
+from nexus.persistence.models.monitoring import MonitorIncrement
+
+
+async def verify_original_increment_failure(
+    session: AsyncSession, *, run_id: UUID, now: datetime
+) -> bool:
+    """Read the existing audited disposition for the exact closed original run."""
+    if run_id != original_occupancy.RUN_ID:
+        return False
+    account_id = await session.scalar(
+        select(MonitorIncrement.account_id).where(MonitorIncrement.run_id == run_id)
+    )
+    return account_id is not None and await original_occupancy.accepted(
+        session, run_id=run_id, account_id=account_id, now=now
+    )
 
 
 async def read_output_limit_reason(
