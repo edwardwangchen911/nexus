@@ -16,6 +16,7 @@ from nexus.agents.persistence import (
     load_actionable_research_output,
     reserve_daily_budget,
 )
+from nexus.agents.platform_usage import platform_reservation_usd
 from nexus.monitoring import auto_increment_policy, source_qualification
 from nexus.ops import manual_paper
 from nexus.ops.agent_paper_loop import AgentPaperLoopSnapshot
@@ -25,6 +26,7 @@ from nexus.ops.manual_paper_host import (
 )
 from nexus.paper import research_request
 from nexus.paper.manual_request import read_manual_request
+from nexus.paper.routine_budget import remaining, scope
 from nexus.paper.single_sol_owner import OFF_SESSION_VERSION
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
 from nexus.persistence.models.backtest import (
@@ -39,18 +41,31 @@ from sqlalchemy.exc import DBAPIError
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("cross_at_headers", "trading_utc_day", "revised_open"),
+    ("cross_at_headers", "trading_utc_day", "revised_open", "fault"),
     [
-        (False, False, None),
-        (True, False, None),
-        (False, True, None),
-        (True, True, None),
-        (False, True, time(7, 59)),
-        (False, True, time(9)),
+        (False, False, None, None),
+        (True, False, None, None),
+        (False, True, None, None),
+        (True, True, None, None),
+        (False, True, time(7, 59), None),
+        (False, True, time(9), None),
+        (False, False, None, "legacy_worker"),
+        (False, False, None, "lost_authorization_ack"),
+        (False, False, None, "unknown_transport"),
+        (False, False, None, "missing_material"),
+        (False, False, None, "lost_prepare_ack"),
+        (False, False, None, "prepare_in_flight"),
+        (False, True, None, "quote_below_fixed_maximum"),
     ],
 )
 async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
-    migrated_database_url, tmp_path, monkeypatch, cross_at_headers, trading_utc_day, revised_open
+    migrated_database_url,
+    tmp_path,
+    monkeypatch,
+    cross_at_headers,
+    trading_utc_day,
+    revised_open,
+    fault,
 ):
     ny = ZoneInfo("America/New_York")
     today = datetime.now(UTC).date()
@@ -167,10 +182,21 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
                 )
                 with pytest.raises(ValueError, match="SINGLE_SOL_NATURAL_BUDGET_PROTECTED"):
                     await single_sol_authority(db, settings, instrument_id=ids[0], off_session=True)
-                # Remove only this test transaction's competing reservation.
-                await db.rollback()
+                if fault != "quote_below_fixed_maximum":
+                    await db.rollback()
         submit = ("start-single-sol", *off_session, "--expected-intent-hash", offer.intent_hash)
         key = ("--idempotency-key", "authorized-off-session")
+        if fault == "quote_below_fixed_maximum":
+            # $2.0904 is left after five original holds and the $0.30
+            # occupant. The intake quote still requires the earlier $2.12192
+            # maximum while no exact future allocation is bound.
+            with pytest.raises(ValueError, match="SINGLE_SOL_NATURAL_BUDGET_PROTECTED"):
+                await call("inspect-single-sol-intent", *off_session)
+            with pytest.raises(ValueError, match="SINGLE_SOL_NATURAL_BUDGET_PROTECTED"):
+                await call(*submit, *key)
+            async with factory.begin() as db:
+                assert await db.scalar(text("SELECT count(*) FROM manual_paper_requests")) == 0
+            return
         concurrent = await asyncio.gather(
             call(*submit, *key), call(*submit, *key), return_exceptions=True
         )
@@ -189,7 +215,32 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
         with pytest.raises(ValueError, match="OFF_SESSION_SOL_ONCE_CONSUMED"):
             await call(*submit, "--idempotency-key", "another-key")
 
-        if not cross_at_headers and revised_open is None:
+        if fault == "missing_material":
+            from nexus.agents import platform_native
+
+            sent, _ = install_sol_http(monkeypatch, store)
+
+            async def unavailable(*args, **kwargs):
+                raise ValueError("PLATFORM_NATIVE_INPUT_REQUIRED")
+
+            monkeypatch.setattr(platform_native, "native_run_allocation", unavailable)
+            with pytest.raises(ValueError, match="PLATFORM_NATIVE_INPUT_REQUIRED"):
+                await dispatch_pure_research_request(
+                    settings, request_id=receipt.request_id, calendar_authority_id=calendar
+                )
+            async with factory.begin() as db:
+                for table in (
+                    "agent_research_runs",
+                    "agent_daily_budget_reservations",
+                    "research_request_manifests",
+                    "research_stage_route",
+                    "research_stage_authorization",
+                ):
+                    assert await db.scalar(text(f"SELECT count(*) FROM {table}")) == 0
+            assert sent == []
+            return
+
+        if not cross_at_headers and revised_open is None and fault is None:
             config = Config("engine/alembic.ini")
             with pytest.raises(DBAPIError, match="OFF_SESSION_SOL_DOWNGRADE_FORBIDDEN"):
                 await asyncio.to_thread(command.downgrade, config, "0141_sol_price_authority")
@@ -280,10 +331,99 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
                 await trace("http11.send_request_headers.started", {})
             await trace("http11.send_request_headers.complete", {})
 
-        sent, clients = install_sol_http(monkeypatch, store, before_headers=at_headers)
-        assert await dispatch_pure_research_request(
-            settings, request_id=receipt.request_id, calendar_authority_id=calendar
+        from nexus.agents.research_stages.executor import StagedCommitUnconfirmed
+
+        if fault == "legacy_worker":
+            from nexus.agents import platform_stage_accounting as accounting
+
+            original_binding = accounting.platform_authorization_binding
+
+            async def legacy_version(*args, **kwargs):
+                return (await original_binding(*args, **kwargs)) | {"version": 2}
+
+            monkeypatch.setattr(accounting, "platform_authorization_binding", legacy_version)
+        elif fault in {"lost_prepare_ack", "prepare_in_flight"}:
+            from sqlalchemy.ext.asyncio import AsyncSessionTransaction
+
+            prepare = research_request.prepare_research_request
+            transaction_exit = AsyncSessionTransaction.__aexit__
+
+            async def pause_or_mark(session, *args, **kwargs):
+                result = await prepare(session, *args, **kwargs)
+                if fault == "prepare_in_flight":
+                    async with factory.begin() as observer:
+                        pending = await observer.get(ManualPaperRequest, receipt.request_id)
+                        assert pending is not None
+                        assert (await read_manual_request(observer, pending)).status == "preparing"
+                        assert (
+                            await observer.scalar(text("SELECT count(*) FROM research_stage_route"))
+                            == 0
+                        )
+                        assert (
+                            await observer.scalar(
+                                text("SELECT count(*) FROM agent_daily_budget_reservations")
+                            )
+                            == 0
+                        )
+                else:
+                    session.info["isolated_lose_prepare_ack"] = True
+                return result
+
+            async def lost_prepare_exit(transaction, exc_type, exc, tb):
+                committed = not transaction.nested and transaction.session.info.pop(
+                    "isolated_lose_prepare_ack", False
+                )
+                await transaction_exit(transaction, exc_type, exc, tb)
+                if committed:
+                    raise RuntimeError("isolated prepare acknowledgement lost")
+
+            monkeypatch.setattr(research_request, "prepare_research_request", pause_or_mark)
+            monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", lost_prepare_exit)
+        elif fault == "lost_authorization_ack":
+            from nexus.agents.research_stages.protocol import StagedProtocol
+
+            original_commit = StagedProtocol._commit
+            injected = False
+
+            async def lost(self, session, scope_id):
+                nonlocal injected
+                authorized = (
+                    not injected
+                    and await session.scalar(
+                        text("SELECT count(*) FROM research_stage_authorization")
+                    )
+                    == 1
+                )
+                await original_commit(self, session, scope_id)
+                if authorized:
+                    injected = True
+                    raise RuntimeError("isolated authorization acknowledgement lost")
+
+            monkeypatch.setattr(StagedProtocol, "_commit", lost)
+
+        async def after_headers(payload):
+            if fault == "unknown_transport":
+                import httpx
+
+                raise httpx.ReadTimeout("isolated response lost after send")
+
+        sent, clients = install_sol_http(
+            monkeypatch, store, before_headers=at_headers, on_request=after_headers
         )
+        if fault == "lost_prepare_ack":
+            with pytest.raises(RuntimeError, match="isolated prepare acknowledgement lost"):
+                await dispatch_pure_research_request(
+                    settings, request_id=receipt.request_id, calendar_authority_id=calendar
+                )
+        elif fault in {"legacy_worker", "lost_authorization_ack"}:
+            with pytest.raises(StagedCommitUnconfirmed, match="AUTHORIZATION_COMMIT_UNCONFIRMED"):
+                await dispatch_pure_research_request(
+                    settings, request_id=receipt.request_id, calendar_authority_id=calendar
+                )
+        else:
+            assert await dispatch_pure_research_request(
+                settings, request_id=receipt.request_id, calendar_authority_id=calendar
+            )
         async with factory.begin() as db:
             row = await db.get(ManualPaperRequest, receipt.request_id)
             assert row.contract_version == OFF_SESSION_VERSION
@@ -311,18 +451,60 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
             reserve = (
                 await db.execute(
                     text("""SELECT b.business_date,b.state,b.reserved_usd,g.maximum,g.daily_limit,
-                g.day_is_session
+                g.day_is_session,a.reserved_cost_usd,rt.platform_binding,m.platform_profile
                 FROM agent_daily_budget_reservations b
                 JOIN routine_budget_scopes g ON g.budget_day=b.business_date
+                JOIN agent_research_runs a ON a.id=b.run_id
+                JOIN research_stage_route rt ON rt.run_id=a.id
+                JOIN agent_model_configs m ON m.id=a.model_config_id
                 WHERE b.run_id=:run"""),
                     {"run": member.run_id},
                 )
             ).one()
             assert reserve.business_date == target.date()
             assert reserve.day_is_session is trading_utc_day
-            assert reserve.reserved_usd == reserve.maximum
+            assert reserve.platform_binding["version"] == 2
+            allocation = reserve.platform_binding["allocation"]
+            assert (
+                reserve.reserved_usd
+                == reserve.reserved_cost_usd
+                == platform_reservation_usd(
+                    allocation["stage_input_upper_bounds"],
+                    allocation["output_limit"],
+                    price_record=reserve.platform_profile["price_record"],
+                )
+            )
+            assert reserve.reserved_usd < reserve.maximum
+            if trading_utc_day:
+                assert reserve.reserved_usd < Decimal("2.0904") < reserve.maximum
             assert reserve.daily_limit == 13
-            if cross_at_headers or revised_open is not None:
+            guard = await scope(db, target.date())
+            assert guard is not None
+            future, credited = await remaining(db, guard, now=target)
+            assert len(future) == (5 if trading_utc_day else 0)
+            assert not credited
+            if fault not in {None, "prepare_in_flight"}:
+                assert not member.usage_known and reserve.state == "reserved"
+                authorizations = await db.scalar(
+                    text("SELECT count(*) FROM research_stage_authorization")
+                )
+                assert authorizations == (
+                    0 if fault in {"legacy_worker", "lost_prepare_ack"} else 1
+                )
+                if fault == "lost_prepare_ack":
+                    assert view.status == "active"
+                    assert (
+                        await db.scalar(
+                            text(
+                                "SELECT count(*) FROM audit_events "
+                                "WHERE action='research.request_failure' "
+                                "AND payload->>'request_id'=:request"
+                            ),
+                            {"request": str(receipt.request_id)},
+                        )
+                        == 0
+                    )
+            elif cross_at_headers or revised_open is not None:
                 assert view.status in {"failed", "unknown", "unavailable"}
                 assert reserve.state in {"reserved", "settled"}
             else:
@@ -347,13 +529,22 @@ async def test_weekend_pure_research_uses_one_owner_and_shared_reservation(
                     await source_qualification.load_qualified_source(
                         db, account_id=settings.agent_paper_account_id, output_id=output, now=now
                     )
-        if revised_open is not None:
+        if (
+            fault in {"legacy_worker", "lost_authorization_ack", "lost_prepare_ack"}
+            or revised_open is not None
+        ):
             assert sent == []
         else:
             assert sent == (
-                ["research"] if cross_at_headers else ["research", "critique", "synthesis"]
+                ["research"]
+                if cross_at_headers or fault == "unknown_transport"
+                else ["research", "critique", "synthesis"]
             )
         assert all(client.is_closed for client in clients)
+        if fault is None and not cross_at_headers and revised_open is None:
+            config = Config("engine/alembic.ini")
+            with pytest.raises(DBAPIError, match="FROZEN_SOL_COMPATIBLE_READER_ROLLBACK_REQUIRED"):
+                await asyncio.to_thread(command.downgrade, config, "0142_off_session_single_sol")
     finally:
         await factory.kw["bind"].dispose()
 

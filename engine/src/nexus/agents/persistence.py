@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
 if TYPE_CHECKING:
+    from nexus.agents.platform_wire import PlatformAllocation
     from nexus.paper.economic_budget_hold import AllocationRequest
 
 from pydantic import ValidationError
@@ -96,6 +97,7 @@ _ADMISSION_SCHEMA_VERSION = "agent_research_run_v1"
 class ResearchAdmission:
     run: AgentResearchRunRecord
     replayed: bool
+    native_allocation: "PlatformAllocation | None" = None
 
     @property
     def run_id(self) -> UUID:
@@ -1434,6 +1436,25 @@ async def _admit_research_run(
         input_tokens=None,
         output_tokens=None,
     )
+    from nexus.paper.single_sol_owner import OFF_SESSION_ACTOR
+
+    allocation = None
+    if actor_id == OFF_SESSION_ACTOR:
+        if not (formal_stage_capacity and research_only and route == "off-session-single-sol-v1"):
+            raise ValueError("PLATFORM_NATIVE_OWNER_REQUIRED")
+        from nexus.agents.platform_native import native_reservation_usd, native_run_allocation
+
+        # The regular tools require a SQL-visible run identity. Give them one
+        # inside a savepoint, then discard it before the immutable final insert.
+        preview = await session.begin_nested()
+        try:
+            session.add(run)
+            await session.flush()
+            allocation = await native_run_allocation(session, run=run, model=model)
+        finally:
+            await preview.rollback()
+        worst_case = native_reservation_usd(model, allocation)
+        run.reserved_cost_usd = worst_case
     session.add(run)
     await session.flush()
     if formal_stage_capacity:
@@ -1478,7 +1499,7 @@ async def _admit_research_run(
     )
     claim.response_payload = {"run_id": str(run.id), "status": "prepared"}
     await session.flush()
-    return ResearchAdmission(run=run, replayed=False)
+    return ResearchAdmission(run=run, replayed=False, native_allocation=allocation)
 
 
 async def _verify_capacity_replay_binding(

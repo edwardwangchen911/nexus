@@ -695,10 +695,16 @@ async def _dispatch_pure_research_request(
                     assert row is not None
                     await finish_research_request(session, row=row, cancel_unused=True)
             return True
+        preparation_complete = False
         try:
             async with factory.begin() as session:
                 view = await prepare_research_request(session, settings, request_id=request_id)
+                preparation_complete = True
         except Exception as error:
+            if row.contract_version == OFF_SESSION_VERSION and preparation_complete:
+                # The final transaction exit may have lost a successful commit
+                # acknowledgement. Leave the original identity for readback.
+                raise
             # This transaction has no external calls, so its rollback proves no model started.
             # A secondary receipt write must not replace the preparation failure.
             primary = error

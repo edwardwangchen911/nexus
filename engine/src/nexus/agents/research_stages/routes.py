@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from sqlalchemy import select, text
@@ -31,6 +31,9 @@ from nexus.persistence.models.manual_paper import ManualPaperRequest
 from nexus.persistence.models.monitoring import MonitorIncrement
 from nexus.persistence.models.paper import AgentPaperCycleRecord
 from nexus.persistence.models.runtime import Job
+
+if TYPE_CHECKING:
+    from nexus.agents.platform_wire import PlatformAllocation
 
 VERSION = "research-stages-v1"
 _SINGLE_RESEARCH_VERSION = {
@@ -167,10 +170,16 @@ async def ensure_routes(session: AsyncSession) -> None:
 
 
 async def register_prepared_runs(
-    session: AsyncSession, run_ids: Sequence[UUID], *, platform_credential: Any = None
+    session: AsyncSession,
+    run_ids: Sequence[UUID],
+    *,
+    platform_credential: Any = None,
+    frozen_allocation: PlatformAllocation | None = None,
 ) -> None:
     """Called inside the original preparation transaction, before Jobs become visible."""
     await ensure_routes(session)
+    if frozen_allocation is not None and len(run_ids) != 1:
+        raise ProtocolRejected("PLATFORM_NATIVE_OWNER_REQUIRED")
     for run_id in run_ids:
         run = required(await session.get(AgentResearchRunRecord, run_id))
         job = (
@@ -203,10 +212,17 @@ async def register_prepared_runs(
         if model.platform_profile is not None:
             from nexus.agents.platform_native import freeze_native_route_binding
 
-            if kind not in {"formal", "independent", "increment"}:
+            if kind not in {"formal", "independent", "increment"} or (
+                frozen_allocation is not None
+                and (kind != "independent" or run.actor_id != OFF_SESSION_ACTOR)
+            ):
                 raise ProtocolRejected("PLATFORM_NATIVE_OWNER_REQUIRED")
             binding = await freeze_native_route_binding(
-                session, run=run, model=model, credential=platform_credential
+                session,
+                run=run,
+                model=model,
+                credential=platform_credential,
+                frozen_allocation=frozen_allocation,
             )
             await session.execute(
                 text(
@@ -312,8 +328,14 @@ async def selected_route(session: AsyncSession, job_id: UUID) -> Mapping[str, An
 
 
 async def register_new_prepared_runs(
-    session: AsyncSession, run_ids: Sequence[UUID], *, platform_credential: Any = None
+    session: AsyncSession,
+    run_ids: Sequence[UUID],
+    *,
+    platform_credential: Any = None,
+    frozen_allocation: PlatformAllocation | None = None,
 ) -> None:
+    if frozen_allocation is not None and (len(run_ids) != 1 or platform_credential is None):
+        raise ProtocolRejected("PLATFORM_NATIVE_OWNER_REQUIRED")
     for run_id in run_ids:
         job = (
             await session.scalars(select(Job).where(Job.payload["run_id"].astext == str(run_id)))
@@ -328,9 +350,18 @@ async def register_new_prepared_runs(
             {"job": job.id},
         )
         if born and await formal_stage_job_qualified(session, job):
-            if platform_credential is None:
+            if frozen_allocation is not None:
+                await register_prepared_runs(
+                    session,
+                    (run_id,),
+                    platform_credential=platform_credential,
+                    frozen_allocation=frozen_allocation,
+                )
+            elif platform_credential is None:
                 await register_prepared_runs(session, (run_id,))
             else:
                 await register_prepared_runs(
                     session, (run_id,), platform_credential=platform_credential
                 )
+        elif frozen_allocation is not None:
+            raise ProtocolRejected("STAGED_PREPARATION_NOT_QUALIFIED")
