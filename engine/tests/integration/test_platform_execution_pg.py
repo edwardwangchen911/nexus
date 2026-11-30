@@ -181,6 +181,15 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
             (tmp_path / PLATFORM_KEY_PATH).write_text("synthetic-changed-key")
         if mode == "missing_cache":
             del event["response"]["usage"]["input_tokens_details"]["cache_write_tokens"]
+        if payload["stage"] == "synthesis":
+            if mode == "usage_missing":
+                del event["response"]["usage"]
+            elif mode == "usage_shape":
+                event["response"]["usage"] = "PRIVATE_USAGE_SENTINEL"
+            elif mode == "usage_counters":
+                event["response"]["usage"]["input_tokens"] = "PRIVATE_USAGE_SENTINEL"
+            elif mode == "usage_total":
+                event["response"]["usage"]["total_tokens"] = 379
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
@@ -305,6 +314,21 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
                         assert readback["http_failure_facts"] == facts.model_dump(mode="json")
                         assert "PRIVATE_SENTINEL" not in json.dumps(output.payload)
                         assert len(wires) == len(clients) == 1
+                    if mode.startswith("usage_"):
+                        failure = (
+                            await s.execute(
+                                text(
+                                    "SELECT payload FROM audit_events "
+                                    "WHERE action='research.stage_failure' "
+                                    "AND payload->>'run_id'=:run"
+                                ),
+                                {"run": admitted["run_id"]},
+                            )
+                        ).scalar_one()
+                        assert failure["stage"] == 3
+                        assert failure["failure_phase"] == "transport"
+                        assert failure["response_usage_rejection"] == mode.removeprefix("usage_")
+                        assert "PRIVATE_USAGE_SENTINEL" not in json.dumps(failure)
                     assert (
                         await s.scalar(
                             text(
@@ -315,7 +339,10 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
                         )
                         == protected
                     )
-                    assert seen == ([] if mode.startswith("wait_") else [("platform", "research")])
+                    expected = [] if mode.startswith("wait_") else [("platform", "research")]
+                    if mode.startswith("usage_"):
+                        expected.extend([("platform", "critique"), ("platform", "synthesis")])
+                    assert seen == expected
                     assert all(c.is_closed for c in clients)
                     return
                 assert (
@@ -397,6 +424,21 @@ async def test_renewed_price_full_worker_http_and_fail_closed_matrix(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["http_400", "http_401", "http_429", "http_502"])
 async def test_http_failure_survives_real_worker_output_and_normal_inspection(
+    migrated_database_url, monkeypatch, tmp_path, mode
+):
+    await test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
+        migrated_database_url,
+        monkeypatch,
+        tmp_path,
+        mode,
+        True,
+        price_version=CURRENT_PLATFORM_PRICE_VERSION,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["usage_missing", "usage_shape", "usage_counters", "usage_total"])
+async def test_rejected_terminal_usage_preserves_the_specific_audit_without_settling(
     migrated_database_url, monkeypatch, tmp_path, mode
 ):
     await test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
