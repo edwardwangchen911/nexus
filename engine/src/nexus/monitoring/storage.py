@@ -190,6 +190,7 @@ async def mark_trigger_blocked(
         "MONITOR_UNKNOWN_USAGE",
         "MONITOR_INPUTS_UNAVAILABLE",
         "SINGLE_MONITOR_INCREMENT_ONCE_CONSUMED",
+        "DURABLE_SEC_DAY_ALREADY_CLAIMED",
     }:
         raise ValueError("MONITOR_BLOCK_REASON_INVALID")
     trigger = await session.get(MonitorTrigger, trigger_id)
