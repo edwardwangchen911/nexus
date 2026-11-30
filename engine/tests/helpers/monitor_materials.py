@@ -22,6 +22,7 @@ async def prepared_materials(
     independent=False,
     exhibit_text="",
     forward=False,
+    monitoring_lifetime_days=None,
 ):
     factory, settings, store, captured, pointer = await installed(
         database_url,
@@ -30,6 +31,7 @@ async def prepared_materials(
         kinds=("disclosure",) if sec_only else ("price", "disclosure"),
         independent=independent,
         listed_history=forward,
+        monitoring_lifetime_days=monitoring_lifetime_days,
     )
     monkeypatch.setattr(
         "nexus.monitoring.filing_archive.configured_exhibit_store", lambda session: store

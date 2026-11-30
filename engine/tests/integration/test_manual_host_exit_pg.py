@@ -262,7 +262,8 @@ async def test_normal_research_exit_allows_immediate_next_preparation(
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     try:
         first = await run_pure_research_once(settings, idempotency_key="first-complete")
@@ -317,7 +318,8 @@ async def test_exited_host_does_not_release_unknown_usage(
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", unknown)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     try:
         with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):

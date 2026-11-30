@@ -67,6 +67,8 @@ async def test_legacy_mixed_pause_after_stage_one_has_no_next_send(
 
     # The existing normal fixture is dated; all original observations are authored
     # at one recent legal session. New policy facts still use actual PostgreSQL time.
+    # Give the synthetic parent four days so a Friday fixture stays valid on Monday.
+    monitoring_lifetime_days = 4
     at = datetime.now(UTC).replace(hour=15, minute=0, second=0, microsecond=0) - timedelta(days=1)
     while at.weekday() > 4:
         at -= timedelta(days=1)
@@ -81,7 +83,12 @@ async def test_legacy_mixed_pause_after_stage_one_has_no_next_send(
         from nexus.monitoring.batches import scan_stock_batch
 
         factory, settings, store, captured, pointer = await batches.installed(
-            migrated_database_url, monkeypatch, tmp_path, added=0, independent=True
+            migrated_database_url,
+            monkeypatch,
+            tmp_path,
+            added=0,
+            independent=True,
+            monitoring_lifetime_days=monitoring_lifetime_days,
         )
         async with factory.begin() as session:
             scanned = await scan_stock_batch(
@@ -112,6 +119,7 @@ async def test_legacy_mixed_pause_after_stage_one_has_no_next_send(
             tmp_path,
             sec_only=sec_primary is True,
             independent=True,
+            monitoring_lifetime_days=monitoring_lifetime_days,
         )
     factory.kw.setdefault("info", {})["sec_exhibit_store"] = store
     monkeypatch.setattr(durable, "configured_exhibit_store", lambda session: store)
@@ -221,7 +229,9 @@ async def test_legacy_mixed_pause_after_stage_one_has_no_next_send(
                 now=received,
             )
             # Current fresh source and active policy must actually permit this run.
-            # Thus the next-stage rejection below cannot pass merely due to stale SEC.
+            # The next-stage rejection must be caused by the pause, not expiry.
+            db_now = await session.scalar(select(func.clock_timestamp()))
+            assert plan.effective_at <= db_now < plan.valid_until
             assert await require_new_send(session, member.run_id) is (not pure_price)
             if pause:
                 await durable.change_state(

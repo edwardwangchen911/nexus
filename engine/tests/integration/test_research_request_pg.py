@@ -408,7 +408,8 @@ async def test_normal_v11_bounded_host_three_stages_each_without_calendar_or_sch
         thread.run.side_effect = sdk_response
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
 
     async def no_calendar(*a, **kw):
@@ -608,7 +609,8 @@ async def test_secondary_close_failure_preserves_primary_and_committed_unused_ca
     monkeypatch.setattr("nexus.ops.agent_paper_once.run_cycle_job_once", worker)
     monkeypatch.setattr("nexus.paper.research_request.finish_research_request", close)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     try:
         with pytest.raises(RuntimeError) as captured:
@@ -767,7 +769,8 @@ async def test_pure_expired_native_attempt_preserves_unknown_budget_and_blocks_n
     monkeypatch.setattr(worker, "execute_and_finalize_job", disappear)
     monkeypatch.setattr(executor, "execute_and_finalize_job", disappear)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     try:
         with pytest.raises(type(failure)) as captured:
@@ -986,7 +989,8 @@ async def test_preclaim_refusal_records_safe_reason_and_only_continues_after_nat
         raise ValueError("private-close-canary")
 
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     monkeypatch.setattr("nexus.agents.capacity_cycle.prepare_cycle_capacity_pool", reject)
     if not typed:
