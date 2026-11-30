@@ -9,11 +9,19 @@ import asyncio
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 
 class StreamProtocolError(ValueError):
     """Fixed safe code only; never include provider error text or response content."""
+
+
+class ResponseUsageRejected(StreamProtocolError):
+    """Keep the existing failure code and retain a safe diagnostic for the audit."""
+
+    def __init__(self, reason: Literal["missing", "shape", "counters", "total"]) -> None:
+        super().__init__("RESPONSES_USAGE_UNKNOWN")
+        self.reason = reason
 
 
 class ResponsesStreamFacts:
@@ -62,15 +70,17 @@ class ResponsesStreamFacts:
             raise StreamProtocolError("RESPONSES_STATUS_MISMATCH")
         self.terminal_status = status
         usage = response.get("usage")
+        if usage is None:
+            raise ResponseUsageRejected("missing")
         if not isinstance(usage, Mapping):
-            raise StreamProtocolError("RESPONSES_USAGE_UNKNOWN")
+            raise ResponseUsageRejected("shape")
         counts = tuple(usage.get(key) for key in ("input_tokens", "output_tokens", "total_tokens"))
         if any(type(value) is not int or value < 0 for value in counts):
-            raise StreamProtocolError("RESPONSES_USAGE_UNKNOWN")
+            raise ResponseUsageRejected("counters")
         input_tokens, output_tokens, total_tokens = counts
         assert isinstance(input_tokens, int) and isinstance(output_tokens, int)
         if input_tokens + output_tokens != total_tokens:
-            raise StreamProtocolError("RESPONSES_USAGE_UNKNOWN")
+            raise ResponseUsageRejected("total")
         self.usage = (input_tokens, output_tokens)
 
     def confirm_local_cleanup(self, *, stream_closed: bool, request_task_done: bool) -> None:
