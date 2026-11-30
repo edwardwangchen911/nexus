@@ -388,10 +388,11 @@ async def refresh_candidates(
                 # Fixed vocabulary only: no URL, headers, response text or credentials.
                 code = _failure_code(error)
                 log.warning(
-                    "sec_atom_candidate_unverified stage=%s elapsed_ms=%d code=%s",
+                    "sec_atom_candidate_unverified stage=%s elapsed_ms=%d code=%s operation_id=%s",
                     stage,
                     int((monotonic() - started) * 1000),
                     code,
+                    claim["operation_id"],
                 )
                 if not isinstance(error, Exception):
                     raise

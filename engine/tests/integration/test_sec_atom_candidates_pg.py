@@ -21,6 +21,7 @@ from nexus.ops import sec_atom_candidates as atom
 from nexus.persistence.models.agents import AgentResearchRunRecord
 from nexus.persistence.models.monitoring import MonitorPlan
 from nexus.persistence.models.paper import AgentPaperCycleRecord
+from nexus.persistence.models.runtime import AuditEvent
 from nexus.settings import EngineSettings
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -250,6 +251,14 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
                 ]
                 assert after == counts
             return
+        warnings = []
+        warning = atom.log.warning
+
+        def capture_warning(message, *values):
+            warnings.append(message % values)
+            warning(message, *values)
+
+        monkeypatch.setattr(atom.log, "warning", capture_warning)
         result = await research_monitor.run(settings, args)
         if cross_bucket in ("clock_skew", "parse_invalid"):
             assert result["items"][0]["status"] == "unknown" and len(calls) == 1
@@ -258,13 +267,17 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
             )
             assert all("candidate_hints" not in x for x in result["items"])
             async with factory() as db:
-                assert (
-                    await db.scalar(
-                        text("SELECT count(*) FROM audit_events WHERE action=:action"),
-                        {"action": atom.CLAIM},
+                operation_id = await db.scalar(
+                    select(AuditEvent.payload["operation_id"].astext).where(
+                        AuditEvent.action == atom.CLAIM
                     )
-                    == 1
                 )
+                assert operation_id is not None
+                assert len(warnings) == 1
+                failure_stage = "publication" if cross_bucket == "clock_skew" else "parse"
+                assert f"stage={failure_stage}" in warnings[0]
+                assert f"operation_id={operation_id}" in warnings[0]
+                assert "test@example.invalid" not in warnings[0]
                 assert (
                     await db.scalar(
                         text("SELECT count(*) FROM data_snapshots WHERE source=:source"),
