@@ -71,6 +71,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "sec_refresh_slot_guard",
         "sec_refresh_dispatch_fenced",
         "sec_refresh_crosses_cutoff",
+        "daily_handoff",
     ],
     ids=[
         "two-generations",
@@ -87,6 +88,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "sec-refresh-respects-slot",
         "sec-refresh-refuses-prior-dispatch",
         "sec-refresh-rolls-back-marker-at-cutoff",
+        "bound-event-daily-handoff",
     ],
 )
 async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor(
@@ -102,6 +104,7 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
     at = datetime(2026, 11, 11, 15, tzinfo=UTC)
     sessions = (datetime(2026, 11, 12, 15, tzinfo=UTC), datetime(2026, 11, 13, 15, tzinfo=UTC))
     host_handoff = budget_pressure == "host_handoff"
+    daily_handoff = budget_pressure == "daily_handoff"
     if host_handoff:
         sessions = (sessions[0].replace(hour=14, minute=24),)
     assert all(t < datetime.now(UTC) and t.weekday() < 5 for t in sessions)
@@ -284,6 +287,10 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
             for role in body.get("roles", ()):
                 role["vote"] = "support"
             add_mixed_fields(body, payload)
+            if daily_handoff and payload["stage"] == "research":
+                for role in body["roles"]:
+                    for item in (role.get("mixed_event_proposal") or {}).get("items", ()):
+                        item["status"] = "unresolved"
             context = disclosure_from_inputs(payload["frozen_inputs"])
             baseline = context.get("baseline") if isinstance(context, dict) else None
             baseline_states.append((payload["stage"], context))
@@ -1159,6 +1166,23 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
             assert await confirm_monitor_shutdown(
                 settings, account_id=pointer.account_id, trigger_id=UUID(batch.trigger_ids[0])
             )
+            if daily_handoff:
+                await _assert_bound_daily_handoff(
+                    factory,
+                    settings,
+                    controller,
+                    captured,
+                    pointer,
+                    batch,
+                    event,
+                    run_ids[-1],
+                    day,
+                    at.date(),
+                    store,
+                    monkeypatch,
+                    synchronized_worker,
+                )
+                return
             async with factory() as db:
                 child = await db.get(AgentResearchRunRecord, run_ids[-1])
                 assert child.status == "completed"
@@ -1357,3 +1381,224 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
         assert len(set(run_ids)) == 2 and len(set(plan_ids)) == 3 and len(set(event_ids)) == 2
     finally:
         await factory.kw["bind"].dispose()
+
+
+async def _assert_bound_daily_handoff(
+    factory,
+    settings,
+    clock,
+    captured,
+    pointer,
+    batch,
+    event,
+    original_run_id,
+    day,
+    prior_session,
+    store,
+    monkeypatch,
+    worker,
+):
+    from integration.test_sol_native_stage_pg import install_sol_http
+    from nexus.agents.platform_native import credential_for_preparation
+    from nexus.api.durable_sec import read_event_research_status
+    from nexus.paper.agent_cycle import (
+        finish_schwab_agent_paper_trigger,
+        reserve_schwab_agent_paper_trigger,
+        start_schwab_agent_paper_cycle,
+    )
+    from nexus.paper.agent_cycle_authority import load_quasi_realtime_cycle_authority
+    from nexus.paper.candidate_batch import load_agent_paper_candidate_batch
+    from nexus.paper.routine_budget import scope
+    from nexus.paper.single_sol_obligations import original_slot
+    from nexus.persistence.models.agents import AgentResearchOutputRecord
+    from nexus.persistence.models.data import DataSnapshot
+    from nexus.persistence.models.monitoring import MonitorDailyEventReceipt
+    from nexus.persistence.models.sec_daily import SecDurableDailyEventReceipt
+
+    slot = original_slot(day.date())
+    factory.configure(info={**factory.kw.get("info", {}), "engine_settings": settings})
+
+    async with factory.begin() as db:
+        original = await db.get(AgentResearchRunRecord, original_run_id)
+        original_cost = original.settled_cost_usd
+        assert original.status == "completed" and original_cost == Decimal("0.0897")
+        original_output = await db.scalar(
+            select(AgentResearchOutputRecord).where(
+                AgentResearchOutputRecord.run_id == original_run_id,
+                AgentResearchOutputRecord.role.is_(None),
+                AgentResearchOutputRecord.status == "completed",
+            )
+        )
+        assert original_output is not None
+        original_output_hash = original_output.content_hash
+        original_reserve = await db.scalar(
+            select(AgentDailyBudgetReservationRecord).where(
+                AgentDailyBudgetReservationRecord.run_id == original_run_id,
+            )
+        )
+        assert original_reserve.state == "settled"
+        assert original_reserve.settled_usd == original_cost
+        assert await read_event_research_status(db, event, clock.now()) == "bound"
+        assert not await db.scalar(select(SecEventConsumptionReceipt.id))
+        now = max(slot, clock.now() + timedelta(seconds=1))
+        assert now < slot + timedelta(minutes=5)
+        candidate_scope = await load_agent_paper_candidate_batch(
+            db, batch_id=settings.agent_paper_candidate_batch_id
+        )
+        old_notice_ids = set(await db.scalars(select(OutboxEvent.id)))
+        await clock.set(db, now, running=False, refresh_defaults=True)
+    captured["clock"][0] = now
+    monkeypatch.setattr(candidate, "AT", now)
+    for instrument_id in candidate_scope.instrument_ids:
+        if instrument_id != pointer.instrument_id:
+            await append_prior_session_daily(factory, monkeypatch, instrument_id, prior_session)
+        await append_session_fresh_inputs(factory, instrument_id, now, decision_session=day.date())
+    async with factory.begin() as db:
+        reservation = await reserve_schwab_agent_paper_trigger(
+            db,
+            account_id=pointer.account_id,
+            client_idempotency_key=slot.isoformat(),
+            now=now,
+            candidate_batch_id=candidate_scope.batch_id,
+            require_synthesis_prompt=True,
+            formal_stage_capacity=True,
+            formal_model_config_id=settings.agent_paper_formal_model_config_id,
+        )
+        assert reservation.replay is None and reservation.decision_slot_at == slot
+    async with factory.begin() as db:
+        authority = await load_quasi_realtime_cycle_authority(
+            db,
+            account_id=pointer.account_id,
+            now=now,
+            expected_calendar_authority_id=CALENDAR_ID,
+            expected_universe_snapshot_id=candidate_scope.universe_snapshot_id,
+        )
+        result = await start_schwab_agent_paper_cycle(
+            db,
+            authority=authority,
+            decision_slot_at=slot,
+            idempotency_key=slot.isoformat(),
+            requested_instrument_ids=candidate_scope.instrument_ids,
+            candidate_batch_id=candidate_scope.batch_id,
+            daily_limit_usd=settings.agent_daily_budget_usd,
+            formal_stage_capacity=True,
+            formal_model_config_id=settings.agent_paper_formal_model_config_id,
+            platform_credential=credential_for_preparation(settings),
+        )
+        if result.result_code != "RESEARCH_JOBS_PREPARED":
+            from nexus.paper.agent_cycle import _events
+
+            details = (await _events(db, result.cycle_id))[-1].fact_ids
+            pytest.fail(
+                str(
+                    (
+                        result.result_code,
+                        {key: details.get(key) for key in ("failure_phase", "failure_code")},
+                    )
+                )
+            )
+        await finish_schwab_agent_paper_trigger(db, reservation=reservation, result=result)
+    async with factory() as db:
+        target = await db.scalar(
+            select(AgentResearchRunRecord).where(
+                AgentResearchRunRecord.id.in_(result.research_run_ids),
+                AgentResearchRunRecord.instrument_id == pointer.instrument_id,
+            )
+        )
+        frozen = (await db.get(DataSnapshot, target.data_snapshot_id)).payload[
+            "agent_paper_context"
+        ]
+        guard = await scope(db, day.date())
+        assert guard is not None and guard["daily_limit"] == Decimal("13")
+        credits = set(
+            await db.scalars(
+                text("SELECT task FROM routine_budget_credits WHERE budget_day=:day"),
+                {"day": day.date()},
+            )
+        )
+        assert credits == {
+            "increment",
+            *(f"research:{key}" for key in candidate_scope.instrument_ids),
+        }
+        assert "pending_monitoring_v2" in frozen, frozen.get("pending_monitoring_v2_gap")
+        context = frozen["pending_monitoring_v2"]
+        assert {row["trigger_id"] for row in context["trigger_checks"]} == set(batch.trigger_ids)
+        assert {row["original_run_id"] for row in context["trigger_checks"]} == {
+            str(original_run_id)
+        }
+        assert frozen.get("pending_durable_sec") is None
+        job = await db.scalar(select(Job).where(Job.payload["run_id"].astext == str(target.id)))
+
+    def respond(body, wire):
+        for role in body.get("roles", ()):
+            role["vote"] = "support"
+        if wire["stage"] == "synthesis":
+            assessment = body["synthesis_assessment"]
+            for review in assessment["reviews"]:
+                review.update(
+                    status="accepted", resolved=True, missing_evidence=[], prevented_conclusion=None
+                )
+            assessment.update(stance="watch", review_conclusion="sufficient", uncertainties=[])
+        if not wire.get("daily_pending_context_hash"):
+            return
+        citation = next(
+            r["index"] for r in wire["evidence"] if r["source"] == "nexus_agent_paper_context"
+        )
+        if wire["stage"] == "research":
+            for role in body["roles"]:
+                if role["role"] == "orchestrator":
+                    role["daily_pending_proposal"] = {
+                        "context_hash": wire["daily_pending_context_hash"],
+                        "items": [
+                            {
+                                "trigger_id": row["trigger_id"],
+                                "status": "addressed",
+                                "rationale": "Reviewed the exact filing and original finding.",
+                                "citations": [citation],
+                            }
+                            for row in context["trigger_checks"]
+                        ],
+                    }
+        elif wire["stage"] == "critique":
+            for role in body["roles"]:
+                role["daily_pending_review"] = {
+                    "proposal_hash": wire["daily_pending_proposal"]["content_hash"],
+                    "decision": "accepted",
+                    "rationale": "Separately reviewed the original evidence and remaining impact.",
+                    "citations": [citation],
+                }
+        else:
+            body["daily_pending_adoption_hash"] = wire["daily_pending_proposal"]["content_hash"]
+
+    sent, clients = install_sol_http(monkeypatch, store, model_response=respond)
+    assert await worker(settings, job_ids=(job.id,), formal_stage_capacity=True)
+    assert sent == ["research", "critique", "synthesis"]
+    assert all(client.is_closed for client in clients)
+    for _ in range(2):
+        await run(settings, argparse.Namespace(action="reconcile"))
+    async with factory() as db:
+        proof = await db.scalar(
+            select(SecEventConsumptionReceipt).where(
+                SecEventConsumptionReceipt.event_id == event.id
+            )
+        )
+        if proof is None:
+            diagnostic = await db.scalars(
+                select(MonitorCoverageReceipt).where(MonitorCoverageReceipt.run_id == target.id)
+            )
+            pytest.fail(str([(c.kind, c.status, c.reason) for c in diagnostic]))
+        assert proof.daily_receipt_id is not None
+        assert proof.mixed_receipt_id is None
+        daily = await db.get(MonitorDailyEventReceipt, proof.daily_receipt_id)
+        assert daily.original_run_id == original_run_id and daily.run_id == target.id
+        assert await read_event_research_status(db, event, clock.now()) == "addressed_daily"
+        assert not await db.scalar(select(SecDurableDailyEventReceipt.id))
+        assert (
+            await db.get(AgentResearchRunRecord, original_run_id)
+        ).settled_cost_usd == original_cost
+        assert (
+            await db.get(AgentResearchOutputRecord, original_output.id)
+        ).content_hash == original_output_hash
+        assert set(await db.scalars(select(OutboxEvent.id))) == old_notice_ids
+        assert await db.scalar(select(func.count()).select_from(MonitorIncrement)) == 1
+        assert await db.scalar(select(func.count()).select_from(SecEventConsumptionReceipt)) == 1
