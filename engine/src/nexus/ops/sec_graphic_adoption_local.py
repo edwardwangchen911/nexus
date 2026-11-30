@@ -11,6 +11,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from nexus.monitoring.filing_adoption import OBJECT_ID, SOURCE, read_adoption, register_adoption
+from nexus.monitoring.filing_material import REVIEW_MATERIAL_SCHEMA_REVISIONS
 from nexus.ops.accounting_review_local import read_json
 from nexus.ops.agent_paper_once import _validate_local_database
 from nexus.persistence.migrations import SCHEMA_ADMISSION_LOCK_KEY
@@ -47,16 +48,7 @@ async def run(settings: EngineSettings, args: argparse.Namespace) -> dict[str, o
                 {"key": SCHEMA_ADMISSION_LOCK_KEY},
             )
             schema = await db.scalar(text("SELECT version_num FROM alembic_version"))
-            if schema not in {
-                "0134_sec_foundation",
-                "0135_routine_budget",
-                "0136_sec_adopted_content",
-                "0137_linear_json_canonical",
-                "0138_sec_accepted_cutoff",
-                "0139_sec_audit_lookup",
-                "0140_sec_observation_only",
-                "0141_sol_price_authority",
-            }:
+            if schema not in REVIEW_MATERIAL_SCHEMA_REVISIONS:
                 raise ValueError("MONITOR_SCHEMA_UNAVAILABLE")
             created = False
             if args.action == "register":
