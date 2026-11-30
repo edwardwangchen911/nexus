@@ -101,7 +101,17 @@ async def assert_disposition(factory, monkeypatch, account_id, run_id, job_id, f
         assert not await occupancy.active_monitor_runs(db, account_id=account_id, now=now)
         with pytest.raises(ProtocolRejected, match="STAGED_TERMINAL_PROOF_INVALID"):
             await read_terminal_proof(db, run_id=run_id, now=now)
-        receipt = await read_research_detail(db)
+        from nexus.agents import platform_native
+        from nexus.api.routes import research
+
+        async def should_not_reassemble(*args, **kwargs):
+            pytest.fail("The verified failed original has no stages to reassemble")
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(research, "load_frozen_evidence", should_not_reassemble)
+            scoped.setattr(research, "read_stage_trace", should_not_reassemble)
+            scoped.setattr(platform_native, "native_platform_semantics", should_not_reassemble)
+            receipt = await read_research_detail(db)
         detail = json.loads(receipt.body)["data"]
         assert detail["run_id"] == str(run_id)
         assert detail["status"] == "failed"
