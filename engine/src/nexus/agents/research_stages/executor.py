@@ -440,6 +440,16 @@ async def execute_staged_claim(
                             work_deadline=stage_deadline,
                             cleanup_deadline=cleanup_deadline,
                         )
+                    if native_binding is not None and native_binding["version"] == 2:
+                        from nexus.agents.platform_stage_accounting import (
+                            require_frozen_native_transport,
+                        )
+
+                        if platform_wire is None:
+                            raise ProtocolRejected("PLATFORM_FROZEN_RESERVE_REFUSED")
+                        await require_frozen_native_transport(
+                            session, run, platform_wire, stage=ticket.stage
+                        )
 
                 async def native_pre_send() -> Any:
                     from nexus.agents.platform_native import credential_for_preparation

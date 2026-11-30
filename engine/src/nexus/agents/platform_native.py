@@ -6,6 +6,7 @@ Public terminal readers must not need a current Key or unexpired price record.
 
 from dataclasses import asdict
 from datetime import datetime, timedelta
+from decimal import Decimal
 from time import monotonic
 from typing import Any
 from uuid import UUID
@@ -24,6 +25,7 @@ from nexus.agents.execution_authority import load_frozen_evidence, load_frozen_p
 from nexus.agents.models import ResearchRequest
 from nexus.agents.platform_pricing import sol_price_record
 from nexus.agents.platform_profile import sol_business_model_matches, sol_business_units_version
+from nexus.agents.platform_usage import platform_reservation_usd
 from nexus.agents.platform_wire import (
     PlatformAllocation,
     freeze_native_platform_allocation,
@@ -35,7 +37,7 @@ from nexus.ops.platform_credentials import (
     _validate_credential,
     credential_fingerprint,
 )
-from nexus.paper.single_sol_owner import OFF_SESSION_VERSION
+from nexus.paper.single_sol_owner import OFF_SESSION_ACTOR, OFF_SESSION_VERSION
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
 from nexus.persistence.models.runtime import Job
 from nexus.settings import AgentRuntimeMode, EngineSettings
@@ -112,6 +114,7 @@ async def freeze_native_route_binding(
     run: AgentResearchRunRecord,
     model: AgentModelConfigRecord,
     credential: PlatformCredential | None,
+    frozen_allocation: PlatformAllocation | None = None,
 ) -> dict[str, Any]:
     """Called after native owner/Job qualification, before original prepare commits."""
     if credential is None:
@@ -122,7 +125,7 @@ async def freeze_native_route_binding(
         or model.id != run.model_config_id
         or run.model_hash != model.config_hash
         or run.pricing_version != model.version
-        or run.reserved_cost_usd != model.worst_case_cost_usd
+        or (frozen_allocation is not None) != (run.actor_id == OFF_SESSION_ACTOR)
     ):
         raise ValueError("PLATFORM_NATIVE_MODEL_BINDING_INVALID")
     assert model.platform_profile is not None
@@ -138,9 +141,16 @@ async def freeze_native_route_binding(
         now=now,
         owner_created_at=run.created_at,
     )
-    allocation = await native_run_allocation(session, run=run, model=model)
+    if frozen_allocation is None:
+        if run.reserved_cost_usd != model.worst_case_cost_usd:
+            raise ValueError("PLATFORM_NATIVE_MODEL_BINDING_INVALID")
+        allocation = await native_run_allocation(session, run=run, model=model)
+    else:
+        allocation = frozen_allocation
+        if run.reserved_cost_usd != native_reservation_usd(model, allocation):
+            raise ValueError("PLATFORM_NATIVE_MODEL_BINDING_INVALID")
     return dict(
-        version=1,
+        version=1 if frozen_allocation is None else 2,
         transport="platform_responses",
         model_config_id=str(model.id),
         model_hash=model.config_hash,
@@ -149,6 +159,18 @@ async def freeze_native_route_binding(
         credential_binding_hash=credential.binding_hash,
         allocation=asdict(allocation),
         allocation_hash=allocation.allocation_hash,
+    )
+
+
+def native_reservation_usd(
+    model: AgentModelConfigRecord, allocation: PlatformAllocation
+) -> Decimal:
+    if model.platform_profile is None:
+        raise ValueError("PLATFORM_NATIVE_MODEL_BINDING_INVALID")
+    return platform_reservation_usd(
+        allocation.stage_input_upper_bounds,
+        allocation.output_limit,
+        price_record=model.platform_profile["price_record"],
     )
 
 

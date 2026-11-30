@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import func, select
@@ -40,6 +41,9 @@ from nexus.persistence.models.manual_paper import (
 )
 from nexus.persistence.models.runtime import Job, JobAttempt, JobLease
 from nexus.settings import EngineSettings
+
+if TYPE_CHECKING:
+    from nexus.agents.platform_wire import PlatformAllocation
 
 
 async def database_now(session: AsyncSession) -> datetime:
@@ -316,6 +320,7 @@ async def _prepare_members(
     await session.flush()
     at = await database_now(session)
     native = []
+    frozen_allocation: PlatformAllocation | None = None
     for instrument_id in selected_ids:
         snapshot = await prepare_research_snapshot(
             session, instrument_id, as_of=at, research_only=True
@@ -361,6 +366,8 @@ async def _prepare_members(
         )
         if run is None or job is None or run.model_hash != row.model_hash:
             raise ValueError("MANUAL_RESULT_UNKNOWN")
+        if row.contract_version == OFF_SESSION_VERSION:
+            frozen_allocation = admission.native_allocation
         native.append((run, job))
     hashes = [member_hash(run, job) for run, job in native]
     manifest = ResearchRequestManifest(
@@ -402,7 +409,14 @@ async def _prepare_members(
     if row.contract_version in {3, 4, 5, 6, OFF_SESSION_VERSION}:
         from nexus.agents.research_stages.routes import register_new_prepared_runs
 
-        if platform_credential is not None:
+        if frozen_allocation is not None:
+            await register_new_prepared_runs(
+                session,
+                (native[0][0].id,),
+                platform_credential=platform_credential,
+                frozen_allocation=frozen_allocation,
+            )
+        elif platform_credential is not None:
             await register_new_prepared_runs(
                 session,
                 tuple(run.id for run, _ in native),
