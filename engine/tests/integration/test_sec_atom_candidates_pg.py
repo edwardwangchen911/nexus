@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
         (False, "commit"),
         (False, "clock_skew"),
         (False, "parse_invalid"),
+        (False, "wire_headers_timeout"),
         (False, "host_latency"),
         (False, "tail_timeout"),
     ],
@@ -137,6 +138,13 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
                 await asyncio.sleep(4)
             calls.append(str(req.url))
             assert req.url.host == "www.sec.gov" and req.url.params["CIK"] == rule.issuer_cik
+            if cross_bucket == "wire_headers_timeout":
+                trace = req.extensions["trace"]
+                await trace("connection.connect_tcp.started", {})
+                await trace("connection.start_tls.started", {})
+                await trace("http11.send_request_headers.started", {})
+                await trace("http11.receive_response_headers.started", {"untrusted": "do-not-log"})
+                raise asyncio.CancelledError
             if pause_during_read:
                 async with factory() as s, s.begin():
                     await durable.change_state(
@@ -259,6 +267,31 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
             warning(message, *values)
 
         monkeypatch.setattr(atom.log, "warning", capture_warning)
+        if cross_bucket == "wire_headers_timeout":
+            with pytest.raises(asyncio.CancelledError):
+                await research_monitor.run(settings, args)
+            async with factory() as db:
+                operation_id = await db.scalar(
+                    select(AuditEvent.payload["operation_id"].astext).where(
+                        AuditEvent.action == atom.CLAIM
+                    )
+                )
+                assert (
+                    await db.scalar(
+                        text("SELECT count(*) FROM data_snapshots WHERE source=:source"),
+                        {"source": atom.SOURCE},
+                    )
+                    == 0
+                )
+            assert len(calls) == 1
+            assert len(warnings) == 1
+            assert "stage=public_http" in warnings[0]
+            assert f"operation_id={operation_id}" in warnings[0]
+            assert "http_phase=response_headers" in warnings[0]
+            assert "do-not-log" not in warnings[0]
+            repeated = await research_monitor.run(settings, args)
+            assert repeated["items"] == [] and len(calls) == 1
+            return
         result = await research_monitor.run(settings, args)
         if cross_bucket in ("clock_skew", "parse_invalid"):
             assert result["items"][0]["status"] == "unknown" and len(calls) == 1

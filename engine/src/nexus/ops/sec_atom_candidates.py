@@ -45,6 +45,19 @@ REQUEST_TIMEOUT_SECONDS = 10
 CLAIM = "research.monitor.sec_atom_candidates_claimed"
 log = logging.getLogger(__name__)
 
+_HTTP_TRACE_PHASES = {
+    "connection.connect_tcp.started": "tcp_connect",
+    "connection.start_tls.started": "tls_handshake",
+    "proxy.start_tls.started": "tls_handshake",
+    "socks_proxy.connect_tcp.started": "tcp_connect",
+    "socks_proxy.setup_socks5_connection.started": "proxy_negotiation",
+    "socks_proxy.start_tls.started": "tls_handshake",
+    "http11.receive_response_headers.started": "response_headers",
+    "http2.receive_response_headers.started": "response_headers",
+    "http11.receive_response_body.started": "response_body",
+    "http2.receive_response_body.started": "response_body",
+}
+
 
 def _failure_code(error: BaseException) -> str:
     if isinstance(error, asyncio.CancelledError):
@@ -74,6 +87,12 @@ class _SendDeadline:
 
     def __init__(self, deadline: float, permit: Callable[[], Awaitable[None]]):
         self.deadline, self.permit = deadline, permit
+        self._proxy_connect = False
+        self._mark_http_phase("request_check")
+
+    def _mark_http_phase(self, phase: str) -> None:
+        self.http_phase = phase
+        self.http_phase_started_at = monotonic()
 
     def require_time(self) -> None:
         if asyncio.get_running_loop().time() >= self.deadline:
@@ -83,18 +102,29 @@ class _SendDeadline:
         self.require_time()
         await self.permit()
         self.require_time()
+        self._mark_http_phase("waiting_for_transport")
         original = request.extensions.get("trace")
 
         async def traced(name: str, info: dict[str, Any]) -> None:
+            phase = _HTTP_TRACE_PHASES.get(name)
+            if phase is not None:
+                if self._proxy_connect and phase in {"response_headers", "response_body"}:
+                    phase = f"proxy_{phase}"
+                self._mark_http_phase(phase)
             if original is not None:
                 await original(name, info)
             if name in {
                 "http11.send_request_headers.started",
                 "http2.send_request_headers.started",
             }:
+                self._proxy_connect = getattr(info.get("request"), "method", None) == b"CONNECT"
+                self._mark_http_phase("send_check")
                 self.require_time()
                 await self.permit()
                 self.require_time()
+                self._mark_http_phase(
+                    "proxy_request_headers" if self._proxy_connect else "request_headers"
+                )
 
         request.extensions["trace"] = traced
 
@@ -204,6 +234,7 @@ async def refresh_candidates(
             # failed collection occupies this bucket and is not retried.
             stage = "request_setup"
             started = monotonic()
+            fence = None
             try:
                 url = source_url(rule.issuer_cik)
                 parts = urlsplit(url)
@@ -387,12 +418,21 @@ async def refresh_candidates(
             except BaseException as error:
                 # Fixed vocabulary only: no URL, headers, response text or credentials.
                 code = _failure_code(error)
+                failed_at = monotonic()
+                http_phase = "not_applicable"
+                http_phase_ms = 0
+                if stage == "public_http" and fence is not None:
+                    http_phase = fence.http_phase
+                    http_phase_ms = int((failed_at - fence.http_phase_started_at) * 1000)
                 log.warning(
-                    "sec_atom_candidate_unverified stage=%s elapsed_ms=%d code=%s operation_id=%s",
+                    "sec_atom_candidate_unverified stage=%s elapsed_ms=%d code=%s operation_id=%s "
+                    "http_phase=%s http_phase_ms=%d",
                     stage,
-                    int((monotonic() - started) * 1000),
+                    int((failed_at - started) * 1000),
                     code,
                     claim["operation_id"],
+                    http_phase,
+                    http_phase_ms,
                 )
                 if not isinstance(error, Exception):
                     raise
