@@ -25,6 +25,7 @@ from nexus.agents.research_stages.protocol import (
 )
 from nexus.monitoring.independent_storage import read_independent_context
 from nexus.paper.research_request import read_research_manifest
+from nexus.paper.single_sol_owner import OFF_SESSION_ACTOR, OFF_SESSION_VERSION
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
 from nexus.persistence.models.manual_paper import ManualPaperRequest
 from nexus.persistence.models.monitoring import MonitorIncrement
@@ -32,6 +33,11 @@ from nexus.persistence.models.paper import AgentPaperCycleRecord
 from nexus.persistence.models.runtime import Job
 
 VERSION = "research-stages-v1"
+_SINGLE_RESEARCH_VERSION = {
+    "local-single-sol-research-v1": 4,
+    "local-budgeted-single-sol-v1": 5,
+    OFF_SESSION_ACTOR: OFF_SESSION_VERSION,
+}
 
 
 async def stage_send_account(session: AsyncSession, run_id: UUID) -> UUID | None:
@@ -91,7 +97,7 @@ async def owner(session: AsyncSession, run: AgentResearchRunRecord, job: Job) ->
 
         await require_increment_binding(session, run)
         return increment.id, "increment"
-    if run.actor_id in {"local-single-sol-research-v1", "local-budgeted-single-sol-v1"}:
+    if run.actor_id in _SINGLE_RESEARCH_VERSION:
         from nexus.persistence.models.manual_paper import (
             ResearchRequestManifest,
             ResearchRequestMember,
@@ -109,8 +115,7 @@ async def owner(session: AsyncSession, run: AgentResearchRunRecord, job: Job) ->
                     ResearchRequestMember.manifest_id == ResearchRequestManifest.id,
                 )
                 .where(
-                    ManualPaperRequest.contract_version
-                    == (5 if run.actor_id == "local-budgeted-single-sol-v1" else 4),
+                    ManualPaperRequest.contract_version == _SINGLE_RESEARCH_VERSION[run.actor_id],
                     ResearchRequestMember.run_id == run.id,
                     ResearchRequestMember.job_id == job.id,
                 )

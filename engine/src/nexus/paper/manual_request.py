@@ -15,7 +15,7 @@ from nexus.jobs.models import job_input_hash
 from nexus.paper.candidate_batch import validate_agent_paper_candidate_batch
 from nexus.paper.current_preparation_recovery import PreparationRecoveryView
 from nexus.paper.projection import load_paper_projection
-from nexus.paper.single_sol_owner import binding_for
+from nexus.paper.single_sol_owner import OFF_SESSION_SCOPE, OFF_SESSION_VERSION, binding_for
 from nexus.paper.target_service import (
     lock_portfolio_account,
     require_activation_projection_unoccupied,
@@ -151,9 +151,9 @@ def manual_request_hash(
     research_profile: dict[str, object] | None = None,
 ) -> str:
     if (
-        contract_version not in {1, 2, 3, 4, 5, 6}
+        contract_version not in {1, 2, 3, 4, 5, 6, OFF_SESSION_VERSION}
         or (contract_version in {3, 6}) != (mode == "research_and_monitor")
-        or contract_version in {2, 4, 5}
+        or contract_version in {2, 4, 5, OFF_SESSION_VERSION}
         and mode != "research_only"
     ):
         raise ValueError("MANUAL_REQUEST_INVALID")
@@ -166,13 +166,14 @@ def manual_request_hash(
                 4: "single_sol_research_v1",
                 5: "budgeted_single_sol_research_v1",
                 6: "single_monitor_sol_once_v1",
+                OFF_SESSION_VERSION: OFF_SESSION_SCOPE,
             }[contract_version],
             "account_id": str(account_id),
             "candidate_batch_id": str(batch_id),
             "mode": mode,
             **(
                 {"research_profile": research_profile}
-                if contract_version in {2, 3, 4, 5, 6}
+                if contract_version in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}
                 else {}
             ),
         }
@@ -187,7 +188,7 @@ async def read_manual_request(session: AsyncSession, row: ManualPaperRequest) ->
             .order_by(ManualPaperRequestEvent.sequence)
         )
     ).all()
-    if row.contract_version in {4, 5, 6}:
+    if row.contract_version in {4, 5, 6, OFF_SESSION_VERSION}:
         binding_for(row)
     from nexus.paper.independent_history_scope import binding as history_binding
 
@@ -218,7 +219,7 @@ async def read_manual_request(session: AsyncSession, row: ManualPaperRequest) ->
     if events[-1].cycle_id is not None:
         await _require_manual_cycle_binding(session, row, events[-1].cycle_id)
     research = None
-    if row.contract_version in {2, 3, 4, 5, 6}:
+    if row.contract_version in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}:
         from nexus.paper.research_request import read_research_manifest
 
         research = await read_research_manifest(session, row)
@@ -231,7 +232,7 @@ async def read_manual_request(session: AsyncSession, row: ManualPaperRequest) ->
             else "independent_monitor_research_v1"
             if row.contract_version in {3, 6}
             else "single_sol_research_v1"
-            if row.contract_version in {4, 5, 6}
+            if row.contract_version in {4, 5, 6, OFF_SESSION_VERSION}
             else None
         ),
         research=research,
@@ -249,7 +250,7 @@ def _validate_event(
     event: ManualPaperRequestEvent,
     prior: ManualPaperRequestEvent | None,
 ) -> None:
-    pure = getattr(row, "contract_version", 1) in {2, 3, 4, 5, 6}
+    pure = getattr(row, "contract_version", 1) in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}
     if (
         pure
         and row.mode
@@ -259,6 +260,7 @@ def _validate_event(
             4: "research_only",
             5: "research_only",
             6: "research_and_monitor",
+            OFF_SESSION_VERSION: "research_only",
         }[row.contract_version]
     ):
         raise ValueError("MANUAL_RESULT_UNKNOWN")
@@ -453,7 +455,10 @@ async def require_manual_request_history(
 
             if await independent_unknown_accepted(session, request, now=now):
                 continue
-        if request.contract_version in {2, 3, 4, 5, 6} and view.research is not None:
+        if (
+            request.contract_version in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}
+            and view.research is not None
+        ):
             from nexus.paper.research_request import require_research_jobs_settled
 
             await require_research_jobs_settled(session, row=request, view=view.research, now=now)
@@ -576,7 +581,7 @@ async def admit_manual_request(
     expected_intent_hash: str | None = None,
 ) -> ManualRequestView:
     ManualRequestInput(mode=mode)
-    if contract_version in {4, 5, 6}:
+    if contract_version in {4, 5, 6, OFF_SESSION_VERSION}:
         if (
             single_sol_settings is None
             or selected_instrument_id is None
@@ -598,7 +603,7 @@ async def admit_manual_request(
         type(two_flight) is not bool
         or two_flight
         and (
-            contract_version not in {2, 3, 4, 5, 6}
+            contract_version not in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}
             or mode not in {"research_only", "research_and_monitor"}
         )
     ):
@@ -645,7 +650,7 @@ async def admit_manual_request(
             "historical_exception"
         ) is not None and existing.model_config_id != model_config_id:
             raise ValueError("MANUAL_IDEMPOTENCY_CONFLICT")
-        if contract_version in {4, 5, 6} and (
+        if contract_version in {4, 5, 6, OFF_SESSION_VERSION} and (
             existing.contract_version != contract_version
             or existing.model_config_id != model_config_id
             or binding_for(existing).instrument_id != selected_instrument_id
@@ -679,6 +684,8 @@ async def admit_manual_request(
             instrument_id=selected_instrument_id,
             shared_budget=contract_version in {5, 6},
             monitoring=contract_version == 6,
+            off_session=contract_version == OFF_SESSION_VERSION,
+            initialize_budget=contract_version == OFF_SESSION_VERSION,
         )
         if single_sol.intent_hash != expected_intent_hash:
             raise ValueError("MANUAL_IDEMPOTENCY_CONFLICT")
@@ -717,7 +724,9 @@ async def admit_manual_request(
     from nexus.agents.platform_profile import sol_business_model_matches
 
     platform = sol_business_model_matches(model)
-    if platform and (runtime_mode != "responses" or contract_version not in {1, 3, 4, 5, 6}):
+    if platform and (
+        runtime_mode != "responses" or contract_version not in {1, 3, 4, 5, 6, OFF_SESSION_VERSION}
+    ):
         raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
     if single_sol is not None and (
         not platform or single_sol.instrument_id not in batch.instrument_ids
@@ -729,7 +738,7 @@ async def admit_manual_request(
         if model.version != BOUNDED_STAGE_BUDGET_CONFIG_VERSION and not platform:
             raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
     profile: dict[str, object] | None = None
-    if contract_version in {2, 3, 4, 5, 6}:
+    if contract_version in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}:
         from nexus.agents.independent_monitor import ensure_prompts
         from nexus.agents.research_only import ensure_research_only_prompts
 

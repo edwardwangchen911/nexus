@@ -35,6 +35,7 @@ from nexus.ops.platform_credentials import (
     _validate_credential,
     credential_fingerprint,
 )
+from nexus.paper.single_sol_owner import OFF_SESSION_VERSION
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
 from nexus.persistence.models.runtime import Job
 from nexus.settings import AgentRuntimeMode, EngineSettings
@@ -419,7 +420,12 @@ async def prepare_native_pool(
                 previous=[],
             )
         )
-        if request_record is not None and request_record.contract_version in {4, 5, 6}:
+        if request_record is not None and request_record.contract_version in {
+            4,
+            5,
+            6,
+            OFF_SESSION_VERSION,
+        }:
             from nexus.monitoring.host import INCREMENT_ACTION_HEADROOM_SECONDS
             from nexus.paper.research_request import database_now
             from nexus.paper.single_sol_research import recheck_single_sol

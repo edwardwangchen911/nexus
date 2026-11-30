@@ -86,6 +86,7 @@ from nexus.jobs.repository import LockedJobGuard
 from nexus.jobs.worker import PreclaimGuard, UnsafeJobError, run_job_worker_once
 from nexus.market.object_store import S3ProviderEvidenceStore
 from nexus.optimizer.jobs import build_optimization_registry
+from nexus.paper.single_sol_owner import OFF_SESSION_VERSION
 from nexus.persistence.migrations import (
     CURRENT_GENERAL_WORKER_PROCESS_VERSION,
     CURRENT_MIGRATION_HEAD,
@@ -423,7 +424,7 @@ async def run_agent_worker_once(
                     owner = await session.get(ManualPaperRequest, stage_route["scope_id"])
                     if owner is None:
                         raise ValueError("STAGED_ROUTE_BINDING_INVALID")
-                    if owner.contract_version in {4, 5, 6}:
+                    if owner.contract_version in {4, 5, 6, OFF_SESSION_VERSION}:
                         # Preclaim retained the funding locks. Time can advance while the
                         # heartbeat or Job is acquired: check again before the first attempt.
                         await require_single_sol_first_claim_window(session, owner)
