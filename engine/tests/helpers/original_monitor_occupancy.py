@@ -1,13 +1,19 @@
 """Checks against a normal held, unknown native increment in disposable PostgreSQL."""
 
+import json
 from datetime import timedelta
+from decimal import Decimal
 from uuid import uuid4
 
 import httpx
 import pytest
 from nexus.agents.research_stages.proof import read_terminal_proof
 from nexus.agents.research_stages.protocol import ProtocolRejected
+from nexus.api.auth import VerifiedServiceActor
+from nexus.api.errors import ErrorCode, NexusError
+from nexus.api.routes.research import get_research_run
 from nexus.audit.service import append_audit_event
+from nexus.domain.ids import new_uuid7
 from nexus.monitoring import original_occupancy as occupancy
 from nexus.monitoring.admission import require_monitor_account_available
 from nexus.monitoring.durable_sec_permission import SecRequestFence
@@ -46,7 +52,17 @@ async def assert_disposition(factory, monkeypatch, account_id, run_id, job_id, f
     async def account(db, *, at=now):
         await require_monitor_account_available(db, account_id=account_id, now=at)
 
+    async def read_research_detail(db):
+        return await get_research_run(
+            run_id,
+            actor=VerifiedServiceActor("test-readback", new_uuid7(), "test-key"),
+            session=db,
+        )
+
     async with factory.begin() as db:
+        with pytest.raises(NexusError) as rejected:
+            await read_research_detail(db)
+        assert rejected.value.code == ErrorCode.DATA_PARTIAL
         with pytest.raises(ValueError, match="MONITOR_ACCOUNT_BUSY_OR_UNKNOWN"):
             await account(db)
         assert await occupancy.active_monitor_runs(db, account_id=account_id, now=now) == (run_id,)
@@ -85,6 +101,15 @@ async def assert_disposition(factory, monkeypatch, account_id, run_id, job_id, f
         assert not await occupancy.active_monitor_runs(db, account_id=account_id, now=now)
         with pytest.raises(ProtocolRejected, match="STAGED_TERMINAL_PROOF_INVALID"):
             await read_terminal_proof(db, run_id=run_id, now=now)
+        receipt = await read_research_detail(db)
+        detail = json.loads(receipt.body)["data"]
+        assert detail["run_id"] == str(run_id)
+        assert detail["status"] == "failed"
+        assert detail["billing_mode"] == "platform_responses"
+        assert detail["settled_cost_usd"] is None
+        assert Decimal(detail["reserved_cost_usd"]) == Decimal("2.12192")
+        assert detail["input_tokens"] is None and detail["output_tokens"] is None
+        assert detail["intent"] is None and detail["evidence"] == []
     async with factory.begin() as db:
         with pytest.raises(ValueError, match=occupancy.BLOCKED):
             await occupancy.require_for_send(db, run_id, fenced_transport=True)
@@ -127,6 +152,9 @@ async def assert_disposition(factory, monkeypatch, account_id, run_id, job_id, f
         )
         result = await decide(db, "check")
         assert result == {**first, "status": "inapplicable"}
+        with pytest.raises(NexusError) as rejected:
+            await read_research_detail(db)
+        assert rejected.value.code == ErrorCode.DATA_PARTIAL
         with pytest.raises(ValueError, match=occupancy.BLOCKED):
             await occupancy.require_for_account_send(db, account_id, fenced_transport=True)
         await savepoint.rollback()
@@ -165,6 +193,9 @@ async def assert_disposition(factory, monkeypatch, account_id, run_id, job_id, f
         await fence.acquire(httpx.Request("POST", "https://api.openai.com/v1/responses"))
     async with factory.begin() as db:
         assert await decide(db, "check") == revoked
+        with pytest.raises(NexusError) as rejected:
+            await read_research_detail(db)
+        assert rejected.value.code == ErrorCode.DATA_PARTIAL
         assert await occupancy.active_monitor_runs(db, account_id=account_id, now=now) == (run_id,)
         with pytest.raises(ValueError, match="MONITOR_ACCOUNT_BUSY_OR_UNKNOWN"):
             await account(db)
