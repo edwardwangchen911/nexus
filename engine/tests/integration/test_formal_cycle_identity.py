@@ -30,7 +30,11 @@ async def seed_current_identity(settings, manifest, root, clock, monkeypatch):
 
     monkeypatch.setattr(agent_paper_identity, "collect_identity_sources", no_source_request)
     store = S3ProviderEvidenceStore(settings, client=FakeS3Client())
-    monkeypatch.setattr(sec_exhibit_storage, "S3ProviderEvidenceStore", lambda actual: store)
+    monkeypatch.setattr(
+        sec_exhibit_storage,
+        "S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
+    )
     for candidate in manifest:
         symbol = candidate.symbol
         received = clock[0] - timedelta(minutes=2)

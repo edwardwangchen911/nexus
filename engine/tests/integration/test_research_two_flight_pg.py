@@ -70,7 +70,8 @@ async def test_two_flight_direct_worker_without_host_controller_never_calls_sdk(
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", forbidden)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     try:
         async with factory.begin() as session:
@@ -185,7 +186,8 @@ async def test_normal_entry_overlaps_two_stocks_and_settles_all_three(
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     task = asyncio.create_task(run_pure_research_once(settings, idempotency_key="two-flight"))
     overlapped = False
@@ -297,7 +299,8 @@ async def test_first_failure_drains_peer_stage_and_never_starts_third(
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     try:
         if unknown:
@@ -496,7 +499,8 @@ async def test_inflight_final_stage_survives_peer_failure(
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     try:
         view = await run_pure_research_once(settings, idempotency_key="peer-final-inflight")
@@ -537,7 +541,8 @@ async def test_cancel_two_workers_drains_before_exit_and_preserves_unknown(
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     task = asyncio.create_task(run_pure_research_once(settings, idempotency_key="cancel-two"))
     try:
@@ -618,7 +623,8 @@ async def test_handler_commit_failure_never_refills_and_keeps_reservation(
     event.listen(Session, "before_commit", fail_once)
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     try:
         with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
@@ -697,7 +703,8 @@ async def test_terminal_readback_failure_stops_before_rollback_and_retains_succe
     monkeypatch.setattr(manual_paper_host, "read_manual_request", read)
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     task = asyncio.create_task(run_pure_research_once(settings, idempotency_key="readback-failure"))
     try:

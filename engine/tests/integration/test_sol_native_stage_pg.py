@@ -664,7 +664,8 @@ async def test_native_worker_failure_never_retries_or_falls_back_and_preserves_a
 
     monkeypatch.setattr(platform_native, "native_http_client", client)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     if fault == "verification_ack_lost":
         original = StagedProtocol.verify
@@ -802,7 +803,8 @@ async def test_native_preclaim_rejects_changed_authority_without_claim_or_send(
         session.info["sec_exhibit_store"] = store
         result = await prepare_research_request(session, settings, request_id=request_id)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
 
     def forbidden():
@@ -872,7 +874,8 @@ async def test_native_host_preclaim_refusal_closes_only_proved_unused_members(
 
     monkeypatch.setattr(research_request, "prepare_research_request", changed_after_prepare)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     monkeypatch.setattr(
         "nexus.monitoring.disclosure_context.configured_exhibit_store", lambda *_: store
@@ -981,7 +984,8 @@ async def test_native_parallel_manifest_requires_original_dispatch_authority(
 
     monkeypatch.setattr(platform_native, "native_http_client", forbidden)
     monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
+        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
+        lambda _settings, *, disable_environment_proxies=False: store,
     )
     try:
         with pytest.raises(ValueError, match="RESEARCH_ONLY_POOL_BINDING_INVALID"):

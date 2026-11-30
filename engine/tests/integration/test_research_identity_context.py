@@ -730,8 +730,9 @@ async def test_normal_host_snapshot_binds_registered_identity_with_configured_st
     store = S3ProviderEvidenceStore(settings, client=FakeS3Client())
     configured_reads = []
 
-    def configured_transport(actual):
+    def configured_transport(actual, *, disable_environment_proxies):
         assert actual == settings
+        assert disable_environment_proxies is True
         configured_reads.append(True)
         return store
 
