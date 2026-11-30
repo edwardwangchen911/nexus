@@ -366,7 +366,8 @@ async def test_normal_increment_selects_sol_and_retains_exact_sdk_predecessor(
     seed = parent_fixture.seed_paper_batch
 
     async def seed_then_set_clock(url, **kwargs):
-        account = await seed(url, **kwargs)
+        following_session = target + price_cases.MONITOR_FOLLOWING_SESSION_OFFSET
+        account = await seed(url, calendar_through=following_session.date(), **kwargs)
         await preopen_fixture_clock(url, monkeypatch)
         return account
 
