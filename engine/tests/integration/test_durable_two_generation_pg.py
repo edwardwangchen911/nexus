@@ -1210,6 +1210,144 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                     await db.scalar(select(func.count()).select_from(SecNotificationClaim))
                     == claims
                 )
+            if budget_pressure is False and index == 0:
+                import asyncio
+
+                from nexus.persistence.models.sec_monitor import SecAutoIncrementDayClaim
+
+                async def row_ids():
+                    async with factory() as db:
+                        return {
+                            label: set(await db.scalars(select(column)))
+                            for label, column in (
+                                ("run", AgentResearchRunRecord.id),
+                                ("job", Job.id),
+                                ("budget", AgentDailyBudgetReservationRecord.id),
+                                ("increment", MonitorIncrement.id),
+                                ("notice", OutboxEvent.id),
+                            )
+                        }
+
+                stable = (await row_ids())["notice"]
+                received = controller.now().replace(second=0, microsecond=0)
+                received += timedelta(minutes=5 - received.minute % 5)
+                async with factory.begin() as db:
+                    await controller.set(db, received, running=False, refresh_defaults=True)
+                    old_index = await save_capture(db, raw)
+
+                async def check_index(capture_id, scheduled):
+                    async with factory.begin() as db:
+                        check = await durable.record_discovery(
+                            db,
+                            account_id=pointer.account_id,
+                            rule_id=rule.id,
+                            capture_id=capture_id,
+                            scheduled_at=scheduled,
+                        )
+                        return check.id, check.result
+
+                first_scan, racing_scan = await asyncio.gather(
+                    check_index(old_index.id, received), check_index(old_index.id, received)
+                )
+                assert first_scan == racing_scan and first_scan[1] != "true"
+                assert (await row_ids())["notice"] == stable
+                received += timedelta(minutes=5)
+                monkeypatch.setattr(candidate, "AT", received)
+                captured["clock"][0] = received
+                async with factory.begin() as db:
+                    await controller.set(db, received, running=False, refresh_defaults=True)
+                await append_session_fresh_inputs(
+                    factory, pointer.instrument_id, controller.now(), decision_session=day.date()
+                )
+                rival = {
+                    **entry,
+                    "accession_number": "0000123456-26-000098",
+                    "accepted_at": (received - timedelta(seconds=1)).isoformat(),
+                    "primary_document": "rival-event.htm",
+                }
+                repeated = json.loads(raw)
+                for field, key in (
+                    ("accessionNumber", "accession_number"),
+                    ("form", "form"),
+                    ("acceptanceDateTime", "accepted_at"),
+                    ("filingDate", "filed_at"),
+                    ("primaryDocument", "primary_document"),
+                ):
+                    repeated["filings"]["recent"][field].append(
+                        rival[key][:10] if field == "filingDate" else rival[key]
+                    )
+                async with factory.begin() as db:
+                    rival_index = await save_capture(db, json.dumps(repeated).encode())
+                assert (await check_index(rival_index.id, received))[1] == "true"
+                async with factory.begin() as db:
+                    rival_batch = await bridge.prepare_durable_sec_research_batch(
+                        db, account_id=pointer.account_id, rule_id=rule.id
+                    )
+                    assert rival_batch is not None and rival_batch.id != batch.id
+                    rival_event, rival_binding = (
+                        await db.execute(
+                            select(SecDiscoveryEvent, SecEventResearchBinding)
+                            .join(
+                                SecEventResearchBinding,
+                                SecEventResearchBinding.event_id == SecDiscoveryEvent.id,
+                            )
+                            .where(SecEventResearchBinding.batch_id == rival_batch.id)
+                        )
+                    ).one()
+                    assert rival_event.event_key.endswith(rival["accession_number"])
+                    assert rival_binding.plan_id == plan_ids[-1]
+                monkeypatch.setattr(filing, "AT", controller.now() - timedelta(seconds=8))
+                await run(
+                    settings,
+                    argparse.Namespace(
+                        action="import-content",
+                        index_snapshot_id=rival_index.id,
+                        accession=rival["accession_number"],
+                        archive_dir=filing.archive(tmp_path / "rival-event", rival_event.entry),
+                    ),
+                )
+                materials = await run(
+                    settings, argparse.Namespace(action="prepare-batch", batch_id=rival_batch.id)
+                )
+                assert materials["status"] == "prepared", materials
+                before = await row_ids()
+                assert len(before["notice"] - stable) == 1
+                calls_before = list(calls)
+                contender = argparse.Namespace(
+                    action="admit-batch",
+                    batch_id=rival_batch.id,
+                    materials_snapshot_id=UUID(materials["snapshot_id"]),
+                    calendar_authority_id=CALENDAR_ID,
+                )
+                competing_results = await asyncio.gather(
+                    run(settings, contender), run(settings, contender)
+                )
+                observed_codes = [item["code"] for item in admission_errors[-2:]]
+                assert all(x["status"] == "blocked" for x in competing_results)
+                assert await row_ids() == before and calls == calls_before
+                async with factory() as db:
+                    day_claims = list(await db.scalars(select(SecAutoIncrementDayClaim)))
+                    assert len(day_claims) == 1 and day_claims[0].run_id == child.id
+                assert observed_codes == ["DURABLE_SEC_DAY_ALREADY_CLAIMED"] * 2
+                assert all(
+                    x["error_code"] == "DURABLE_SEC_DAY_ALREADY_CLAIMED"
+                    and x["reason"] == "DURABLE_SEC_DAY_ALREADY_CLAIMED"
+                    for x in competing_results
+                ), competing_results
+                from nexus.api.research_disclosure_monitoring import read_disclosure_monitoring_view
+
+                async with factory() as db:
+                    parent = await db.get(AgentResearchRunRecord, child.id)
+                    view = await read_disclosure_monitoring_view(db, parent, now=controller.now())
+                    displayed = next(
+                        x for x in view.triggers if x.event_key == rival_event.event_key
+                    )
+                    assert (
+                        displayed.status == "blocked"
+                        and displayed.blocked_reason == "one_time_limit"
+                    )
+                    assert displayed.run_id is None and displayed.usage_status == "not_started"
+
         assert calls == ["research", "critique", "synthesis"] * 2
         assert len(clients) == 6 and all(client.is_closed for client in clients)
         assert len(set(run_ids)) == 2 and len(set(plan_ids)) == 3 and len(set(event_ids)) == 2
