@@ -553,6 +553,10 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 assert declined["provider_requests"] == declined["model_requests"] == 0
                 if conflicting:
                     assert declined["reason"] == "MONITOR_PREPARATION_INELIGIBLE"
+                    assert declined["preparation_phase"] == "material_before_collection"
+                    assert declined["preparation_failure_code"] == (
+                        "DURABLE_SEC_RESEARCH_EVIDENCE_INVALID"
+                    )
                     assert "deferred_before_collection" not in declined
                     async with factory.begin() as db:
                         assert (
