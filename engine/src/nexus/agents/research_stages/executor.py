@@ -538,6 +538,8 @@ async def execute_staged_claim(
             await stop_preserving_error(protocol, scope, error)
             raise
         except Exception as error:
+            from nexus.agents.research_stages.http_lifecycle import HttpStageFailure
+            from nexus.agents.responses_stream import ResponseUsageRejected
             from nexus.paper.research_failure import PRECLAIM_CODES
 
             stage_failure = {
@@ -576,6 +578,10 @@ async def execute_staged_claim(
                 if type(error) is ValueError
                 else "unexpected_exception",
             }
+            if isinstance(error, HttpStageFailure) and isinstance(
+                error.primary, ResponseUsageRejected
+            ):
+                stage_failure["response_usage_rejection"] = error.primary.reason
             break
     assert committee._deadline == original_deadline
     frozen = FrozenCommittee(committee, outputs, request, refs)
