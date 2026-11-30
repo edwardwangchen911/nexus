@@ -23,6 +23,8 @@ from nexus.persistence.session import session_factory
 from nexus.settings import EngineSettings
 from sqlalchemy import func, select
 
+MONITOR_FOLLOWING_SESSION_OFFSET = timedelta(days=3)
+
 
 async def ready_trigger(database_url, monkeypatch, *, monitoring_lifetime_days=None):
     captured = {}
@@ -77,14 +79,14 @@ async def ready_trigger(database_url, monkeypatch, *, monitoring_lifetime_days=N
             checked_at=at,
             observation=await read_latest_price(session, instrument_id=run.instrument_id, now=at),
         )
-        monday = AT + timedelta(days=3)
+        following_session = AT + MONITOR_FOLLOWING_SESSION_OFFSET
         session.add(
             ExchangeCalendarSessionRecord(
                 calendar_authority_id=CALENDAR_ID,
-                session=monday.date(),
-                decision_at=monday.replace(hour=21),
-                market_open_at=monday.replace(hour=13, minute=30),
-                market_close_at=monday.replace(hour=20),
+                session=following_session.date(),
+                decision_at=following_session.replace(hour=21),
+                market_open_at=following_session.replace(hour=13, minute=30),
+                market_close_at=following_session.replace(hour=20),
                 created_at=AT - timedelta(days=1),
             )
         )
