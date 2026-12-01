@@ -840,6 +840,7 @@ async def prepare_schwab_decision_authority(
             secret=settings.alpaca_secret,
             output_dir=attempt_directory,
             cutoff_at=None,
+            nasdaq_proxy_port=settings.nasdaq_public_proxy_port,
         )
     except ValueError as error:
         raise ValueError("RISK_INPUT_REQUIRED") from error

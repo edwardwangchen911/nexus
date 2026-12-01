@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import json
 import stat
 from datetime import UTC, date, datetime, timedelta
@@ -49,11 +50,13 @@ def _responses(published_at: datetime, *, directory_session: date | None = None)
     return action, halt, directory
 
 
-def test_collects_and_archives_exact_three_source_proofs(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("proxy_port", [None, "8080"])
+def test_collects_and_archives_exact_three_source_proofs(tmp_path, monkeypatch, proxy_port) -> None:
     published = datetime.now(UTC) - timedelta(seconds=5)
     decision_session = published.astimezone(ZoneInfo("America/New_York")).date()
     action, halt, directory = _responses(published)
     requested: list[str] = []
+    client_options = []
 
     async def respond(request: httpx.Request) -> httpx.Response:
         requested.append(str(request.url))
@@ -66,8 +69,11 @@ def test_collects_and_archives_exact_three_source_proofs(tmp_path, monkeypatch) 
     original = httpx.AsyncClient
 
     def client(**kwargs):
+        client_options.append(dict(kwargs))
+        kwargs.pop("proxy", None)
         return original(**kwargs, transport=httpx.MockTransport(respond))
 
+    monkeypatch.setenv("HTTPS_PROXY", "http://environment.example.invalid:80")
     monkeypatch.setattr(cli.httpx, "AsyncClient", client)
     output = tmp_path / "risk-authority"
 
@@ -80,6 +86,7 @@ def test_collects_and_archives_exact_three_source_proofs(tmp_path, monkeypatch) 
             secret=SecretStr("synthetic-secret"),
             output_dir=output,
             cutoff_at=None,
+            nasdaq_proxy_port=proxy_port,
         )
     )
 
@@ -106,6 +113,93 @@ def test_collects_and_archives_exact_three_source_proofs(tmp_path, monkeypatch) 
     assert manifest["status"] == "collected"
     assert manifest["execution_locked"] is True
     assert manifest["model_called"] is False
+    assert client_options[0] == {"follow_redirects": False, "timeout": 30}
+    assert client_options[1]["trust_env"] is False
+    assert client_options[1].get("proxy") == ("http://127.0.0.1:8080" if proxy_port else None)
+    assert client_options[1]["follow_redirects"] is False
+    assert client_options[1].get("verify", True) is True
+    assert json.loads((output / "nasdaqlisted.receipt.json").read_bytes())["transport"] == (
+        "loopback_proxy" if proxy_port else "direct"
+    )
+
+
+@pytest.mark.parametrize(
+    "proxy_port", ["0", "65536", "08080", "https://127.0.0.1:8080", "8080/path"]
+)
+def test_invalid_nasdaq_proxy_is_rejected_before_source_requests(tmp_path, monkeypatch, proxy_port):
+    def unexpected_client(**kwargs):
+        pytest.fail("invalid Nasdaq proxy configuration initiated a network client")
+
+    monkeypatch.setattr(cli.httpx, "AsyncClient", unexpected_client)
+    with pytest.raises(ValueError, match="AGENT_RISK_SOURCE_COLLECTION_FAILED"):
+        asyncio.run(
+            cli.collect_source_proofs_batch(
+                candidates=(cli.RiskCandidate("AAPL", UUID(int=1)),),
+                decision_session=date(2026, 12, 1),
+                key_id=SecretStr("synthetic-key"),
+                secret=SecretStr("synthetic-secret"),
+                output_dir=tmp_path / "invalid",
+                cutoff_at=None,
+                nasdaq_proxy_port=proxy_port,
+            )
+        )
+    failure = json.loads((tmp_path / "invalid/risk-source-failure.json").read_bytes())
+    assert (failure["stage"], failure["failure_code"], failure["http_status"]) == (
+        "nasdaq_transport_config", "VALIDATION_REJECTED", None
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["same_origin_redirect", "cross_origin_redirect", "oversize_gzip", "oversize_stream"]
+)
+def test_nasdaq_proxy_never_follows_or_archives_invalid_response(tmp_path, monkeypatch, case):
+    requested = []
+
+    class OversizeBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(9):
+                yield b"A" * (1024 * 1024)
+
+    async def respond(request):
+        requested.append(request)
+        if case == "oversize_stream":
+            return httpx.Response(200, stream=OversizeBody())
+        if case == "oversize_gzip":
+            return httpx.Response(
+                200,
+                headers={"Content-Encoding": "gzip"},
+                content=gzip.compress(b"A" * (8 * 1024 * 1024 + 1)),
+            )
+        location = "/redirected" if case == "same_origin_redirect" else "https://other.invalid/"
+        return httpx.Response(302, headers={"Location": location})
+
+    original = httpx.AsyncClient
+
+    def client(**kwargs):
+        assert kwargs.pop("proxy") == "http://127.0.0.1:8080"
+        return original(**kwargs, transport=httpx.MockTransport(respond))
+
+    monkeypatch.setattr(cli.httpx, "AsyncClient", client)
+    output = tmp_path / "proof"
+    with pytest.raises(ValueError, match="AGENT_RISK_SOURCE_COLLECTION_FAILED"):
+        asyncio.run(
+            cli.collect_source_proofs_batch(
+                candidates=(cli.RiskCandidate("AAPL", UUID(int=1)),),
+                decision_session=date(2026, 12, 1),
+                key_id=SecretStr("synthetic-key"),
+                secret=SecretStr("synthetic-secret"),
+                output_dir=output,
+                cutoff_at=None,
+                nasdaq_proxy_port="8080",
+            )
+        )
+    assert [(request.method, request.url.host, request.url.path) for request in requested] == [
+        ("GET", "www.nasdaqtrader.com", "/dynamic/SymDir/nasdaqlisted.txt")
+    ]
+    assert sorted(path.name for path in output.iterdir()) == ["risk-source-failure.json"]
+    failure = json.loads((output / "risk-source-failure.json").read_bytes())
+    assert failure["failure_code"] == "HTTP_POLICY_REJECTED"
+    assert failure["http_status"] == (302 if case.endswith("_redirect") else None)
 
 
 def test_prior_session_directory_fails_closed_and_preserves_original(tmp_path, monkeypatch) -> None:
@@ -349,7 +443,8 @@ def test_batch_fetches_shared_nasdaq_once_and_actions_once_per_instrument(tmp_pa
     original = httpx.AsyncClient
 
     def client(**kwargs):
-        client_options.append(kwargs)
+        client_options.append(dict(kwargs))
+        kwargs.pop("proxy", None)
         return original(**kwargs, transport=httpx.MockTransport(respond))
 
     monkeypatch.setattr(
@@ -368,6 +463,7 @@ def test_batch_fetches_shared_nasdaq_once_and_actions_once_per_instrument(tmp_pa
             secret=SecretStr("synthetic-secret"),
             output_dir=tmp_path / "batch",
             cutoff_at=None,
+            nasdaq_proxy_port="9000",
         )
     )
     assert set(proofs) == {UUID(int=1), UUID(int=2)}
@@ -384,6 +480,9 @@ def test_batch_fetches_shared_nasdaq_once_and_actions_once_per_instrument(tmp_pa
     assert [r.url.path for r in requested].count("/dynamic/SymDir/nasdaqlisted.txt") == 1
     assert [r.url.path for r in requested].count("/rss.aspx") == 1
     assert sum(options.get("trust_env") is False for options in client_options) == 3
+    assert [options.get("proxy") for options in client_options if options.get("proxy")] == [
+        "http://127.0.0.1:9000"
+    ]
     assert sorted(
         r.url.params["symbols"] for r in requested if r.url.host == "data.alpaca.markets"
     ) == ["AAPL", "MSFT"]
