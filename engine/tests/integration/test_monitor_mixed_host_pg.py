@@ -1,14 +1,13 @@
 """The ordinary host selects one sealed batch and consumes the original native job."""
 
 import argparse
-import json
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID
 
 import pytest
-from helpers.mixed_stage import add_mixed_fields
+from helpers.mixed_stage import add_mixed_fields, install_mixed_responses, mixed_responses_settings
 from helpers.monitor_materials import prepared_materials
 from helpers.paper_batch import CALENDAR_ID
 from integration.test_candidate_multistock_path import _set_test_insert_clock
@@ -35,6 +34,7 @@ async def ready_host_batch(url, monkeypatch, root, *, sec_only=False):
     factory, settings, store, captured, pointer, batch_id, material_id = await prepared_materials(
         url, monkeypatch, root, sec_only=sec_only
     )
+    captured["store"] = store
     async with factory() as session:
         parent = await session.get(AgentResearchRunRecord, pointer.source_run_id)
         now = await session.scalar(select(func.max(JobLease.expires_at))) + timedelta(seconds=1)
@@ -133,14 +133,12 @@ async def test_sec_sdk_refusal_records_reason_without_authorizing_send(
 async def test_normal_host_selects_prepared_typed_batch_and_never_replays_it(
     migrated_database_url, monkeypatch, tmp_path, mode
 ):
-    from nexus.agents import codex_staged
     from nexus.ops import manual_paper_host
     from nexus.ops.monitor_dispatch import (
         confirm_monitor_shutdown,
         dispatch_configured_once,
         inspect_monitor_queue,
     )
-    from unit.agents.test_codex_sdk import _restore_view
 
     factory, settings, captured, pointer, batch_id, normal = await ready_host_batch(
         migrated_database_url, monkeypatch, tmp_path, sec_only=mode == "sec_only"
@@ -202,23 +200,20 @@ async def test_normal_host_selects_prepared_typed_batch_and_never_replays_it(
         await factory.kw["bind"].dispose()
         return
 
-    calls = []
-    native = codex_staged.invoke_codex
-
-    async def invoke(payload, **kwargs):
-        wire = _restore_view(payload)
-        calls.append(wire["stage"])
-        if mode == "unknown" and wire["stage"] == "critique":
-            raise TimeoutError("controlled typed unknown")
-        raw, usage = await native(payload, **kwargs)
-        body = json.loads(raw)
-        add_mixed_fields(body, wire)
-        return json.dumps(body), usage
-
-    monkeypatch.setattr(codex_staged, "invoke_codex", invoke)
+    settings, clock = await mixed_responses_settings(
+        migrated_database_url, factory, settings, normal.now
+    )
+    calls, _ = install_mixed_responses(
+        monkeypatch,
+        captured["store"],
+        response=add_mixed_fields,
+        fail_on_critique=mode == "unknown",
+    )
 
     async def environment(*args, **kwargs):
-        return settings.model_dump(mode="json", by_alias=True), str(CALENDAR_ID)
+        values = settings.model_dump(mode="json", by_alias=True)
+        values["OPENAI_API_KEY"] = settings.openai_api_key.get_secret_value()
+        return values, str(CALENDAR_ID)
 
     async def normal_read(*args, **kwargs):
         return normal
@@ -242,15 +237,15 @@ async def test_normal_host_selects_prepared_typed_batch_and_never_replays_it(
         action=loop.AgentPaperLoopAction.RUN_MONITOR_INCREMENT,
         snapshot=selected,
     )
-    assert result == (
-        loop.AgentPaperLoopAction.STOP_RESULT_UNKNOWN if mode == "unknown" else None
-    )
+    assert result == (loop.AgentPaperLoopAction.STOP_RESULT_UNKNOWN if mode == "unknown" else None)
     assert calls == (
         ["research", "critique"] if mode == "unknown" else ["research", "critique", "synthesis"]
     )
     if mode == "unknown":
         captured["clock"][0] += timedelta(minutes=2)
         await _set_test_insert_clock(factory, captured["clock"][0])
+        async with factory.begin() as session:
+            await clock.set(session, captured["clock"][0], running=False)
         await run(settings, argparse.Namespace(action="finish", trigger_id=members[0].id))
     async with factory() as session:
         member = await session.scalar(

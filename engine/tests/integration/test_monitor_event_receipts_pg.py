@@ -71,6 +71,11 @@ async def native_result(url, monkeypatch, root, mode):
     from datetime import timedelta
     from uuid import UUID
 
+    from helpers.mixed_stage import (
+        add_mixed_fields,
+        install_mixed_responses,
+        mixed_responses_settings,
+    )
     from helpers.monitor_materials import prepared_materials
     from helpers.paper_batch import CALENDAR_ID
     from integration.test_candidate_multistock_path import _set_test_insert_clock
@@ -79,13 +84,11 @@ async def native_result(url, monkeypatch, root, mode):
     from nexus.ops.research_monitor import run
     from nexus.persistence.models.agents import (
         AgentDataSnapshotEvidenceRecord,
-        AgentResearchRunRecord,
     )
     from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
     from nexus.persistence.models.data import DataSnapshot
     from nexus.persistence.models.monitoring import MonitorIncrement
     from nexus.persistence.models.runtime import JobLease
-    from nexus.settings import AgentRuntimeMode
     from nexus.worker import run_agent_worker_once
     from sqlalchemy import func, select
 
@@ -93,7 +96,6 @@ async def native_result(url, monkeypatch, root, mode):
         url, monkeypatch, root
     )
     async with factory() as session:
-        parent = await session.get(AgentResearchRunRecord, pointer.source_run_id)
         later = await session.scalar(select(func.max(JobLease.expires_at))) + timedelta(seconds=1)
     captured["clock"][0] = later
     await _set_test_insert_clock(factory, later)
@@ -109,12 +111,7 @@ async def native_result(url, monkeypatch, root, mode):
                 market_close_at=monday.replace(hour=20),
             )
         )
-    settings = settings.model_copy(
-        update={
-            "agent_paper_formal_model_config_id": parent.model_config_id,
-            "agent_runtime_mode": AgentRuntimeMode.CODEX_SDK,
-        }
-    )
+    settings, _ = await mixed_responses_settings(url, factory, settings, later)
     admitted = await run(
         settings,
         argparse.Namespace(
@@ -124,7 +121,7 @@ async def native_result(url, monkeypatch, root, mode):
             calendar_authority_id=CALENDAR_ID,
         ),
     )
-    assert admitted["status"] == "admitted"
+    assert admitted["status"] == "admitted", admitted
     async with factory() as session:
         member = await session.scalar(
             select(MonitorIncrement).where(MonitorIncrement.run_id == UUID(admitted["run_id"]))
@@ -193,7 +190,7 @@ async def native_result(url, monkeypatch, root, mode):
 
     async def with_original_aux(session, research, **kwargs):
         # This seam deliberately mutates persisted aux to challenge the SQL fences.
-        # The SDK wire itself remains valid; the normal producer/reconciler is
+        # The model response itself remains valid; the normal producer/reconciler is
         # covered separately and is not replaced by this relational regression.
         role = kwargs["role"]
         payload = dict(kwargs["payload"])
@@ -208,25 +205,16 @@ async def native_result(url, monkeypatch, root, mode):
         return await original(session, research, **{**kwargs, "payload": payload})
 
     monkeypatch.setattr(execution, "_append_output", with_original_aux)
-    from helpers.mixed_stage import add_mixed_fields
-    from nexus.agents import codex_staged
-    from unit.agents.test_codex_sdk import _restore_view
-
-    native = codex_staged.invoke_codex
-
-    async def mixed_wire(payload, **kwargs):
-        wire = _restore_view(payload)
-        if mode == "unknown" and wire["stage"] == "critique":
-            raise TimeoutError("synthetic unknown")
-        raw, usage = await native(payload, **kwargs)
-        body = json.loads(raw)
-        add_mixed_fields(body, wire)
-        return json.dumps(body), usage
-
-    monkeypatch.setattr(codex_staged, "invoke_codex", mixed_wire)
+    requests, _ = install_mixed_responses(
+        monkeypatch, store, response=add_mixed_fields, fail_on_critique=mode == "unknown"
+    )
     assert await run_agent_worker_once(
         settings, job_ids=(member.job_id,), formal_stage_capacity=True
     )
+    expected_stages = ["research", "critique"]
+    if mode != "unknown":
+        expected_stages.append("synthesis")
+    assert requests == expected_stages
     async with factory() as session:
         observed_at = await session.scalar(select(func.clock_timestamp()))
     return factory, member, context, ph, digest(reviews), observed_at
@@ -340,9 +328,11 @@ async def test_original_mixed_receipts_and_atomic_coverage(
                 )
                 assert {r.kind for r in receipts} == {"price", "disclosure"}
             monkeypatch.setenv("DATABASE_URL", migrated_database_url)
-            # Current stage history blocks the full chain first. Independently
-            # retain the original receipt fence assertion in a rollback-only call.
-            with pytest.raises(DBAPIError, match="RESEARCH_STAGE_DOWNGRADE_FORBIDDEN"):
+            # The Sol compatibility guard blocks the full chain first. Exercise
+            # the older receipt guard independently in its rollback-only test.
+            with pytest.raises(
+                RuntimeError, match="PLATFORM_SOL_COMPATIBLE_READER_ROLLBACK_REQUIRED"
+            ):
                 await asyncio.to_thread(
                     command.downgrade,
                     Config(str(Path(__file__).parents[2] / "alembic.ini")),
@@ -503,23 +493,35 @@ async def test_readonly_batch_validator_is_exact_lock_free_copy(migrated_databas
         async with engine.connect() as conn:
             original = await conn.scalar(
                 text(
-                    "SELECT pg_get_functiondef('nexus_monitor_validate_batch(uuid)'::regprocedure)"
+                    "SELECT pg_get_functiondef("
+                    "'nexus_monitor_validate_batch_legacy_v1(uuid)'::regprocedure)"
                 )
             )
             readonly = await conn.scalar(
                 text(
                     "SELECT pg_get_functiondef("
-                    "'nexus_monitor_validate_batch_readonly(uuid)'::regprocedure)"
+                    "'nexus_monitor_validate_batch_readonly_legacy_v1(uuid)'::regprocedure)"
                 )
             )
             assert readonly == original.replace(
-                "FUNCTION public.nexus_monitor_validate_batch(",
-                "FUNCTION public.nexus_monitor_validate_batch_readonly(",
+                "FUNCTION public.nexus_monitor_validate_batch_legacy_v1(",
+                "FUNCTION public.nexus_monitor_validate_batch_readonly_legacy_v1(",
             ).replace(
                 "PERFORM 1 FROM public.outbox_events WHERE id=b.outbox_id FOR UPDATE;",
                 "PERFORM 1 FROM public.outbox_events WHERE id=b.outbox_id;",
             )
             assert original.count("FOR UPDATE") == 1
+            router = await conn.scalar(
+                text(
+                    "SELECT pg_get_functiondef("
+                    "'nexus_monitor_validate_batch_readonly(uuid)'::regprocedure)"
+                )
+            )
+            assert "routing_version='durable_research_v2'" in router
+            assert "PERFORM public.sec_research_validate_batch(b)" in router
+            legacy_call = "ELSE PERFORM public.nexus_monitor_validate_batch_readonly_legacy_v1(b)"
+            assert legacy_call in router
+            assert "FOR UPDATE" not in router
     finally:
         await engine.dispose()
 

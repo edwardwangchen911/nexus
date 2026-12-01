@@ -1,21 +1,21 @@
 """Normal partial daily consumption retains history and fences damaged proof.
 
-All sources/SDK responses are the existing isolated native fixtures. New daily
+All sources and Responses are isolated fixtures. New daily
 admission and readback use product entrypoints; no batch is split or replayed.
 """
 
-import json
 from datetime import timedelta
 from uuid import UUID
 
 import pytest
+from helpers.mixed_stage import install_mixed_responses
 from integration import test_monitor_daily_v2_native_pg as native_fixture
 from integration.test_daily_v2_frozen_context_pg import (
     CALENDAR_ID,
-    _set_test_insert_clock,
     append_fresh_inputs,
 )
-from nexus.agents import codex_staged
+from nexus.agents import codex_staged, platform_native
+from nexus.agents.platform_native import credential_for_preparation
 from nexus.api.research_monitoring import read_monitoring_view
 from nexus.monitoring.daily_v2_consumption import validate_daily_event_receipt
 from nexus.monitoring.reconciliation import reconcile_account_results
@@ -40,7 +40,6 @@ from nexus.persistence.models.runtime import (
 )
 from nexus.worker import run_agent_worker_once
 from sqlalchemy import func, select, text
-from unit.agents.test_codex_sdk import _restore_view
 
 
 async def close_daily_cycle(factory, settings, captured, pointer, result, now, monkeypatch):
@@ -61,8 +60,7 @@ async def close_daily_cycle(factory, settings, captured, pointer, result, now, m
     from nexus.worker import run_portfolio_synthesis_worker_once
 
     close_at = now + timedelta(seconds=1)
-    captured["clock"][0] = close_at
-    await _set_test_insert_clock(factory, close_at)
+    await native_fixture.set_daily_fixture_clock(factory, captured, close_at)
     async with factory() as session, session.begin():
         pending = await resume_schwab_agent_paper_cycle(
             session,
@@ -91,15 +89,66 @@ async def close_daily_cycle(factory, settings, captured, pointer, result, now, m
             input_tokens=100, output_tokens=100, provider_calls=1
         )
 
-    monkeypatch.setattr(
-        "nexus.agents.portfolio_synthesis_worker.invoke_codex_portfolio", invoke_portfolio
-    )
+    if "responses_clock" in captured:
+        import json
+
+        import httpx
+        from nexus.agents import platform_native
+        from unit.agents.test_http_stage_lifecycle import Body, terminal
+
+        async def portfolio_response(request):
+            body = json.loads(request.content)
+            assert body["model"] == "gpt-6.1-sol"
+            assert synthesis.input_hash in json.dumps(body["input"])
+            trace = request.extensions["trace"]
+            await trace("http11.send_request_headers.started", {})
+            await trace("http11.send_request_headers.complete", {})
+            portfolio_calls.append(synthesis.id)
+            result = terminal()
+            result["response"].update(
+                model="gpt-6.1-sol",
+                service_tier="default",
+                usage={
+                    "input_tokens": 100,
+                    "output_tokens": 100,
+                    "total_tokens": 200,
+                    "input_tokens_details": {
+                        "cached_tokens": 0,
+                        "cache_write_tokens": 0,
+                        "cache_write_tokens_details": {
+                            "ttl_30m_tokens": 0,
+                            "ttl_12h_tokens": 0,
+                        },
+                    },
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                },
+            )
+            result["response"]["output"][0]["content"][0]["text"] = intent.model_dump_json()
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=Body(("data: " + json.dumps(result) + "\n\n").encode()),
+            )
+
+        monkeypatch.setattr(
+            platform_native,
+            "native_http_client",
+            lambda: httpx.AsyncClient(transport=httpx.MockTransport(portfolio_response)),
+        )
+    else:
+        monkeypatch.setattr(
+            "nexus.agents.portfolio_synthesis_worker.invoke_codex_portfolio", invoke_portfolio
+        )
     assert await run_portfolio_synthesis_worker_once(
         settings, job_ids=(synthesis_job.id,), formal_stage_capacity=True
     )
     assert portfolio_calls == [synthesis.id]
-    captured["clock"][0] = close_at + timedelta(seconds=1)
-    await _set_test_insert_clock(factory, captured["clock"][0])
+    async with factory() as session:
+        completed_at = (await session.get(Job, synthesis_job.id)).finished_at
+        assert completed_at is not None
+    await native_fixture.set_daily_fixture_clock(
+        factory, captured, max(close_at, completed_at) + timedelta(seconds=1)
+    )
     async with factory() as session, session.begin():
         closed = await resume_schwab_agent_paper_cycle(
             session,
@@ -227,8 +276,8 @@ async def partial_daily(url, monkeypatch, root, *, before_reconcile=None):
         old_hash,
         now,
         result,
-        native,
-    ) = await native_fixture.unresolved_then_daily(url, monkeypatch, root)
+        _,
+    ) = await native_fixture.unresolved_then_daily(url, monkeypatch, root, responses=True)
     captured = saved[0][2]
     async with factory() as session:
         runs = tuple(
@@ -247,15 +296,20 @@ async def partial_daily(url, monkeypatch, root, *, before_reconcile=None):
                 select(Job).where(Job.payload["run_id"].astext.in_([str(row.id) for row in runs]))
             )
         )
-    calls = []
 
-    async def invoke(payload, **kwargs):
-        wire = _restore_view(payload)
-        calls.append(wire["stage"])
-        raw, usage = await native(payload, **kwargs)
+    def daily_response(body, wire):
+        if wire["stage"] == "synthesis":
+            assessment = body["synthesis_assessment"]
+            assessment.update(review_conclusion="sufficient", uncertainties=[])
+            for review in assessment["reviews"]:
+                review.update(
+                    resolved=True,
+                    missing_evidence=[],
+                    prevented_conclusion=None,
+                    rationale="已核对原论点与冻结引用，当前只作观察结论。",
+                )
         if wire.get("daily_pending_context_hash") is None:
-            return raw, usage
-        body = json.loads(raw)
+            return
         citation = next(
             row["index"] for row in wire["evidence"] if row["source"] == "nexus_agent_paper_context"
         )
@@ -284,9 +338,8 @@ async def partial_daily(url, monkeypatch, root, *, before_reconcile=None):
                 }
         else:
             body["daily_pending_adoption_hash"] = wire["daily_pending_proposal"]["content_hash"]
-        return json.dumps(body), usage
 
-    monkeypatch.setattr(codex_staged, "invoke_codex", invoke)
+    calls, _ = install_mixed_responses(monkeypatch, captured["store"], response=daily_response)
     for job in jobs:
         assert await run_agent_worker_once(settings, job_ids=(job.id,), formal_stage_capacity=True)
     assert len(calls) == 9 and all(
@@ -351,7 +404,12 @@ async def test_partial_daily_next_normal_entry_and_damaged_historical_proof(
         calls.append(True)
         raise AssertionError("readback and normal admission must not invoke a model")
 
+    def forbidden_responses():
+        calls.append(True)
+        raise AssertionError("readback and normal admission must not open a Responses client")
+
     monkeypatch.setattr(codex_staged, "invoke_codex", forbidden_sdk)
+    monkeypatch.setattr(platform_native, "native_http_client", forbidden_responses)
     try:
         async with factory() as session:
             parent = await session.get(AgentResearchRunRecord, pointer.source_run_id)
@@ -399,8 +457,7 @@ async def test_partial_daily_next_normal_entry_and_damaged_historical_proof(
                 session, batch_id=settings.agent_paper_candidate_batch_id
             )
             scope = tuple(await session.scalars(select(LatestQuote.instrument_id).distinct()))
-        captured["clock"][0] = later
-        await _set_test_insert_clock(factory, later)
+        await native_fixture.set_daily_fixture_clock(factory, captured, later)
         for instrument_id in scope:
             await append_fresh_inputs(factory, instrument_id, later)
         # The next independent ordinary three-stock cycle, not a snapshot helper
@@ -420,8 +477,10 @@ async def test_partial_daily_next_normal_entry_and_damaged_historical_proof(
                 idempotency_key="daily-after-partial-consumption",
                 requested_instrument_ids=batch.instrument_ids,
                 candidate_batch_id=batch.batch_id,
+                daily_limit_usd=settings.agent_daily_budget_usd,
                 formal_stage_capacity=True,
                 formal_model_config_id=settings.agent_paper_formal_model_config_id,
+                platform_credential=credential_for_preparation(settings),
             )
             assert result.result_code == "RESEARCH_JOBS_PREPARED", result
         async with factory() as session:

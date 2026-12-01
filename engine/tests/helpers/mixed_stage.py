@@ -1,4 +1,54 @@
-"""Synthetic per-event SDK auxiliary output for normal mixed-v2 staged fixtures."""
+"""Synthetic per-event output and Responses transport for mixed-v2 staged fixtures."""
+
+
+async def mixed_responses_settings(url, factory, settings, now):
+    from helpers.durable_test_clock import DisposableClock
+    from integration.test_sol_profile_pg import current_record, register
+    from nexus.settings import AgentRuntimeMode
+    from pydantic import SecretStr
+
+    clock = DisposableClock(url)
+    async with factory.begin() as session:
+        await clock.set(session, now, running=False)
+    model_id = await register(factory, await current_record(factory))
+    return (
+        settings.model_copy(
+            update={
+                "agent_paper_formal_model_config_id": model_id,
+                "agent_runtime_mode": AgentRuntimeMode.RESPONSES,
+                "openai_api_key": SecretStr("sk-proj-" + "synthetic-only" * 5),
+                "openai_extraction_model": "gpt-6.1-sol",
+                "openai_reasoning_model": "gpt-6.1-sol",
+            },
+        ),
+        clock,
+    )
+
+
+def install_mixed_responses(monkeypatch, store, *, response, fail_on_critique=False):
+    from integration.test_sol_native_stage_pg import install_sol_http
+
+    async def send_headers(request, payload):
+        trace = request.extensions["trace"]
+        await trace("http11.send_request_headers.started", {})
+        await trace("http11.send_request_headers.complete", {})
+
+    async def on_request(payload):
+        if fail_on_critique and payload["stage"] == "critique":
+            raise TimeoutError("synthetic unknown")
+
+    def supporting_response(body, payload):
+        for role in body.get("roles", ()):
+            role["vote"] = "support"
+        response(body, payload)
+
+    return install_sol_http(
+        monkeypatch,
+        store,
+        model_response=supporting_response,
+        before_headers=send_headers,
+        on_request=on_request,
+    )
 
 
 def add_mixed_fields(body, payload):
