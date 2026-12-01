@@ -115,21 +115,34 @@ async def test_frozen_daily_gap_uses_exact_snapshot_and_original_decision_time()
         pending_count=3,
         reason="MONITOR_CONTENT_MISSING",
     )
-    wire = {
-        "agent_paper_context": paper_context.AgentPaperResearchContext(
-            cycle_id=uuid4(),
-            instrument_id=instrument,
-            decision_time=at,
-            decision_quote=paper_context.AgentPaperDecisionQuote(
-                bid="100", ask="101", observed_at=at, available_at=at, received_at=at
-            ),
-            prior_daily=paper_context.AgentPaperPriorDaily(session="2026-11-30", close="98"),
-            paper_portfolio=paper_context.AgentPaperPortfolioContext(
-                candidate_position_weight="0", cash_weight="1", projection_hash="a" * 64
-            ),
-            pending_monitoring_v2_gap=gap,
-        ).model_dump(mode="json")
+    context = paper_context.AgentPaperResearchContext(
+        cycle_id=uuid4(),
+        instrument_id=instrument,
+        decision_time=at,
+        decision_quote=paper_context.AgentPaperDecisionQuote(
+            bid="100", ask="101", observed_at=at, available_at=at, received_at=at
+        ),
+        prior_daily=paper_context.AgentPaperPriorDaily(session="2026-11-30", close="98"),
+        paper_portfolio=paper_context.AgentPaperPortfolioContext(
+            candidate_position_weight="0", cash_weight="1", projection_hash="a" * 64
+        ),
+        pending_monitoring_v2_gap=gap,
+    )
+    wire = {"agent_paper_context": context.model_dump(mode="json")}
+    digest = sha256(
+        json.dumps(wire["agent_paper_context"], sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    binding = {
+        "source": paper_context.SOURCE,
+        "provider_object_id": f"{context.cycle_id}:{instrument}",
+        "available_at": "2026-12-01T15:01:00Z",
+        "revision": digest,
+        "content_hash": digest,
+        "location": f"memory://sha256/{digest}",
     }
+    run = SimpleNamespace(
+        data_snapshot_id=uuid4(), instrument_id=instrument, decision_time=at, evidence_manifest=[]
+    )
     snapshot = SimpleNamespace(
         source=paper_context.SNAPSHOT_SOURCE,
         schema_version=paper_context.SNAPSHOT_SCHEMA,
@@ -141,16 +154,23 @@ async def test_frozen_daily_gap_uses_exact_snapshot_and_original_decision_time()
     )
     session = SimpleNamespace(get=AsyncMock(return_value=snapshot))
     read = paper_context.read_frozen_daily_event_gap
-    assert await read(session, snapshot_id=uuid4(), instrument_id=instrument, as_of=at) == gap
-    assert await read(session, snapshot_id=uuid4(), instrument_id=uuid4(), as_of=at) is None
-    assert (
-        await read(
-            session, snapshot_id=uuid4(), instrument_id=instrument, as_of=at + timedelta(seconds=1)
-        )
-        is None
-    )
+    assert await read(session, run) is None
+    session.get.assert_not_awaited()
+    run.evidence_manifest = [binding]
+    assert await read(session, run) == gap
+    session.get.assert_awaited_once_with(paper_context.DataSnapshot, run.data_snapshot_id)
+    run.instrument_id = uuid4()
+    assert await read(session, run) is None
+    run.instrument_id = instrument
+    run.decision_time = at + timedelta(seconds=1)
+    assert await read(session, run) is None
+    run.decision_time = at
     wire["agent_paper_context"]["pending_monitoring_v2_gap"]["pending_count"] = 5
-    assert await read(session, snapshot_id=uuid4(), instrument_id=instrument, as_of=at) is None
+    assert await read(session, run) is None
+    snapshot.revision = sha256(json.dumps(wire, sort_keys=True).encode()).hexdigest()
+    assert await read(session, run) is None
+    snapshot.payload = []
+    assert await read(session, run) is None
 
 
 def test_frozen_daily_gap_requires_the_new_readback_header() -> None:

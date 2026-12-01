@@ -519,6 +519,7 @@ def _parse_frozen_snapshot_context(
 ) -> AgentPaperResearchContext | None:
     if (
         snapshot is None
+        or not isinstance(snapshot.payload, dict)
         or (snapshot.source, snapshot.schema_version)
         not in {
             (SNAPSHOT_SOURCE, SNAPSHOT_SCHEMA),
@@ -545,15 +546,38 @@ def _parse_frozen_snapshot_context(
 
 
 async def read_frozen_daily_event_gap(
-    session: AsyncSession, *, snapshot_id: UUID, instrument_id: UUID, as_of: datetime
+    session: AsyncSession, run: AgentResearchRunRecord
 ) -> DailyEventGap | None:
     """Read an original decision-time gap without re-evaluating today's queue."""
-    snapshot = await session.get(DataSnapshot, snapshot_id)
-    raw = None if snapshot is None else snapshot.payload.get("agent_paper_context")
+    bindings = [
+        item
+        for item in run.evidence_manifest
+        if isinstance(item, dict) and item.get("source") == SOURCE
+    ]
+    if len(bindings) != 1:
+        return None
+    snapshot = await session.get(DataSnapshot, run.data_snapshot_id)
+    if snapshot is None or not isinstance(snapshot.payload, dict):
+        return None
+    raw = snapshot.payload.get("agent_paper_context")
     if not isinstance(raw, dict) or raw.get("pending_monitoring_v2_gap") is None:
         return None
-    context = _parse_frozen_snapshot_context(snapshot, instrument_id=instrument_id, as_of=as_of)
-    return None if context is None else context.pending_monitoring_v2_gap
+    context = _parse_frozen_snapshot_context(
+        snapshot, instrument_id=run.instrument_id, as_of=run.decision_time
+    )
+    if context is None:
+        return None
+    digest = hashlib.sha256(_content(context)).hexdigest()
+    binding = bindings[0]
+    if (
+        binding.get("provider_object_id") != f"{context.cycle_id}:{run.instrument_id}"
+        or binding.get("available_at") != run.decision_time.isoformat().replace("+00:00", "Z")
+        or binding.get("revision") != digest
+        or binding.get("content_hash") != digest
+        or binding.get("location") != f"memory://sha256/{digest}"
+    ):
+        return None
+    return context.pending_monitoring_v2_gap
 
 
 async def _read_agent_paper_research_context(

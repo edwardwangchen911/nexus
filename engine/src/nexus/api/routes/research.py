@@ -563,12 +563,7 @@ async def _hydrate_response(
                 ),
                 "stage_trace": None if original_failure else await read_stage_trace(session, run),
                 "daily_monitoring_gap": (
-                    await read_frozen_daily_event_gap(
-                        session,
-                        snapshot_id=run.data_snapshot_id,
-                        instrument_id=run.instrument_id,
-                        as_of=run.decision_time,
-                    )
+                    await read_frozen_daily_event_gap(session, run)
                     if include_daily_monitoring_gap
                     else None
                 ),
