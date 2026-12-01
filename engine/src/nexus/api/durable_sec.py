@@ -29,7 +29,7 @@ from nexus.persistence.models.manual_paper import (
     ResearchRequestManifest,
     ResearchRequestMember,
 )
-from nexus.persistence.models.monitoring import MonitorIncrement
+from nexus.persistence.models.monitoring import MonitorCheck, MonitorIncrement, MonitorTrigger
 from nexus.persistence.models.runtime import AuditEvent, Job, OutboxDeliveryAttempt, OutboxEvent
 from nexus.persistence.models.sec_daily import SecDurableDailyEventReceipt
 from nexus.persistence.models.sec_monitor import (
@@ -337,6 +337,40 @@ async def _verified_research_binding(
         and event.first_seen_at <= binding.bound_at <= now
         and await _audited(session, binding, now)
     )
+
+
+async def read_bound_notice(
+    session: AsyncSession, trigger: MonitorTrigger, check: MonitorCheck, now: datetime
+) -> DurableSecNoticeView | None:
+    if trigger.durable_binding_id is None or trigger.outbox_id is not None:
+        return None
+    row = (
+        await session.execute(
+            select(SecEventResearchBinding, SecDiscoveryEvent)
+            .join(SecDiscoveryEvent, SecDiscoveryEvent.id == SecEventResearchBinding.event_id)
+            .where(
+                SecEventResearchBinding.id == trigger.durable_binding_id,
+                SecEventResearchBinding.trigger_id == trigger.id,
+                SecEventResearchBinding.check_id == trigger.check_id,
+                SecEventResearchBinding.check_id == check.id,
+                SecEventResearchBinding.batch_id == trigger.batch_id,
+                SecEventResearchBinding.plan_id == check.plan_id,
+                SecEventResearchBinding.bound_at == check.checked_at,
+                SecDiscoveryEvent.account_id == trigger.account_id,
+                SecDiscoveryEvent.instrument_id == trigger.instrument_id,
+                SecDiscoveryEvent.event_key == trigger.event_key,
+                SecDiscoveryEvent.observation_receipt_id.is_(None),
+            )
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    binding, event = row
+    if not await _verified_research_binding(session, binding, event, now) or not await _audited(
+        session, event, now
+    ):
+        return None
+    return await _read_notice(session, event, now)
 
 
 async def read_event_research_status(
