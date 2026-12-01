@@ -546,3 +546,63 @@ def test_original_disposition_only_within_the_bound_normal_exit(
         assert result["status"] == "blocked" and "publish" not in events
         if fault != "changed_exit":
             assert "record" not in events
+
+
+def test_clean_stop_accepts_only_the_exact_durable_bark_disable():
+    import hashlib
+
+    from nexus.ops.managed_exit_reconciliation import _same_config_or_bark_disabled
+
+    previous = b"A=old\nNEXUS_BARK_ENABLED=true\nB=value\n"
+    disabled = previous.replace(b"=true", b"=false")
+    digest = hashlib.sha256(previous).hexdigest()
+    assert _same_config_or_bark_disabled(disabled, digest, clean_stopped=True)
+    assert not _same_config_or_bark_disabled(disabled, digest, clean_stopped=False)
+    assert not _same_config_or_bark_disabled(disabled + b"A=new\n", digest, clean_stopped=True)
+    duplicate = previous + b"export NEXUS_BARK_ENABLED=true\n"
+    assert not _same_config_or_bark_disabled(
+        duplicate.replace(b"=true", b"=false", 1),
+        hashlib.sha256(duplicate).hexdigest(),
+        clean_stopped=True,
+    )
+    assert not _same_config_or_bark_disabled(
+        previous,
+        hashlib.sha256(disabled).hexdigest(),
+        clean_stopped=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "old_flag,running,restart,allowed",
+    [
+        ("false", False, "no", True),
+        ("true", False, "no", False),
+        ("false", True, "no", False),
+        ("false", False, "always", False),
+    ],
+)
+def test_clean_research_handoff_checks_existing_bark_container(
+    tmp_path, monkeypatch, old_flag, running, restart, allowed
+):
+    env = tmp_path / "locked.env"
+    env.write_text("NEXUS_BARK_ENABLED=false\n")
+
+    def docker(args, **kwargs):
+        if args[1] == "ps":
+            return "abcdef123456\n"
+        return json.dumps(
+            [
+                {
+                    "Config": {"Env": [f"NEXUS_BARK_ENABLED={old_flag}"]},
+                    "State": {"Running": running},
+                    "HostConfig": {"RestartPolicy": {"Name": restart}},
+                }
+            ]
+        )
+
+    monkeypatch.setattr(recovery.subprocess, "check_output", docker)
+    if allowed:
+        recovery.require_research_bark_disabled(env)
+    else:
+        with pytest.raises(ValueError, match="BARK_NOT_DISABLED"):
+            recovery.require_research_bark_disabled(env)

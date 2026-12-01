@@ -4,25 +4,17 @@ import asyncio
 import json
 
 import pytest
+from integration.test_research_request_pg import isolated_host_lock as isolated_host_lock
 from integration.test_research_request_pg import prepare_scope
+from integration.test_research_request_pg import (
+    research_snapshot_uses_database_clock as research_snapshot_uses_database_clock,
+)
 from nexus.agents.persistence import try_lock_budget_day
 from nexus.agents.responses_budget import UsageSnapshot
 from nexus.ops.manual_paper_host import run_pure_research_once
 from nexus.persistence.models.agents import AgentDailyBudgetReservationRecord
 from sqlalchemy import select
 from unit.agents.test_codex_sdk import _assessment_payload, _staged_batch
-
-
-@pytest.fixture(autouse=True)
-def isolated_host_lock(monkeypatch, tmp_path):
-    from nexus.ops import agent_paper_loop
-
-    native_lock = agent_paper_loop.acquire_agent_paper_lock
-    monkeypatch.setattr(
-        agent_paper_loop,
-        "acquire_agent_paper_lock",
-        lambda: native_lock(runtime_root=tmp_path / "isolated-runtime"),
-    )
 
 
 @pytest.mark.asyncio
@@ -375,6 +367,75 @@ async def test_first_failure_drains_peer_stage_and_never_starts_third(
                 )
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release_fails", [False, True])
+async def test_legacy_budget_checkpoint_releases_only_its_locks(
+    migrated_database_url, monkeypatch, release_fails
+):
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from nexus.agents.research_dispatch import (
+        ResearchDispatch,
+        dispatch_failure_boundary,
+        dispatch_member,
+    )
+    from nexus.paper.manual_request import ResearchManifestView, ResearchMemberView
+    from nexus.paper.routine_budget import require_legacy_new_send
+    from nexus.persistence.session import session_factory
+    from nexus.settings import EngineSettings
+    from sqlalchemy import func, text
+
+    run_id = uuid4()
+    state = ResearchDispatch(
+        uuid4(),
+        ResearchManifestView(
+            manifest_id=uuid4(),
+            manifest_hash="a" * 64,
+            research_as_of=datetime.now(UTC),
+            members=[
+                ResearchMemberView(
+                    instrument_id=uuid4(),
+                    run_id=run_id,
+                    job_id=uuid4(),
+                    status="prepared",
+                    quality=None,
+                    usage_known=False,
+                )
+            ],
+        ),
+    )
+    state.start(run_id)
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    engine = factory.kw["bind"]
+    error = RuntimeError("synthetic budget savepoint rollback failure")
+
+    def fail_release(*_):
+        raise error
+
+    if release_fails:
+        monkeypatch.setattr(engine.dialect, "do_rollback_to_savepoint", fail_release)
+    try:
+        with dispatch_member(state, run_id):
+            async with factory() as session, dispatch_failure_boundary(session), session.begin():
+                now = await session.scalar(select(func.clock_timestamp()))
+                if release_fails:
+                    with pytest.raises(RuntimeError) as rejected:
+                        await require_legacy_new_send(session, business_date=now.date())
+                    assert rejected.value is error
+                    assert state.stopped and state.first_error is error
+                    return
+
+                await session.execute(text("SELECT pg_advisory_xact_lock(9132723)"))
+                await require_legacy_new_send(session, business_date=now.date())
+                assert not state.stopped
+                async with factory.begin() as peer:
+                    assert await try_lock_budget_day(peer, now.date().isoformat())
+                    assert not await peer.scalar(text("SELECT pg_try_advisory_xact_lock(9132723)"))
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

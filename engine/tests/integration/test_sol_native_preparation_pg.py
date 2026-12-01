@@ -576,11 +576,16 @@ async def test_recovery_accepts_only_the_configured_current_sol_scope(
             {"openai_reasoning_model": "gpt-5.6-terra"},
             {"openai_api_key": None},
             {"agent_paper_formal_model_config_id": legacy_id},
-            {"agent_paper_formal_model_config_id": expired_id},
         ):
             blocked = await inspect_recovery_readiness(host.model_copy(update=change))
             assert blocked["blocking_codes"] == ["AGENT_PAPER_RECOVERY_SCOPE_INVALID"]
             assert blocked["external_requests"] == 0 and blocked["scope_hash"] is None
+
+        unverified = await inspect_recovery_readiness(
+            host.model_copy(update={"agent_paper_formal_model_config_id": expired_id})
+        )
+        assert unverified["blocking_codes"] == ["PLATFORM_PRICE_SOURCE_MISSING"]
+        assert unverified["external_requests"] == 0 and unverified["scope_hash"] is None
 
         await admit(factory, host, store, claim=False)
         busy = await inspect_recovery_readiness(host)

@@ -2106,6 +2106,65 @@ def test_local_runner_stop_signal_interrupts_real_idle_wait(
     assert asyncio.run(scenario()) is A.STOP_REQUESTED
 
 
+@pytest.mark.parametrize("published", [False, True])
+def test_research_only_runner_needs_confirmed_first_heartbeat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, published: bool
+) -> None:
+    from contextlib import nullcontext
+
+    from nexus.ops import agent_paper_research_only
+
+    order = []
+    attempt = str(UUID(int=4))
+    source = object()
+
+    class ApprovedActivation:
+        attempt_id = attempt
+        monitor_replacement = source
+
+        async def __call__(self, _settings):
+            order.append("activation")
+            return "research_only"
+
+        def verify_research_runtime(self):
+            order.append("same_owner")
+
+    async def calendar(_settings):
+        order.append("calendar")
+        return CALENDAR_AUTHORITY_ID
+
+    async def publish(_settings, **kwargs):
+        assert kwargs["worker_id"] == f"agent-paper-loop-{attempt}"
+        assert kwargs["source"] is source
+        kwargs["verify_activation"]()
+        if not published:
+            raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+        order.append("readback")
+
+    async def schedule(**_kwargs):
+        assert order[-1] == "readback"
+        order.append("schedule")
+        return A.STOP_REQUESTED
+
+    monkeypatch.setattr(loop, "acquire_agent_paper_lock", lambda: nullcontext())
+    monkeypatch.setattr(loop, "_select_initial_service_calendar_authority_id", calendar)
+    monkeypatch.setattr(loop, "run_foreground_loop", schedule)
+    monkeypatch.setattr(agent_paper_research_only, "start_research_only", publish)
+    run = loop.run_local_agent_paper_loop(
+        loop.EngineSettings(database_url="postgresql+asyncpg://fixture:fixture@127.0.0.1/nexus"),
+        account_id=UUID(int=1),
+        repo_root=tmp_path,
+        recovery_guard=ApprovedActivation(),
+    )
+    if published:
+        assert asyncio.run(run) is A.STOP_REQUESTED
+        assert order == ["activation", "calendar", "same_owner", "readback", "schedule"]
+    else:
+        with pytest.raises(ValueError, match="ACTIVATION_BLOCKED"):
+            asyncio.run(run)
+        assert order == ["activation", "calendar", "same_owner"]
+
+
 def test_local_runner_lock_contention_stops_before_calendar_selection(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

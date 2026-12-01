@@ -684,3 +684,47 @@ def test_model_row_hash_preserves_pre_native_columns_and_includes_non_null_profi
     assert _row_hash(model) == old_hash
     model.platform_profile = {"contract": "synthetic-non-null-profile"}
     assert _row_hash(model) != old_hash
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("paired", [False, True])
+async def test_reviewed_aapl_rechecks_a_seal_inserted_before_its_account_lock(monkeypatch, paired):
+    from nexus.paper import history_seal as seal
+
+    account, cycle, run = (UUID(int=i) for i in (1, 2, 3))
+    now = datetime.now(UTC)
+    session = SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(account_id=account)))
+    account_lock = AsyncMock()
+    paired_audit = AsyncMock(return_value=object() if paired else None)
+    append = AsyncMock()
+    monkeypatch.setattr(seal, "require_aapl_seal_scope", Mock())
+    monkeypatch.setattr(seal, "_require_aapl_reserved", AsyncMock())
+    monkeypatch.setattr(seal, "lock_portfolio_account", account_lock)
+    monkeypatch.setattr(seal, "append_audit_event", append)
+
+    async def sealed(*_args, **_kwargs):
+        account_lock.assert_awaited_once_with(session, account)
+        return True
+
+    monkeypatch.setattr(seal, "legacy_research_sealed", sealed)
+    monkeypatch.setattr(seal, "read_aapl_monitor_seal", paired_audit)
+
+    async def recheck():
+        return await seal.seal_failed_research(
+            session,
+            account_id=account,
+            cycle_id=cycle,
+            run_ids=(run,),
+            now=now,
+            accept_unknown_usage=True,
+            verified_terminal_history=True,
+            aapl_monitor_origin=("a" * 64, "b" * 64),
+        )
+
+    if paired:
+        assert (await recheck()).replayed is True
+    else:
+        with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
+            await recheck()
+    paired_audit.assert_awaited_once_with(session, account_id=account, now=now, read_only=False)
+    append.assert_not_awaited()

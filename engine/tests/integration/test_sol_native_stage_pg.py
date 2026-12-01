@@ -192,6 +192,7 @@ def install_sol_http(
     on_request=None,
     model_response=None,
     critique_instruction_bytes=0,
+    before_headers=None,
 ):
     import httpx
     from nexus.agents import platform_native
@@ -205,6 +206,8 @@ def install_sol_http(
         assert body["model"] == "gpt-6.1-sol" and body["reasoning"] == {"effort": "medium"}
         assert body["store"] is False and body["tools"] == []
         payload = _restore_view(json.loads(body["input"][1]["content"]))
+        if before_headers is not None:
+            await before_headers(request, payload)
         requests.append(payload["stage"])
         if on_request is not None:
             await on_request(payload)

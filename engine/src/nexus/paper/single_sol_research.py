@@ -23,6 +23,7 @@ from nexus.paper.manual_entry import manual_host_scope
 from nexus.paper.manual_request import ManualRequestView
 from nexus.paper.research_request import database_now
 from nexus.paper.single_sol_owner import (
+    OFF_SESSION_VERSION,
     SingleMonitorSolBinding,
     SingleSolBinding,
     binding_for,
@@ -167,6 +168,8 @@ async def single_sol_authority(
     shared_budget: bool = False,
     monitoring: bool = False,
     request_id: UUID | None = None,
+    off_session: bool = False,
+    initialize_budget: bool = False,
 ) -> SingleSolBinding:
     """The same non-trading identity must still be admissible before each new effect."""
     from nexus.agents.persistence import try_lock_budget_day
@@ -184,6 +187,19 @@ async def single_sol_authority(
         raise ResearchAccountingBusy()
     if not await try_lock_budget_day(session, now.date().isoformat()):
         raise ResearchAccountingBusy()
+    if off_session:
+        from nexus.paper.off_session_single_sol import offer
+
+        if shared_budget or monitoring:
+            raise ValueError("SINGLE_SOL_REQUEST_BINDING_INVALID")
+        return await offer(
+            session,
+            settings,
+            instrument_id=instrument_id,
+            request_id=request_id,
+            funded=funded,
+            initialize_budget=initialize_budget,
+        )
     if monitoring:
         other = await session.scalar(
             text(
@@ -323,6 +339,7 @@ async def recheck_single_sol(
         shared_budget=row.contract_version in {5, 6},
         monitoring=row.contract_version == 6,
         request_id=row.id,
+        off_session=row.contract_version == OFF_SESSION_VERSION,
     )
     if current != frozen:
         raise ValueError("SINGLE_SOL_REQUEST_BINDING_INVALID")
@@ -360,7 +377,7 @@ async def recheck_single_sol(
                 cal=frozen.calendar_id,
             ),
         )
-        if row.contract_version in {5, 6}:
+        if row.contract_version in {5, 6, OFF_SESSION_VERSION}:
             source = await session.scalar(
                 text("""SELECT r.id FROM agent_research_runs r
                 JOIN agent_daily_budget_reservations b ON b.run_id=r.id
@@ -382,11 +399,14 @@ async def recheck_single_sol(
                 ),
             )
         now = await database_now(session)
-        if (
-            source != run_id
-            or cleanup_deadline is None
-            or cleanup_deadline >= frozen.deadline
-            or not await require_single_sol_capacity(
+        if source != run_id or cleanup_deadline is None or cleanup_deadline >= frozen.deadline:
+            raise ValueError("SINGLE_SOL_BUDGET_SCOPE_INVALID")
+        if row.contract_version == OFF_SESSION_VERSION:
+            from nexus.paper.off_session_single_sol import require_funded_capacity
+
+            capacity = await require_funded_capacity(session, settings, run_id=run_id, now=now)
+        else:
+            capacity = await require_single_sol_capacity(
                 session,
                 kind="dispatch",
                 run_id=run_id,
@@ -394,7 +414,7 @@ async def recheck_single_sol(
                 daily_limit_usd=settings.agent_daily_budget_usd,
                 amount=Decimal(0),
             )
-        ):
+        if not capacity:
             raise ValueError("SINGLE_SOL_BUDGET_SCOPE_INVALID")
     if await database_now(session) >= current.deadline:
         raise ValueError("SINGLE_SOL_NATURAL_WINDOW_PROTECTED")
@@ -409,6 +429,7 @@ async def start_single_sol(
     expected_intent_hash: str,
     shared_budget: bool = False,
     monitoring: bool = False,
+    off_session: bool = False,
 ) -> ManualRequestView:
     from nexus.paper.manual_request import admit_manual_request
     from nexus.paper.target_service import try_lock_portfolio_account
@@ -422,13 +443,21 @@ async def start_single_sol(
     model = settings.agent_paper_formal_model_config_id
     if batch is None or model is None:
         raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
+    if off_session and (shared_budget or monitoring):
+        raise ValueError("SINGLE_SOL_REQUEST_BINDING_INVALID")
     return await admit_manual_request(
         session,
         account_id=account,
         batch_id=batch,
         model_config_id=model,
         mode="research_and_monitor" if monitoring else "research_only",
-        contract_version=6 if monitoring else 5 if shared_budget else 4,
+        contract_version=OFF_SESSION_VERSION
+        if off_session
+        else 6
+        if monitoring
+        else 5
+        if shared_budget
+        else 4,
         idempotency_key=idempotency_key,
         runtime_mode="responses",
         daily_limit_usd=settings.agent_daily_budget_usd,

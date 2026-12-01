@@ -6,8 +6,9 @@ from uuid import UUID
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.agents.research_only import is_research_only, require_research_only_snapshot
 from nexus.api.durable_sec_collection import read_latest_sec_collection
-from nexus.api.research_disclosure_monitoring import _account
+from nexus.api.research_disclosure_monitoring import _account as _monitor_account
 from nexus.api.schemas.durable_sec import (
     DurableSecCheckView,
     DurableSecEventView,
@@ -20,7 +21,14 @@ from nexus.domain.time import require_utc
 from nexus.monitoring.durable_sec_contracts import ACCEPTED_CUTOFF_EVALUATION, DurableSecPolicy
 from nexus.notifications.durable_sec import DURABLE_SEC_EVENT, DurableSecNotification
 from nexus.outbox.failure import FailureReason, read_delivery_failure
+from nexus.paper.research_request import read_research_manifest
 from nexus.persistence.models.agents import AgentResearchEventRecord, AgentResearchRunRecord
+from nexus.persistence.models.data import DataSnapshot
+from nexus.persistence.models.manual_paper import (
+    ManualPaperRequest,
+    ResearchRequestManifest,
+    ResearchRequestMember,
+)
 from nexus.persistence.models.monitoring import MonitorIncrement
 from nexus.persistence.models.runtime import AuditEvent, Job, OutboxDeliveryAttempt, OutboxEvent
 from nexus.persistence.models.sec_daily import SecDurableDailyEventReceipt
@@ -511,6 +519,53 @@ async def _read_event_research(
     return "bound", None
 
 
+async def _account(
+    session: AsyncSession, run: AgentResearchRunRecord, now: datetime
+) -> UUID | None:
+    snapshot = await session.get(DataSnapshot, run.data_snapshot_id)
+    if snapshot is None or not is_research_only(snapshot):
+        return await _monitor_account(session, run, now)
+    if (
+        max(snapshot.created_at, snapshot.observed_at, snapshot.available_at, snapshot.received_at)
+        > now
+    ):
+        return None
+    try:
+        require_research_only_snapshot(snapshot)
+        # Pure research has no portfolio context. Its verified request is the
+        # account authority for displaying independently persisted discovery facts.
+        request = await session.scalar(
+            select(ManualPaperRequest)
+            .join(
+                ResearchRequestManifest, ResearchRequestManifest.request_id == ManualPaperRequest.id
+            )
+            .join(
+                ResearchRequestMember,
+                ResearchRequestMember.manifest_id == ResearchRequestManifest.id,
+            )
+            .join(Job, Job.id == ResearchRequestMember.job_id)
+            .where(
+                ManualPaperRequest.mode == "research_only",
+                ManualPaperRequest.created_at <= now,
+                ManualPaperRequest.requested_at <= now,
+                ResearchRequestManifest.created_at <= now,
+                ResearchRequestMember.created_at <= now,
+                ResearchRequestMember.run_id == run.id,
+                ResearchRequestMember.instrument_id == run.instrument_id,
+                ResearchRequestMember.data_snapshot_id == snapshot.id,
+                Job.created_at <= now,
+            )
+        )
+        if request is None:
+            return None
+        manifest = await read_research_manifest(session, request)
+    except ValueError:
+        return None
+    if manifest is None or not any(member.run_id == run.id for member in manifest.members):
+        return None
+    return request.account_id
+
+
 async def read_durable_sec_view(
     session: AsyncSession,
     run: AgentResearchRunRecord,
@@ -522,8 +577,10 @@ async def read_durable_sec_view(
     include_preparation: bool = False,
 ) -> DurableSecView | None:
     now = require_utc(now)
+    if max(run.created_at, run.decision_time) > now:
+        return None
     account_id = await _account(session, run, now)
-    if account_id is None or max(run.created_at, run.decision_time) > now:
+    if account_id is None:
         return None
     rule = await session.scalar(
         select(SecMonitorRule).where(

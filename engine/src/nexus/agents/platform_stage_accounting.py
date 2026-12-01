@@ -13,12 +13,21 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.platform_pricing import sol_price_record
-from nexus.agents.platform_usage import PLATFORM_PRICE_VERSIONS, price_platform_usage
-from nexus.agents.platform_wire import PlatformStageWire
-from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
+from nexus.agents.platform_usage import (
+    PLATFORM_PRICE_VERSIONS,
+    platform_reservation_usd,
+    price_platform_usage,
+)
+from nexus.agents.platform_wire import PlatformAllocation, PlatformStageWire
+from nexus.persistence.models.agents import (
+    AgentDailyBudgetReservationRecord,
+    AgentModelConfigRecord,
+    AgentResearchRunRecord,
+)
 
 
 @dataclass(frozen=True)
@@ -40,9 +49,9 @@ def platform_stage_accounting(
     priced_stages = 0
     complete, exceeded = bool(rows), False
     allowed_versions = set(PLATFORM_PRICE_VERSIONS)
-    binding_version, price_hash = 1, None
+    binding_versions = (1,) if price_record is None else (2, 3)
+    price_hash = None
     if price_record is not None:
-        binding_version = 2
         try:
             pricing = sol_price_record(price_record)
             allowed_versions = {pricing.version}
@@ -56,6 +65,17 @@ def platform_stage_accounting(
         and isinstance(r["platform_binding"].get("price_version"), str)
     }
     complete &= len(versions) == 1 and versions.issubset(allowed_versions)
+    complete &= (
+        len(
+            {
+                r["platform_binding"]["version"]
+                for r in rows
+                if isinstance(r.get("platform_binding"), dict)
+                and type(r["platform_binding"].get("version")) is int
+            }
+        )
+        == 1
+    )
     if price_version is not None:
         complete &= versions == {price_version}
     for index, row in enumerate(rows, 1):
@@ -75,9 +95,10 @@ def platform_stage_accounting(
         if (
             row.get("stage") != index
             or not isinstance(binding, dict)
-            or binding.get("version") != binding_version
+            or type(binding.get("version")) is not int
+            or binding["version"] not in binding_versions
             or binding.get("price_version") not in allowed_versions
-            or binding_version == 2
+            or price_record is not None
             and binding.get("price_record_hash") != price_hash
             or price_version is not None
             and binding.get("price_version") != price_version
@@ -154,6 +175,86 @@ def platform_accounting_for_model(
     if not platform_model_matches(model):
         raise ValueError("PLATFORM_USAGE_ACCOUNTING_UNCONFIRMED")
     return platform_stage_accounting(rows, price_version=model.version)
+
+
+def _require_frozen_remaining_cost(
+    run: AgentResearchRunRecord,
+    allocation: PlatformAllocation,
+    *,
+    stage: int,
+    accounting: PlatformStageAccounting,
+    price_record: object,
+) -> None:
+    known = Decimal(0) if stage == 1 else accounting.exact_cost_usd
+    left = allocation.output_limit - accounting.output_tokens
+    if known is None or accounting.limit_exceeded or left < 16:
+        raise ValueError("PLATFORM_FROZEN_RESERVE_REFUSED")
+    remaining = platform_reservation_usd(
+        allocation.stage_input_upper_bounds[stage - 1 :], left, price_record=price_record
+    )
+    if known + remaining > run.reserved_cost_usd:
+        raise ValueError("PLATFORM_FROZEN_RESERVE_REFUSED")
+
+
+async def require_frozen_native_transport(
+    session: AsyncSession, run: AgentResearchRunRecord, compiled: PlatformStageWire, *, stage: int
+) -> None:
+    """Hold the original open reserve through the physical request headers."""
+    from nexus.agents.platform_native import read_native_allocation
+    from nexus.agents.research_stages.protocol import stage_evidence
+
+    binding, allocation = await read_native_allocation(session, run=run)
+    model = await session.get(AgentModelConfigRecord, run.model_config_id)
+    reserve = await session.scalar(
+        select(AgentDailyBudgetReservationRecord)
+        .where(AgentDailyBudgetReservationRecord.run_id == run.id)
+        .with_for_update(read=True)
+    )
+    if (
+        binding["version"] != 2
+        or allocation.allocation_hash != compiled.allocation_hash
+        or model is None
+        or model.platform_profile is None
+        or reserve is None
+        or reserve.state != "reserved"
+        or reserve.business_date != run.decision_time.date()
+        or reserve.reserved_usd != run.reserved_cost_usd
+        or reserve.pricing_version != run.pricing_version
+        or not 1 <= stage <= len(allocation.stage_order)
+    ):
+        raise ValueError("PLATFORM_FROZEN_RESERVE_REFUSED")
+    compiled.verify_wire(compiled.wire)
+    rows = await stage_evidence(session, run.id)
+    if len(rows) != stage:
+        raise ValueError("PLATFORM_FROZEN_RESERVE_REFUSED")
+    current, prior = rows[-1], rows[:-1]
+    if (
+        current["stage"] != stage
+        or current["wire_hash"] != compiled.body_sha256
+        or current["response_hash"] is not None
+        or current["platform_binding"]["version"] != 3
+        or current["platform_binding"]["allocation_hash"] != allocation.allocation_hash
+        or any(
+            r["confirmed"] is not True
+            or r["valid"] is not True
+            or r["platform_binding"]["version"] != 3
+            or r["platform_binding"]["allocation_hash"] != allocation.allocation_hash
+            for r in prior
+        )
+    ):
+        raise ValueError("PLATFORM_FROZEN_RESERVE_REFUSED")
+    accounting = platform_accounting_for_model(model, prior)
+    if json.loads(compiled.wire).get("max_output_tokens") != (
+        allocation.output_limit - accounting.output_tokens
+    ):
+        raise ValueError("PLATFORM_FROZEN_RESERVE_REFUSED")
+    _require_frozen_remaining_cost(
+        run,
+        allocation,
+        stage=stage,
+        accounting=accounting,
+        price_record=model.platform_profile["price_record"],
+    )
 
 
 async def platform_authorization_binding(
@@ -273,8 +374,14 @@ async def platform_authorization_binding(
         or body["max_output_tokens"] != 8192 - accounting.output_tokens
     ):
         raise ValueError("PLATFORM_AUTHORIZATION_BINDING_INVALID")
+    binding_version = 2 if native else 1
+    if native_binding is not None and native_binding["version"] == 2:
+        _require_frozen_remaining_cost(
+            run, allocation, stage=stage, accounting=accounting, price_record=price_record
+        )
+        binding_version = 3
     binding = dict(
-        version=2 if native else 1,
+        version=binding_version,
         price_version=version,
         input_hash=input_hash,
         allocation_hash=compiled.allocation_hash,

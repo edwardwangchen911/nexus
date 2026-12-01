@@ -243,11 +243,15 @@ def parser() -> argparse.ArgumentParser:
     single.add_argument("--idempotency-key", required=True)
     single.add_argument("--expected-intent-hash", required=True)
     single.add_argument(
-        "--admission-policy", choices=("daily-single", "shared-budget"), default="daily-single"
+        "--admission-policy",
+        choices=("daily-single", "shared-budget", "off-session"),
+        default="daily-single",
     )
     single_intent = commands.add_parser("inspect-single-sol-intent")
     single_intent.add_argument(
-        "--admission-policy", choices=("daily-single", "shared-budget"), default="daily-single"
+        "--admission-policy",
+        choices=("daily-single", "shared-budget", "off-session"),
+        default="daily-single",
     )
     single_intent.add_argument("--instrument-id", type=UUID, required=True)
     monitor_intent = commands.add_parser("inspect-single-monitor-sol-intent")
@@ -296,6 +300,11 @@ def parser() -> argparse.ArgumentParser:
         "--verified-terminal-history",
         action="store_true",
         help="Verify all account history before sealing one stopped native research Run",
+    )
+    seal.add_argument(
+        "--reviewed-aapl-monitor-recovery",
+        action="store_true",
+        help="Use the reviewed identity for the exact AAPL Run and preserve restricted recovery",
     )
     seal.add_argument(
         "--with-reviewed-independent-history",
@@ -440,6 +449,7 @@ async def run(
                     or args.admission_policy == "shared-budget",
                     monitoring=args.action
                     in {"inspect-single-monitor-sol-intent", "start-single-monitor-sol"},
+                    off_session=getattr(args, "admission_policy", None) == "off-session",
                 )
                 return SingleSolOffer(binding=binding, intent_hash=binding.intent_hash)
         if args.action in {"start-single-sol", "start-single-monitor-sol"}:
@@ -457,6 +467,7 @@ async def run(
                     or args.admission_policy == "shared-budget",
                     monitoring=args.action
                     in {"inspect-single-monitor-sol-intent", "start-single-monitor-sol"},
+                    off_session=getattr(args, "admission_policy", None) == "off-session",
                 )
         if args.action in {
             "check-formal-admission",
@@ -495,6 +506,11 @@ async def run(
         verified_seal = args.action == "seal-failed-research" and getattr(
             args, "verified_terminal_history", False
         )
+        aapl_seal = args.action == "seal-failed-research" and getattr(
+            args, "reviewed_aapl_monitor_recovery", False
+        )
+        if aapl_seal and (not verified_seal or args.same_day):
+            raise ValueError("MANUAL_REQUEST_INVALID")
         if verified_seal:
             if (
                 reviewed_seal
@@ -504,6 +520,12 @@ async def run(
                 or settings.agent_paper_account_id is None
             ):
                 raise ValueError("MANUAL_REQUEST_INVALID")
+            if aapl_seal:
+                from nexus.paper.history_seal import require_aapl_seal_scope
+
+                require_aapl_seal_scope(
+                    settings.agent_paper_account_id, args.cycle_id, args.run_ids[0]
+                )
             _require_maintenance_code(args.repo_root, settings.release_revision)
             async with diagnostic.transaction(factory) as session:
                 await session.execute(text("SET TRANSACTION READ ONLY"))
@@ -518,6 +540,19 @@ async def run(
                     now=now,
                 )
                 if existing is not None:
+                    if aapl_seal:
+                        from nexus.paper.history_seal import read_aapl_monitor_seal
+
+                        if (
+                            await read_aapl_monitor_seal(
+                                session,
+                                account_id=settings.agent_paper_account_id,
+                                now=now,
+                                read_only=True,
+                            )
+                            is None
+                        ):
+                            raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
                     return existing
         if (
             args.action == "seal-failed-research"
@@ -546,11 +581,16 @@ async def run(
         if reviewed_seal or verified_seal:
             from nexus.paper.manual_preparation_close import require_preparation_producers_stopped
 
+            if aapl_seal:
+                from nexus.ops.agent_paper_loop import acquire_agent_paper_lock
+
+                lifecycle_guards.enter_context(acquire_agent_paper_lock())
             require_preparation_producers_stopped(
                 args.repo_root,
                 args.env_file,
                 inspector_repo_root=args.repo_root,
                 inspector_revision=settings.release_revision,
+                **({"reviewed_aapl": True} if aapl_seal else {}),
             )
         async with diagnostic.transaction(factory) as session:
             if args.action in {
@@ -718,6 +758,36 @@ async def run(
                     )
                     if head != CURRENT_MIGRATION_HEAD:
                         raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
+                    monitor_binding = None
+                    if aapl_seal:
+                        from nexus.ops.agent_paper_recovery import inspect_monitor_replacement
+                        from nexus.ops.managed_exit_reconciliation import read_clean_monitor_stop
+                        from nexus.paper.host_probe_state import monitor_only_origin_hash
+                        from nexus.paper.target_service import lock_portfolio_account
+
+                        await lock_portfolio_account(session, settings.agent_paper_account_id)
+                        clean = read_clean_monitor_stop(
+                            args.repo_root, args.env_file, same_boot=True
+                        )
+                        if clean is None or clean[2] != CURRENT_MIGRATION_HEAD:
+                            raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+                        origin = await inspect_monitor_replacement(
+                            settings, clean[1], source_schema=clean[2], exited_at=clean[3]
+                        )
+                        if (
+                            await monitor_only_origin_hash(
+                                session,
+                                account_id=settings.agent_paper_account_id,
+                                operation_id=origin.attempt,
+                                worker=origin.worker,
+                                version=origin.version,
+                                source_schema=origin.source_schema,
+                                exited_at=origin.exited_at,
+                            )
+                            != origin.digest
+                        ):
+                            raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+                        monitor_binding = (clean[0], origin.digest)
                     receipt = await seal_failed_research(
                         session,
                         account_id=settings.agent_paper_account_id,
@@ -727,9 +797,16 @@ async def run(
                         accept_unknown_usage=args.accept_unknown_usage,
                         same_day=getattr(args, "same_day", False),
                         expired_attempt=getattr(args, "expired_attempt", False),
-                        **({"with_reviewed_independent_history": True} if reviewed_seal else {}),
-                        **({"verified_terminal_history": True} if verified_seal else {}),
+                        with_reviewed_independent_history=reviewed_seal,
+                        verified_terminal_history=verified_seal,
+                        aapl_monitor_origin=monitor_binding,
                     )
+                    if (
+                        aapl_seal
+                        and read_clean_monitor_stop(args.repo_root, args.env_file, same_boot=True)
+                        != clean
+                    ):
+                        raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
                     _require_maintenance_code(args.repo_root, settings.release_revision)
                     if verified_seal:
                         await require_history_seal_day(session, now)

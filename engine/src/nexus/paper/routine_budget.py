@@ -449,7 +449,9 @@ async def require_legacy_new_send(session: AsyncSession, *, business_date: date)
         raise
     else:
         # RELEASE would retain the newly acquired xact locks in the parent.
-        await checkpoint.rollback()
+        from nexus.agents.research_dispatch import release_checked_budget_savepoint
+
+        await release_checked_budget_savepoint(session, checkpoint)
 
 
 async def require_native_new_send(session: AsyncSession, *, kind: str, run_id: UUID) -> None:

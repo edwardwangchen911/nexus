@@ -23,7 +23,9 @@ from nexus.persistence.models.runtime import WorkerHeartbeat
 from sqlalchemy import func, select, text
 
 
-async def single_scope(migrated_database_url, tmp_path, monkeypatch, path="complete"):
+async def single_scope(
+    migrated_database_url, tmp_path, monkeypatch, path="complete", *, target=None
+):
     from integration import test_research_request_pg as pure
 
     race = path in {"grant_first", "receipt_first"}
@@ -46,7 +48,7 @@ async def single_scope(migrated_database_url, tmp_path, monkeypatch, path="compl
             return target - timedelta(hours=10)
 
         monkeypatch.setattr(single_sol_clock, "preopen_target", after_previous_close)
-    await preopen_fixture_clock(migrated_database_url, monkeypatch)
+    await preopen_fixture_clock(migrated_database_url, monkeypatch, target=target)
     original = base.current_record
 
     async def price(factory):

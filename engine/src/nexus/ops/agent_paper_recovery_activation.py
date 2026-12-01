@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 from contextlib import AbstractContextManager
@@ -84,11 +85,20 @@ class RecoveryActivation:
         self.receipt_path = self.directory / f"recovery-activation-{attempt_id}.json"
         self.receipt: dict[str, object] | None = None
         self._monitor_config_hash: str | None = None
-        self._checked_clean_stop: tuple[str, dict[str, object], str, datetime, str] | None = None
+        self._checked_clean_stop: (
+            tuple[str, dict[str, object], str, datetime, str, str | None] | None
+        ) = None
         self.monitor_replacement: MonitorReplacement | None = None
+        self._research_only = False
 
     def verify_monitor_runtime(self) -> None:
         """Keep the running restricted process bound to its exact managed activation."""
+        self._verify_runtime("monitor_only")
+
+    def verify_research_runtime(self) -> None:
+        self._verify_runtime("research_only")
+
+    def _verify_runtime(self, mode: str) -> None:
         from nexus.agents.research_maintenance import require_research_open
 
         require_research_open()
@@ -110,7 +120,7 @@ class RecoveryActivation:
             or hashlib.sha256(self.env_file.read_bytes()).hexdigest() != self._monitor_config_hash
             or not isinstance(attempt, dict)
             or attempt.get("id") != self.attempt_id
-            or attempt.get("runtime_mode") != "monitor_only"
+            or attempt.get("runtime_mode") != mode
             or attempt.get("generation") != self.generation
             or attempt.get("boot") != _boot_id()
             or receipt != self.receipt
@@ -173,26 +183,45 @@ class RecoveryActivation:
             raise ValueError(_BLOCKED)
         self._checked_clean_stop = None
         clean_stop = attempt.get("clean_monitor_stop")
+        seal = attempt.get("clean_monitor_seal")
+        self._research_only = attempt.get("runtime_mode") == "research_only"
+        if self._research_only and (clean_stop is None or seal is None):
+            raise ValueError(_BLOCKED)
+        if seal is not None and (
+            clean_stop is None
+            or not isinstance(seal, str)
+            or re.fullmatch(r"[0-9a-f]{64}", seal) is None
+        ):
+            raise ValueError(_BLOCKED)
         if clean_stop is not None:
             from nexus.ops.managed_exit_reconciliation import read_clean_monitor_stop
 
-            evidence = read_clean_monitor_stop(self.root, self.env_file, pending=attempt)
+            evidence = read_clean_monitor_stop(
+                self.root,
+                self.env_file,
+                pending=attempt,
+                **({"same_boot": True} if self._research_only else {}),
+            )
             hold = attempt.get("clean_monitor_stop_hold")
             if (
-                attempt.get("runtime_mode") != "monitor_only"
+                attempt.get("runtime_mode") not in {"monitor_only", "research_only"}
                 or evidence is None
                 or evidence[0] != clean_stop
                 or not isinstance(hold, str)
             ):
                 raise ValueError(_BLOCKED)
-            self._checked_clean_stop = (*evidence, hold)
+            self._checked_clean_stop = (*evidence, hold, seal)
         if readiness is not None:
             mode = attempt.get("runtime_mode")
-            if mode not in (None, "monitor_only") or readiness.get("status") != (mode or "ready"):
+            if mode not in (None, "monitor_only", "research_only") or readiness.get("status") != (
+                mode or "ready"
+            ):
                 raise ValueError(_BLOCKED)
             if mode == "monitor_only" and readiness.get("paid_dispatch_ready") is not False:
                 raise ValueError(_BLOCKED)
-            if mode == "monitor_only":
+            if mode == "research_only" and readiness.get("paid_dispatch_ready") is not True:
+                raise ValueError(_BLOCKED)
+            if mode in {"monitor_only", "research_only"}:
                 self._monitor_config_hash = config_hash
         if (
             attempt.get("exit_reconciliation_sha256") is not None
@@ -267,13 +296,17 @@ class RecoveryActivation:
         pending.unlink()
         self.receipt = receipt
 
-    async def __call__(self, effective: EngineSettings) -> Literal["monitor_only"] | None:
+    async def __call__(
+        self, effective: EngineSettings
+    ) -> Literal["monitor_only", "research_only"] | None:
         from nexus.ops.agent_paper_recovery import (
             inspect_monitor_replacement,
             inspect_recovery_readiness,
             require_monitor_replacement_process_quiescence,
             require_recovery_process_quiescence,
+            require_research_bark_disabled,
         )
+        from nexus.paper.history_seal import require_aapl_intake_processes_quiescent
 
         activation_started = monotonic_ns()
 
@@ -296,8 +329,11 @@ class RecoveryActivation:
         try:
             origin = self._validate(effective)
             clean_stop = self._checked_clean_stop
+            research_only = self._research_only
             require_process_quiet = (
-                require_monitor_replacement_process_quiescence
+                require_aapl_intake_processes_quiescent
+                if research_only
+                else require_monitor_replacement_process_quiescence
                 if origin is not None or clean_stop
                 else require_recovery_process_quiescence
             )
@@ -322,19 +358,42 @@ class RecoveryActivation:
                 os.fsync(stream.fileno())
             started = monotonic_ns()
             try:
+                if research_only:
+                    require_research_bark_disabled(self.env_file)
                 require_process_quiet()
             except (OSError, RuntimeError, ValueError):
                 reject("process_before_check", "PROCESS_QUIESCENCE_UNCONFIRMED", started)
                 raise ValueError(_BLOCKED) from None
             check_started = monotonic_ns()
-            result = await inspect_recovery_readiness(effective)
-            if self._validate(effective) != origin or self._checked_clean_stop != clean_stop:
-                raise ValueError(_BLOCKED)
             replacement = None
+            if clean_stop is not None and clean_stop[5] is not None:
+                replacement = await inspect_monitor_replacement(
+                    effective,
+                    clean_stop[1],
+                    source_schema=clean_stop[2],
+                    exited_at=clean_stop[3],
+                    expected=clean_stop[4],
+                    clean_stop=clean_stop[0],
+                )
+                if replacement.sealed_history != clean_stop[5]:
+                    raise ValueError(_BLOCKED)
+                result = await inspect_recovery_readiness(
+                    effective,
+                    sealed_monitor=replacement,
+                    **({"research_only": True} if research_only else {}),
+                )
+            else:
+                result = await inspect_recovery_readiness(effective)
+            if (
+                self._validate(effective) != origin
+                or self._checked_clean_stop != clean_stop
+                or self._research_only != research_only
+            ):
+                raise ValueError(_BLOCKED)
             if origin is not None or clean_stop is not None:
                 if (
-                    result.get("status") != "monitor_only"
-                    or result.get("paid_dispatch_ready") is not False
+                    result.get("status") != ("research_only" if research_only else "monitor_only")
+                    or result.get("paid_dispatch_ready") is not research_only
                 ):
                     reject("readiness", "AGENT_PAPER_RECOVERY_UNAVAILABLE", check_started, result)
                     raise ValueError(_BLOCKED)
@@ -342,7 +401,7 @@ class RecoveryActivation:
                     replacement = await inspect_monitor_replacement(
                         effective, origin[0], expected=origin[1]
                     )
-                elif clean_stop is not None:
+                elif clean_stop is not None and replacement is None:
                     replacement = await inspect_monitor_replacement(
                         effective,
                         clean_stop[1],
@@ -352,11 +411,13 @@ class RecoveryActivation:
                     )
             started = monotonic_ns()
             try:
+                if research_only:
+                    require_research_bark_disabled(self.env_file)
                 require_process_quiet()
             except (OSError, RuntimeError, ValueError):
                 reject("process_after_check", "PROCESS_QUIESCENCE_UNCONFIRMED", started)
                 raise ValueError(_BLOCKED) from None
-            if result.get("status") not in {"ready", "monitor_only"}:
+            if result.get("status") not in {"ready", "monitor_only", "research_only"}:
                 reject("readiness", "AGENT_PAPER_RECOVERY_UNAVAILABLE", check_started, result)
                 raise ValueError(_BLOCKED)
             stage, started = "control_lock", monotonic_ns()
@@ -368,6 +429,7 @@ class RecoveryActivation:
                     if (
                         self._validate(effective, readiness=result) != origin
                         or self._checked_clean_stop != clean_stop
+                        or self._research_only != research_only
                     ):
                         raise ValueError(_BLOCKED)
                     stage, started = "activation_receipt", monotonic_ns()
@@ -383,6 +445,8 @@ class RecoveryActivation:
                     code = "AGENT_PAPER_SERVICE_CONTROL_BUSY"
                 reject(stage, code, started)
                 raise ValueError(_BLOCKED) from None
+            if research_only:
+                return "research_only"
             return "monitor_only" if result.get("status") == "monitor_only" else None
         except (OSError, RuntimeError, ValueError, TypeError, KeyError):
             raise ValueError(_BLOCKED) from None
@@ -391,6 +455,11 @@ class RecoveryActivation:
         # A rejected/checking activation is not a running host. Preserve its
         # original evidence, and never infer a business result from this exit.
         if self.receipt is None or self.receipt.get("phase") != "activated":
+            return
+        from nexus.ops.agent_paper_research_only import ResearchHandoffUnpublished
+
+        if self._research_only and isinstance(error, ResearchHandoffUnpublished):
+            self._save("rejected", "RESEARCH_HANDOFF_NOT_PUBLISHED", diagnostic=error.diagnostic)
             return
         code = (
             "AGENT_PAPER_LOOP_INTERRUPTED"

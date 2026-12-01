@@ -104,6 +104,7 @@ MERGE_SELECTORS = (
     "engine/tests/integration/test_budgeted_single_sol_maintenance_pg.py",
     "engine/tests/integration/test_monitor_image_compat_pg.py",
     "engine/tests/integration/test_single_sol_request_pg.py",
+    "engine/tests/integration/test_off_session_single_sol_pg.py",
     "engine/tests/integration/test_monitor_rollback_compat_pg.py",
     "engine/tests/integration/test_workbench_activity_pg.py",
     "engine/tests/integration/test_workbench_activity_boundaries_pg.py",
