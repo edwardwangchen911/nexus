@@ -6,6 +6,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import httpx
@@ -745,5 +746,34 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
         stages = ["research", "critique", "synthesis"]
         assert calls == stages * 3
         assert seen == ([] if missing_index or late_content else stages)
+        if second_event is None and resolution in {"addressed", "unresolved"}:
+            from nexus.ops import monitor_disclosure_refresh
+
+            # Exercise the scheduler against the real committed daily receipt.
+            # Stub the expensive producer to detect unnecessary qualification.
+            with monkeypatch.context() as scheduled_pass:
+                scheduled_pass.setattr(
+                    monitor_disclosure_refresh,
+                    "_scope",
+                    AsyncMock(return_value=(finished, (pointer.instrument_id,))),
+                )
+                producer = AsyncMock(return_value=None)
+                scheduled_pass.setattr(bridge, "prepare_durable_sec_research_batch", producer)
+                next_bucket = finished.replace(
+                    minute=finished.minute // 5 * 5, second=0, microsecond=0
+                ) + timedelta(minutes=5)
+                result = await host.prepare_registered_research(
+                    settings,
+                    account_id=pointer.account_id,
+                    calendar_authority_id=CALENDAR_ID,
+                    scheduled_at=next_bucket,
+                )
+                if resolution == "addressed":
+                    producer.assert_not_awaited()
+                else:
+                    producer.assert_awaited_once()
+                assert result["items"] == [
+                    {"rule_id": str(rule.id), "status": "empty", "batch_id": None}
+                ]
     finally:
         await factory.kw["bind"].dispose()
