@@ -144,6 +144,7 @@ async def refresh_candidates(
     environment: dict[str, str],
     repo_root: Path,
     observed_items: list[dict[str, object]] | None = None,
+    candidate_window: asyncio.Timeout | None = None,
 ) -> dict[str, object]:
     if (
         not settings.agent_paper_cycle_enabled
@@ -418,6 +419,12 @@ async def refresh_candidates(
             except BaseException as error:
                 # Fixed vocabulary only: no URL, headers, response text or credentials.
                 code = _failure_code(error)
+                if (
+                    isinstance(error, asyncio.CancelledError)
+                    and candidate_window is not None
+                    and candidate_window.expired()
+                ):
+                    code = "candidate_window_expired"
                 failed_at = monotonic()
                 http_phase = "not_applicable"
                 http_phase_ms = 0

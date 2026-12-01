@@ -316,7 +316,7 @@ async def refresh_configured_observations(
                 "items": [],
             }
         else:
-            async with asyncio.timeout_at(optional_deadline):
+            async with asyncio.timeout_at(optional_deadline) as candidate_window:
                 candidates = await refresh_candidates(
                     settings,
                     calendar_authority_id=calendar_authority_id,
@@ -324,6 +324,7 @@ async def refresh_configured_observations(
                     environment=environment,
                     repo_root=repo_root,
                     observed_items=observed_items,
+                    candidate_window=candidate_window,
                 )
     except Exception:
         # A later failure cannot discard hints whose original receipt committed.
