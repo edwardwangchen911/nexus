@@ -191,7 +191,7 @@ def _record_matches(record: RiskQueryAuthorityRecord, expected: RiskQueryAuthori
     )
 
 
-async def inspect_query_authority_scope(
+async def _resolve_query_authority_instrument(
     session: AsyncSession,
     *,
     decision_session: date,
@@ -199,8 +199,7 @@ async def inspect_query_authority_scope(
     as_of: datetime,
     universe_snapshot_id: UUID | None = None,
     source_policy_id: UUID = PAPER_DECISION_SOURCE_POLICY_ID,
-) -> RiskQueryScope:
-    """Resolve one explicit ticker within the frozen universe and its persisted result."""
+) -> tuple[UUID, UUID]:
     if (
         not _valid_symbol(symbol)
         or type(decision_session) is not date
@@ -275,6 +274,18 @@ async def inspect_query_authority_scope(
         or instrument.currency != "USD"
     ):
         raise ValueError("RISK_QUERY_AUTHORITY_SCOPE_INVALID")
+    return instrument_id, universe.id
+
+
+async def _select_query_authorities(
+    session: AsyncSession,
+    *,
+    instrument_id: UUID,
+    universe_snapshot_id: UUID,
+    source_policy_id: UUID,
+    decision_session: date,
+    as_of: datetime,
+) -> tuple[RiskQueryAuthorityRecord, ...]:
     existing = tuple(
         await session.scalars(
             select(RiskQueryAuthorityRecord)
@@ -297,11 +308,39 @@ async def inspect_query_authority_scope(
         latest.setdefault(record.kind, record)
     if latest and set(latest) != {"corporate_action", "suspension", "delisting"}:
         raise ValueError("RISK_QUERY_AUTHORITY_CONFLICT")
-    selected = tuple(latest[kind] for kind in sorted(latest))
     suspension = latest.get("suspension")
     if suspension is not None and as_of - suspension.available_at > _MAX_HALT_AGE:
-        selected = ()
-    return RiskQueryScope(instrument_id, universe_snapshot_id, selected)
+        return ()
+    return tuple(latest[kind] for kind in sorted(latest))
+
+
+async def inspect_query_authority_scope(
+    session: AsyncSession,
+    *,
+    decision_session: date,
+    symbol: str,
+    as_of: datetime,
+    universe_snapshot_id: UUID | None = None,
+    source_policy_id: UUID = PAPER_DECISION_SOURCE_POLICY_ID,
+) -> RiskQueryScope:
+    """Resolve one explicit ticker within the frozen universe and its persisted result."""
+    instrument_id, resolved_universe_id = await _resolve_query_authority_instrument(
+        session,
+        decision_session=decision_session,
+        symbol=symbol,
+        as_of=as_of,
+        universe_snapshot_id=universe_snapshot_id,
+        source_policy_id=source_policy_id,
+    )
+    records = await _select_query_authorities(
+        session,
+        instrument_id=instrument_id,
+        universe_snapshot_id=resolved_universe_id,
+        source_policy_id=source_policy_id,
+        decision_session=decision_session,
+        as_of=as_of,
+    )
+    return RiskQueryScope(instrument_id, resolved_universe_id, records)
 
 
 async def persist_query_authorities(
@@ -325,7 +364,7 @@ async def persist_query_authorities(
     ):
         raise ValueError("RISK_QUERY_AUTHORITY_SCOPE_INVALID")
     cutoff = min(proof.available_at for proof in proofs)
-    scope = await inspect_query_authority_scope(
+    instrument_id, _ = await _resolve_query_authority_instrument(
         session,
         decision_session=decision_session,
         symbol=symbol,
@@ -333,8 +372,6 @@ async def persist_query_authorities(
         universe_snapshot_id=universe_snapshot_id,
         source_policy_id=source_policy_id,
     )
-    instrument_id = scope.instrument_id
-
     expected: list[RiskQueryAuthorityRecord] = []
     for proof in sorted(proofs, key=lambda value: value.kind):
         blocked = [instrument_id] if proof.blocked else []
@@ -399,6 +436,18 @@ async def persist_query_authorities(
         else:
             additions.append(draft)
             persisted.append(draft)
-    session.add_all(additions)
-    await session.flush()
+    if additions:
+        # New facts still have to pass the chronological consistency check.
+        # When all three exact rows are already present, reading their earliest
+        # timestamp would expose only a prefix of that same persisted collection.
+        await _select_query_authorities(
+            session,
+            instrument_id=instrument_id,
+            universe_snapshot_id=universe_snapshot_id,
+            source_policy_id=source_policy_id,
+            decision_session=decision_session,
+            as_of=cutoff,
+        )
+        session.add_all(additions)
+        await session.flush()
     return tuple(persisted)
