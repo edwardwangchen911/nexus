@@ -6,6 +6,7 @@ import json
 import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from uuid import UUID
 
 import httpx
@@ -38,6 +39,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
         (False, "clock_skew"),
         (False, "parse_invalid"),
         (False, "wire_headers_timeout"),
+        (False, "host_window_timeout"),
         (False, "host_latency"),
         (False, "tail_timeout"),
     ],
@@ -132,18 +134,30 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
             store=store,
         )
         calls = []
+        host_window = asyncio.timeout(None)
+        if cross_bucket == "host_window_timeout":
+            monkeypatch.setattr(
+                research_monitor,
+                "asyncio",
+                SimpleNamespace(
+                    get_running_loop=asyncio.get_running_loop, timeout_at=lambda _: host_window
+                ),
+            )
 
         async def request(req):
             if cross_bucket == "host_latency":
                 await asyncio.sleep(4)
             calls.append(str(req.url))
             assert req.url.host == "www.sec.gov" and req.url.params["CIK"] == rule.issuer_cik
-            if cross_bucket == "wire_headers_timeout":
+            if cross_bucket in ("wire_headers_timeout", "host_window_timeout"):
                 trace = req.extensions["trace"]
                 await trace("connection.connect_tcp.started", {})
                 await trace("connection.start_tls.started", {})
                 await trace("http11.send_request_headers.started", {})
                 await trace("http11.receive_response_headers.started", {"untrusted": "do-not-log"})
+                if cross_bucket == "host_window_timeout":
+                    host_window.reschedule(asyncio.get_running_loop().time())
+                    await asyncio.Future()
                 raise asyncio.CancelledError
             if pause_during_read:
                 async with factory() as s, s.begin():
@@ -210,6 +224,43 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
                     == 1
                 )
             return
+        warnings = []
+        warning = atom.log.warning
+
+        def capture_warning(message, *values):
+            warnings.append(message % values)
+            warning(message, *values)
+
+        monkeypatch.setattr(atom.log, "warning", capture_warning)
+
+        if cross_bucket == "host_window_timeout":
+            captured["clock"][0] += timedelta(seconds=60)
+            async with factory() as db, db.begin():
+                await controller.set(db, captured["clock"][0], running=False)
+            primary_requests_before = len(source_calls)
+            observed = await research_monitor.refresh_configured_observations(
+                settings,
+                calendar_authority_id=CALENDAR_ID,
+                scheduled_at=atom._bucket(captured["clock"][0]),
+                environment=args._observation_environment,
+                repo_root=tmp_path,
+            )
+            assert observed["official_candidates"]["status"] == "unknown"
+            async with factory() as db:
+                operation_id = await db.scalar(
+                    select(AuditEvent.payload["operation_id"].astext).where(
+                        AuditEvent.action == atom.CLAIM
+                    )
+                )
+            assert len(warnings) == 1
+            assert f"operation_id={operation_id} " in warnings[0]
+            assert "code=candidate_window_expired " in warnings[0]
+            assert "http_phase=response_headers " in warnings[0]
+            assert "do-not-log" not in warnings[0]
+            assert len(calls) == 1 and len(source_calls) > primary_requests_before
+            repeated = await research_monitor.run(settings, args)
+            assert repeated["items"] == [] and len(calls) == 1
+            return
         if cross_bucket in ("host_latency", "tail_timeout"):
             if cross_bucket == "tail_timeout":
                 normal_optional = atom.refresh_candidates
@@ -259,14 +310,6 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
                 ]
                 assert after == counts
             return
-        warnings = []
-        warning = atom.log.warning
-
-        def capture_warning(message, *values):
-            warnings.append(message % values)
-            warning(message, *values)
-
-        monkeypatch.setattr(atom.log, "warning", capture_warning)
         if cross_bucket == "wire_headers_timeout":
             with pytest.raises(asyncio.CancelledError):
                 await research_monitor.run(settings, args)
@@ -286,6 +329,7 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
             assert len(calls) == 1
             assert len(warnings) == 1
             assert "stage=public_http" in warnings[0]
+            assert "code=cancelled " in warnings[0]
             assert f"operation_id={operation_id}" in warnings[0]
             assert "http_phase=response_headers" in warnings[0]
             assert "do-not-log" not in warnings[0]
