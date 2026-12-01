@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,7 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
+from io import StringIO
 from pathlib import Path
 from time import monotonic as monotonic_clock
 from typing import TYPE_CHECKING, Literal, TypedDict
@@ -539,16 +541,25 @@ class _FileDailySettings(_FileOnlySources, DailyOnceSettings):
 
 
 def load_local_host_environment(
-    repo_root: Path, process_environment: Mapping[str, str], *, env_file: Path | None = None
+    repo_root: Path,
+    process_environment: Mapping[str, str],
+    *,
+    env_file: Path | None = None,
+    env_contents: bytes | None = None,
 ) -> dict[str, str]:
     """Load configuration and restore loopback endpoints required by host networking."""
     if env_file is None:
         environment = load_local_environment(repo_root, process_environment)
     else:
+        values = (
+            dotenv_values(env_file, interpolate=False)
+            if env_contents is None
+            else dotenv_values(
+                stream=StringIO(env_contents.decode(), newline=None), interpolate=False
+            )
+        )
         environment = {
-            name: value
-            for name, value in dotenv_values(env_file, interpolate=False).items()
-            if isinstance(value, str) and value
+            name: value for name, value in values.items() if isinstance(value, str) and value
         }
         environment.update({name: value for name, value in process_environment.items() if value})
     database_url = environment.get("DATABASE_URL")
@@ -573,7 +584,14 @@ def load_local_host_environment(
 def load_agent_paper_service_environment(
     repo_root: Path, process_environment: Mapping[str, str], *, env_file: Path | None = None
 ) -> dict[str, str]:
-    environment = load_local_host_environment(repo_root, process_environment, env_file=env_file)
+    return _bind_agent_paper_service_environment(
+        repo_root, load_local_host_environment(repo_root, process_environment, env_file=env_file)
+    )
+
+
+def _bind_agent_paper_service_environment(
+    repo_root: Path, environment: dict[str, str]
+) -> dict[str, str]:
     if (
         environment.get("AGENT_RUNTIME_MODE", "").strip().lower() == "responses"
         and environment.get("OPENAI_REASONING_MODEL", environment.get("AGENT_REASONING_MODEL_ID"))
@@ -5669,16 +5687,27 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     try:
         process_environment: Mapping[str, str] = os.environ
+        env_contents = None
         if env_file is not None:
             process_environment = {
                 name: value
                 for name in ("NEXUS_RELEASE_REVISION",)
                 if (value := os.environ.get(name))
             }
-        environment = load_agent_paper_service_environment(
-            root,
-            process_environment,
-            env_file=env_file,
+            if args.service_research_only_check or args.recovery_generation is not None:
+                env_contents = env_file.read_bytes()
+        checked_config_hash = (
+            hashlib.sha256(env_contents).hexdigest() if env_contents is not None else None
+        )
+        environment = (
+            load_agent_paper_service_environment(root, process_environment, env_file=env_file)
+            if env_contents is None
+            else _bind_agent_paper_service_environment(
+                root,
+                load_local_host_environment(
+                    root, process_environment, env_file=env_file, env_contents=env_contents
+                ),
+            )
         )
         if args.service_exit_reconciliation:
             from nexus.ops.managed_exit_reconciliation import reconcile_managed_exit
@@ -5741,7 +5770,12 @@ def main(argv: list[str] | None = None) -> int:
                     assert env_file is not None
                     origin = published_monitor_replacement(recovery_settings, root, env_file)
                     clean_stop = (
-                        read_clean_monitor_stop(root, env_file, same_boot=research_only)
+                        read_clean_monitor_stop(
+                            root,
+                            env_file,
+                            same_boot=research_only,
+                            checked_config_hash=checked_config_hash,
+                        )
                         if origin is None
                         else None
                     )
@@ -5796,7 +5830,12 @@ def main(argv: list[str] | None = None) -> int:
                     if clean_stop is not None:
                         failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
                         if (
-                            read_clean_monitor_stop(root, env_file, same_boot=research_only)
+                            read_clean_monitor_stop(
+                                root,
+                                env_file,
+                                same_boot=research_only,
+                                checked_config_hash=checked_config_hash,
+                            )
                             != clean_stop
                         ):
                             raise ValueError(failure_code)
@@ -5808,6 +5847,8 @@ def main(argv: list[str] | None = None) -> int:
                             assert clean_replacement is not None
                             result["clean_monitor_stop"] = clean_stop[0]
                             result["clean_monitor_stop_hold"] = clean_replacement.digest
+                            if checked_config_hash is not None:
+                                result["checked_config_hash"] = checked_config_hash
                             if clean_replacement.sealed_history is not None:
                                 result["clean_monitor_seal"] = clean_replacement.sealed_history
                         elif result.get("status") == "ready":
@@ -5935,6 +5976,7 @@ def main(argv: list[str] | None = None) -> int:
                 env_file=env_file,
                 generation=args.recovery_generation,
                 attempt_id=args.recovery_attempt,
+                loaded_config_hash=checked_config_hash,
             )
             if args.recovery_generation is not None and env_file is not None
             else None

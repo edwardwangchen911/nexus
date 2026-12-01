@@ -33,6 +33,11 @@ uv run --project engine nexus-engine-agent-risk-authority \
 不把 Alpaca 标注的来源完整性未知改写为全球事实完备。该命令不调用模型，
 不创建周期、决策、订单、成交或账本记录；页面仍只读已持久化结果。
 
+Nasdaq 上市目录和停牌 RSS 默认直连。在本机已有 HTTPS 代理监听于 `127.0.0.1` 时，
+可在 `infra/.env.local` 中设置 `NEXUS_NASDAQ_PUBLIC_PROXY_PORT` 为其十进制端口。
+移除该配置即恢复直连。它只影响这两个公开 HTTPS GET，采集回执的 `transport` 记录实际使用的路径。
+代理失败时保留该次失败回执，沿原槽处理及核对时效。
+
 ## Agent challenger：复盘、人工确认、隔离发布
 
 只有固定 AAPL 已有至少 4 个使用同一完整 active prompt manifest 和同一模型权威的 completed

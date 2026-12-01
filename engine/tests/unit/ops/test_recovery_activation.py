@@ -36,9 +36,15 @@ def isolated_service_control(tmp_path, monkeypatch):
     return module
 
 
-def state(tmp_path):
+def state(tmp_path, *, enabled_for_main=False):
     env = tmp_path / "service.env"
-    env.write_text("local-fixture\n")
+    env.write_text(
+        "NEXUS_AGENT_PAPER_CYCLE_ENABLED=true\n"
+        f"NEXUS_AGENT_PAPER_ACCOUNT_ID={uuid4()}\n"
+        "AGENT_RUNTIME_MODE=codex_sdk\n"
+        if enabled_for_main
+        else "local-fixture\n"
+    )
     directory = tmp_path / ".secrets/nexus-agent-paper"
     directory.mkdir(parents=True, mode=0o700)
     generation, attempt = str(uuid4()), str(uuid4())
@@ -63,6 +69,40 @@ def state(tmp_path):
     return env, generation, attempt, target
 
 
+@pytest.mark.parametrize("published_origin", [None, ({"runtime_mode": "monitor_only"}, "b" * 64)])
+def test_research_only_preflight_cannot_succeed_without_a_clean_stop(
+    tmp_path, monkeypatch, capsys, published_origin
+):
+    from contextlib import nullcontext
+
+    from nexus.ops import agent_paper_loop as loop
+    from nexus.ops import agent_paper_recovery, managed_exit_reconciliation
+
+    env, _, _, _ = state(tmp_path, enabled_for_main=True)
+    (tmp_path / "infra").mkdir()
+    (tmp_path / "infra/compose.yaml").touch()
+    monkeypatch.setattr(loop, "_validate_local_env", lambda *_: env)
+    monkeypatch.setattr(loop, "acquire_agent_paper_lock", nullcontext)
+    monkeypatch.setattr(
+        managed_exit_reconciliation, "published_monitor_replacement", lambda *_: published_origin
+    )
+    monkeypatch.setattr(
+        managed_exit_reconciliation, "read_clean_monitor_stop", lambda *_, **__: None
+    )
+
+    def unexpected_readiness(*_, **__):
+        pytest.fail("research-only readiness ran without a proven clean stop")
+
+    monkeypatch.setattr(agent_paper_recovery, "inspect_recovery_readiness", unexpected_readiness)
+    assert loop.main(
+        ["--repo-root", str(tmp_path), "--env-file", str(env), "--service-research-only-check"]
+    ) == 1
+    output = json.loads(capsys.readouterr().out)
+    assert output["status"] == "blocked"
+    assert output["blocking_codes"] == ["AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"]
+    assert "checked_config_hash" not in output
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change",
@@ -70,6 +110,8 @@ def state(tmp_path):
         "disabled",
         "generation",
         "config",
+        "different_loaded_config",
+        "reloaded_nasdaq_port",
         "scope",
         "late_unknown",
         "late_process",
@@ -110,7 +152,16 @@ async def test_activation_rechecks_identity_and_late_occupancy_before_business(
 
     monkeypatch.setattr(readiness, "inspect_recovery_readiness", inspect)
     guard = activation.make_recovery_guard(
-        settings, repo_root=tmp_path, env_file=env, generation=generation, attempt_id=attempt
+        settings,
+        repo_root=tmp_path,
+        env_file=env,
+        generation=generation,
+        attempt_id=attempt,
+        loaded_config_hash=(
+            "0" * 64
+            if change == "different_loaded_config"
+            else hashlib.sha256(env.read_bytes()).hexdigest()
+        ),
     )
     if change in {"disabled", "generation"}:
         data = json.loads(target.read_text())
@@ -132,6 +183,8 @@ async def test_activation_rechecks_identity_and_late_occupancy_before_business(
         if change == "scope"
         else settings
     )
+    if change == "reloaded_nasdaq_port":
+        effective = settings.model_copy(update={"nasdaq_public_proxy_port": "8080"})
     if change == "none":
         await guard(effective)
         assert len(inspected) == 1
@@ -278,19 +331,10 @@ def test_main_preserves_database_exception_when_exit_receipt_fails(tmp_path, mon
     from nexus.ops import agent_paper_recovery_activation as activation
     from sqlalchemy.exc import SQLAlchemyError
 
-    env, generation, attempt, _ = state(tmp_path)
+    env, generation, attempt, _ = state(tmp_path, enabled_for_main=True)
     (tmp_path / "infra").mkdir()
     (tmp_path / "infra/compose.yaml").write_text("fixture")
     monkeypatch.setattr(loop, "_validate_local_env", lambda *_: env)
-    monkeypatch.setattr(
-        loop,
-        "load_agent_paper_service_environment",
-        lambda *_a, **_k: {
-            "NEXUS_AGENT_PAPER_CYCLE_ENABLED": "true",
-            "NEXUS_AGENT_PAPER_ACCOUNT_ID": str(uuid4()),
-            "AGENT_RUNTIME_MODE": "codex_sdk",
-        },
-    )
     guard = activation.make_recovery_guard(
         EngineSettings(),
         repo_root=tmp_path,
@@ -356,7 +400,7 @@ def test_main_records_caught_exit_without_granting_recovery(
     from nexus.ops import agent_paper_recovery as readiness
     from nexus.ops import agent_paper_recovery_activation as activation
 
-    env, generation, attempt, _ = state(tmp_path)
+    env, generation, attempt, _ = state(tmp_path, enabled_for_main=True)
     (tmp_path / "infra").mkdir()
     (tmp_path / "infra/compose.yaml").write_text("fixture")
     settings = EngineSettings(release_revision="a" * 40)
@@ -372,15 +416,6 @@ def test_main_records_caught_exit_without_granting_recovery(
     asyncio.run(guard(settings))
     before = guard.receipt_path.read_bytes()
     monkeypatch.setattr(loop, "_validate_local_env", lambda *_: env)
-    monkeypatch.setattr(
-        loop,
-        "load_agent_paper_service_environment",
-        lambda *_a, **_k: {
-            "NEXUS_AGENT_PAPER_CYCLE_ENABLED": "true",
-            "NEXUS_AGENT_PAPER_ACCOUNT_ID": str(uuid4()),
-            "AGENT_RUNTIME_MODE": "codex_sdk",
-        },
-    )
     monkeypatch.setattr(activation, "make_recovery_guard", lambda *_a, **_k: guard)
     from sqlalchemy.exc import SQLAlchemyError
 

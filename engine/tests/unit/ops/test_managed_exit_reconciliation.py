@@ -573,6 +573,101 @@ def test_clean_stop_accepts_only_the_exact_durable_bark_disable():
 
 
 @pytest.mark.parametrize(
+    "previous,addition,ok",
+    [
+        (b"A=old", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n", True),
+        (b"A=old\n", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=65535\n", True),
+        (b"A=old\n", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=65536\n", False),
+        (b"A=old\n", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=08080\n", False),
+        (b"A=old\n", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\nB=new\n", False),
+        (
+            b"export NEXUS_NASDAQ_PUBLIC_PROXY_PORT = \n",
+            b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n",
+            False,
+        ),
+        (
+            b"'NEXUS_NASDAQ_PUBLIC_PROXY_PORT'=9090\n",
+            b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n",
+            False,
+        ),
+    ],
+)
+def test_first_nasdaq_port_append_preserves_the_original_config(previous, addition, ok):
+    import hashlib
+
+    from nexus.ops.managed_exit_reconciliation import _is_first_nasdaq_port_append
+
+    digest = hashlib.sha256(previous).hexdigest()
+    assert _is_first_nasdaq_port_append(previous + addition, digest) is ok
+    assert not _is_first_nasdaq_port_append(previous + addition, "0" * 64)
+    bark_old = b"NEXUS_BARK_ENABLED=true\n"
+    assert not _is_first_nasdaq_port_append(
+        bark_old.replace(b"true", b"false") + addition, hashlib.sha256(bark_old).hexdigest()
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None, "other_project", "pending", "active", "older_boot", "symlink",
+        "changed_after_load", "unsafe_mode", "no_checked_hash", "missing_stop",
+    ],
+)
+def test_first_nasdaq_append_requires_the_current_formal_clean_stop(tmp_path, monkeypatch, fault):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from nexus.ops import managed_exit_reconciliation as adapter
+
+    control = tmp_path / ".secrets/nexus-agent-paper"
+    control.mkdir(parents=True)
+    (control / "recovery.json").touch()
+    env = tmp_path / "infra/.env.local"
+    env.parent.mkdir()
+    previous = b"OTHER_VALUE=old\n"
+    candidate = previous + b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n"
+    data_file = env.with_name("linked") if fault == "symlink" else env
+    data_file.write_bytes(candidate)
+    data_file.chmod(0o644 if fault == "unsafe_mode" else 0o600)
+    if fault == "symlink":
+        env.symlink_to(data_file)
+    state = {
+        "root": str(tmp_path),
+        "env_file": str(env),
+        "project": "other" if fault == "other_project" else "nexus-fosun-live",
+        "desired": "enabled" if fault == "active" else "disabled",
+        "boot": "old" if fault == "older_boot" else "current",
+        "attempt": {"stale": True} if fault == "pending" else None,
+        "active_attempt": {"revision": "e" * 40},
+        "config_hash": sha256(previous).hexdigest(),
+    }
+    proof = None if fault == "missing_stop" else ("b" * 64, 1_000_000_000)
+    manager = SimpleNamespace(
+        read=lambda root: state,
+        boot_id=lambda: "current",
+        stopped_monitor_proof=lambda *_: proof,
+    )
+    service = SimpleNamespace(
+        _recovery_module=lambda: manager,
+        _launchctl_inspection=lambda *_: ("stopped", None),
+    )
+    monkeypatch.setattr(adapter, "_load_service", lambda _: service)
+    monkeypatch.setattr(adapter.subprocess, "run", lambda *_, **__: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(
+        adapter.subprocess, "check_output", lambda *_, **__: 'CURRENT_MIGRATION_HEAD = "fixture"'
+    )
+    checked_hash = "0" * 64 if fault == "changed_after_load" else sha256(candidate).hexdigest()
+    result = adapter.read_clean_monitor_stop(
+        tmp_path,
+        env,
+        same_boot=True,
+        checked_config_hash=None if fault == "no_checked_hash" else checked_hash,
+    )
+    assert (result is not None) == (fault is None)
+    assert state["config_hash"] == sha256(previous).hexdigest()
+
+
+@pytest.mark.parametrize(
     "old_flag,running,restart,allowed",
     [
         ("false", False, "no", True),
