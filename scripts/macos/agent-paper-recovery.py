@@ -450,7 +450,10 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
             service._reconciliation_module().validate_target_readiness(
                 service, root, previous, checked
             )
-        previous.update(binding(service, root, env_file, project))
+        target_binding = binding(service, root, env_file, project)
+        if research_only and checked.get("checked_config_hash") != target_binding["config_hash"]:
+            raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+        previous.update(target_binding)
         previous.update(
             desired="disabled", generation=str(uuid4()), schema=checked["migration_head"]
         )
@@ -1088,6 +1091,7 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
     if (
         not _ready_for_start(check, research_only=research_only)
         or check.get("migration_head") != state["schema"]
+        or research_only and check.get("checked_config_hash") != state.get("config_hash")
         or unpublished is not None
         and (
             check.get("clean_monitor_stop_hold") != pending.get("clean_monitor_stop_hold")
@@ -1098,6 +1102,8 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
         )
     ):
         return finish("BUSINESS_OR_DEPENDENCY_BLOCKED")
+    if research_only:
+        bound(service, root, env_file, project, state)
     if reconciled:
         if read(root) != state:
             raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")

@@ -73,6 +73,7 @@ class RecoveryActivation:
         env_file: Path,
         generation: str,
         attempt_id: str,
+        loaded_config_hash: str | None = None,
     ) -> None:
         if str(UUID(generation)) != generation or str(UUID(attempt_id)) != attempt_id:
             raise ValueError(_BLOCKED)
@@ -81,6 +82,7 @@ class RecoveryActivation:
         self.env_file = env_file
         self.generation = generation
         self.attempt_id = attempt_id
+        self.loaded_config_hash = loaded_config_hash
         self.directory = repo_root / ".secrets/nexus-agent-paper"
         self.receipt_path = self.directory / f"recovery-activation-{attempt_id}.json"
         self.receipt: dict[str, object] | None = None
@@ -173,11 +175,13 @@ class RecoveryActivation:
             or value.get("revision") != effective.release_revision
             or self.settings.release_revision != effective.release_revision
             or value.get("config_hash") != config_hash
+            or self.loaded_config_hash is not None and self.loaded_config_hash != config_hash
             or not isinstance(attempt, dict)
             or attempt.get("generation") != self.generation
             or attempt.get("id") != self.attempt_id
             or attempt.get("boot") != _boot_id()
             or self.settings.database_url != effective.database_url
+            or self.settings.nasdaq_public_proxy_port != effective.nasdaq_public_proxy_port
             or manual_host_scope(self.settings) != manual_host_scope(effective)
         ):
             raise ValueError(_BLOCKED)
@@ -200,7 +204,7 @@ class RecoveryActivation:
                 self.root,
                 self.env_file,
                 pending=attempt,
-                **({"same_boot": True} if self._research_only else {}),
+                same_boot=self._research_only,
             )
             hold = attempt.get("clean_monitor_stop_hold")
             if (
@@ -490,6 +494,7 @@ def make_recovery_guard(
     env_file: Path,
     generation: str,
     attempt_id: str,
+    loaded_config_hash: str | None = None,
 ) -> RecoveryActivation:
     return RecoveryActivation(
         settings,
@@ -497,4 +502,5 @@ def make_recovery_guard(
         env_file=env_file,
         generation=generation,
         attempt_id=attempt_id,
+        loaded_config_hash=loaded_config_hash,
     )
