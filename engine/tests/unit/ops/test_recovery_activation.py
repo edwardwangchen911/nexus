@@ -70,6 +70,8 @@ def state(tmp_path):
         "disabled",
         "generation",
         "config",
+        "different_loaded_config",
+        "reloaded_nasdaq_port",
         "scope",
         "late_unknown",
         "late_process",
@@ -110,7 +112,16 @@ async def test_activation_rechecks_identity_and_late_occupancy_before_business(
 
     monkeypatch.setattr(readiness, "inspect_recovery_readiness", inspect)
     guard = activation.make_recovery_guard(
-        settings, repo_root=tmp_path, env_file=env, generation=generation, attempt_id=attempt
+        settings,
+        repo_root=tmp_path,
+        env_file=env,
+        generation=generation,
+        attempt_id=attempt,
+        loaded_config_hash=(
+            "0" * 64
+            if change == "different_loaded_config"
+            else hashlib.sha256(env.read_bytes()).hexdigest()
+        ),
     )
     if change in {"disabled", "generation"}:
         data = json.loads(target.read_text())
@@ -132,6 +143,8 @@ async def test_activation_rechecks_identity_and_late_occupancy_before_business(
         if change == "scope"
         else settings
     )
+    if change == "reloaded_nasdaq_port":
+        effective = settings.model_copy(update={"nasdaq_public_proxy_port": "8080"})
     if change == "none":
         await guard(effective)
         assert len(inspected) == 1

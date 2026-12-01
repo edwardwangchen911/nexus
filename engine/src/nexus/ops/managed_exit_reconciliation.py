@@ -4,7 +4,9 @@ import ast
 import asyncio
 import hashlib
 import importlib.util
+import os
 import re
+import stat
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -98,12 +100,37 @@ def _same_config_or_bark_disabled(
     return count == 1 and hashlib.sha256(original).hexdigest() == old_digest
 
 
+def _is_first_nasdaq_port_append(contents: bytes, old_digest: object) -> bool:
+    from nexus.ops.agent_risk_authority import _nasdaq_proxy
+
+    key = "NEXUS_NASDAQ_PUBLIC_PROXY_PORT"
+    suffix = re.search(rb"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=([1-9][0-9]{0,4})\n\Z", contents)
+    if suffix is None:
+        return False
+    original = contents[:suffix.start()]
+    if hashlib.sha256(original).hexdigest() != old_digest:
+        return False
+    port = suffix[1].decode("ascii")
+    try:
+        _nasdaq_proxy(port)
+        old_values = dotenv_values(
+            stream=StringIO(original.decode(), newline=None), interpolate=False
+        )
+        new_values = dotenv_values(
+            stream=StringIO(contents.decode(), newline=None), interpolate=False
+        )
+    except ValueError:
+        return False
+    return key not in old_values and new_values == {**old_values, key: port}
+
+
 def read_clean_monitor_stop(
     repo_root: Path,
     env_file: Path,
     *,
     pending: dict[str, object] | None = None,
     same_boot: bool = False,
+    checked_config_hash: str | None = None,
 ) -> tuple[str, dict[str, object], str, datetime] | None:
     if not (repo_root / ".secrets/nexus-agent-paper/recovery.json").is_file():
         return None
@@ -152,12 +179,34 @@ def read_clean_monitor_stop(
         proof = manager.clean_monitor_stop(repo_root, state, pending=pending)
     if proof is None:
         return None
-    if not _same_config_or_bark_disabled(
-        env_file.read_bytes(),
-        state.get("config_hash"),
-        clean_stopped=stopped_same_boot,
+    contents = env_file.read_bytes()
+    if (
+        checked_config_hash is not None
+        and hashlib.sha256(contents).hexdigest() != checked_config_hash
     ):
         return None
+    old_digest = state.get("config_hash")
+    if not _same_config_or_bark_disabled(contents, old_digest, clean_stopped=stopped_same_boot):
+        if (
+            not stopped_same_boot
+            or checked_config_hash is None
+            or not same_boot
+            or state.get("project") != "nexus-fosun-live"
+            or state.get("desired") != "disabled"
+            or state.get("attempt") is not None
+            or env_file != repo_root / "infra/.env.local"
+            or env_file.resolve() != env_file
+        ):
+            return None
+        identity = env_file.stat(follow_symlinks=False)
+        if (
+            not stat.S_ISREG(identity.st_mode)
+            or stat.S_IMODE(identity.st_mode) != 0o600
+            or identity.st_uid != os.getuid()
+            or identity.st_nlink != 1
+            or not _is_first_nasdaq_port_append(contents, old_digest)
+        ):
+            return None
     attempt = state["active_attempt"]
     revision = attempt["revision"]
     if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:

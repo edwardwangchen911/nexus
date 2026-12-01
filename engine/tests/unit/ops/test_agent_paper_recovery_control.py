@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -76,11 +77,15 @@ def recovery_root(tmp_path, *, schema=CURRENT_MIGRATION_HEAD):
             "    print(json.dumps({'heartbeat': heartbeat, 'preflight':{'status':'ready'}})); "
             "sys.exit(0)\n"
             + RECOVERY_CHECK_BRANCH
+            + "    env_file = Path(sys.argv[sys.argv.index('--env-file')+1])\n"
+            "    digest = __import__('hashlib').sha256(env_file.read_bytes()).hexdigest()\n"
+            "    if options.get('recovery_mutate_env'): env_file.write_bytes(b'CHANGED=true\\n')\n"
             + "    print(json.dumps({'status':options.get('recovery_status','ready'), "
             f"'migration_head':{schema!r}, "
             "'blocking_codes':options.get('blocking_codes',[]), "
             "'paid_dispatch_ready':options.get('paid_dispatch_ready'), "
             "'execution_locked':True, 'external_requests':0, "
+            "'checked_config_hash':digest, "
             "'clean_monitor_stop':options.get('clean_monitor_stop'), "
             "'clean_monitor_stop_hold':options.get('clean_monitor_stop_hold'), "
             "'clean_monitor_seal':options.get('clean_monitor_seal')})); sys.exit(0)\n"
@@ -1186,6 +1191,8 @@ def test_prior_boot_reenable_rechecks_evidence_after_external_boundaries(tmp_pat
         "research_missing_seal",
         "research_unpublished",
         "research_commit_unknown",
+        "research_config_changed_after_check",
+        "research_first_nasdaq_port",
     ),
 )
 def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, case):
@@ -1224,6 +1231,8 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         "research_missing_seal",
         "research_unpublished",
         "research_commit_unknown",
+        "research_config_changed_after_check",
+        "research_first_nasdaq_port",
     }:
         target_boot = state["boot"]
         _executable(tmp_path / "bin/sysctl", f"print({target_boot!r})\n")
@@ -1266,9 +1275,15 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
             "research_other_boot": "d" * 64,
             "research_unpublished": "d" * 64,
             "research_commit_unknown": "d" * 64,
+            "research_config_changed_after_check": "d" * 64,
+            "research_first_nasdaq_port": "d" * 64,
             "bad_seal": "wrong",
         }.get(case),
+        recovery_mutate_env=case == "research_config_changed_after_check",
     )
+    if case == "research_first_nasdaq_port":
+        with Path(state["env_file"]).open("ab") as stream:
+            stream.write(b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n")
     action = ("start", "--resume-research-only") if research else ("enable-recovery",)
     result = _invoke(root, env, *action, "--project-name", "nexus-fosun-live")
     after = json.loads(target.read_text())
@@ -1322,15 +1337,23 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         else:
             assert final["reason"] == "START_RESULT_UNKNOWN"
             assert final["attempt"] == failed
-    elif case in {"valid", "reused_pid", "verified_seal", "explicit_research"}:
+    elif case in {
+        "valid", "reused_pid", "verified_seal", "explicit_research", "research_first_nasdaq_port"
+    }:
         assert len(starts(root)) == 1, result.stdout + result.stderr
         assert after["attempt"]["runtime_mode"] == ("research_only" if research else "monitor_only")
         assert after["attempt"]["boot"] == target_boot
         assert after["attempt"]["clean_monitor_stop"] == digest
         assert after["attempt"]["clean_monitor_stop_hold"] == "b" * 64
         assert after["attempt"].get("clean_monitor_seal") == (
-            "d" * 64 if case in {"verified_seal", "explicit_research"} else None
+            "d" * 64
+            if case in {"verified_seal", "explicit_research", "research_first_nasdaq_port"}
+            else None
         )
+        if case == "research_first_nasdaq_port":
+            config = Path(state["env_file"]).read_bytes()
+            assert after["config_hash"] == hashlib.sha256(config).hexdigest()
+            assert after["config_hash"] != state["config_hash"]
         _invoke(root, env, "recover", "--project-name", "nexus-fosun-live")
         assert len(starts(root)) == 1
         # A second reboot with the newly dispatched activation still pending
@@ -1345,3 +1368,6 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
     else:
         assert not starts(root)
         assert after["attempt"] == state["attempt"]
+        if case == "research_config_changed_after_check":
+            assert json.loads(result.stdout)["error_code"] == "AGENT_PAPER_RECOVERY_BINDING_CHANGED"
+            assert after["config_hash"] == state["config_hash"]
