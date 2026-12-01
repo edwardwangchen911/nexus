@@ -4,7 +4,12 @@ import json
 from datetime import timedelta
 
 import pytest
-from helpers.mixed_stage import add_mixed_fields, install_mixed_responses, mixed_responses_settings
+from helpers.mixed_stage import (
+    add_mixed_fields,
+    install_mixed_responses,
+    mixed_responses_settings,
+    use_prepared_stage_fixture,
+)
 from helpers.paper_batch import CALENDAR_ID
 from integration.test_candidate_multistock_path import _set_test_insert_clock
 from integration.test_monitor_increment_pg import append_fresh_inputs
@@ -177,7 +182,8 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
         now,
         result,
         native,
-    ) = await unresolved_then_daily(migrated_database_url, monkeypatch, tmp_path)
+    ) = await unresolved_then_daily(migrated_database_url, monkeypatch, tmp_path, responses=True)
+    captured = saved[0][2]
     async with factory() as session:
         runs = tuple(
             await session.scalars(
@@ -200,17 +206,11 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
         )
         frozen_before = json.dumps(snapshot.payload, sort_keys=True)
         plans_before = set(await session.scalars(select(MonitorPlan.id)))
-    seen = []
 
-    async def daily_invoke(payload, **kwargs):
-        wire = _restore_view(payload)
-        seen.append(wire["stage"])
+    async def daily_response(body, wire):
+        await use_prepared_stage_fixture(body, wire, native)
         if wire.get("daily_pending_context_hash") is None:
-            return await native(payload, **kwargs)
-        if mode == "unknown" and wire["stage"] == "critique":
-            raise TimeoutError("controlled new daily unknown")
-        body_raw, usage = await native(payload, **kwargs)
-        body = json.loads(body_raw)
+            return
         citation = next(
             row["index"] for row in wire["evidence"] if row["source"] == "nexus_agent_paper_context"
         )
@@ -243,9 +243,10 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
                     role["vote"] = "oppose"
         else:
             body["daily_pending_adoption_hash"] = wire["daily_pending_proposal"]["content_hash"]
-        return json.dumps(body), usage
 
-    monkeypatch.setattr(codex_staged, "invoke_codex", daily_invoke)
+    seen, _ = install_mixed_responses(
+        monkeypatch, captured["store"], response=daily_response, fail_on_critique=mode == "unknown"
+    )
     selected = (
         tuple(job for job in jobs if job.payload["run_id"] == str(target.id))
         if mode == "unknown"
@@ -262,7 +263,6 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
         from helpers.monitor_generation import assert_old_run_superseded
         from integration.test_daily_v2_readback_pg import close_daily_cycle
 
-        captured = saved[0][2]
         await close_daily_cycle(factory, settings, captured, pointer, result, now, monkeypatch)
         await assert_old_run_superseded(
             factory,

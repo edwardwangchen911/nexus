@@ -29,6 +29,13 @@ async def new_daily(factory, settings, captured, pointer):
         quote_scope = tuple(await session.scalars(select(LatestQuote.instrument_id).distinct()))
     captured["clock"][0] = now
     await _set_test_insert_clock(factory, now)
+    credential = None
+    if (responses_clock := captured.get("responses_clock")) is not None:
+        from nexus.agents.platform_native import credential_for_preparation
+
+        async with factory.begin() as session:
+            await responses_clock.set(session, now, running=False)
+        credential = credential_for_preparation(settings)
     for instrument in quote_scope:
         await append_fresh_inputs(factory, instrument, now)
     async with factory() as session, session.begin():
@@ -46,8 +53,14 @@ async def new_daily(factory, settings, captured, pointer):
             idempotency_key="daily-v2-normal",
             requested_instrument_ids=candidates.instrument_ids,
             candidate_batch_id=candidates.batch_id,
+            daily_limit_usd=settings.agent_daily_budget_usd,
             formal_stage_capacity=True,
-            formal_model_config_id=parent.model_config_id,
+            formal_model_config_id=(
+                settings.agent_paper_formal_model_config_id
+                if credential is not None
+                else parent.model_config_id
+            ),
+            platform_credential=credential,
         )
         assert result.result_code == "RESEARCH_JOBS_PREPARED", result
     return now, result
