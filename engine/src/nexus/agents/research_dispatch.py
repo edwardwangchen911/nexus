@@ -12,7 +12,8 @@ from time import monotonic_ns
 from typing import cast as type_cast
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.engine import Connection, NestedTransaction
+from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction
 
 from nexus.agents.codex_sdk import CodexInvocationError
 from nexus.agents.responses_budget import UsageSnapshot
@@ -121,6 +122,9 @@ class ResearchDispatch:
 
 _DISPATCH: ContextVar[ResearchDispatch | None] = ContextVar("research_dispatch", default=None)
 _RUN: ContextVar[UUID | None] = ContextVar("research_dispatch_run", default=None)
+_BUDGET_CHECKPOINT_RELEASE: ContextVar[NestedTransaction | None] = ContextVar(
+    "research_budget_checkpoint_release", default=None
+)
 
 
 def current_dispatch(run_id: UUID | None = None) -> ResearchDispatch | None:
@@ -139,6 +143,38 @@ def stop_current_dispatch(error: BaseException | None = None) -> None:
         state.stop(run_id, error)
 
 
+async def release_checked_budget_savepoint(
+    session: AsyncSession, checkpoint: AsyncSessionTransaction
+) -> None:
+    """Roll back the completed legacy budget check to release just its locks."""
+    if current_dispatch() is None:
+        await checkpoint.rollback()
+        return
+
+    try:
+        connection = (await session.connection()).sync_connection
+        if connection is None:
+            raise ValueError("BUDGET_CHECKPOINT_ROLLBACK_UNCONFIRMED")
+        nested = connection.get_nested_transaction()
+        if (
+            session.get_nested_transaction() is not checkpoint
+            or nested is None
+            or not nested.is_active
+            or connection.invalidated
+        ):
+            raise ValueError("BUDGET_CHECKPOINT_ROLLBACK_UNCONFIRMED")
+        token = _BUDGET_CHECKPOINT_RELEASE.set(nested)
+        try:
+            await checkpoint.rollback()
+        finally:
+            _BUDGET_CHECKPOINT_RELEASE.reset(token)
+        if nested.is_active or connection.invalidated or not connection.in_transaction():
+            raise ValueError("BUDGET_CHECKPOINT_ROLLBACK_UNCONFIRMED")
+    except BaseException as error:
+        stop_current_dispatch(error)
+        raise
+
+
 @asynccontextmanager
 async def dispatch_failure_boundary(session: AsyncSession | None = None) -> AsyncIterator[None]:
     """Stop before body cleanup and SQLAlchemy's internal rollback I/O."""
@@ -151,9 +187,14 @@ async def dispatch_failure_boundary(session: AsyncSession | None = None) -> Asyn
         if current_dispatch(run_id) is state:
             stop_current_dispatch(sys.exc_info()[1])
 
+    def before_savepoint_rollback(connection: Connection, *_: object) -> None:
+        expected = _BUDGET_CHECKPOINT_RELEASE.get()
+        if expected is None or connection.get_nested_transaction() is not expected:
+            before_rollback()
+
     if engine is not None:
         event.listen(engine, "rollback", before_rollback)
-        event.listen(engine, "rollback_savepoint", before_rollback)
+        event.listen(engine, "rollback_savepoint", before_savepoint_rollback)
     try:
         yield
     except BaseException as error:
@@ -162,7 +203,7 @@ async def dispatch_failure_boundary(session: AsyncSession | None = None) -> Asyn
     finally:
         if engine is not None:
             event.remove(engine, "rollback", before_rollback)
-            event.remove(engine, "rollback_savepoint", before_rollback)
+            event.remove(engine, "rollback_savepoint", before_savepoint_rollback)
 
 
 @contextmanager
