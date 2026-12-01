@@ -1,5 +1,6 @@
 """Real persisted request receipts, never model or provider calls."""
 
+from contextlib import aclosing
 from datetime import timedelta
 from uuid import uuid4
 
@@ -129,5 +130,80 @@ async def test_workbench_business_snapshot_is_read_only_repeatable_read(migrated
         async for session in workbench_read_session(factory):
             assert await session.scalar(text("SHOW transaction_read_only")) == "on"
             assert await session.scalar(text("SHOW transaction_isolation")) == "repeatable read"
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_activity_revalidates_contexts_outside_the_exact_read_snapshot(
+    migrated_database_url, monkeypatch
+):
+    from nexus.agents import paper_context
+    from nexus.api.routes.workbench import workbench_read_session
+    from nexus.persistence.models.research import ResearchEvidenceRef
+    from nexus.persistence.session import session_factory
+    from nexus.workbench import activity_read
+
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    snapshot_id, instrument_id, evidence_id = uuid4(), uuid4(), uuid4()
+    validations = []
+
+    async def validate(session, *, snapshot_id, instrument_id, as_of):
+        validations.append((snapshot_id, instrument_id, as_of))
+        if as_of != AT:
+            return None
+        return (
+            paper_context.AgentPaperResearchContext.model_construct(
+                instrument_id=instrument_id, decision_time=as_of
+            ),
+            await session.get(ResearchEvidenceRef, evidence_id),
+        )
+
+    async def read_activity_context(session, *, read_at, decision_session):
+        async def read():
+            return await paper_context.read_agent_paper_research_context(
+                session, snapshot_id=snapshot_id, instrument_id=instrument_id, as_of=read_at
+            )
+
+        first = await read()
+        second = await read()
+        if read_at != AT:
+            assert first is second is None
+        else:
+            assert first[0] == second[0] and first[0] is not second[0]
+            assert first[1].id == second[1].id == evidence_id
+
+    monkeypatch.setattr(paper_context, "_read_agent_paper_research_context", validate)
+    monkeypatch.setattr(activity_read, "_read_activity", read_activity_context)
+    try:
+        async with factory.begin() as writer:
+            digest = "a" * 64
+            writer.add(
+                ResearchEvidenceRef(
+                    id=evidence_id,
+                    source="unit-test",
+                    provider_object_id=str(snapshot_id),
+                    revision=digest,
+                    available_at=AT,
+                    location=f"memory://sha256/{digest}",
+                    content_hash=digest,
+                    byte_length=1,
+                )
+            )
+        async with aclosing(workbench_read_session(factory)) as read:
+            async for session in read:
+                await activity_read.read_activity(session, read_at=AT, decision_session=AT.date())
+                assert validations == [(snapshot_id, instrument_id, AT)]
+                await activity_read.read_activity(
+                    session, read_at=AT + timedelta(seconds=1), decision_session=AT.date()
+                )
+                assert len(validations) == 3
+        async with aclosing(workbench_read_session(factory)) as read:
+            async for session in read:
+                await activity_read.read_activity(session, read_at=AT, decision_session=AT.date())
+                assert len(validations) == 4
+        async with factory.begin() as writer:
+            await activity_read.read_activity(writer, read_at=AT, decision_session=AT.date())
+            assert len(validations) == 6
     finally:
         await factory.kw["bind"].dispose()

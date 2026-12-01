@@ -2,7 +2,10 @@
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, localcontext
 from enum import StrEnum
@@ -19,9 +22,10 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import SessionTransaction
 
 from nexus.agents.execution_authority import MAX_FROZEN_EVIDENCE
 from nexus.backtest.universe import universe_definition_parse_scope
@@ -436,6 +440,40 @@ async def prepare_agent_paper_research_snapshot(
     return snapshot
 
 
+@dataclass
+class _VerifiedContextRead:
+    session: AsyncSession
+    transaction: SessionTransaction
+    store: object
+    contexts: dict[tuple[UUID, UUID, str], tuple[AgentPaperResearchContext, UUID]]
+
+
+_verified_context_read: ContextVar[_VerifiedContextRead | None] = ContextVar(
+    "verified_agent_paper_context_read", default=None
+)
+
+
+@asynccontextmanager
+async def verified_paper_context_scope(session: AsyncSession) -> AsyncIterator[None]:
+    """Keep successful context proofs inside one read-only repeatable-read snapshot."""
+    transaction = session.sync_session.get_transaction()
+    if (
+        transaction is None
+        or session.in_nested_transaction()
+        or await session.scalar(text("SHOW transaction_isolation")) != "repeatable read"
+        or await session.scalar(text("SHOW transaction_read_only")) != "on"
+    ):
+        yield
+        return
+    scope = _VerifiedContextRead(session, transaction, session.info.get("sec_exhibit_store"), {})
+    token = _verified_context_read.set(scope)
+    try:
+        yield
+    finally:
+        _verified_context_read.reset(token)
+        scope.contexts.clear()
+
+
 async def read_agent_paper_research_context(
     session: AsyncSession,
     *,
@@ -443,10 +481,34 @@ async def read_agent_paper_research_context(
     instrument_id: UUID,
     as_of: datetime,
 ) -> tuple[AgentPaperResearchContext, ResearchEvidenceRef] | None:
+    scope = _verified_context_read.get()
+    key = (snapshot_id, instrument_id, as_of.isoformat())
+    if (
+        scope is None
+        or scope.session is not session
+        or scope.transaction is not session.sync_session.get_transaction()
+        or not scope.transaction.is_active
+        or not session.is_active
+        or session.in_nested_transaction()
+        or scope.store is not session.info.get("sec_exhibit_store")
+        or session.new
+        or session.dirty
+        or session.deleted
+    ):
+        scope = None
+    if scope is not None and (verified := scope.contexts.get(key)) is not None:
+        context, evidence_id = verified
+        evidence = await session.get(ResearchEvidenceRef, evidence_id)
+        if evidence is not None:
+            return context.model_copy(deep=True), evidence
     with universe_definition_parse_scope():
-        return await _read_agent_paper_research_context(
+        result = await _read_agent_paper_research_context(
             session, snapshot_id=snapshot_id, instrument_id=instrument_id, as_of=as_of
         )
+    if scope is not None and result is not None and len(scope.contexts) < 32:
+        context, evidence = result
+        scope.contexts[key] = (context.model_copy(deep=True), evidence.id)
+    return result
 
 
 async def _read_agent_paper_research_context(
