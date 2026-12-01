@@ -12,6 +12,7 @@ import { ResearchDisclosureMonitoring } from "../../../components/research-discl
 import { ResearchMonitoring } from "../../../components/research-monitoring";
 import { DecisionPath } from "../../../components/decision-path";
 import { ResearchInputs } from "../../../components/research-inputs";
+import { formatDisplayTime } from "../../../lib/display-format";
 import { Badge } from "../../../components/ui/badge";
 import { Button } from "../../../components/ui/button";
 import type { components } from "../../../lib/generated/schema";
@@ -21,6 +22,14 @@ type ResearchEnvelope = components["schemas"]["ResearchRunEnvelope"];
 type ResearchAdmission = components["schemas"]["ResearchAdmissionResponse"];
 type ResearchAdmissionEnvelope = components["schemas"]["ResearchAdmissionEnvelope"];
 type Notice = { kind: "error" | "success"; text: string } | null;
+
+const dailyMonitoringGapReasons = {
+  MONITOR_PENDING_OVERFLOW: "待复核事件超过单次冻结上限",
+  MONITOR_CONTENT_MISSING: "冻结时缺少所需批次材料",
+  MONITOR_CONTENT_INVALID: "冻结时批次材料未通过核验",
+  MONITOR_CONTENT_CAPACITY: "批次材料超过本轮研究的输入容量",
+  MONITOR_ORIGINAL_REVIEW_UNAVAILABLE: "原研究的逐事件复核证据不可用",
+} satisfies Record<components["schemas"]["DailyEventGap"]["reason"], string>;
 
 type Props = {
   state: DataStateKind;
@@ -157,6 +166,13 @@ export function ResearchPanel({ state, research, admission, submitting, notice, 
         : <DataState state={state} title={researchStateTitle(state)} detail={researchStateDetail(state)} />) : <>
         {state !== "ready" ? <p className="research-page__gate" role="note">当前数据为 {dataStateLabels[state]}；保留最后证据供核验，但禁止创建或重跑研究。</p> : null}
         <DecisionCard research={research} />
+        {research.daily_monitoring_gap ? <p className="research-page__gate" role="note">
+          本轮日研有 {research.daily_monitoring_gap.pending_count} 项监控触发未纳入复核。
+          {dailyMonitoringGapReasons[research.daily_monitoring_gap.reason]}。
+          冻结时点 <time dateTime={research.daily_monitoring_gap.observed_at}>
+            {formatDisplayTime(research.daily_monitoring_gap.observed_at)}
+          </time>
+        </p> : null}
         {research.durable_disclosure ? <DurableSecDiscovery discovery={research.durable_disclosure}
           dailyProposal={research.intent?.durable_sec_pending_proposal} /> : null}
         {([["价格监控", research.monitoring, research.monitoring_applicability?.price],

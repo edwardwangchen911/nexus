@@ -24,6 +24,7 @@ from nexus.agents.concentration import condition_evaluations_match
 from nexus.agents.execution_authority import load_frozen_evidence
 from nexus.agents.models import ResearchRequest
 from nexus.agents.observation_readback import ObservationReadback, readable_semantics
+from nexus.agents.paper_context import read_frozen_daily_event_gap
 from nexus.agents.persistence import (
     admit_research_run,
     load_complete_prompt_authority,
@@ -178,6 +179,7 @@ def _research_wire(
     include_sec_event_ids: bool = False,
     include_sec_collection: bool = False,
     include_sec_preparation: bool = False,
+    include_daily_monitoring_gap: bool = False,
 ) -> JSONResponse:
     # A previous BFF rejects unknown keys. Negotiate the additive fields so
     # either service can roll back independently, including the create receipt.
@@ -187,6 +189,8 @@ def _research_wire(
         else {"data": {"monitoring_applicability", "price_check_windows"}}
     )
     content = payload.model_dump(mode="json", exclude=exclude)
+    if not include_daily_monitoring_gap:
+        content["data"].pop("daily_monitoring_gap", None)
     discovery = content["data"].get("durable_disclosure")
     if discovery is not None:
         if not include_sec_collection:
@@ -296,6 +300,9 @@ async def get_research_run(
     sec_preparation_view: Annotated[
         str | None, Header(alias="X-Nexus-SEC-Preparation-View")
     ] = None,
+    daily_monitoring_view: Annotated[
+        str | None, Header(alias="X-Nexus-Daily-Monitoring-View")
+    ] = None,
     actor: VerifiedServiceActor = Depends(require_service_actor),
     session: AsyncSession = Depends(transactional_session),
 ) -> JSONResponse:
@@ -315,6 +322,7 @@ async def get_research_run(
                 include_sec_research=sec_research_view == "1",
                 include_sec_collection=sec_collection_view == "1",
                 include_sec_preparation=sec_preparation_view == "1",
+                include_daily_monitoring_gap=daily_monitoring_view == "1",
             ),
             meta=SuccessMetaResponse(request_id=actor.request_id, as_of=run.decision_time),
         ),
@@ -324,6 +332,7 @@ async def get_research_run(
         include_sec_event_ids=sec_event_id_view == "1",
         include_sec_collection=sec_collection_view == "1",
         include_sec_preparation=sec_preparation_view == "1",
+        include_daily_monitoring_gap=daily_monitoring_view == "1",
     )
 
 
@@ -347,6 +356,9 @@ async def get_instrument_research(
     sec_collection_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Collection-View")] = None,
     sec_preparation_view: Annotated[
         str | None, Header(alias="X-Nexus-SEC-Preparation-View")
+    ] = None,
+    daily_monitoring_view: Annotated[
+        str | None, Header(alias="X-Nexus-Daily-Monitoring-View")
     ] = None,
     actor: VerifiedServiceActor = Depends(require_service_actor),
     session: AsyncSession = Depends(transactional_session),
@@ -390,6 +402,7 @@ async def get_instrument_research(
                 include_sec_research=sec_research_view == "1",
                 include_sec_collection=sec_collection_view == "1",
                 include_sec_preparation=sec_preparation_view == "1",
+                include_daily_monitoring_gap=daily_monitoring_view == "1",
             ),
             meta=SuccessMetaResponse(request_id=actor.request_id, as_of=bounded_as_of),
         ),
@@ -399,6 +412,7 @@ async def get_instrument_research(
         include_sec_event_ids=sec_event_id_view == "1",
         include_sec_collection=sec_collection_view == "1",
         include_sec_preparation=sec_preparation_view == "1",
+        include_daily_monitoring_gap=daily_monitoring_view == "1",
     )
 
 
@@ -433,6 +447,7 @@ async def _hydrate_response(
     include_sec_research: bool = False,
     include_sec_collection: bool = False,
     include_sec_preparation: bool = False,
+    include_daily_monitoring_gap: bool = False,
 ) -> ResearchRunResponse:
     with (
         identity_parse_scope(),
@@ -547,6 +562,16 @@ async def _hydrate_response(
                     include_preparation=include_sec_preparation,
                 ),
                 "stage_trace": None if original_failure else await read_stage_trace(session, run),
+                "daily_monitoring_gap": (
+                    await read_frozen_daily_event_gap(
+                        session,
+                        snapshot_id=run.data_snapshot_id,
+                        instrument_id=run.instrument_id,
+                        as_of=run.decision_time,
+                    )
+                    if include_daily_monitoring_gap
+                    else None
+                ),
                 "inputs": await read_research_inputs(
                     session,
                     snapshot_id=run.data_snapshot_id,

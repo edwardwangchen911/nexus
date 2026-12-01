@@ -511,14 +511,12 @@ async def read_agent_paper_research_context(
     return result
 
 
-async def _read_agent_paper_research_context(
-    session: AsyncSession,
+def _parse_frozen_snapshot_context(
+    snapshot: DataSnapshot | None,
     *,
-    snapshot_id: UUID,
     instrument_id: UUID,
     as_of: datetime,
-) -> tuple[AgentPaperResearchContext, ResearchEvidenceRef] | None:
-    snapshot = await session.get(DataSnapshot, snapshot_id)
+) -> AgentPaperResearchContext | None:
     if (
         snapshot is None
         or (snapshot.source, snapshot.schema_version)
@@ -542,6 +540,32 @@ async def _read_agent_paper_research_context(
     except (KeyError, TypeError, ValidationError):
         return None
     if context.instrument_id != instrument_id or context.decision_time != as_of:
+        return None
+    return context
+
+
+async def read_frozen_daily_event_gap(
+    session: AsyncSession, *, snapshot_id: UUID, instrument_id: UUID, as_of: datetime
+) -> DailyEventGap | None:
+    """Read an original decision-time gap without re-evaluating today's queue."""
+    snapshot = await session.get(DataSnapshot, snapshot_id)
+    raw = None if snapshot is None else snapshot.payload.get("agent_paper_context")
+    if not isinstance(raw, dict) or raw.get("pending_monitoring_v2_gap") is None:
+        return None
+    context = _parse_frozen_snapshot_context(snapshot, instrument_id=instrument_id, as_of=as_of)
+    return None if context is None else context.pending_monitoring_v2_gap
+
+
+async def _read_agent_paper_research_context(
+    session: AsyncSession,
+    *,
+    snapshot_id: UUID,
+    instrument_id: UUID,
+    as_of: datetime,
+) -> tuple[AgentPaperResearchContext, ResearchEvidenceRef] | None:
+    snapshot = await session.get(DataSnapshot, snapshot_id)
+    context = _parse_frozen_snapshot_context(snapshot, instrument_id=instrument_id, as_of=as_of)
+    if context is None:
         return None
     if context.pending_durable_sec is not None:
         from nexus.monitoring.durable_sec_daily import validate_durable_sec_pending
