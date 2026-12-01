@@ -4,7 +4,7 @@ import json
 from datetime import timedelta
 
 import pytest
-from helpers.mixed_stage import add_mixed_fields
+from helpers.mixed_stage import add_mixed_fields, install_mixed_responses, mixed_responses_settings
 from helpers.paper_batch import CALENDAR_ID
 from integration.test_candidate_multistock_path import _set_test_insert_clock
 from integration.test_monitor_increment_pg import append_fresh_inputs
@@ -30,7 +30,19 @@ from sqlalchemy import func, select
 from unit.agents.test_codex_sdk import _restore_view
 
 
-async def unresolved_then_daily(url, monkeypatch, root):
+async def set_daily_fixture_clock(factory, captured, now):
+    captured["clock"][0] = now
+    await _set_test_insert_clock(factory, now)
+    responses_clock = captured.get("responses_clock")
+    if responses_clock is not None:
+        async with factory.begin() as session:
+            await responses_clock.set(session, now, running=False)
+
+
+async def unresolved_then_daily(url, monkeypatch, root, *, responses=False):
+    from decimal import Decimal
+
+    from nexus.agents.platform_native import credential_for_preparation
     from nexus.ops.monitor_dispatch import dispatch_configured_once
     from nexus.paper.agent_cycle import start_schwab_agent_paper_cycle
     from nexus.paper.agent_cycle_authority import load_quasi_realtime_cycle_authority
@@ -40,22 +52,35 @@ async def unresolved_then_daily(url, monkeypatch, root):
         url, monkeypatch, root
     )
     native = codex_staged.invoke_codex
-    old_calls = []
 
-    async def old_invoke(payload, **kwargs):
-        wire = _restore_view(payload)
-        old_calls.append(wire["stage"])
-        raw, usage = await native(payload, **kwargs)
-        body = json.loads(raw)
+    def old_response(body, wire):
         add_mixed_fields(body, wire)
         if wire["stage"] == "research":
             for role in body["roles"]:
                 if role["role"] == "market_state":
                     for item in role["mixed_event_proposal"]["items"]:
                         item["status"] = "unresolved"
-        return json.dumps(body), usage
 
-    monkeypatch.setattr(codex_staged, "invoke_codex", old_invoke)
+    if responses:
+        settings, captured["responses_clock"] = await mixed_responses_settings(
+            url, factory, settings, normal.now
+        )
+        settings = settings.model_copy(update={"agent_daily_budget_usd": Decimal("13")})
+        old_calls, _ = install_mixed_responses(
+            monkeypatch, captured["store"], response=old_response
+        )
+    else:
+        old_calls = []
+
+        async def old_invoke(payload, **kwargs):
+            wire = _restore_view(payload)
+            old_calls.append(wire["stage"])
+            raw, usage = await native(payload, **kwargs)
+            body = json.loads(raw)
+            old_response(body, wire)
+            return json.dumps(body), usage
+
+        monkeypatch.setattr(codex_staged, "invoke_codex", old_invoke)
     async with factory() as session:
         members = tuple(
             await session.scalars(
@@ -80,8 +105,7 @@ async def unresolved_then_daily(url, monkeypatch, root):
         )
         old_hash = old_output.content_hash
         now = await session.scalar(select(func.max(JobLease.expires_at))) + timedelta(seconds=1)
-    captured["clock"][0] = now
-    await _set_test_insert_clock(factory, now)
+    await set_daily_fixture_clock(factory, captured, now)
     async with factory() as session:
         instruments = tuple(await session.scalars(select(LatestQuote.instrument_id).distinct()))
         batch = await load_agent_paper_candidate_batch(
@@ -105,8 +129,10 @@ async def unresolved_then_daily(url, monkeypatch, root):
             idempotency_key="new-daily-typed-consumption",
             requested_instrument_ids=batch.instrument_ids,
             candidate_batch_id=batch.batch_id,
+            daily_limit_usd=settings.agent_daily_budget_usd,
             formal_stage_capacity=True,
             formal_model_config_id=settings.agent_paper_formal_model_config_id,
+            platform_credential=credential_for_preparation(settings) if responses else None,
         )
         assert result.result_code == "RESEARCH_JOBS_PREPARED", result
     return factory, settings, pointer, batch_id, members, old_run_id, old_hash, now, result, native
