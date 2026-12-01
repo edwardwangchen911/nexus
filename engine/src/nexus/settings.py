@@ -57,6 +57,9 @@ class EngineSettings(_SafeSettings):
         validation_alias="NEXUS_RELEASE_REVISION",
         pattern=r"^[0-9a-f]{40}$",
     )
+    nasdaq_public_proxy_port: str | None = Field(
+        default=None, validation_alias="NEXUS_NASDAQ_PUBLIC_PROXY_PORT"
+    )
     object_store_endpoint: str | None = Field(
         default=None,
         validation_alias="OBJECT_STORE_ENDPOINT",

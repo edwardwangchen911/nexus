@@ -75,6 +75,25 @@ class _SharedNasdaqSources:
     listing_received: datetime
     halt: bytes
     halt_received: datetime
+    transport: str
+
+
+def _nasdaq_proxy(port: str | None) -> str | None:
+    if port is None:
+        return None
+    if (
+        not 1 <= len(port) <= 5
+        or not port.isascii()
+        or not port.isdecimal()
+        or port.startswith("0")
+        or int(port) > 65535
+    ):
+        raise ValueError("AGENT_RISK_NASDAQ_PROXY_INVALID")
+    return f"http://127.0.0.1:{port}"
+
+
+def _nasdaq_http(proxy: str | None) -> httpx.AsyncClient:
+    return httpx.AsyncClient(follow_redirects=False, timeout=30, trust_env=False, proxy=proxy)
 
 
 def _record_batch_failure(output_dir: Path, stage: str, error: BaseException) -> None:
@@ -103,6 +122,7 @@ async def collect_source_proofs_batch(
     secret: SecretStr,
     output_dir: Path,
     cutoff_at: datetime | None,
+    nasdaq_proxy_port: str | None = None,
 ) -> dict[UUID, tuple[RiskSourceProof, ...]]:
     """Collect shared Nasdaq bytes once and bounded actions for each exact candidate."""
     require_schwab_execution_scope_capacity(
@@ -118,9 +138,12 @@ async def collect_source_proofs_batch(
         output_dir.mkdir(mode=0o700)
     except OSError as error:
         raise ValueError("AGENT_RISK_NEW_OUTPUT_REQUIRED") from error
-    stage = "nasdaq_listing_fetch"
+    stage = "nasdaq_transport_config"
     try:
-        async with httpx.AsyncClient(follow_redirects=False, timeout=30, trust_env=False) as http:
+        proxy = _nasdaq_proxy(nasdaq_proxy_port)
+        transport = "loopback_proxy" if proxy is not None else "direct"
+        stage = "nasdaq_listing_fetch"
+        async with _nasdaq_http(proxy) as http:
             client = FixedOriginHttpClient(
                 provider_name="nasdaq_trader",
                 origin=_NASDAQ_ORIGIN,
@@ -138,6 +161,7 @@ async def collect_source_proofs_batch(
                     path="/dynamic/SymDir/nasdaqlisted.txt",
                     raw=listing,
                     received_at=listing_received,
+                    transport=transport,
                 ),
             )
             stage = "nasdaq_halt_fetch"
@@ -152,12 +176,13 @@ async def collect_source_proofs_batch(
                     path="/rss.aspx?feed=tradehalts",
                     raw=halt,
                     received_at=halt_received,
+                    transport=transport,
                 ),
             )
         stage = "nasdaq_cutoff"
         if cutoff_at is not None and max(listing_received, halt_received) > cutoff_at:
             raise ValueError("AGENT_RISK_COLLECTION_WINDOW_INVALID")
-        shared = _SharedNasdaqSources(listing, listing_received, halt, halt_received)
+        shared = _SharedNasdaqSources(listing, listing_received, halt, halt_received, transport)
         result = {}
         stage = "instrument_risk_proofs"
         for candidate in sorted(candidates, key=lambda c: c.instrument_id.int):
@@ -203,7 +228,7 @@ def _json_bytes(value: object) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def _receipt(*, source: str, path: str, raw: bytes, received_at: datetime) -> bytes:
+def _receipt(*, source: str, path: str, raw: bytes, received_at: datetime, transport: str) -> bytes:
     return _json_bytes(
         {
             "schema": "nexus_agent_risk_source_receipt_v1",
@@ -212,6 +237,7 @@ def _receipt(*, source: str, path: str, raw: bytes, received_at: datetime) -> by
             "sha256": sha256(raw).hexdigest(),
             "byte_length": len(raw),
             "received_at": received_at.isoformat(),
+            "transport": transport,
         }
     )
 
@@ -225,6 +251,7 @@ async def collect_source_proofs(
     secret: SecretStr,
     output_dir: Path,
     cutoff_at: datetime | None,
+    nasdaq_proxy_port: str | None = None,
     _shared_sources: _SharedNasdaqSources | None = None,
 ) -> tuple[RiskSourceProof, ...]:
     """Archive exact provider bytes and reject receipts after an explicit cutoff."""
@@ -237,6 +264,10 @@ async def collect_source_proofs(
 
     proofs: list[RiskSourceProof] = []
     try:
+        proxy = _nasdaq_proxy(nasdaq_proxy_port)
+        transport = "loopback_proxy" if proxy is not None else "direct"
+        if _shared_sources is not None:
+            transport = _shared_sources.transport
         result = await collect_actions(
             CorporateActionsRequest(symbol, decision_session, decision_session),
             key_id=key_id,
@@ -269,7 +300,7 @@ async def collect_source_proofs(
             )
         )
 
-        async with httpx.AsyncClient(follow_redirects=False, timeout=30, trust_env=False) as http:
+        async with _nasdaq_http(proxy) as http:
             client = FixedOriginHttpClient(
                 provider_name="nasdaq_trader",
                 origin=_NASDAQ_ORIGIN,
@@ -294,6 +325,7 @@ async def collect_source_proofs(
                     path="/dynamic/SymDir/nasdaqlisted.txt",
                     raw=listing_raw,
                     received_at=listing_received,
+                    transport=transport,
                 ),
             )
             listing = parse_nasdaq_listing_directory(
@@ -327,6 +359,7 @@ async def collect_source_proofs(
                     path="/rss.aspx?feed=tradehalts",
                     raw=halt_raw,
                     received_at=halt_received,
+                    transport=transport,
                 ),
             )
             if cutoff_at is not None and halt_received > cutoff_at:
@@ -512,6 +545,7 @@ async def run_once(
             secret=settings.alpaca_secret,
             output_dir=output_dir,
             cutoff_at=decision_time,
+            nasdaq_proxy_port=settings.nasdaq_public_proxy_port,
         )
         suspension = next(proof for proof in proofs if proof.kind == "suspension")
         if any(

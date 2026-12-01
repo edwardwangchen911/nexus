@@ -504,6 +504,11 @@ AGENT_RUNTIME_MODE=codex_sdk uv run --project engine nexus-engine-agent-paper-lo
 的唯一正常组合槽；正式触发前仍逐项回读校验，缺失时按原有幂等入口准备，绝不因预准备成功
 提前创建周期。服务重启后预准备可以再次回读，已有原件和失败尝试不重复请求 Provider。
 
+Nasdaq 上市目录和停牌 RSS 默认直连。在本机已有 HTTPS 代理监听于 `127.0.0.1` 时，
+可在 `infra/.env.local` 中设置 `NEXUS_NASDAQ_PUBLIC_PROXY_PORT` 为其十进制端口。
+移除该配置即恢复直连。它只影响这两个公开 HTTPS GET，采集回执的 `transport` 记录实际使用的路径。
+代理失败时保留该次失败回执，沿原槽处理及核对时效。
+
 FRED 宏观准备复用现有固定 origin 采集和严格导入合同，按 XNYS 交易日保留一个幂等
 尝试目录。六项已完整且当前快照已绑定时不请求 Provider。缺失时只采集缺失序列；
 已知配置或 Provider 失败使宏观工具保持 unavailable，Agent 仍可依其他已冻结证据作出诚实
