@@ -6,13 +6,15 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import uuid4
 
+import httpx
 import pytest
 from sqlalchemy import func, select, text
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("notice_result", ["published", "dead_letter"])
 async def test_ordinary_current_source_reaches_research_only_material_batch(
-    migrated_database_url, monkeypatch, tmp_path
+    migrated_database_url, monkeypatch, tmp_path, notice_result
 ):
     from helpers import disclosure_observations as reader
     from integration import test_candidate_multistock_path as candidate
@@ -138,8 +140,56 @@ async def test_ordinary_current_source_reaches_research_only_material_batch(
             )
             event = await session.get(bridge.SecDiscoveryEvent, binding.event_id)
         from nexus.api.durable_sec import read_durable_sec_view
+        from nexus.api.research_disclosure_monitoring import read_disclosure_monitoring_view
         from nexus.audit.service import append_audit_event
+        from nexus.notifications.worker import load_bark_worker_settings, run_bark_worker
         from nexus.ops.monitor_batch_prepare import RESULT, SCHEMA, _result
+
+        bark = load_bark_worker_settings(
+            {
+                "NEXUS_BARK_ENABLED": "true",
+                "DATABASE_URL": settings.database_url,
+                "NEXUS_BARK_DEVICE_KEY": "test-device-key",
+                "NEXUS_BARK_ENCRYPTION_KEY": "0123456789abcdef",
+                "NEXUS_BARK_ACTIVATED_AT": rule.effective_at.isoformat(),
+            }
+        )
+        async with factory() as session:
+            before_delivery = await session.scalar(select(func.clock_timestamp()))
+        sent = []
+
+        def accept(request):
+            sent.append(request.url.path)
+            if notice_result == "dead_letter":
+                raise httpx.ReadTimeout("controlled timeout")
+            return httpx.Response(200, json={"code": 200})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(accept)) as transport:
+            assert await run_bark_worker(bark, run_forever=False, client=transport) == 1
+            assert await run_bark_worker(bark, run_forever=False, client=transport) == 0
+        assert sent == ["/push"]
+
+        async with factory() as session:
+            read_at = await session.scalar(select(func.clock_timestamp()))
+            source = await session.get(AgentResearchRunRecord, binding.source_run_id)
+            durable_view = await read_durable_sec_view(
+                session, source, now=read_at, include_notice=True
+            )
+            linked = next(item for item in durable_view.events if item.event_id == event.id)
+            assert linked.notice.status == notice_result
+            assert linked.notice.device_result == "unknown"
+            disclosure = await read_disclosure_monitoring_view(session, source, now=read_at)
+            trigger = next(
+                row for row in disclosure.triggers if row.trigger_id == binding.trigger_id
+            )
+            assert trigger.notification_status == linked.notice.status
+            earlier = await read_disclosure_monitoring_view(session, source, now=before_delivery)
+            assert earlier.triggers[0].notification_status == "queued"
+            stored_binding = await session.get(SecEventResearchBinding, binding.id)
+            with session.no_autoflush:
+                stored_binding.metadata_hash = "0" * 64
+                unverified = await read_disclosure_monitoring_view(session, source, now=read_at)
+            assert unverified.triggers[0].notification_status == "unknown"
 
         async with factory() as session, session.begin():
             source = await session.get(AgentResearchRunRecord, binding.source_run_id)

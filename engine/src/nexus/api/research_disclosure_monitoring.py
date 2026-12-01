@@ -462,7 +462,22 @@ async def read_disclosure_monitoring_view(
         )
         if hidden_child:
             child = None
-        notification = await session.get(OutboxEvent, trigger.outbox_id)
+        notification_status = "unknown"
+        if trigger.durable_binding_id is not None:
+            from nexus.api.durable_sec import read_bound_notice
+
+            notice = await read_bound_notice(session, trigger, checked, now)
+            if notice is not None:
+                notification_status = notice.status
+        elif trigger.outbox_id is not None:
+            notification = await session.get(OutboxEvent, trigger.outbox_id)
+            if (
+                notification is not None
+                and notification.created_at <= now
+                and (notification.published_at is None or notification.published_at <= now)
+                and (notification.dead_lettered_at is None or notification.dead_lettered_at <= now)
+            ):
+                notification_status = notification.status
         batch = (
             None
             if trigger.batch_id is None
@@ -540,15 +555,7 @@ async def read_disclosure_monitoring_view(
                     if hidden_child
                     else trigger.research_run_id,
                     "usage_status": usage,
-                    "notification_status": notification.status
-                    if notification is not None
-                    and notification.created_at <= now
-                    and (notification.published_at is None or notification.published_at <= now)
-                    and (
-                        notification.dead_lettered_at is None
-                        or notification.dead_lettered_at <= now
-                    )
-                    else "unknown",
+                    "notification_status": notification_status,
                     "event_review": review,
                 }
             )
