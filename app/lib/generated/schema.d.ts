@@ -2607,6 +2607,39 @@ export interface components {
             /** Truncated */
             truncated: boolean;
         };
+        /** DailyEventGap */
+        DailyEventGap: {
+            /**
+             * Max Pending
+             * @default 32
+             * @constant
+             */
+            max_pending: 32;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /** Pending Count */
+            pending_count: number;
+            /**
+             * Purpose
+             * @default daily_monitor_gap_v2
+             * @constant
+             */
+            purpose: "daily_monitor_gap_v2";
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "MONITOR_PENDING_OVERFLOW" | "MONITOR_CONTENT_MISSING" | "MONITOR_CONTENT_INVALID" | "MONITOR_CONTENT_CAPACITY" | "MONITOR_ORIGINAL_REVIEW_UNAVAILABLE";
+            /**
+             * Scope
+             * @default whole_stock_typed_v2
+             * @constant
+             */
+            scope: "whole_stock_typed_v2";
+        };
         /** DailyPendingItem */
         DailyPendingItem: {
             /** Evidence Refs */
@@ -7851,6 +7884,7 @@ export interface components {
             billing_mode?: ("chatgpt_subscription" | "platform_responses") | null;
             /** Budget Reason */
             budget_reason: "budget_exhausted" | null;
+            daily_monitoring_gap?: components["schemas"]["DailyEventGap"] | null;
             /**
              * Data Snapshot Id
              * Format: uuid
@@ -9872,6 +9906,7 @@ export interface operations {
                 as_of: string;
             };
             header?: {
+                "X-Nexus-Daily-Monitoring-View"?: string | null;
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;
@@ -12365,6 +12400,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                "X-Nexus-Daily-Monitoring-View"?: string | null;
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;

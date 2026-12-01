@@ -93,13 +93,8 @@ async def assert_old_run_superseded(
                 select(Job).where(Job.payload["run_id"].astext == str(current.id))
             )
         )
-    stages = []
 
-    async def invoke(payload, **kwargs):
-        wire = _restore_view(payload)
-        stages.append(wire["stage"])
-        raw, usage = await native(payload, **kwargs)
-        body = json.loads(raw)
+    def generation_response(body, wire):
         # A normal daily with an optional gap can install either approved kind.
         # Keep the other kind absent so only one predecessor actually changes.
         if mixed_member is not None:
@@ -146,9 +141,27 @@ async def assert_old_run_superseded(
                     }
             else:
                 body["daily_pending_adoption_hash"] = wire["daily_pending_proposal"]["content_hash"]
-        return json.dumps(body), usage
 
-    monkeypatch.setattr(codex_staged, "invoke_codex", invoke)
+    if "responses_clock" in captured:
+        from helpers.mixed_stage import install_mixed_responses, use_prepared_stage_fixture
+
+        async def response(body, wire):
+            await use_prepared_stage_fixture(body, wire, native)
+            generation_response(body, wire)
+
+        stages, _ = install_mixed_responses(monkeypatch, captured["store"], response=response)
+    else:
+        stages = []
+
+        async def invoke(payload, **kwargs):
+            wire = _restore_view(payload)
+            stages.append(wire["stage"])
+            raw, usage = await native(payload, **kwargs)
+            body = json.loads(raw)
+            generation_response(body, wire)
+            return json.dumps(body), usage
+
+        monkeypatch.setattr(codex_staged, "invoke_codex", invoke)
     for job in jobs:
         assert await run_agent_worker_once(settings, job_ids=(job.id,), formal_stage_capacity=True)
     async with factory() as session:

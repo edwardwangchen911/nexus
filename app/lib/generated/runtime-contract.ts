@@ -3525,6 +3525,57 @@ export const runtimeContractSchemas = {
     "title": "DailyBriefResponse",
     "type": "object"
   },
+  "DailyEventGap": {
+    "additionalProperties": false,
+    "properties": {
+      "max_pending": {
+        "const": 32,
+        "default": 32,
+        "title": "Max Pending",
+        "type": "integer"
+      },
+      "observed_at": {
+        "format": "date-time",
+        "title": "Observed At",
+        "type": "string"
+      },
+      "pending_count": {
+        "minimum": 1,
+        "title": "Pending Count",
+        "type": "integer"
+      },
+      "purpose": {
+        "const": "daily_monitor_gap_v2",
+        "default": "daily_monitor_gap_v2",
+        "title": "Purpose",
+        "type": "string"
+      },
+      "reason": {
+        "enum": [
+          "MONITOR_PENDING_OVERFLOW",
+          "MONITOR_CONTENT_MISSING",
+          "MONITOR_CONTENT_INVALID",
+          "MONITOR_CONTENT_CAPACITY",
+          "MONITOR_ORIGINAL_REVIEW_UNAVAILABLE"
+        ],
+        "title": "Reason",
+        "type": "string"
+      },
+      "scope": {
+        "const": "whole_stock_typed_v2",
+        "default": "whole_stock_typed_v2",
+        "title": "Scope",
+        "type": "string"
+      }
+    },
+    "required": [
+      "observed_at",
+      "pending_count",
+      "reason"
+    ],
+    "title": "DailyEventGap",
+    "type": "object"
+  },
   "DailyPendingItem": {
     "additionalProperties": false,
     "properties": {
@@ -15845,6 +15896,16 @@ export const runtimeContractSchemas = {
           }
         ],
         "title": "Budget Reason"
+      },
+      "daily_monitoring_gap": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/DailyEventGap"
+          },
+          {
+            "type": "null"
+          }
+        ]
       },
       "data_snapshot_id": {
         "format": "uuid",

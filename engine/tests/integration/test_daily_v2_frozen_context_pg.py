@@ -1,8 +1,10 @@
 """Independent normal daily admission freezes exact typed material or a bounded gap."""
 
 from datetime import timedelta
+from decimal import Decimal
 
 import pytest
+from helpers.mixed_stage import mixed_responses_settings
 from helpers.monitor_materials import prepared_materials
 from helpers.paper_batch import CALENDAR_ID
 from integration.test_candidate_multistock_path import _set_test_insert_clock
@@ -14,7 +16,7 @@ from nexus.paper.agent_cycle_authority import load_quasi_realtime_cycle_authorit
 from nexus.paper.candidate_batch import load_agent_paper_candidate_batch
 from nexus.persistence.models.agents import AgentResearchRunRecord
 from nexus.persistence.models.market import LatestQuote
-from nexus.persistence.models.monitoring import MonitorTrigger
+from nexus.persistence.models.monitoring import MonitorMixedEventReceipt, MonitorTrigger
 from nexus.persistence.models.runtime import JobLease
 from sqlalchemy import func, select
 
@@ -29,6 +31,13 @@ async def new_daily(factory, settings, captured, pointer):
         quote_scope = tuple(await session.scalars(select(LatestQuote.instrument_id).distinct()))
     captured["clock"][0] = now
     await _set_test_insert_clock(factory, now)
+    credential = None
+    if (responses_clock := captured.get("responses_clock")) is not None:
+        from nexus.agents.platform_native import credential_for_preparation
+
+        async with factory.begin() as session:
+            await responses_clock.set(session, now, running=False)
+        credential = credential_for_preparation(settings)
     for instrument in quote_scope:
         await append_fresh_inputs(factory, instrument, now)
     async with factory() as session, session.begin():
@@ -46,8 +55,14 @@ async def new_daily(factory, settings, captured, pointer):
             idempotency_key="daily-v2-normal",
             requested_instrument_ids=candidates.instrument_ids,
             candidate_batch_id=candidates.batch_id,
+            daily_limit_usd=settings.agent_daily_budget_usd,
             formal_stage_capacity=True,
-            formal_model_config_id=parent.model_config_id,
+            formal_model_config_id=(
+                settings.agent_paper_formal_model_config_id
+                if credential is not None
+                else parent.model_config_id
+            ),
+            platform_credential=credential,
         )
         assert result.result_code == "RESEARCH_JOBS_PREPARED", result
     return now, result
@@ -61,6 +76,13 @@ async def test_normal_daily_freezes_typed_package_or_explicit_gap(
     factory, settings, store, captured, pointer, batch_id, material_id = await prepared_materials(
         migrated_database_url, monkeypatch, tmp_path
     )
+    if fault is None:
+        # The positive case follows the supported daily route. The legacy case
+        # below continues to assert omission at its original byte ceiling.
+        settings, captured["responses_clock"] = await mixed_responses_settings(
+            migrated_database_url, factory, settings, captured["clock"][0]
+        )
+        settings = settings.model_copy(update={"agent_daily_budget_usd": Decimal("13")})
     if fault in {"overflow", "legacy"}:
         from integration.test_monitor_pending_pg import pending_members
 
@@ -138,7 +160,7 @@ async def test_normal_daily_freezes_typed_package_or_explicit_gap(
                     assert len(result.research_run_ids) == 3
                 else:
                     frozen = context.pending_monitoring_v2
-                assert frozen is not None, context.model_dump(mode="json")
+                assert frozen is not None, context.pending_monitoring_v2_gap
                 assert frozen.materials[0].snapshot_id == material_id
                 assert len(frozen.trigger_checks) == (4 if fault == "legacy" else 3)
                 assert len(frozen.materials[0].payload.contents) == 2
@@ -192,22 +214,24 @@ async def test_normal_daily_freezes_typed_package_or_explicit_gap(
 async def test_original_known_unresolved_is_frozen_by_later_normal_daily(
     migrated_database_url, monkeypatch, tmp_path
 ):
-    from integration import test_monitor_mixed_increment_pg as original
+    from integration.test_monitor_daily_v2_native_pg import unresolved_then_daily
     from nexus.persistence.models.agents import AgentResearchOutputRecord
+    from nexus.persistence.models.data import DataSnapshot
 
-    saved = []
-    prepare = original.prepared_materials
-
-    async def capture(*args, **kwargs):
-        value = await prepare(*args, **kwargs)
-        saved.append(value)
-        return value
-
-    monkeypatch.setattr(original, "prepared_materials", capture)
-    await original.test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three_calls(
-        migrated_database_url, monkeypatch, tmp_path, "unresolved"
+    (
+        factory,
+        _,
+        pointer,
+        batch_id,
+        _,
+        old_run_id,
+        old_hash,
+        now,
+        result,
+        _,
+    ) = await unresolved_then_daily(
+        migrated_database_url, monkeypatch, tmp_path, only_price_unresolved=True
     )
-    factory, settings, store, captured, pointer, batch_id, material_id = saved[0]
     try:
         async with factory() as session:
             originals = tuple(
@@ -216,6 +240,17 @@ async def test_original_known_unresolved_is_frozen_by_later_normal_daily(
                 )
             )
             old_run_ids = {row.research_run_id for row in originals}
+            assert old_run_ids == {old_run_id}
+            assert len(originals) == 3 and all(row.status == "completed" for row in originals)
+            addressed = tuple(
+                await session.scalars(
+                    select(MonitorMixedEventReceipt.trigger_id).where(
+                        MonitorMixedEventReceipt.run_id == old_run_id
+                    )
+                )
+            )
+            assert len(addressed) == 2
+            assert set(addressed) == {row.id for row in originals if row.kind == "disclosure"}
             old_output = await session.scalar(
                 select(AgentResearchOutputRecord).where(
                     AgentResearchOutputRecord.run_id.in_(old_run_ids),
@@ -223,9 +258,15 @@ async def test_original_known_unresolved_is_frozen_by_later_normal_daily(
                     AgentResearchOutputRecord.status == "completed",
                 )
             )
-            old_hash = old_output.content_hash
-        now, result = await new_daily(factory, settings, captured, pointer)
-        async with factory() as session:
+            assert old_output.content_hash == old_hash
+            material_id = (
+                await session.scalars(
+                    select(DataSnapshot.id).where(
+                        DataSnapshot.source == "nexus_monitor_batch_inputs",
+                        DataSnapshot.provider_object_id == str(batch_id),
+                    )
+                )
+            ).one()
             run = await session.scalar(
                 select(AgentResearchRunRecord).where(
                     AgentResearchRunRecord.id.in_(result.research_run_ids),
@@ -243,6 +284,7 @@ async def test_original_known_unresolved_is_frozen_by_later_normal_daily(
             assert context is not None, bound[0].model_dump(mode="json")
             assert len(context.trigger_checks) == 1
             item = context.trigger_checks[0]
+            assert item.kind == "price"
             assert item.original_run_id in old_run_ids and item.original_output_id == old_output.id
             assert item.materials_snapshot_id == material_id and item.batch_id == batch_id
             assert await daily.validate_daily_events(session, context)
