@@ -9,6 +9,22 @@ const instrumentId = "0198d500-1000-7000-8000-000000009001";
 const replacement = "0198d500-1000-7000-8000-000000009011";
 const at = "2026-10-24T11:30:00Z";
 
+it("reports the frozen daily monitoring gap without claiming review or coverage", () => {
+  const props = { state: "partial" as const, admission: null, submitting: false, notice: null, replay: true, onRefresh: vi.fn(), onRun: vi.fn() };
+  const { rerender } = render(<ResearchPanel {...props} research={researchData()} />);
+  expect(screen.queryByText(/本轮日研有 3 项监控触发未纳入复核/)).not.toBeInTheDocument();
+  rerender(<ResearchPanel {...props} research={researchData({
+    daily_monitoring_gap: {
+      purpose: "daily_monitor_gap_v2", scope: "whole_stock_typed_v2", max_pending: 32,
+      observed_at: at, pending_count: 3, reason: "MONITOR_CONTENT_MISSING",
+    },
+  })} />);
+  const gap = screen.getByText(/本轮日研有 3 项监控触发未纳入复核/);
+  expect(gap).toHaveTextContent("冻结时缺少所需批次材料");
+  expect(gap).toHaveTextContent("2026-10-24 19:30:00 北京时间");
+  expect(screen.queryByText("MONITOR_CONTENT_MISSING")).not.toBeInTheDocument();
+});
+
 function monitoring(overrides: Partial<PriceMonitoringView> = {}): PriceMonitoringView {
   return {
     coverage_reason: null,
