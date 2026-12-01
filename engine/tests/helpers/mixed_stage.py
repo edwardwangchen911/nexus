@@ -1,5 +1,7 @@
 """Synthetic per-event output and Responses transport for mixed-v2 staged fixtures."""
 
+import json
+
 
 async def mixed_responses_settings(url, factory, settings, now):
     from helpers.durable_test_clock import DisposableClock
@@ -40,7 +42,7 @@ def install_mixed_responses(monkeypatch, store, *, response, fail_on_critique=Fa
     def supporting_response(body, payload):
         for role in body.get("roles", ()):
             role["vote"] = "support"
-        response(body, payload)
+        return response(body, payload)
 
     return install_sol_http(
         monkeypatch,
@@ -49,6 +51,15 @@ def install_mixed_responses(monkeypatch, store, *, response, fail_on_critique=Fa
         before_headers=send_headers,
         on_request=on_request,
     )
+
+
+async def use_prepared_stage_fixture(body, payload, invoke):
+    """Reuse the synthetic plan output with the real Responses Worker transport."""
+    if "prompts" not in payload:
+        payload = {**payload, "prompts": [{"role": role} for role in payload["requested_roles"]]}
+    raw, _ = await invoke(payload, timeout_seconds=1)
+    body.clear()
+    body.update(json.loads(raw))
 
 
 def add_mixed_fields(body, payload):
