@@ -56,7 +56,7 @@ from nexus.ops.agent_paper_formal import (
     resolve_formal_host_cycle_profile,
 )
 from nexus.ops.agent_paper_identity import prepare_agent_paper_identity_once
-from nexus.ops.agent_paper_monitor_only import run_monitor_only
+from nexus.ops.agent_paper_monitor_only import run_monitor_only, sec_only_coordinator
 from nexus.ops.agent_paper_once import (
     AgentPaperCollectWindowRequest,
     AgentPaperMarketSettings,
@@ -2424,6 +2424,7 @@ async def run_foreground_loop(
     wake_for_pending_work: Callable[[], Awaitable[bool]] | None = None,
     monitor_busy: Callable[[], bool] = lambda: False,
     kick_monitor: Callable[[datetime], None] = lambda _: None,
+    kick_restricted_monitor: Callable[[datetime], None] = lambda _: None,
     record_probe: Callable[[ReadProbeDeadline | None], Awaitable[bool | None]] | None = None,
     read_initial_pause: Callable[[], Awaitable[bool]] | None = None,
     monitor_confirmed: Callable[[], bool] = lambda: True,
@@ -2507,8 +2508,8 @@ async def run_foreground_loop(
             except Exception as error:
                 return stop_unknown("heartbeat", error=error)
             if confirmed_after_write_error:
-                # The original denial is durable. Keep serving heartbeat without
-                # publishing an automatic resume after an uncertain write.
+                # Never resume ordinary dispatch after an uncertain pause write.
+                kick_restricted_monitor(seen_at)
                 continue
             if wake_for_pending_work is not None:
                 # Already-started monitoring retains its original bounds. A deferred
@@ -3149,7 +3150,11 @@ async def run_local_agent_paper_loop(
                 )
 
             from nexus.monitoring.host import PriceMonitorCoordinator
-            from nexus.ops.research_monitor import refresh_host_observations, scan_host_once
+            from nexus.ops.research_monitor import (
+                load_host_settings,
+                refresh_host_observations,
+                scan_host_once,
+            )
 
             # The process lock and initial calendar belong to this database. A
             # later config reload must never silently move the running host.
@@ -3354,6 +3359,70 @@ async def run_local_agent_paper_loop(
                 return result
 
             confirmed_hold: ProbeState | None = None
+            first_restricted_bucket: datetime | None = None
+            restricted_write_unconfirmed = False
+
+            from nexus.ops.monitor_disclosure_refresh import (
+                OBSERVATION_WRITE_UNCONFIRMED,
+                _bucket,
+                refresh_disclosure_observations,
+            )
+            from nexus.paper.host_probe_state import (
+                ResearchOnlyState,
+                publish_and_confirm_probe_state,
+            )
+            from nexus.paper.manual_entry import manual_host_scope
+            from nexus.persistence.session import session_factory
+
+            async def prepare_restricted_monitor(scheduled_at: datetime) -> object:
+                nonlocal restricted_write_unconfirmed
+                hold = confirmed_hold
+                if (
+                    not isinstance(hold, ResearchOnlyState)
+                    or verify_research_activation is None
+                    or env_file is None
+                ):
+                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                await asyncio.to_thread(verify_research_activation)
+                environment: dict[str, str] = {}
+                current = await load_host_settings(
+                    settings,
+                    account_id=account_id,
+                    calendar_authority_id=calendar_authority_id,
+                    repo_root=repo_root,
+                    env_file=env_file,
+                    private_context=environment,
+                )
+                if (
+                    manual_host_scope(current) != manual_host_scope(settings)
+                    or current.agent_daily_budget_usd != settings.agent_daily_budget_usd
+                ):
+                    raise ValueError("MONITOR_HOST_SCOPE_CHANGED")
+                result = await refresh_disclosure_observations(
+                    current,
+                    account_id=account_id,
+                    calendar_authority_id=calendar_authority_id,
+                    scheduled_at=scheduled_at,
+                    environment=environment,
+                    repo_root=repo_root,
+                    restricted_worker=hold.worker,
+                    expected_probe=hold,
+                )
+                if result.get("reason") == OBSERVATION_WRITE_UNCONFIRMED:
+                    restricted_write_unconfirmed = True
+                return result
+
+            restricted_monitor = sec_only_coordinator(prepare_restricted_monitor)
+
+            def kick_restricted_monitor(seen_at: datetime) -> None:
+                if (
+                    first_restricted_bucket is not None
+                    and seen_at >= first_restricted_bucket
+                    and not restricted_write_unconfirmed
+                    and not monitor.busy
+                    and not shutdown.is_set()
+                ):
+                    restricted_monitor.kick(seen_at)
 
             async def heartbeat(seen_at: datetime) -> None:
                 if verify_research_activation is not None:
@@ -3387,11 +3456,8 @@ async def run_local_agent_paper_loop(
                     return True
                 return False
 
-            from nexus.paper.host_probe_state import publish_and_confirm_probe_state
-            from nexus.persistence.session import session_factory
-
             async def record_probe(deadline: ReadProbeDeadline | None) -> bool:
-                nonlocal confirmed_hold
+                nonlocal confirmed_hold, first_restricted_bucket
                 if account_id is None:
                     raise ValueError("HOST_READ_PROBE_STATE_INVALID")
                 worker, version = agent_paper_host_identity(
@@ -3408,6 +3474,8 @@ async def run_local_agent_paper_loop(
                         deadline=deadline,
                         **({"allow_denial": True} if runtime_mode == "research_only" else {}),
                     )
+                    if isinstance(confirmed_hold, ResearchOnlyState):
+                        first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
                     return confirmed_hold is not None
                 finally:
                     await factory.kw["bind"].dispose()
@@ -3453,7 +3521,10 @@ async def run_local_agent_paper_loop(
                 raise
             finally:
                 try:
-                    await monitor.close()
+                    try:
+                        await monitor.close()
+                    finally:
+                        await restricted_monitor.close()
                 finally:
                     report_monitor_diagnostic()
         finally:

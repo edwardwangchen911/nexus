@@ -96,7 +96,12 @@ async def setup(database_url, monkeypatch, root, *, listed_history=False):
     monkeypatch.setattr("nexus.ops.sec_listed_local.datetime", Clock)
 
     async def invoke(
-        environment=None, scheduled_at=None, *, calendar_id=CALENDAR_ID, restricted_worker=None
+        environment=None,
+        scheduled_at=None,
+        *,
+        calendar_id=CALENDAR_ID,
+        restricted_worker=None,
+        expected_probe=None,
     ):
         return await refresh.refresh_disclosure_observations(
             settings,
@@ -108,6 +113,7 @@ async def setup(database_url, monkeypatch, root, *, listed_history=False):
             else environment,
             repo_root=root,
             restricted_worker=restricted_worker,
+            **({"expected_probe": expected_probe} if expected_probe is not None else {}),
         )
 
     return factory, store, captured, pointer, calls, client, invoke

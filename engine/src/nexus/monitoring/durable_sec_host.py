@@ -26,6 +26,7 @@ from nexus.research.sec_exhibit_storage import _read_identity, configured_exhibi
 from nexus.workbench.evidence_read_scope import evidence_read_scope
 
 if TYPE_CHECKING:
+    from nexus.paper.host_probe_state import ResearchOnlyState
     from nexus.settings import EngineSettings
 
 SOURCE = "sec_durable_disclosure_index"
@@ -121,6 +122,7 @@ async def claim_refresh(
     contact: str | None,
     candidate_keys: tuple[str, ...] = (),
     restricted_scope: tuple[str, UUID] | None = None,
+    restricted_probe_total: int | None = None,
 ) -> dict[str, object] | None:
     from nexus.ops.monitor_batch_prepare import _archive_root
     from nexus.ops.monitor_disclosure_refresh import (
@@ -198,6 +200,8 @@ async def claim_refresh(
         worker, calendar = restricted_scope
         claim["restricted_worker"] = worker
         claim["calendar_authority_id"] = str(calendar)
+        if restricted_probe_total is not None:
+            claim["restricted_probe_total"] = restricted_probe_total
     await append_audit_event(
         session,
         actor_id="research-monitor",
@@ -219,20 +223,21 @@ async def record_restricted_discovery(
     scheduled_at: datetime,
     worker: str,
     operation_id: UUID,
+    expected_probe: "ResearchOnlyState | None" = None,
 ) -> SecDiscoveryCheck:
     """Evaluate one committed collection using the restricted host's own scope."""
     from nexus.ops.monitor_disclosure_refresh import CLAIM, FEED, RESULT, SCHEMA, _scope
     from nexus.paper.host_probe_state import require_monitor_only_capture
 
     now, instruments = await _scope(session, settings, account_id, calendar_id, scheduled_at)
-    await require_monitor_only_capture(session, account_id, worker)
+    await require_monitor_only_capture(session, account_id, worker, expected_probe=expected_probe)
     if instrument_id not in instruments:
         raise ValueError("SEC_OBSERVATION_SCOPE_INVALID")
     rule = await registered_rule(session, account_id, instrument_id)
     if rule is None:
         raise ValueError("SEC_OBSERVATION_SCOPE_INVALID")
     await _lock(session, rule)
-    scope = {
+    scope: dict[str, object] = {
         "account_id": str(account_id),
         "instrument_id": str(instrument_id),
         "rule_id": str(rule.id),
@@ -244,6 +249,8 @@ async def record_restricted_discovery(
         "feed": FEED,
         "durable_sec": True,
     }
+    if expected_probe is not None:
+        scope["restricted_probe_total"] = expected_probe.total
     records = tuple(
         await session.scalars(
             select(AuditEvent)
