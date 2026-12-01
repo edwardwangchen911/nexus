@@ -362,3 +362,17 @@ it("explains the saved precycle quote failure without inventing an OAuth cause o
   expect(within(readiness).queryByRole("button")).not.toBeInTheDocument();
   expect(readiness).not.toHaveTextContent("invalid_grant");
 });
+
+it("explains the saved precycle risk-input rejection without assuming a provider outcome", () => {
+  const payload = readyPayload();
+  payload.data.latest_cycle = null;
+  payload.data.readiness = {
+    stage: "unknown", blocker: "unknown", reason_code: "RISK_INPUT_REQUIRED",
+    previous_cycle_id: null, changes: [],
+  };
+  render(<WorkbenchPanel state="ready" payload={payload} refreshing={false} onRefresh={vi.fn()} />);
+  const readiness = screen.getByRole("region", { name: "运行就绪与阻断" });
+  expect(readiness).toHaveTextContent("本轮启动未能核验所需风控资料，尚未创建研究周期。");
+  expect(readiness).not.toHaveTextContent("Nasdaq");
+  expect(within(readiness).queryByRole("button")).not.toBeInTheDocument();
+});
