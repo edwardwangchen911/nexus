@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.api.research_failure import read_failed_increment_terminal
 from nexus.api.research_monitoring import _REASONS, state_without_source_plan
 from nexus.api.schemas.research_monitoring import (
     ResearchDisclosureMonitorCheck,
@@ -529,6 +530,24 @@ async def read_disclosure_monitoring_view(
         usage = await _usage(session, child, now)
         if child is not None and child.status == "completed" and usage != "known":
             invalid, review = True, "unverified"
+        status = "unknown" if invalid else "covered" if covered else trigger.status
+        if status == "admitted" and child is not None and child.status == "failed":
+            job = await session.scalar(
+                select(Job)
+                .join(MonitorIncrement, MonitorIncrement.job_id == Job.id)
+                .where(
+                    MonitorIncrement.batch_id == trigger.batch_id,
+                    MonitorIncrement.account_id == trigger.account_id,
+                    MonitorIncrement.instrument_id == trigger.instrument_id,
+                    MonitorIncrement.run_id == child.id,
+                    MonitorIncrement.snapshot_id == child.data_snapshot_id,
+                    MonitorIncrement.created_at <= now,
+                )
+            )
+            if job is not None and await read_failed_increment_terminal(
+                session, run=child, job=job, bound_at=checked.checked_at, now=now
+            ):
+                status = "failed"
         blocked = {
             "MONITOR_BUDGET_UNAVAILABLE": "budget",
             "MONITOR_DAILY_LIMIT_REACHED": "budget",
@@ -545,7 +564,7 @@ async def read_disclosure_monitoring_view(
                     "batch_id": trigger.batch_id,
                     "event_key": trigger.event_key,
                     "checked_at": checked.checked_at,
-                    "status": "unknown" if invalid else "covered" if covered else trigger.status,
+                    "status": status,
                     "blocked_reason": blocked.get(trigger.reason, "unknown")
                     if trigger.status == "blocked" and not covered
                     else None,

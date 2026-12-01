@@ -11,7 +11,40 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexus.agents.research_stages.proof import TerminalProof
 from nexus.agents.research_stages.protocol import evidence_digest
 from nexus.monitoring import original_occupancy
+from nexus.persistence.models.agents import AgentResearchEventRecord, AgentResearchRunRecord
 from nexus.persistence.models.monitoring import MonitorIncrement
+from nexus.persistence.models.runtime import Job
+
+
+async def read_failed_increment_terminal(
+    session: AsyncSession,
+    *,
+    run: AgentResearchRunRecord,
+    job: Job,
+    bound_at: datetime,
+    now: datetime,
+) -> bool:
+    """A visible failure says nothing about usage settlement or cleanup."""
+    if (
+        run.status != "failed"
+        or job.status != "failed"
+        or job.job_type != "agent.paper.research"
+        or job.payload != {"run_id": str(run.id)}
+        or max(run.created_at, job.created_at) > now
+        or job.finished_at is None
+        or not bound_at <= job.finished_at <= now
+    ):
+        return False
+    terminal = await session.scalar(
+        select(AgentResearchEventRecord.state)
+        .where(
+            AgentResearchEventRecord.run_id == run.id,
+            AgentResearchEventRecord.created_at <= now,
+        )
+        .order_by(AgentResearchEventRecord.sequence.desc())
+        .limit(1)
+    )
+    return terminal == "failed"
 
 
 async def verify_original_increment_failure(
