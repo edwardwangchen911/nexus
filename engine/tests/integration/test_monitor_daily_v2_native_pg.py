@@ -32,7 +32,6 @@ from nexus.persistence.models.monitoring import (
 from nexus.persistence.models.runtime import Job, JobLease
 from nexus.worker import run_agent_worker_once
 from sqlalchemy import func, select
-from unit.agents.test_codex_sdk import _restore_view
 
 
 async def set_daily_fixture_clock(factory, captured, now):
@@ -44,7 +43,7 @@ async def set_daily_fixture_clock(factory, captured, now):
             await responses_clock.set(session, now, running=False)
 
 
-async def unresolved_then_daily(url, monkeypatch, root, *, responses=False):
+async def unresolved_then_daily(url, monkeypatch, root, *, only_price_unresolved=False):
     from decimal import Decimal
 
     from nexus.agents.platform_native import credential_for_preparation
@@ -64,28 +63,24 @@ async def unresolved_then_daily(url, monkeypatch, root, *, responses=False):
             for role in body["roles"]:
                 if role["role"] == "market_state":
                     for item in role["mixed_event_proposal"]["items"]:
-                        item["status"] = "unresolved"
+                        if not only_price_unresolved or item["kind"] == "price":
+                            item["status"] = "unresolved"
 
-    if responses:
-        settings, captured["responses_clock"] = await mixed_responses_settings(
-            url, factory, settings, normal.now
-        )
-        settings = settings.model_copy(update={"agent_daily_budget_usd": Decimal("13")})
-        old_calls, _ = install_mixed_responses(
-            monkeypatch, captured["store"], response=old_response
-        )
-    else:
-        old_calls = []
+    settings, captured["responses_clock"] = await mixed_responses_settings(
+        url, factory, settings, normal.now
+    )
+    settings = settings.model_copy(update={"agent_daily_budget_usd": Decimal("13")})
 
-        async def old_invoke(payload, **kwargs):
-            wire = _restore_view(payload)
-            old_calls.append(wire["stage"])
-            raw, usage = await native(payload, **kwargs)
-            body = json.loads(raw)
-            old_response(body, wire)
-            return json.dumps(body), usage
+    async def old_response_with_replacement(body, wire):
+        # Preserve the fixture's original disclosure replacement proposal.
+        await use_prepared_stage_fixture(body, wire, native)
+        old_response(body, wire)
 
-        monkeypatch.setattr(codex_staged, "invoke_codex", old_invoke)
+    old_calls, _ = install_mixed_responses(
+        monkeypatch,
+        captured["store"],
+        response=old_response_with_replacement if only_price_unresolved else old_response,
+    )
     async with factory() as session:
         members = tuple(
             await session.scalars(
@@ -106,6 +101,7 @@ async def unresolved_then_daily(url, monkeypatch, root, *, responses=False):
             select(AgentResearchOutputRecord).where(
                 AgentResearchOutputRecord.run_id == old_run_id,
                 AgentResearchOutputRecord.role.is_(None),
+                AgentResearchOutputRecord.status == "completed",
             )
         )
         old_hash = old_output.content_hash
@@ -137,7 +133,7 @@ async def unresolved_then_daily(url, monkeypatch, root, *, responses=False):
             daily_limit_usd=settings.agent_daily_budget_usd,
             formal_stage_capacity=True,
             formal_model_config_id=settings.agent_paper_formal_model_config_id,
-            platform_credential=credential_for_preparation(settings) if responses else None,
+            platform_credential=credential_for_preparation(settings),
         )
         assert result.result_code == "RESEARCH_JOBS_PREPARED", result
     return factory, settings, pointer, batch_id, members, old_run_id, old_hash, now, result, native
@@ -182,7 +178,7 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
         now,
         result,
         native,
-    ) = await unresolved_then_daily(migrated_database_url, monkeypatch, tmp_path, responses=True)
+    ) = await unresolved_then_daily(migrated_database_url, monkeypatch, tmp_path)
     captured = saved[0][2]
     async with factory() as session:
         runs = tuple(
@@ -348,6 +344,7 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
             select(AgentResearchOutputRecord).where(
                 AgentResearchOutputRecord.run_id == old_run_id,
                 AgentResearchOutputRecord.role.is_(None),
+                AgentResearchOutputRecord.status == "completed",
             )
         )
         assert original.content_hash == old_hash
