@@ -3499,6 +3499,7 @@ async def run_local_agent_paper_loop(
                     inspect=inspect,
                     monitor_busy=lambda: settings.agent_paper_manual_enabled and monitor.busy,
                     kick_monitor=kick_monitor,
+                    kick_restricted_monitor=kick_restricted_monitor,
                     record_probe=record_probe,
                     read_initial_pause=lambda: read_initial_probe_pause(settings, account_id),
                     monitor_confirmed=lambda: not monitor.busy and monitor.last_diagnostic is None,
