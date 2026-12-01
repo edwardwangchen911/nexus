@@ -88,6 +88,9 @@ export function DurableSecDiscovery({ discovery, dailyProposal }: {
 }): React.ReactElement {
   const check = discovery.latest_check;
   const collection = discovery.latest_collection;
+  const collectionSlot = Date.parse(collection?.scheduled_at ?? "");
+  const checkSlot = Date.parse(check?.scheduled_at ?? "");
+  const differentSlots = Number.isFinite(collectionSlot) && Number.isFinite(checkSlot) && collectionSlot !== checkSlot;
   const dailyReviews = new Map(dailyProposal?.items.map((item) => [item.event_id, item]));
   return <section className="decision-card" aria-label="长期 SEC 公告发现">
     <header className="decision-card__heading"><div><p className="eyebrow">独立于研究有效期 · 只读记录</p><h2>长期 SEC 公告发现</h2></div><Badge>{states[discovery.state]}</Badge></header>
@@ -101,11 +104,12 @@ export function DurableSecDiscovery({ discovery, dailyProposal }: {
       <h3>最近 SEC 采集回执</h3>
       <p>{collectionStatuses[collection.status]}</p>
       <dl className="decision-card__versions">
-        <div><dt>计划采集时间</dt><dd>{formatDisplayTime(collection.scheduled_at)}</dd></div>
+        <div><dt>计划采集时间</dt><dd><time dateTime={collection.scheduled_at}>{formatDisplayTime(collection.scheduled_at)}</time></dd></div>
         <div><dt>领取时间</dt><dd>{formatDisplayTime(collection.claimed_at)}</dd></div>
         {collection.finished_at ? <div><dt>回执时间</dt><dd>{formatDisplayTime(collection.finished_at)}</dd></div> : null}
       </dl>
     </section> : null}
+    {differentSlots ? <p role="note">最近采集回执与最近检查属于不同五分钟时段。</p> : null}
     {check ? <section className="decision-card__section" aria-label="最近公告发现检查">
       <h3>最近已保存检查</h3>
       {!check.evaluation_version && check.coverage === "complete" ? <>
@@ -114,7 +118,11 @@ export function DurableSecDiscovery({ discovery, dailyProposal }: {
       </> : <p>{results[check.result]} · {coverage[check.coverage]}</p>}
       {check.source_received_at ? <p>SEC 原件收到时间：{formatDisplayTime(check.source_received_at)}。</p> : null}
       {!check.evaluation_version && check.interval_start && check.interval_end ? <p>历史记录区间：{formatDisplayTime(check.interval_start)} 至 {formatDisplayTime(check.interval_end)}。</p> : null}
-      <p>检查时间：{formatDisplayTime(check.checked_at)}。这是当时的保存结果，不代表当前资料仍然新鲜。</p>
+      <dl className="decision-card__versions">
+        <div><dt>计划检查时间</dt><dd><time dateTime={check.scheduled_at}>{formatDisplayTime(check.scheduled_at)}</time></dd></div>
+        <div><dt>实际检查时间</dt><dd><time dateTime={check.checked_at}>{formatDisplayTime(check.checked_at)}</time></dd></div>
+      </dl>
+      <p>这是当时的保存结果，不代表当前资料仍然新鲜。</p>
       {check.result === "true" && check.coverage !== "complete" ? <p>已独立确认的新增公告仍成立；未覆盖部分保持未知。</p> : null}
       {check.result === "unknown" ? <p>{reasons[check.reason ?? "evidence_unverified"]}不按“没有公告”处理。</p> : null}
       {check.coverage_details ? <div>
