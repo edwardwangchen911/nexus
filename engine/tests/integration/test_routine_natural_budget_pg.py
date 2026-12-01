@@ -1,6 +1,6 @@
 """The original scheduled three-stock owner funds each natural obligation once."""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -8,6 +8,7 @@ import pytest
 from helpers.durable_test_clock import DisposableClock
 from helpers.paper_batch import CALENDAR_ID
 from integration import test_candidate_multistock_path as candidates
+from integration import test_portfolio_same_day_research_pg as same_day
 from integration import test_sol_native_preparation_pg as native
 from nexus.agents.persistence import _shared_daily_budget_used
 from nexus.monitoring.auto_increment_policy import enable_scope
@@ -33,9 +34,27 @@ async def test_normal_scheduled_cycle_initializes_protection_and_funds_three_tas
 
     monkeypatch.setattr(research_admission_diagnostics, "admission_failure_facts", diagnose)
     original = candidates.start_schwab_agent_paper_cycle
+    seed_batch = same_day.seed_paper_batch
     clock = DisposableClock(migrated_database_url)
     controlled_url = DisposableClock.uncached_url(migrated_database_url)
     from nexus.agents import platform_profile
+
+    def next_fixture_session(day: date) -> date:
+        day += timedelta(days=1)
+        while day.weekday() >= 5:
+            day += timedelta(days=1)
+        return day
+
+    async def seed_calendar_range(url, *, execution_session, **kwargs):
+        # The declared range must cover the next synthetic session even at month end.
+        return await seed_batch(
+            url,
+            execution_session=execution_session,
+            calendar_through=next_fixture_session(execution_session),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(same_day, "seed_paper_batch", seed_calendar_range)
 
     normal_register = platform_profile.register_sol_business_profile
     normal_scalar = AsyncSession.scalar
@@ -69,9 +88,7 @@ async def test_normal_scheduled_cycle_initializes_protection_and_funds_three_tas
         # The older cycle fixture has only yesterday/today. A running service
         # needs the next session too; append it without rewriting that authority.
         ny = ZoneInfo("America/New_York")
-        next_day = at.astimezone(ny).date() + timedelta(days=1)
-        while next_day.weekday() >= 5:
-            next_day += timedelta(days=1)
+        next_day = next_fixture_session(at.astimezone(ny).date())
         db.add(
             ExchangeCalendarSessionRecord(
                 calendar_authority_id=CALENDAR_ID,
