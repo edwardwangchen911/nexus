@@ -193,6 +193,7 @@ def install_sol_http(
     model_response=None,
     critique_instruction_bytes=0,
     before_headers=None,
+    fail_stream_close=False,
 ):
     from inspect import isawaitable
 
@@ -202,6 +203,11 @@ def install_sol_http(
     from unit.agents.test_http_stage_lifecycle import Body, terminal
 
     requests, clients = [], []
+
+    class FailedClose(Body):
+        async def aclose(self):
+            await super().aclose()
+            raise RuntimeError("controlled Responses stream close failure")
 
     async def handle(request):
         body = json.loads(request.content)
@@ -261,7 +267,9 @@ def install_sol_http(
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
-            stream=Body(("data: " + json.dumps(value) + "\n\n").encode()),
+            stream=(FailedClose if fail_stream_close else Body)(
+                ("data: " + json.dumps(value) + "\n\n").encode()
+            ),
         )
 
     def client():

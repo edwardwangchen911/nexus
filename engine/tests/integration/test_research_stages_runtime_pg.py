@@ -239,39 +239,25 @@ async def test_zero_call_receipt_cannot_override_unknown_trigger(
 
 
 @pytest.mark.asyncio
-async def test_formal_known_usage_cleanup_failure_keeps_admission_closed(
+async def test_formal_durable_sec_sdk_is_refused_before_first_send(
     migrated_database_url, monkeypatch, tmp_path
 ):
     from integration.test_monitor_mixed_increment_pg import (
         test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three_calls as scenario,
     )
     from nexus import worker
-    from nexus.agents import codex_sdk
     from nexus.monitoring.admission import finish_increment, require_monitor_account_available
     from nexus.persistence.models.agents import (
         AgentDailyBudgetReservationRecord,
         AgentResearchRunRecord,
     )
     from nexus.persistence.models.monitoring import MonitorIncrement
+    from nexus.persistence.models.runtime import AuditEvent
     from sqlalchemy import select
 
     calls = controlled_sdk(monkeypatch)
     captured = advancing_formal_clock(monkeypatch)
-    create, run = codex_sdk.AsyncCodex, worker.run_agent_worker_once
-    created = []
-
-    def sdk(config):
-        client = create(config)
-        created.append(client)
-        if len(created) == 10:  # Nine completed root stages, first child stage.
-
-            async def failed_close():
-                raise RuntimeError("controlled SDK cleanup failure")
-
-            client.close.side_effect = failed_close
-        return client
-
-    monkeypatch.setattr(codex_sdk, "AsyncCodex", sdk)
+    run = worker.run_agent_worker_once
 
     class Observed(BaseException):
         pass
@@ -290,19 +276,28 @@ async def test_formal_known_usage_cleanup_failure_keeps_admission_closed(
                     AgentDailyBudgetReservationRecord.run_id == child.id
                 )
             )
+            failure = await session.scalar(
+                select(AuditEvent).where(
+                    AuditEvent.action == "research.stage_failure",
+                    AuditEvent.payload["run_id"].astext == str(child.id),
+                )
+            )
+            assert failure is not None
+            assert failure.payload["failure_code"] == "DURABLE_SEC_SDK_FENCE_UNSUPPORTED"
+            assert failure.payload["failure_phase"] == "compile"
             assert child.status == "failed"
-            assert (child.input_tokens, child.output_tokens) == (100, 100)
-            assert budget.state == "settled" and budget.settled_usd == child.settled_cost_usd
+            assert (child.input_tokens, child.output_tokens) == (None, None)
+            assert budget.state == "reserved" and budget.settled_usd is None
             assert (
                 await session.scalar(
                     text("SELECT known FROM research_stage_terminal WHERE run_id=:run"),
                     {"run": child.id},
                 )
-                is True
+                is False
             )
             assert (
                 await session.scalar(
-                    text("SELECT count(*) FROM research_stage_cleanup WHERE run_id=:run"),
+                    text("SELECT count(*) FROM research_stage_authorization WHERE run_id=:run"),
                     {"run": child.id},
                 )
                 == 0
@@ -319,7 +314,7 @@ async def test_formal_known_usage_cleanup_failure_keeps_admission_closed(
                 await require_monitor_account_available(
                     session, account_id=member.account_id, now=captured["clock"][0]
                 )
-        assert len(created) == len(calls) == 10
+        assert len(calls) == 9
         raise Observed
 
     monkeypatch.setattr(worker, "run_agent_worker_once", checked)

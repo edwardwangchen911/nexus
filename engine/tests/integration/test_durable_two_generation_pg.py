@@ -62,6 +62,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "allocator",
         "send_refusal",
         "stage2_refusal",
+        "cleanup_unconfirmed",
         "host_handoff",
         "sec_expired_before_material",
         "sec_conflicting_before_material",
@@ -79,6 +80,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "shared-allocation",
         "send-refusal",
         "stage2-refusal",
+        "cleanup-unconfirmed",
         "host-open-handoff",
         "sec-expires-before-material",
         "sec-conflicting-before-material",
@@ -340,7 +342,12 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                     else None
                 )
 
-        calls, clients = install_sol_http(monkeypatch, store, model_response=model_response)
+        calls, clients = install_sol_http(
+            monkeypatch,
+            store,
+            model_response=model_response,
+            fail_stream_close=budget_pressure == "cleanup_unconfirmed",
+        )
         normal_mock = httpx.MockTransport.handle_async_request
 
         async def synthetic_headers(self, request):
@@ -1012,6 +1019,42 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                     closed_at,
                 )
                 assert calls == []
+                return
+            if budget_pressure == "cleanup_unconfirmed":
+                from nexus.agents.research_stages.proof import read_terminal_proof
+                from nexus.monitoring.admission import require_monitor_account_available
+                from nexus.ops.monitor_dispatch import confirm_monitor_shutdown
+
+                job_id, run_id = UUID(admitted["job_id"]), UUID(admitted["run_id"])
+                trigger_id = UUID(batch.trigger_ids[0])
+                assert await synchronized_worker(
+                    settings, job_ids=(job_id,), formal_stage_capacity=True
+                )
+                async with factory.begin() as db:
+                    child = await db.get(AgentResearchRunRecord, run_id)
+                    job = await db.get(Job, job_id)
+                    proof = await read_terminal_proof(db, run_id=run_id, now=controller.now())
+                    assert proof is not None and proof.known and proof.budget_settled
+                    assert not proof.cleanup_confirmed
+                    assert child.status == job.status == "failed"
+                    assert child.settled_cost_usd == Decimal("0.0299")
+                    assert (child.input_tokens, child.output_tokens) == (12000, 1000)
+                    assert job.attempt_count == 1 and job.manual_retry_count == 0
+                    with pytest.raises(ValueError, match="^MONITOR_ACCOUNT_BUSY_OR_UNKNOWN$"):
+                        await require_monitor_account_available(
+                            db, account_id=pointer.account_id, now=controller.now()
+                        )
+                finished = await run(
+                    settings, argparse.Namespace(action="finish", trigger_id=trigger_id)
+                )
+                assert finished["status"] == "admitted"
+                assert not await confirm_monitor_shutdown(
+                    settings, account_id=pointer.account_id, trigger_id=trigger_id
+                )
+                assert not await synchronized_worker(
+                    settings, job_ids=(job_id,), formal_stage_capacity=True
+                )
+                assert calls == ["research"]
                 return
             if budget_pressure == "stage2_refusal":
                 from nexus.agents.budget import BudgetExhausted
