@@ -43,14 +43,10 @@ async def set_daily_fixture_clock(factory, captured, now):
             await responses_clock.set(session, now, running=False)
 
 
-async def unresolved_then_daily(url, monkeypatch, root, *, only_price_unresolved=False):
+async def run_unresolved_increment(url, monkeypatch, root, *, only_price_unresolved=False):
     from decimal import Decimal
 
-    from nexus.agents.platform_native import credential_for_preparation
     from nexus.ops.monitor_dispatch import dispatch_configured_once
-    from nexus.paper.agent_cycle import start_schwab_agent_paper_cycle
-    from nexus.paper.agent_cycle_authority import load_quasi_realtime_cycle_authority
-    from nexus.paper.candidate_batch import load_agent_paper_candidate_batch
 
     factory, settings, captured, pointer, batch_id, normal = await ready_host_batch(
         url, monkeypatch, root
@@ -105,6 +101,16 @@ async def unresolved_then_daily(url, monkeypatch, root, *, only_price_unresolved
             )
         )
         old_hash = old_output.content_hash
+    return factory, settings, captured, pointer, batch_id, members, old_run_id, old_hash, native
+
+
+async def admit_followup_daily(factory, settings, captured, pointer):
+    from nexus.agents.platform_native import credential_for_preparation
+    from nexus.paper.agent_cycle import start_schwab_agent_paper_cycle
+    from nexus.paper.agent_cycle_authority import load_quasi_realtime_cycle_authority
+    from nexus.paper.candidate_batch import load_agent_paper_candidate_batch
+
+    async with factory() as session:
         now = await session.scalar(select(func.max(JobLease.expires_at))) + timedelta(seconds=1)
     await set_daily_fixture_clock(factory, captured, now)
     async with factory() as session:
@@ -114,7 +120,6 @@ async def unresolved_then_daily(url, monkeypatch, root, *, only_price_unresolved
         )
     for instrument_id in instruments:
         await append_fresh_inputs(factory, instrument_id, now)
-    monkeypatch.setattr(codex_staged, "invoke_codex", native)
     async with factory() as session, session.begin():
         authority = await load_quasi_realtime_cycle_authority(
             session,
@@ -136,6 +141,24 @@ async def unresolved_then_daily(url, monkeypatch, root, *, only_price_unresolved
             platform_credential=credential_for_preparation(settings),
         )
         assert result.result_code == "RESEARCH_JOBS_PREPARED", result
+    return now, result
+
+
+async def unresolved_then_daily(url, monkeypatch, root, *, only_price_unresolved=False):
+    (
+        factory,
+        settings,
+        captured,
+        pointer,
+        batch_id,
+        members,
+        old_run_id,
+        old_hash,
+        native,
+    ) = await run_unresolved_increment(
+        url, monkeypatch, root, only_price_unresolved=only_price_unresolved
+    )
+    now, result = await admit_followup_daily(factory, settings, captured, pointer)
     return factory, settings, pointer, batch_id, members, old_run_id, old_hash, now, result, native
 
 
