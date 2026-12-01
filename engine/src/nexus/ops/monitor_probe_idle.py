@@ -4,7 +4,7 @@ from collections import defaultdict
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.audit.canonical import AuditChainInput, audit_event_hash, canonical_audit_event
@@ -17,6 +17,48 @@ from nexus.persistence.models.monitoring import MonitorObservationBatch
 from nexus.persistence.models.runtime import AuditEvent
 
 INVALID = "HOST_READ_PROBE_STATE_INVALID"
+
+
+async def require_held_disclosure_closed(session: AsyncSession, account: UUID) -> None:
+    """An observation under a durable hold closes only with its exact persisted check."""
+    incomplete = await session.scalar(
+        text("""
+        SELECT EXISTS (
+          SELECT FROM public.audit_events fact
+          WHERE fact.action IN (:claim, :result)
+            AND fact.payload->>'account_id'=:account
+            AND fact.payload ? 'restricted_probe_total'
+            AND NOT EXISTS (
+              SELECT FROM public.audit_events receipt
+              JOIN public.sec_discovery_checks checked
+                ON checked.observation->>'observation_receipt_id'=receipt.id::text
+               AND checked.rule_id::text=receipt.payload->>'rule_id'
+              JOIN public.sec_monitor_rules rule
+                ON rule.id=checked.rule_id AND rule.account_id::text=:account
+              WHERE receipt.actor_id='research-monitor' AND receipt.schema_version=:schema
+                AND receipt.action=:result
+                AND receipt.payload->>'account_id'=:account
+                AND receipt.payload->>'operation_id'=fact.payload->>'operation_id'
+                AND jsonb_typeof(receipt.payload->'provider_requests')='number'
+                AND receipt.payload->>'provider_requests' ~ '^[0-9]+$'
+                AND checked.scheduled_at=(receipt.payload->>'scheduled_at')::timestamptz
+                AND ((fact.action=:result AND receipt.id=fact.id)
+                  OR (fact.action=:claim AND receipt.event_seq>fact.event_seq
+                    AND receipt.payload-ARRAY[
+                      'status','snapshot_id','snapshot_hash','reason','provider_requests'
+                    ]=fact.payload))
+            )
+        )
+        """),
+        {
+            "claim": disclosure.CLAIM,
+            "result": disclosure.RESULT,
+            "schema": disclosure.SCHEMA,
+            "account": str(account),
+        },
+    )
+    if incomplete is not False:
+        raise ValueError(INVALID)
 
 
 async def require_monitor_probe_idle(session: AsyncSession, account: UUID) -> None:
@@ -110,3 +152,4 @@ async def require_monitor_probe_idle(session: AsyncSession, account: UUID) -> No
                 or event.event_hash != audit_event_hash(event.previous_hash, canonical)
             ):
                 raise ValueError(INVALID)
+    await require_held_disclosure_closed(session, account)
