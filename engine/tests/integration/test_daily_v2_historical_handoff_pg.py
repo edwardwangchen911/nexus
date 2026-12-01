@@ -4,10 +4,9 @@ import json
 from datetime import timedelta
 
 import pytest
-from integration import test_monitor_mixed_increment_pg as original
+from helpers.mixed_stage import install_mixed_responses, use_prepared_stage_fixture
+from integration import test_monitor_daily_v2_native_pg as native_daily
 from integration.test_candidate_multistock_path import AT
-from integration.test_daily_v2_frozen_context_pg import new_daily
-from nexus.agents import codex_staged
 from nexus.agents.paper_context import read_agent_paper_research_context
 from nexus.monitoring.daily_v2_consumption import validate_daily_event_receipt
 from nexus.monitoring.daily_v2_context import validate_daily_events
@@ -24,11 +23,9 @@ from nexus.persistence.models.monitoring import (
     MonitorTrigger,
 )
 from nexus.persistence.models.runtime import Job
-from nexus.settings import AgentRuntimeMode
 from nexus.worker import run_agent_worker_once
 from sqlalchemy import func, select
 from unit.agents import test_monitoring_producer as price_wire
-from unit.agents.test_codex_sdk import _restore_view
 
 
 @pytest.mark.asyncio
@@ -36,8 +33,6 @@ from unit.agents.test_codex_sdk import _restore_view
 async def test_normal_daily_consumes_historical_material_with_current_predecessors(
     migrated_database_url, monkeypatch, tmp_path, expired
 ):
-    saved = []
-    prepare = original.prepared_materials
     normal_price = price_wire.proposal_wire
 
     def shorter_price(now):
@@ -48,22 +43,24 @@ async def test_normal_daily_consumes_historical_material_with_current_predecesso
         )
         return proposal
 
-    async def capture(*args, **kwargs):
-        value = await prepare(*args, **kwargs)
-        saved.append((*value, codex_staged.invoke_codex))
-        return value
-
-    monkeypatch.setattr(original, "prepared_materials", capture)
     if expired:
         # Bound the original synthetic model proposal before any role output is
         # persisted. No UPDATE of a plan, output, check or lease is permitted.
         monkeypatch.setattr(price_wire, "proposal_wire", shorter_price)
-    await original.test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three_calls(
-        migrated_database_url, monkeypatch, tmp_path, "unresolved"
+    (
+        factory,
+        settings,
+        captured,
+        pointer,
+        batch_id,
+        _,
+        old_run_id,
+        old_hash,
+        native,
+    ) = await native_daily.run_unresolved_increment(
+        migrated_database_url, monkeypatch, tmp_path, only_price_unresolved=True
     )
-    factory, settings, _, captured, pointer, batch_id, material_id, native = saved[0]
     monkeypatch.setattr(price_wire, "proposal_wire", normal_price)
-    monkeypatch.setattr(codex_staged, "invoke_codex", native)
     try:
         async with factory() as session:
             members = tuple(
@@ -72,6 +69,7 @@ async def test_normal_daily_consumes_historical_material_with_current_predecesso
                 )
             )
             price = next(row for row in members if row.kind == "price")
+            assert price.research_run_id == old_run_id
             old_output = await session.scalar(
                 select(AgentResearchOutputRecord).where(
                     AgentResearchOutputRecord.run_id == price.research_run_id,
@@ -79,19 +77,19 @@ async def test_normal_daily_consumes_historical_material_with_current_predecesso
                     AgentResearchOutputRecord.status == "completed",
                 )
             )
-            old_hash = old_output.content_hash
-            material = await session.get(DataSnapshot, material_id)
+            assert old_output is not None and old_output.content_hash == old_hash
+            material = (
+                await session.scalars(
+                    select(DataSnapshot).where(
+                        DataSnapshot.source == "nexus_monitor_batch_inputs",
+                        DataSnapshot.provider_object_id == str(batch_id),
+                    )
+                )
+            ).one()
+            material_id = material.id
             old_material = json.dumps(material.payload, sort_keys=True)
             check = await session.get(MonitorCheck, price.check_id)
             old_price = await session.get(MonitorPlan, check.plan_id)
-            old_run = await session.get(AgentResearchRunRecord, price.research_run_id)
-            settings = settings.model_copy(
-                update={
-                    "agent_runtime_mode": AgentRuntimeMode.CODEX_SDK,
-                    "agent_paper_formal_model_config_id": old_run.model_config_id,
-                    "agent_paper_cycle_enabled": True,
-                }
-            )
             predecessors = {}
             for kind in ("price", "disclosure"):
                 row = await session.scalar(
@@ -114,7 +112,7 @@ async def test_normal_daily_consumes_historical_material_with_current_predecesso
             )
             assert predecessors["price"].id == old_price.id
             original_identity = [(row.id, row.research_run_id, row.status) for row in members]
-        now, result = await new_daily(factory, settings, captured, pointer)
+        now, result = await native_daily.admit_followup_daily(factory, settings, captured, pointer)
         assert len(result.research_run_ids) == 3
         assert (old_price.valid_until <= now) is expired
         async with factory() as session:
@@ -153,15 +151,11 @@ async def test_normal_daily_consumes_historical_material_with_current_predecesso
                     )
                 )
             )
-        stages = []
 
-        async def daily_invoke(payload, **kwargs):
-            wire = _restore_view(payload)
-            stages.append(wire["stage"])
-            raw, usage = await native(payload, **kwargs)
+        async def daily_response(body, wire):
+            await use_prepared_stage_fixture(body, wire, native)
             if wire.get("daily_pending_context_hash") is None:
-                return raw, usage
-            body = json.loads(raw)
+                return
             assert wire["daily_pending_context_hash"] == frozen.content_hash
             citation = next(
                 row["index"]
@@ -191,9 +185,8 @@ async def test_normal_daily_consumes_historical_material_with_current_predecesso
                     }
             else:
                 body["daily_pending_adoption_hash"] = wire["daily_pending_proposal"]["content_hash"]
-            return json.dumps(body), usage
 
-        monkeypatch.setattr(codex_staged, "invoke_codex", daily_invoke)
+        stages, _ = install_mixed_responses(monkeypatch, captured["store"], response=daily_response)
         for job in jobs:
             assert await run_agent_worker_once(
                 settings, job_ids=(job.id,), formal_stage_capacity=True
