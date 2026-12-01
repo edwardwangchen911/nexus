@@ -11,6 +11,7 @@ from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import CompoundSelect
 
+from nexus.agents.paper_context import verified_paper_context_scope
 from nexus.api.errors import NexusError
 from nexus.backtest.universe import universe_definition_parse_scope
 from nexus.market.current_identity import identity_parse_scope
@@ -99,8 +100,8 @@ async def _cycle_settled(session: AsyncSession, cycle_id: UUID, now: datetime) -
 async def read_activity(
     session: AsyncSession, *, read_at: datetime, decision_session: date | None
 ) -> WorkbenchActivityResponse:
-    # Row/byte reuse stays read-local; only pure cover syntax spans refreshes.
-    # Every reference and persisted proof is still validated independently.
+    # Only pure cover syntax spans refreshes. Context proof reuse stays
+    # inside the same database snapshot and exact frozen identity.
     with (
         universe_definition_parse_scope(),
         identity_parse_scope(reuse_cover_parses=True),
@@ -108,7 +109,8 @@ async def read_activity(
         artifact_read_scope(session),
         evidence_read_scope(session),
     ):
-        return await _read_activity(session, read_at=read_at, decision_session=decision_session)
+        async with verified_paper_context_scope(session):
+            return await _read_activity(session, read_at=read_at, decision_session=decision_session)
 
 
 async def _read_activity(
