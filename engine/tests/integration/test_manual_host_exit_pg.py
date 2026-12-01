@@ -3,6 +3,12 @@
 import asyncio
 
 import pytest
+from integration.test_research_request_pg import (
+    isolated_host_lock as isolated_host_lock,
+)
+from integration.test_research_request_pg import (
+    research_snapshot_uses_database_clock as research_snapshot_uses_database_clock,
+)
 from nexus.jobs.models import QueueName
 from nexus.jobs.repository import upsert_worker_heartbeat
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD

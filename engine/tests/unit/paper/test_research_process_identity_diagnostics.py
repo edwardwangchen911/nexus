@@ -50,6 +50,14 @@ _APERITIF = (
         "replacement_wrong_version",
         "replacement_bad_live_signature",
         "replacement_container_codex",
+        "aapl_valid",
+        "aapl_wrong_version",
+        "aapl_wrong_uid",
+        "aapl_bad_live_signature",
+        "aapl_bad_disk_signature",
+        "aapl_changed_inode",
+        "aapl_replaced_process",
+        "aapl_container_codex",
     ],
 )
 def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, scenario):
@@ -59,16 +67,18 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
     )
 
     replacement = scenario.startswith("replacement_")
-    scenario = scenario.removeprefix("replacement_")
+    aapl = scenario.startswith("aapl_")
+    scenario = scenario.removeprefix("replacement_").removeprefix("aapl_")
+    helper = _APERITIF.replace(".37/", ".89/") if aapl else _APERITIF
     paths = {
         201: _DESKTOP,
-        202: _APERITIF,
+        202: helper,
         203: history_seal._DESKTOP_PARENT,
     }
     if scenario == "wrong_installation":
         paths[202] = _APERITIF.replace("/Applications/", "/tmp/Applications/")
     if scenario == "wrong_version":
-        paths[202] = _APERITIF.replace("158.0.8127.37", "158.0.8127.38")
+        paths[202] = helper.replace("158.0.8127.89" if aapl else "158.0.8127.37", "158.0.8127.38")
     pids = {201: 202, 202: 203, 203: 1}
     if scenario == "inserted_parent":
         pids[202] = 204
@@ -94,6 +104,15 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
             "b5215002d934d1b51fa2dba60375f702e4789f28",
         ),
     }
+    if aapl:
+        identifiers = {
+            _DESKTOP: ("codex", "3d11590cfd718a681c3f99ff27e644105407e77c"),
+            helper: ("com.openai.codex.helper", "05dfe934a746e8d3aed323c43422eff5ed7329e1"),
+            history_seal._DESKTOP_PARENT: (
+                "com.openai.codex",
+                "0e026cbe154d7efca1c73333657415106aea67ae",
+            ),
+        }
     snapshots = 0
     container_checks = 0
     mapping_reads = {}
@@ -162,7 +181,7 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
             else:
                 assert f'cdhash H"{digest}"' in requirement
             signatures.append(subject)
-            if path == _APERITIF:
+            if path == helper:
                 if scenario == "signature_timeout":
                     raise subprocess.TimeoutExpired(command, timeout=kwargs["timeout"])
                 if scenario == "second_signature_failure" and signatures.count(subject) == 2:
@@ -191,6 +210,8 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
         if replacement
         else require_recovery_process_quiescence
     )
+    if aapl:
+        check = history_seal.require_aapl_intake_processes_quiescent
     if scenario == "valid" or replacement and scenario == "wrong_version":
         check()
         assert snapshots == 2 and container_checks == 1

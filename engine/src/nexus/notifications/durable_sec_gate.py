@@ -17,6 +17,8 @@ from nexus.paper.host_probe_state import (
     SCHEMA,
     HostSendBlocked,
     HostSendHeld,
+    bark_hold_exists,
+    require_bark_send,
     require_host_send,
 )
 from nexus.persistence.models.monitoring import MonitorObservationBatch, MonitorTrigger
@@ -201,6 +203,7 @@ def notice_claim_condition(*, check_host: bool = True) -> ColumnElement[bool]:
         ~legacy_revision,
         ~claim_revision,
         *held,
+        ~bark_hold_exists(),
         or_(and_(durable, exact), and_(~durable, or_(claimed, ~legacy_scope))),
     )
 
@@ -232,6 +235,7 @@ async def _notice_send_accounts(session: AsyncSession, event: OutboxEvent) -> se
 async def notice_claim_guard(session: AsyncSession, event: OutboxEvent) -> bool:
     """A queue row is not a claim until its current persisted owner permits it."""
     try:
+        await require_bark_send(session)
         for account_id in sorted(await _notice_send_accounts(session, event)):
             await require_host_send(session, account_id)
     except HostSendBlocked:
@@ -247,6 +251,7 @@ class DurableSecPublisher:
         async with self.factory() as session, session.begin():
             if await session.scalar(text("SHOW transaction_isolation")) != "read committed":
                 raise ValueError("DURABLE_SEC_NOTICE_ISOLATION_INVALID")
+            await require_bark_send(session)
             claims = tuple(
                 await session.scalars(
                     select(SecNotificationClaim).where(

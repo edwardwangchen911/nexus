@@ -75,10 +75,12 @@ class SecRequestFence:
         *,
         account_id: UUID | None = None,
         price_check: Callable[[AsyncSession], Awaitable[None]] | None = None,
+        native_research: bool = False,
     ):
         self.factory, self.run_id = factory, run_id
         self.account_id = account_id
         self.price_check = price_check
+        self.native_research = native_research
         self.session: AsyncSession | None = None
         self.work_deadline: float | None = None
 
@@ -110,7 +112,7 @@ class SecRequestFence:
                 else await stage_send_account(session, self.run_id)
             )
             if account is not None:
-                await require_host_send(session, account)
+                await require_host_send(session, account, native_research=self.native_research)
             if not active and account is None and self.price_check is None:
                 await self.release()
                 return
@@ -147,7 +149,11 @@ class SecRequestFence:
                     self._require_deadline()
                     await self._validate(self.session)
                     if account is not None:
-                        await check_host_send_state(self.session, account)
+                        await check_host_send_state(
+                            self.session,
+                            account,
+                            native_research=self.native_research,
+                        )
                     self._require_deadline()
 
             request.extensions["trace"] = traced

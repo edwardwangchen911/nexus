@@ -323,7 +323,12 @@ async def invoke_http_stage(
             before_send=before_send,
             on_terminal=terminal,
             request_fence=(
-                SecRequestFence(protocol.factory, ticket.run_id, price_check=platform_price_check)
+                SecRequestFence(
+                    protocol.factory,
+                    ticket.run_id,
+                    price_check=platform_price_check,
+                    native_research=platform_requested,
+                )
                 if getattr(protocol, "factory", None) is not None
                 else None
             ),

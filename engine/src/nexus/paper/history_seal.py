@@ -10,9 +10,11 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
@@ -88,6 +90,16 @@ _APERITIF_CODE_IDENTITIES = {
     _DESKTOP_APERITIF: ("com.openai.codex.helper", "bb8eeee22cd0fa7d12768e3817290e4598fd4ef3"),
     _DESKTOP_PARENT: ("com.openai.codex", "b5215002d934d1b51fa2dba60375f702e4789f28"),
 }
+_AAPL_APERITIF = _DESKTOP_APERITIF.replace(".37/", ".89/")
+_AAPL_PROCESSES = {
+    _DESKTOP_CHILD: ("codex", "3d11590cfd718a681c3f99ff27e644105407e77c"),
+    _AAPL_APERITIF: ("com.openai.codex.helper", "05dfe934a746e8d3aed323c43422eff5ed7329e1"),
+    _DESKTOP_PARENT: ("com.openai.codex", "0e026cbe154d7efca1c73333657415106aea67ae"),
+}
+# The exact reviewed original account/cycle/run, without exposing the live identifiers.
+_AAPL_SCOPE = "760d7eee7cb0f14b82dca1188d4475502bb3bde02db10d118e4e96e22f62eebc"
+_AAPL_RECOVERY_ACTION = "paper.legacy_research.aapl_monitor_recovery"
+_AAPL_RECOVERY_SCHEMA = "paper_aapl_monitor_recovery_v1"
 _APERITIF_TEAM = "2DC432GLL2"
 _FileIdentity = tuple[int, int, int, int, int]
 _ProcessMapping = tuple[str, _FileIdentity, _FileIdentity]
@@ -190,6 +202,11 @@ def require_monitor_replacement_processes_quiescent() -> None:
     _require_research_processes_quiescent(formal_recovery=True, monitor_replacement=True)
 
 
+def require_aapl_intake_processes_quiescent() -> None:
+    """Recognize only the desktop code objects reviewed for this original Run."""
+    _require_research_processes_quiescent(formal_recovery=False, aapl_intake=True)
+
+
 def _aperitif_file_identity(path: Path) -> _FileIdentity:
     if not path.is_absolute() or path.resolve(strict=True) != path:
         raise ValueError("noncanonical process mapping")
@@ -236,10 +253,13 @@ def _verify_aperitif_process(
     executable: str,
     *,
     release_independent: bool = False,
+    pinned_identity: tuple[str, str] | None = None,
 ) -> _ProcessMapping:
     command = ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-d", "txt,cwd", "-F0pfDin"]
     mapping = _aperitif_process_mapping(output(command), pid, executable)
-    identifier, cdhash = _APERITIF_CODE_IDENTITIES.get(executable, ("com.openai.codex.helper", ""))
+    identifier, cdhash = pinned_identity or _APERITIF_CODE_IDENTITIES.get(
+        executable, ("com.openai.codex.helper", "")
+    )
     requirement = (
         f'-R=anchor apple generic and identifier "{identifier}" and '
         f'certificate leaf[subject.OU] = "{_APERITIF_TEAM}"'
@@ -254,7 +274,7 @@ def _verify_aperitif_process(
 
 
 def _require_research_processes_quiescent(
-    *, formal_recovery: bool, monitor_replacement: bool = False
+    *, formal_recovery: bool, monitor_replacement: bool = False, aapl_intake: bool = False
 ) -> None:
     """Inspect process identity and executable mappings; never argv or credentials."""
 
@@ -320,6 +340,24 @@ def _require_research_processes_quiescent(
     desktop = candidates(host)
     verified: set[int] = set()
     aperitif: dict[int, tuple[str, _ProcessMapping]] = {}
+    pinned_processes: dict[int, str] = {}
+
+    def pinned_mappings() -> dict[int, tuple[str, _ProcessMapping]]:
+        def verify(item: tuple[int, str]) -> tuple[int, tuple[str, _ProcessMapping]]:
+            pid, executable = item
+            return pid, (
+                executable,
+                _verify_aperitif_process(
+                    output, pid, executable, pinned_identity=_AAPL_PROCESSES[executable]
+                ),
+            )
+
+        # Each PID keeps its ordered mapping and signature checks. Independent
+        # PIDs share neither proof nor subprocess, and each pass completes before
+        # the next observation boundary.
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            return dict(workers.map(verify, pinned_processes.items()))
+
     for pid in desktop:
         parent = host.get(host[pid][0])
         ancestor = None if parent is None else host.get(parent[0])
@@ -345,6 +383,11 @@ def _require_research_processes_quiescent(
             assert aperitif_path is not None
             chain = (_DESKTOP_CHILD, aperitif_path, _DESKTOP_PARENT)
             roles = ("candidate", "aperitif", "desktop")
+        elif aapl_intake and aperitif_path == _AAPL_APERITIF:
+            chain = (_DESKTOP_CHILD, _AAPL_APERITIF, _DESKTOP_PARENT)
+            roles = ("candidate", "aperitif", "desktop")
+        elif aapl_intake:
+            raise ResearchProcessDiagnosticError("HOST_IDENTITY_UNCONFIRMED")
         elif (
             formal_recovery
             and parent is not None
@@ -390,12 +433,18 @@ def _require_research_processes_quiescent(
             if row[3] != executable:
                 raise identity_error("EXECUTABLE_MISMATCH")
             ancestors.add(pid)
-            if aperitif_chain or monitor_replacement and len(chain) == 2:
+            if aapl_intake:
+                pinned_processes[pid] = executable
+                verified.add(pid)
+            elif aperitif_chain or monitor_replacement and len(chain) == 2:
                 if pid not in aperitif:
                     aperitif[pid] = (
                         executable,
                         _verify_aperitif_process(
-                            output, pid, executable, release_independent=monitor_replacement
+                            output,
+                            pid,
+                            executable,
+                            release_independent=monitor_replacement,
                         ),
                     )
                 verified.add(pid)
@@ -410,6 +459,8 @@ def _require_research_processes_quiescent(
                     raise ResearchProcessDiagnosticError("HOST_MAPPING_UNCONFIRMED")
                 verified.add(pid)
             pid = row[0]
+    if pinned_processes:
+        aperitif = pinned_mappings()
     if desktop and not aperitif:
         after = snapshot()
         if candidates(after) != desktop or any(after.get(pid) != host[pid] for pid in verified):
@@ -450,15 +501,21 @@ def _require_research_processes_quiescent(
                 or "codex_cli_bin" in parts[1]
             ):
                 raise ResearchProcessDiagnosticError("CONTAINER_PROCESSES_UNCONFIRMED")
-    if aperitif:
+    if pinned_processes and pinned_mappings() != aperitif:
+        raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
+    if aperitif and not pinned_processes:
         for pid, (executable, before) in aperitif.items():
             if (
                 _verify_aperitif_process(
-                    output, pid, executable, release_independent=monitor_replacement
+                    output,
+                    pid,
+                    executable,
+                    release_independent=monitor_replacement,
                 )
                 != before
             ):
                 raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
+    if aperitif:
         after = snapshot()
         if candidates(after) != desktop or any(after.get(pid) != host[pid] for pid in verified):
             raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
@@ -1092,6 +1149,90 @@ async def read_verified_terminal_seal(
     return None
 
 
+def require_aapl_seal_scope(account_id: UUID, cycle_id: UUID, run_id: UUID) -> None:
+    if (
+        job_input_hash(
+            {"account_id": str(account_id), "cycle_id": str(cycle_id), "run_id": str(run_id)}
+        )
+        != _AAPL_SCOPE
+    ):
+        raise ValueError(_BLOCKED)
+
+
+async def _require_aapl_reserved(session: AsyncSession, run_id: UUID) -> None:
+    held = await session.scalar(
+        select(AgentDailyBudgetReservationRecord)
+        .where(AgentDailyBudgetReservationRecord.run_id == run_id)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        held is None
+        or held.state != "reserved"
+        or held.business_date != date(2026, 11, 23)
+        or held.reserved_usd != Decimal("2.12192")
+        or held.settled_usd is not None
+    ):
+        raise ValueError(_BLOCKED)
+
+
+async def read_aapl_monitor_seal(
+    session: AsyncSession, *, account_id: UUID, now: datetime, read_only: bool
+) -> AuditEvent | None:
+    """Recover the exact append-only authorization for a restricted successor."""
+    rows = (
+        await session.scalars(
+            select(AuditEvent).where(
+                AuditEvent.action == _AAPL_RECOVERY_ACTION,
+                AuditEvent.payload["account_id"].as_string() == str(account_id),
+            )
+        )
+    ).all()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ValueError(_BLOCKED)
+    row = rows[0]
+    data = row.payload
+    run_id = UUID(str(data["run_id"]))
+    cycle_id = UUID(str(data["cycle_id"]))
+    require_aapl_seal_scope(account_id, cycle_id, run_id)
+    seal = await session.get(AuditEvent, UUID(str(data["seal_event_id"])))
+    canonical = canonical_audit_event(
+        AuditChainInput(
+            event_seq=row.event_seq,
+            occurred_at=row.occurred_at,
+            actor_id=row.actor_id,
+            action=row.action,
+            schema_version=row.schema_version,
+            payload=data,
+        )
+    )
+    if (
+        seal is None
+        or seal.action != _ACTION
+        or seal.schema_version != _SCHEMA
+        or seal.payload.get("run_id") != str(run_id)
+        or seal.payload.get("usage") != "unknown"
+        or seal.payload.get("staged_protocol") != "research-stages-v1"
+        or seal.event_hash != data.get("seal_event_hash")
+        or row.actor_id != _ACTOR
+        or row.schema_version != _AAPL_RECOVERY_SCHEMA
+        or row.chain_version != seal.chain_version
+        or row.event_seq != seal.event_seq + 1
+        or row.occurred_at != seal.occurred_at
+        or row.occurred_at > now
+        or row.previous_hash != seal.event_hash
+        or row.canonical_event != canonical
+        or row.event_hash != audit_event_hash(seal.event_hash, canonical)
+        or not await legacy_research_sealed(
+            session, cycle_id=cycle_id, run_id=run_id, now=now, read_only=read_only
+        )
+    ):
+        raise ValueError(_BLOCKED)
+    await _require_aapl_reserved(session, run_id)
+    return row
+
+
 async def require_history_seal_day(session: AsyncSession, now: datetime) -> None:
     actual = await session.scalar(text("SELECT clock_timestamp()"))
     if (
@@ -1116,6 +1257,7 @@ async def seal_failed_research(
     expired_attempt: bool = False,
     with_reviewed_independent_history: bool = False,
     verified_terminal_history: bool = False,
+    aapl_monitor_origin: tuple[str, str] | None = None,
 ) -> HistorySealReceipt:
     if (
         accept_unknown_usage is not True
@@ -1128,14 +1270,23 @@ async def seal_failed_research(
             and (with_reviewed_independent_history or expired_attempt or len(run_ids) != 1)
         )
         or (expired_attempt and not same_day)
+        or (aapl_monitor_origin is not None and (not verified_terminal_history or same_day))
         or not 1 <= len(run_ids) <= 5
         or len(set(run_ids)) != len(run_ids)
     ):
         raise ValueError("MANUAL_REQUEST_INVALID")
+    require_processes_quiet = require_research_processes_quiescent
+    if aapl_monitor_origin is not None:
+        require_aapl_seal_scope(account_id, cycle_id, run_ids[0])
+        if any(re.fullmatch(r"[a-f0-9]{64}", value) is None for value in aapl_monitor_origin):
+            raise ValueError(_BLOCKED)
+        require_processes_quiet = require_aapl_intake_processes_quiescent
     await lock_portfolio_account(session, account_id)
     cycle = await session.get(AgentPaperCycleRecord, cycle_id, with_for_update=True)
     if cycle is None or cycle.account_id != account_id:
         raise ValueError(_BLOCKED)
+    if aapl_monitor_origin is not None:
+        await _require_aapl_reserved(session, run_ids[0])
     if verified_terminal_history:
         from nexus.agents.research_usage import require_research_accounting_clear
         from nexus.backtest.universe import universe_definition_parse_scope
@@ -1146,6 +1297,14 @@ async def seal_failed_research(
         from nexus.workbench.evidence_read_scope import evidence_read_scope
 
         if await legacy_research_sealed(session, cycle_id=cycle_id, run_id=run_ids[0], now=now):
+            if (
+                aapl_monitor_origin is not None
+                and await read_aapl_monitor_seal(
+                    session, account_id=account_id, now=now, read_only=False
+                )
+                is None
+            ):
+                raise ValueError(_BLOCKED)
             return HistorySealReceipt(sealed_research=1, replayed=True)
         if (
             await session.scalar(text("SHOW transaction_read_only")) != "off"
@@ -1213,7 +1372,7 @@ async def seal_failed_research(
         await require_activation_projection_unoccupied(
             session, account_id=account_id, projection=projection
         )
-    require_research_processes_quiescent()
+    require_processes_quiet()
     if reviewed is not None:
         recorded_at = await session.scalar(text("SELECT clock_timestamp()"))
         if not isinstance(recorded_at, datetime) or recorded_at < now:
@@ -1260,6 +1419,23 @@ async def seal_failed_research(
                 payload=_reviewed_history_payload(seal, reviewed),
                 occurred_at=now,
             )
+        if aapl_monitor_origin is not None:
+            await append_audit_event(
+                session,
+                actor_id=_ACTOR,
+                action=_AAPL_RECOVERY_ACTION,
+                schema_version=_AAPL_RECOVERY_SCHEMA,
+                payload={
+                    "account_id": str(account_id),
+                    "cycle_id": str(cycle_id),
+                    "run_id": str(run_id),
+                    "seal_event_id": str(seal.id),
+                    "seal_event_hash": seal.event_hash,
+                    "clean_stop": aapl_monitor_origin[0],
+                    "monitor_hold": aapl_monitor_origin[1],
+                },
+                occurred_at=now,
+            )
         new += 1
     if manual is not None:
         from nexus.paper.manual_request import close_failed_manual_request
@@ -1269,7 +1445,7 @@ async def seal_failed_research(
         await close_failed_manual_request(session, request_id=manual.id, cancel_unused=True)
     if same_day or verified_terminal_history:
         # Recheck after proof/audit work, before returning to the CLI's commit fence.
-        require_research_processes_quiescent()
+        require_processes_quiet()
     if verified_terminal_history:
         await require_history_seal_day(session, now)
     return HistorySealReceipt(sealed_research=len(run_ids), replayed=new == 0)

@@ -4,25 +4,17 @@ import asyncio
 import json
 
 import pytest
+from integration.test_research_request_pg import isolated_host_lock as isolated_host_lock
 from integration.test_research_request_pg import prepare_scope
+from integration.test_research_request_pg import (
+    research_snapshot_uses_database_clock as research_snapshot_uses_database_clock,
+)
 from nexus.agents.persistence import try_lock_budget_day
 from nexus.agents.responses_budget import UsageSnapshot
 from nexus.ops.manual_paper_host import run_pure_research_once
 from nexus.persistence.models.agents import AgentDailyBudgetReservationRecord
 from sqlalchemy import select
 from unit.agents.test_codex_sdk import _assessment_payload, _staged_batch
-
-
-@pytest.fixture(autouse=True)
-def isolated_host_lock(monkeypatch, tmp_path):
-    from nexus.ops import agent_paper_loop
-
-    native_lock = agent_paper_loop.acquire_agent_paper_lock
-    monkeypatch.setattr(
-        agent_paper_loop,
-        "acquire_agent_paper_lock",
-        lambda: native_lock(runtime_root=tmp_path / "isolated-runtime"),
-    )
 
 
 @pytest.mark.asyncio

@@ -608,7 +608,9 @@ async def _run_synthesis_job_once(
         if account is None:
             return False
         try:
-            await require_host_send(session, account)
+            await require_host_send(
+                session, account, native_research=isinstance(transport, NativePortfolioTransport)
+            )
         except HostSendBlocked:
             return False
         return True
@@ -767,7 +769,11 @@ async def _run_synthesis_job_once(
             fenced_transport=isinstance(transport, NativePortfolioTransport),
         )
         await require_native_new_send(session, kind="synthesis", run_id=run.id)
-        await require_host_send(session, frozen.account_id)
+        await require_host_send(
+            session,
+            frozen.account_id,
+            native_research=isinstance(transport, NativePortfolioTransport),
+        )
         run.status = "running"
         await session.flush()
 

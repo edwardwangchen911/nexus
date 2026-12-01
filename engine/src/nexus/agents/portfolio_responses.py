@@ -263,7 +263,7 @@ class NativePortfolioTransport:
                 if account_id is None:
                     raise _ScopeRejected(INVALID_PROOF)
                 try:
-                    await require_host_send(session, account_id)
+                    await require_host_send(session, account_id, native_research=True)
                 except HostSendBlocked as error:
                     raise _ScopeRejected(str(error)) from error
             elif phase == "terminal" and await read_receipt(session, job.id, "cleanup") is not None:
@@ -403,6 +403,7 @@ class NativePortfolioTransport:
                 self.factory,
                 None,
                 account_id=self.settings.agent_paper_account_id,
+                native_research=True,
                 price_check=partial(
                     require_final_sol_price,
                     model_id=model.id,

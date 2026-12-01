@@ -25,6 +25,7 @@ from nexus.paper.agent_cycle_models import (
 )
 from nexus.paper.manual_request import ManualRequestView
 from nexus.paper.research_request import read_research_manifest
+from nexus.paper.single_sol_owner import OFF_SESSION_VERSION
 from nexus.persistence.models.agents import (
     AgentModelConfigRecord,
     AgentResearchOutputEvidenceRecord,
@@ -527,6 +528,7 @@ async def research_candidates(
             ("research_only", 4),
             ("research_only", 5),
             ("research_and_monitor", 6),
+            ("research_only", OFF_SESSION_VERSION),
         }
         or request.requested_at > read_at
     ):

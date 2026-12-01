@@ -12,6 +12,7 @@ from nexus.jobs.repository import job_lease_consumed
 from nexus.paper.independent_history_scope import SAFE_CODES as HISTORY_SCOPE_CODES
 from nexus.paper.manual_request import ResearchMemberView, read_manual_request
 from nexus.paper.research_request import database_now, require_research_jobs_settled
+from nexus.paper.single_sol_owner import OFF_SESSION_VERSION
 from nexus.paper.target_service import lock_portfolio_account
 from nexus.persistence.models.agents import (
     AgentDailyBudgetReservationRecord,
@@ -151,7 +152,7 @@ async def record_research_failure(
     stage: int | None = None,
 ) -> None:
     row = await session.get(ManualPaperRequest, request_id)
-    if row is None or row.contract_version not in {2, 3, 4, 5, 6}:
+    if row is None or row.contract_version not in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}:
         raise ValueError("MANUAL_RESULT_UNKNOWN")
     code = (
         error.code
@@ -202,7 +203,7 @@ async def record_research_failure(
 
 async def require_unused_request_closed(session: AsyncSession, *, request_id: UUID) -> None:
     row = await session.get(ManualPaperRequest, request_id)
-    if row is None or row.contract_version not in {2, 3, 4, 5, 6}:
+    if row is None or row.contract_version not in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}:
         raise ValueError("MANUAL_RESULT_UNKNOWN")
     await lock_portfolio_account(session, row.account_id)
     view = await read_manual_request(session, row)

@@ -7,10 +7,10 @@ import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import timedelta
-from functools import partial
 from typing import Any, cast
 
 from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents import codex_sdk, codex_staged
 from nexus.agents.budget import ResearchAccountingBusy
@@ -249,6 +249,7 @@ async def execute_staged_claim(
     protocol = StagedProtocol(
         factory, clock=clock, on_failure=stop_current_dispatch, native_settings=native_settings
     )
+    cleanup_deadline = min(original_expiry, work_deadline + timedelta(seconds=7))
     await protocol.install(
         scope_id=scope,
         claims=(claim,),
@@ -257,7 +258,7 @@ async def execute_staged_claim(
         independent=route["kind"] == "independent",
         comparison=route["kind"] == "comparison",
         work_deadline=work_deadline,
-        cleanup_deadline=min(original_expiry, work_deadline + timedelta(seconds=7)),
+        cleanup_deadline=cleanup_deadline,
     )
 
     tools = ShortTools(factory, run_id, claim, clock, committee._tools)
@@ -424,6 +425,31 @@ async def execute_staged_claim(
             platform_options: dict[str, Any] = {}
             if native:
                 from nexus.agents.sol_price_authority import require_final_sol_price
+                from nexus.paper.single_sol_owner import OFF_SESSION_ACTOR
+
+                async def native_transport_check(session: AsyncSession) -> None:
+                    await require_final_sol_price(
+                        session, model_id=run.model_config_id, owner_created_at=run.created_at
+                    )
+                    if run.actor_id == OFF_SESSION_ACTOR:
+                        from nexus.paper.off_session_single_sol import require_transport_window
+
+                        await require_transport_window(
+                            session,
+                            run.id,
+                            work_deadline=stage_deadline,
+                            cleanup_deadline=cleanup_deadline,
+                        )
+                    if native_binding is not None and native_binding["version"] == 2:
+                        from nexus.agents.platform_stage_accounting import (
+                            require_frozen_native_transport,
+                        )
+
+                        if platform_wire is None:
+                            raise ProtocolRejected("PLATFORM_FROZEN_RESERVE_REFUSED")
+                        await require_frozen_native_transport(
+                            session, run, platform_wire, stage=ticket.stage
+                        )
 
                 async def native_pre_send() -> Any:
                     from nexus.agents.platform_native import credential_for_preparation
@@ -440,11 +466,7 @@ async def execute_staged_claim(
                     platform_credential=native_credential,
                     platform_wire=platform_wire,
                     platform_pre_send=native_pre_send,
-                    platform_price_check=partial(
-                        require_final_sol_price,
-                        model_id=run.model_config_id,
-                        owner_created_at=run.created_at,
-                    ),
+                    platform_price_check=native_transport_check,
                 )
             elif platform_wire is not None:
                 from nexus.agents.platform_funding import require_platform_funding
