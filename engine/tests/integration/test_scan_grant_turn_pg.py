@@ -28,6 +28,17 @@ async def test_original_formal_stages_finish_once_without_waiting_with_scope_loc
     migrated_database_url, monkeypatch
 ):
     from integration import test_candidate_multistock_path as candidate
+    from integration import test_portfolio_same_day_research_pg as paper_fixtures
+
+    seed_paper_batch = paper_fixtures.seed_paper_batch
+
+    async def seed_scan_calendar(*args, **kwargs):
+        # The scan verifies the next session, which may be in the next month.
+        return await seed_paper_batch(
+            *args, **kwargs, calendar_through=candidate.AT.date() + timedelta(days=7)
+        )
+
+    monkeypatch.setattr(paper_fixtures, "seed_paper_batch", seed_scan_calendar)
 
     def response(value, payload):
         if payload["stage"] == "research":
