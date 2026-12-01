@@ -176,6 +176,62 @@ async def _persist_twice(url: str):
         await engine.dispose()
 
 
+def test_replays_exact_proofs_with_different_availability_times(migrated_database_url) -> None:
+    asyncio.run(_seed(migrated_database_url))
+
+    async def persist_and_read() -> None:
+        engine = create_async_engine(migrated_database_url)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        scope = {
+            "universe_snapshot_id": UNIVERSE_ID,
+            "decision_session": SESSION,
+            "symbol": "AAPL",
+        }
+        proofs = (
+            RiskSourceProof(
+                "corporate_action", False, "a" * 64, AVAILABLE_AT + timedelta(seconds=8)
+            ),
+            RiskSourceProof("suspension", False, "b" * 64, AVAILABLE_AT),
+            RiskSourceProof("delisting", False, "c" * 64, AVAILABLE_AT + timedelta(seconds=3)),
+        )
+
+        async def persist():
+            async with factory.begin() as session:
+                return await persist_query_authorities(session, **scope, proofs=proofs)
+
+        try:
+            first = await persist()
+            repeat_a, repeat_b = await asyncio.gather(persist(), persist())
+            assert (
+                [row.id for row in first]
+                == [row.id for row in repeat_a]
+                == [row.id for row in repeat_b]
+            )
+            async with factory.begin() as session:
+                partial_match = (
+                    RiskSourceProof(
+                        "corporate_action", False, "d" * 64, AVAILABLE_AT + timedelta(seconds=9)
+                    ),
+                    *proofs[1:],
+                )
+                with pytest.raises(ValueError, match="^RISK_QUERY_AUTHORITY_CONFLICT$"):
+                    await persist_query_authorities(session, **scope, proofs=partial_match)
+                count = await session.scalar(
+                    select(func.count()).select_from(RiskQueryAuthorityRecord)
+                )
+                assert count == 3
+                with pytest.raises(ValueError, match="^RISK_QUERY_AUTHORITY_CONFLICT$"):
+                    await inspect_query_authority_scope(session, **scope, as_of=AVAILABLE_AT)
+                current = await inspect_query_authority_scope(
+                    session, **scope, as_of=AVAILABLE_AT + timedelta(seconds=8)
+                )
+                assert [row.id for row in current.existing] == [row.id for row in first]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(persist_and_read())
+
+
 async def _seed_newer_overlapping_calendar(url: str) -> None:
     engine = create_async_engine(url)
     try:
