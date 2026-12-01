@@ -19,8 +19,18 @@ from nexus.monitoring.durable_sec_storage import (
     rule_state,
 )
 from nexus.persistence.models.data import DataSnapshot
+from nexus.persistence.models.monitoring import MonitorIncrement
 from nexus.persistence.models.runtime import AuditEvent
-from nexus.persistence.models.sec_monitor import SecDiscoveryCheck, SecMonitorRule
+from nexus.persistence.models.sec_daily import SecDurableDailyEventReceipt
+from nexus.persistence.models.sec_monitor import (
+    SecDiscoveryCheck,
+    SecDiscoveryEvent,
+    SecMonitorRule,
+)
+from nexus.persistence.models.sec_research import (
+    SecEventConsumptionReceipt,
+    SecEventResearchBinding,
+)
 from nexus.research.artifact_read_scope import artifact_read_scope
 from nexus.research.sec_exhibit_storage import _read_identity, configured_exhibit_store
 from nexus.workbench.evidence_read_scope import evidence_read_scope
@@ -344,6 +354,41 @@ class _BridgeGap(Exception):
     """Only a known pre-publication bridge rejection, never a commit exception."""
 
 
+async def _has_unconsumed_unsubmitted_event(
+    session: AsyncSession, *, account_id: UUID, instrument_id: UUID
+) -> bool:
+    """Use durable proof to skip an empty pass; never grant preparation authority."""
+    return (
+        await session.scalar(
+            select(SecDiscoveryEvent.id)
+            .where(
+                SecDiscoveryEvent.account_id == account_id,
+                SecDiscoveryEvent.instrument_id == instrument_id,
+                SecDiscoveryEvent.observation_receipt_id.is_(None),
+                ~select(SecEventConsumptionReceipt.id)
+                .where(SecEventConsumptionReceipt.event_id == SecDiscoveryEvent.id)
+                .exists(),
+                ~select(SecDurableDailyEventReceipt.id)
+                .where(SecDurableDailyEventReceipt.event_id == SecDiscoveryEvent.id)
+                .exists(),
+                ~select(MonitorIncrement.id)
+                .join(
+                    SecEventResearchBinding,
+                    SecEventResearchBinding.batch_id == MonitorIncrement.batch_id,
+                )
+                .where(
+                    SecEventResearchBinding.event_id == SecDiscoveryEvent.id,
+                    SecEventResearchBinding.account_id == account_id,
+                    SecEventResearchBinding.instrument_id == instrument_id,
+                )
+                .exists(),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
 async def prepare_registered_research(
     settings: "EngineSettings",
     *,
@@ -362,7 +407,6 @@ async def prepare_registered_research(
     from nexus.ops.monitor_disclosure_refresh import _scope
     from nexus.paper.account_transaction_turn import account_transaction_turn
     from nexus.paper.host_probe_state import require_host_admitting
-    from nexus.persistence.models.sec_monitor import SecDiscoveryEvent
     from nexus.persistence.session import session_factory
 
     require_research_open()
@@ -420,14 +464,20 @@ async def prepare_registered_research(
                     )
                     if pending is None:
                         continue
-                    try:
-                        batch = await prepare_durable_sec_research_batch(
-                            session, account_id=account_id, rule_id=rule.id
-                        )
-                    except ValueError as error:
-                        if str(error) not in expected_gaps:
-                            raise
-                        raise _BridgeGap(str(error)) from error
+                    batch = None
+                    # Keep the earlier-bucket wakeup separate. The producer can
+                    # also include new events already saved during this bucket.
+                    if await _has_unconsumed_unsubmitted_event(
+                        session, account_id=account_id, instrument_id=instrument_id
+                    ):
+                        try:
+                            batch = await prepare_durable_sec_research_batch(
+                                session, account_id=account_id, rule_id=rule.id
+                            )
+                        except ValueError as error:
+                            if str(error) not in expected_gaps:
+                                raise
+                            raise _BridgeGap(str(error)) from error
                     result: dict[str, object] = {
                         "rule_id": str(rule.id),
                         "status": "empty" if batch is None else "sealed",
