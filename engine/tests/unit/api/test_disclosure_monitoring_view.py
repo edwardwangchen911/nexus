@@ -78,3 +78,43 @@ def test_once_consumption_has_a_specific_readonly_blocked_reason():
     from pydantic import TypeAdapter
 
     assert TypeAdapter(schemas.BlockedReason).validate_python("one_time_limit") == "one_time_limit"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("finished_after_read", "matches_run", "terminal", "verified"),
+    [
+        (False, True, "failed", True),
+        (False, True, "running", False),
+        (False, True, None, False),
+        (False, False, "failed", False),
+        (True, True, "failed", False),
+    ],
+)
+async def test_increment_failure_requires_the_matching_job_and_visible_terminal_event(
+    finished_after_read, matches_run, terminal, verified
+):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from nexus.api.research_failure import read_failed_increment_terminal
+
+    now = datetime(2026, 10, 9, 14, tzinfo=UTC)
+    bound = now - timedelta(seconds=8)
+    run = SimpleNamespace(id=uuid4(), created_at=bound, status="failed")
+    job = SimpleNamespace(
+        job_type="agent.paper.research",
+        payload={"run_id": str(run.id if matches_run else uuid4())},
+        status="failed",
+        created_at=bound,
+        finished_at=now + timedelta(seconds=1 if finished_after_read else -1),
+    )
+    session = SimpleNamespace(scalar=AsyncMock(return_value=terminal))
+
+    assert (
+        await read_failed_increment_terminal(session, run=run, job=job, bound_at=bound, now=now)
+        is verified
+    )
+    assert session.scalar.await_count == int(matches_run and not finished_after_read)
