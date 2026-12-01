@@ -22,10 +22,23 @@ describe("durable SEC discovery facts", () => {
     } };
     expect(runtimeContractSchemas.DurableSecView.required).not.toContain("latest_collection");
     render(<DurableSecDiscovery discovery={discovery} />);
-    expect(within(screen.getByRole("region", { name: "最近 SEC 采集回执" }))
-      .getByText("采集失败")).toBeVisible();
-    expect(within(screen.getByRole("region", { name: "最近公告发现检查" }))
-      .getByText(/新公告 · 部分覆盖/)).toBeVisible();
+    const collection = within(screen.getByRole("region", { name: "最近 SEC 采集回执" }));
+    const check = within(screen.getByRole("region", { name: "最近公告发现检查" }));
+    expect(collection.getByText("采集失败")).toBeVisible();
+    expect(collection.getByText("计划采集时间").nextElementSibling?.querySelector("time"))
+      .toHaveAttribute("datetime", discovery.latest_collection.scheduled_at);
+    expect(check.getByText(/新公告 · 部分覆盖/)).toBeVisible();
+    expect(check.getByText("计划检查时间").nextElementSibling?.querySelector("time"))
+      .toHaveAttribute("datetime", at);
+    expect(screen.getByText("最近采集回执与最近检查属于不同五分钟时段。")).toBeVisible();
+  });
+
+  it("does not distinguish equivalent timestamps as separate check periods", () => {
+    render(<DurableSecDiscovery discovery={{ ...view, latest_collection: {
+      scheduled_at: "2026-11-17T11:00:00+08:00", claimed_at: at, finished_at: at,
+      status: "archived",
+    } }} />);
+    expect(screen.queryByText("最近采集回执与最近检查属于不同五分钟时段。")).not.toBeInTheDocument();
   });
 
   it("accepts discovery events from an engine without notification readback", () => {
