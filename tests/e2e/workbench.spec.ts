@@ -122,6 +122,26 @@ async function installFixtures(page: Page, payload: WorkbenchPayload, methods: s
   });
 }
 
+test("workbench distinguishes the send hold from saved SEC checks", async ({ page }) => {
+  const payload = readyWorkbench();
+  const online = payload.data.loop;
+  payload.data.loop = { ...online, status: "degraded", reason_code: "READ_PROBE_PAUSE_UNCONFIRMED" };
+  const methods: string[] = [];
+  await installFixtures(page, payload, methods);
+  await page.goto("/workspace");
+
+  const readiness = page.getByRole("region", { name: "运行就绪与阻断" });
+  await expect(readiness).toContainText("宿主仍有心跳");
+  await expect(readiness).toContainText("暂停写入未获确认，付费研究和通知已禁止");
+  await expect(readiness).toContainText("SEC 五分钟检查以对应股票的已保存记录为准");
+  await expect(readiness).not.toContainText("SEC 五分钟检查已暂停");
+
+  payload.data.loop = online;
+  await page.getByRole("button", { name: "刷新工作台", exact: true }).click();
+  await expect(readiness).not.toContainText("暂停写入未获确认");
+  expect(methods).toEqual(["GET", "GET"]);
+});
+
 test("daily single-study refusal is specific and never automatically resubmits", async ({ page }) => {
   await installFixtures(page, readyWorkbench(), []);
   const methods: string[] = [];
