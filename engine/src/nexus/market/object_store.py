@@ -244,21 +244,22 @@ class S3ProviderEvidenceStore:
         response = self._get_object(
             **request,
         )
-        if version_id is not None:
-            response_version = response.get("VersionId")
-            if not isinstance(response_version, str) or not hmac.compare_digest(
-                response_version,
-                version_id,
-            ):
-                raise RuntimeError("PROVIDER_OBJECT_VERSION_MISMATCH")
         body = cast(_ReadableBody | None, response.get("Body"))
-        if body is None or not callable(getattr(body, "read", None)):
-            raise RuntimeError("PROVIDER_OBJECT_BODY_UNAVAILABLE")
         try:
+            if version_id is not None:
+                response_version = response.get("VersionId")
+                if not isinstance(response_version, str) or not hmac.compare_digest(
+                    response_version,
+                    version_id,
+                ):
+                    raise RuntimeError("PROVIDER_OBJECT_VERSION_MISMATCH")
+            if body is None or not callable(getattr(body, "read", None)):
+                raise RuntimeError("PROVIDER_OBJECT_BODY_UNAVAILABLE")
             payload = body.read(_MAX_OBJECT_BYTES + 1)
         finally:
-            if callable(getattr(body, "close", None)):
-                body.close()
+            close = getattr(body, "close", None)
+            if callable(close):
+                close()
         if not payload or len(payload) > _MAX_OBJECT_BYTES:
             raise RuntimeError("PROVIDER_OBJECT_SIZE_INVALID")
         return payload
