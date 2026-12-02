@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.audit.service import append_audit_event
 from nexus.domain.time import require_utc
+from nexus.market.current_identity import identity_parse_scope
 from nexus.monitoring.filing_archive import SOURCE as FILING_SOURCE
 from nexus.monitoring.filing_archive import VerifiedFilingContent, read_filing_content
 from nexus.monitoring.storage import lock_security
@@ -27,6 +28,8 @@ from nexus.persistence.models.monitoring import (
     MonitorPlan,
     MonitorTrigger,
 )
+from nexus.research.artifact_read_scope import artifact_read_scope
+from nexus.workbench.evidence_read_scope import evidence_read_scope
 
 SOURCE = "nexus_monitor_batch_inputs"
 SCHEMA: Literal["monitor_batch_inputs_v1"] = "monitor_batch_inputs_v1"
@@ -345,6 +348,29 @@ async def _inputs(
     )
 
 
+async def _inputs_with_original_reuse(
+    session: AsyncSession,
+    batch: MonitorObservationBatch,
+    now: datetime,
+    *,
+    current_eligibility: bool = True,
+    classify_expired_capture: bool = False,
+) -> BatchInputs:
+    # Keep reuse inside one assembly. Each binding, receipt and cutoff is still verified.
+    with (
+        identity_parse_scope(reuse_active=True),
+        evidence_read_scope(session),
+        artifact_read_scope(session),
+    ):
+        return await _inputs(
+            session,
+            batch,
+            now,
+            current_eligibility=current_eligibility,
+            classify_expired_capture=classify_expired_capture,
+        )
+
+
 async def prepare_batch_inputs(
     session: AsyncSession, *, account_id: UUID, batch_id: UUID, now: datetime
 ) -> dict[str, object]:
@@ -373,7 +399,7 @@ async def prepare_batch_inputs(
         if value is None:
             return {**fixed, "status": "blocked", "reason": "MONITOR_PREPARED_INPUTS_INVALID"}
         try:
-            current = await _inputs(session, batch, now)
+            current = await _inputs_with_original_reuse(session, batch, now)
         except MaterialGap as error:
             return {
                 **fixed,
@@ -396,7 +422,9 @@ async def prepare_batch_inputs(
             "content_count": len(value.contents),
         }
     try:
-        value = await _inputs(session, batch, now, classify_expired_capture=True)
+        value = await _inputs_with_original_reuse(
+            session, batch, now, classify_expired_capture=True
+        )
     except MaterialGap as error:
         return {
             **fixed,
@@ -473,7 +501,9 @@ async def read_batch_inputs(
             or batch.instrument_id != original.instrument_id
         ):
             return None
-        rebuilt = await _inputs(session, batch, original.prepared_at, current_eligibility=False)
+        rebuilt = await _inputs_with_original_reuse(
+            session, batch, original.prepared_at, current_eligibility=False
+        )
         return original if rebuilt == original else None
     except (MaterialGap, ValidationError, ValueError, TypeError, KeyError):
         return None
