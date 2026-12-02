@@ -91,8 +91,11 @@ class VersionedS3Client(FakeS3Client):
 
 
 class MisreportingVersionedS3Client(VersionedS3Client):
+    response_body: BytesIO | None = None
+
     def get_object(self, **kwargs: object) -> dict[str, object]:
         response = super().get_object(**kwargs)
+        self.response_body = cast(BytesIO, response["Body"])
         response["VersionId"] = "different-version"
         return response
 
@@ -571,6 +574,8 @@ async def test_raw_staging_reader_rejects_a_misreported_s3_version() -> None:
 
     with pytest.raises(RuntimeError, match="PROVIDER_OBJECT_VERSION_MISMATCH"):
         await store.read_raw(key, uri=frozen_uri)
+    assert client.response_body is not None
+    assert client.response_body.closed
 
 
 @pytest.mark.asyncio
