@@ -7,9 +7,10 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from nexus.agents import platform_stage_accounting
+from nexus.agents import comparison_routes, platform_stage_accounting
 from nexus.agents.research_stages import proof, routes
 from nexus.agents.research_stages.protocol import ProtocolRejected
+from nexus.monitoring import admission
 from nexus.persistence.models.agents import AgentResearchRunRecord
 from nexus.persistence.models.runtime import Job
 
@@ -107,7 +108,10 @@ async def test_terminal_reader_resolves_owner_once(monkeypatch, kind, wrong_expe
     }
 
     class Session:
-        scalar = AsyncMock(return_value=True)
+        scalar = AsyncMock(
+            side_effect=[True, SimpleNamespace(id=scope_id)] if kind == "increment" else None,
+            return_value=True,
+        )
 
         async def execute(self, statement, *args):
             sql = str(statement)
@@ -127,10 +131,16 @@ async def test_terminal_reader_resolves_owner_once(monkeypatch, kind, wrong_expe
         async def scalars(self, statement):
             return Rows([job])
 
-    owner = AsyncMock(return_value=(scope_id, kind))
+    owner = (
+        AsyncMock(wraps=routes.owner)
+        if kind == "increment"
+        else AsyncMock(return_value=(scope_id, kind))
+    )
+    increment_binding = AsyncMock()
     monkeypatch.setattr(proof, "owner", owner)
     monkeypatch.setattr(routes, "owner", owner)
-    monkeypatch.setattr(proof.admission, "require_increment_binding", AsyncMock())
+    monkeypatch.setattr(comparison_routes, "comparison_owner", AsyncMock(return_value=None))
+    monkeypatch.setattr(admission, "require_increment_binding", increment_binding)
     monkeypatch.setattr(
         platform_stage_accounting,
         "read_stage_accounting_model",
@@ -144,6 +154,9 @@ async def test_terminal_reader_resolves_owner_once(monkeypatch, kind, wrong_expe
             expected_job_id=uuid4() if wrong_expected_job else None,
         )
     assert owner.await_count == (0 if wrong_expected_job else 1)
+    assert increment_binding.await_count == (
+        1 if kind == "increment" and not wrong_expected_job else 0
+    )
 
 
 @pytest.mark.asyncio
