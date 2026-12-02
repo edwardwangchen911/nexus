@@ -59,12 +59,20 @@ async def research_counts(session):
     )
 
 
-async def assert_capture_unchanged(factory, trigger, baseline):
+async def delivery_time(factory):
+    async with factory() as session:
+        return await session.scalar(select(func.clock_timestamp()))
+
+
+async def assert_capture_unchanged(factory, trigger, baseline, *, expected_triggers=1):
     async with factory() as session:
         saved = await session.get(MonitorTrigger, trigger.id)
         assert (saved.status, saved.reason, saved.research_run_id) == ("pending", None, None)
         assert await research_counts(session) == baseline
-        assert await session.scalar(select(func.count()).select_from(MonitorTrigger)) == 1
+        assert (
+            await session.scalar(select(func.count()).select_from(MonitorTrigger))
+            == expected_triggers
+        )
 
 
 @pytest.mark.asyncio
@@ -81,10 +89,11 @@ async def test_concurrent_worker_claims_and_repeat_delivery_do_not_start_researc
         await release.wait()
         return httpx.Response(200, json={"code": 200})
 
+    started = await delivery_time(factory)
     options = dict(
         settings=settings(migrated_database_url),
         run_forever=False,
-        clock=lambda: _NOW + timedelta(seconds=1),
+        clock=lambda: started,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
         first = asyncio.create_task(run_bark_worker(client=client, **options))
@@ -118,14 +127,15 @@ async def test_bark_failure_preserves_unknown_without_second_delivery_or_researc
             else httpx.Response(200, json={"code": 200})
         )
 
+    started = await delivery_time(factory)
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
-        for seconds, expected in ((1, 1), (4, 0)):
+        for seconds, expected in ((0, 1), (3, 0)):
             assert (
                 await run_bark_worker(
                     settings(migrated_database_url),
                     run_forever=False,
                     client=client,
-                    clock=lambda: _NOW + timedelta(seconds=seconds),
+                    clock=lambda: started + timedelta(seconds=seconds),
                 )
                 == expected
             )
@@ -152,7 +162,112 @@ async def test_bark_failure_preserves_unknown_without_second_delivery_or_researc
 
 
 @pytest.mark.asyncio
+async def test_committed_claim_stops_before_transport_when_host_pauses(
+    migrated_database_url,
+    monkeypatch,
+):
+    from uuid import uuid4
+
+    from nexus.notifications.durable_sec_gate import DurableSecPublisher
+    from nexus.ops.agent_paper_loop import agent_paper_host_identity
+    from nexus.ops.pending_probe import ReadProbeDeadline
+    from nexus.paper.host_probe_state import publish_probe_state
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+    from nexus.persistence.models.runtime import AuditEvent, WorkerHeartbeat
+    from nexus.settings import EngineSettings
+
+    factory, trigger, baseline = await captured_trigger(migrated_database_url)
+    host_settings = EngineSettings(
+        database_url=migrated_database_url,
+        release_revision="a" * 40,
+        agent_paper_account_id=trigger.account_id,
+    )
+    worker, version = agent_paper_host_identity(
+        host_settings,
+        worker_id=f"agent-paper-loop-{uuid4()}",
+        account_id=trigger.account_id,
+    )
+    started = await delivery_time(factory)
+    binding = dict(account_id=trigger.account_id, worker=worker, started=started, version=version)
+    published = DurableSecPublisher.__call__
+
+    async def pause_after_claim(publisher, message):
+        async with factory.begin() as session:
+            attempt = await session.scalar(
+                select(OutboxDeliveryAttempt).where(
+                    OutboxDeliveryAttempt.outbox_event_id == message.event_id
+                )
+            )
+            assert message.event_id == trigger.outbox_id
+            assert attempt.outcome == "delivering"
+            assert attempt.lease_token == message.delivery.lease_token
+            await publish_probe_state(
+                session,
+                **binding,
+                deadline=ReadProbeDeadline("independent_proof", 900, 1000),
+            )
+        await published(publisher, message)
+
+    async def forbidden(_request):
+        pytest.fail("paused notice reached external transport")
+
+    try:
+        async with factory.begin() as session:
+            session.add(
+                WorkerHeartbeat(
+                    queue="agent_paper",
+                    worker_id=worker,
+                    process_version=version,
+                    migration_head=CURRENT_MIGRATION_HEAD,
+                    started_at=started,
+                    seen_at=started,
+                )
+            )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as client:
+            options = dict(
+                settings=settings(migrated_database_url), run_forever=False, client=client
+            )
+            with monkeypatch.context() as race:
+                race.setattr(DurableSecPublisher, "__call__", pause_after_claim)
+                assert await run_bark_worker(**options, clock=lambda: started) == 1
+            async with factory.begin() as session:
+                await publish_probe_state(session, **binding, deadline=None)
+            assert (
+                await run_bark_worker(**options, clock=lambda: started + timedelta(seconds=61)) == 0
+            )
+
+        async with factory() as session:
+            event = await session.get(OutboxEvent, trigger.outbox_id)
+            attempt = await session.scalar(
+                select(OutboxDeliveryAttempt).where(
+                    OutboxDeliveryAttempt.outbox_event_id == event.id
+                )
+            )
+            audit = await session.scalar(
+                select(AuditEvent).where(AuditEvent.action == "outbox.delivery.send_held")
+            )
+            assert (event.status, event.attempt_count, event.max_attempts) == ("dead_letter", 1, 1)
+            assert event.published_at is None
+            assert (attempt.outcome, attempt.error_code) == ("failed", "PUBLISHER_SEND_HELD")
+            assert (audit.payload["stage"], audit.payload["transport_entered"]) == (
+                "before_send",
+                False,
+            )
+            assert audit.payload["event_id"] == str(event.id)
+            assert audit.payload["lease_token"] == str(attempt.lease_token)
+        await assert_capture_unchanged(factory, trigger, baseline)
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
 async def test_lost_confirmation_closes_unknown_without_redelivery(migrated_database_url):
+    from nexus.notifications.durable_sec_gate import (
+        DurableSecPublisher,
+        notice_claim_condition,
+        notice_claim_guard,
+    )
+
     factory, trigger, baseline = await captured_trigger(migrated_database_url)
     seen = []
 
@@ -163,6 +278,7 @@ async def test_lost_confirmation_closes_unknown_without_redelivery(migrated_data
     async def lost_confirmation(_message):
         raise RuntimeError("synthetic confirmation loss")
 
+    started = await delivery_time(factory)
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
         publisher = BarkPublisher(
             client,
@@ -174,10 +290,12 @@ async def test_lost_confirmation_closes_unknown_without_redelivery(migrated_data
         with pytest.raises(RuntimeError, match="synthetic confirmation loss"):
             await dispatch_outbox_once(
                 factory,
-                registry=build_bark_registry(publisher),
+                registry=build_bark_registry(DurableSecPublisher(factory, publisher)),
                 worker_id="monitor-notification-fixture",
-                clock=lambda: _NOW + timedelta(seconds=1),
+                clock=lambda: started,
                 claim_registered_only=True,
+                claim_condition=notice_claim_condition(),
+                claim_guard=notice_claim_guard,
                 after_publish=lost_confirmation,
             )
         assert (
@@ -185,7 +303,7 @@ async def test_lost_confirmation_closes_unknown_without_redelivery(migrated_data
                 settings(migrated_database_url),
                 run_forever=False,
                 client=client,
-                clock=lambda: _NOW + timedelta(seconds=62),
+                clock=lambda: started + timedelta(seconds=61),
             )
             == 0
         )
@@ -200,7 +318,7 @@ async def test_lost_confirmation_closes_unknown_without_redelivery(migrated_data
 
 
 @pytest.mark.asyncio
-async def test_invalid_monitor_payload_is_not_silently_acknowledged(migrated_database_url):
+async def test_ownerless_monitor_notification_is_not_acknowledged(migrated_database_url):
     from nexus.domain.ids import new_uuid7
 
     factory, _ = await seed(migrated_database_url)
@@ -219,19 +337,21 @@ async def test_invalid_monitor_payload_is_not_silently_acknowledged(migrated_dat
     async def forbidden(_request):
         pytest.fail("invalid notification reached transport")
 
+    started = await delivery_time(factory)
     async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as client:
         assert (
             await run_bark_worker(
                 settings(migrated_database_url),
                 run_forever=False,
                 client=client,
-                clock=lambda: _NOW + timedelta(seconds=1),
+                clock=lambda: started,
             )
-            == 1
+            == 0
         )
     async with factory() as session:
         saved = await session.get(OutboxEvent, event.id)
-        assert (saved.status, saved.last_error_code) == ("queued", "PUBLISHER_FAILED")
+        assert (saved.status, saved.attempt_count, saved.last_error_code) == ("queued", 0, None)
+        assert await session.scalar(select(func.count()).select_from(OutboxDeliveryAttempt)) == 0
         assert await research_counts(session) == baseline
         assert await session.scalar(select(func.count()).select_from(MonitorTrigger)) == 0
 
@@ -239,40 +359,54 @@ async def test_invalid_monitor_payload_is_not_silently_acknowledged(migrated_dat
 @pytest.mark.asyncio
 async def test_persisted_legacy_notification_keeps_its_original_attempt_policy(
     migrated_database_url,
+    monkeypatch,
 ):
     """An isolated archived event retains three attempts; new producer rows stay untouched."""
-    from nexus.domain.ids import new_uuid7
+    from nexus.monitoring import storage
+    from nexus.persistence.models.monitoring import MonitorPlan
 
     factory, trigger, baseline = await captured_trigger(migrated_database_url)
     async with factory() as session, session.begin():
         original = await session.get(OutboxEvent, trigger.outbox_id)
-        cutoff = original.created_at + timedelta(seconds=1)
         frozen = (original.status, original.max_attempts, original.attempt_count, original.payload)
-        legacy = OutboxEvent(
-            id=new_uuid7(),
-            aggregate_id=original.aggregate_id,
-            event_type=original.event_type,
-            schema_version=original.schema_version,
-            payload=original.payload,
-            max_attempts=3,
-            created_at=cutoff,
-            available_at=cutoff,
+        assert original.max_attempts == 1
+        plan = await session.scalar(select(MonitorPlan))
+        cutoff = original.created_at + timedelta(seconds=1)
+
+        def legacy_outbox(**values):
+            return OutboxEvent(**(values | {"max_attempts": 3, "created_at": cutoff}))
+
+        with monkeypatch.context() as archived:
+            archived.setattr(storage, "OutboxEvent", legacy_outbox)
+            for minutes, matched in ((5, False), (10, True)):
+                checked_at = _NOW + timedelta(minutes=minutes)
+                await record_check(
+                    session,
+                    plan_id=plan.id,
+                    scheduled_at=checked_at,
+                    checked_at=checked_at,
+                    observation=quote(plan, checked_at, matched=matched),
+                )
+        legacy_trigger = await session.scalar(
+            select(MonitorTrigger).where(MonitorTrigger.id != trigger.id)
         )
-        session.add(legacy)
+        legacy = await session.get(OutboxEvent, legacy_trigger.outbox_id)
+        assert legacy.created_at == cutoff and legacy.aggregate_id == legacy_trigger.id
     sends = []
 
     async def transport(request):
         sends.append(_decrypted_bark_notification(request))
         return httpx.Response(503 if len(sends) == 1 else 200, json={"code": 200})
 
+    started = await delivery_time(factory)
     async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
-        for seconds in (1, 4):
+        for seconds in (0, 3):
             assert (
                 await run_bark_worker(
                     settings(migrated_database_url).model_copy(update={"activated_at": cutoff}),
                     run_forever=False,
                     client=client,
-                    clock=lambda: cutoff + timedelta(seconds=seconds),
+                    clock=lambda: started + timedelta(seconds=seconds),
                 )
                 == 1
             )
@@ -287,5 +421,5 @@ async def test_persisted_legacy_notification_keeps_its_original_attempt_policy(
             original.payload,
         ) == frozen
     assert len(sends) == 2 and sends[0] == sends[1]
-    await assert_capture_unchanged(factory, trigger, baseline)
+    await assert_capture_unchanged(factory, trigger, baseline, expected_triggers=2)
     await factory.kw["bind"].dispose()
