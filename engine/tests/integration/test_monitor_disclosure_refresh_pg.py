@@ -14,7 +14,7 @@ from nexus.ops.sec_index_local import collect_index
 from nexus.persistence.models.agents import AgentResearchRunRecord
 from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
 from nexus.persistence.models.runtime import AuditEvent, Job
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 
 def settings_for_import(factory):
@@ -102,7 +102,18 @@ async def setup(database_url, monkeypatch, root, *, listed_history=False):
         calendar_id=CALENDAR_ID,
         restricted_worker=None,
         expected_probe=None,
+        prepare_tick=False,
     ):
+        if prepare_tick:
+            from nexus.ops.research_monitor import refresh_configured_observations
+
+            return await refresh_configured_observations(
+                settings,
+                calendar_authority_id=calendar_id,
+                scheduled_at=scheduled_at or refresh._bucket(captured["clock"][0]),
+                environment={"SEC_CONTACT": "Synthetic test test@example.invalid"},
+                repo_root=root,
+            )
         return await refresh.refresh_disclosure_observations(
             settings,
             account_id=pointer.account_id,
@@ -168,6 +179,158 @@ async def test_fresh_then_concurrent_stale_refresh_is_exact_once(
         closed = await invoke()
         assert closed["status"] == "market_closed" and closed["provider_requests"] == 0
         assert len(calls) == 2
+    finally:
+        await client.aclose()
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "phase,bucket_expires",
+    [("scope", False), ("claim", False), ("scope", True)],
+    ids=["scope-lock-released", "claim-lock-released", "bucket-expires"],
+)
+async def test_refresh_survives_account_lock_contention_before_the_claim(
+    migrated_database_url, monkeypatch, tmp_path, phase, bucket_expires
+):
+    from nexus.paper.target_service import lock_portfolio_account
+
+    factory, _, captured, pointer, calls, client, invoke = await setup(
+        migrated_database_url, monkeypatch, tmp_path
+    )
+    first_lock_query = asyncio.Event()
+    claim_pending = asyncio.Event()
+    release_claim = asyncio.Event()
+    make_factory = refresh.session_factory
+    claim = refresh._claim
+
+    def observe_refresh_factory(settings):
+        refresh_factory = make_factory(settings)
+
+        @event.listens_for(refresh_factory.kw["bind"].sync_engine, "before_cursor_execute")
+        def observe_account_lock(conn, cursor, statement, parameters, context, executemany):
+            if "advisory_xact_lock" in statement and ", 1818)" in statement:
+                first_lock_query.set()
+
+        return refresh_factory
+
+    monkeypatch.setattr(refresh, "session_factory", observe_refresh_factory)
+    if phase == "claim":
+
+        async def hold_at_claim_start(*args, **kwargs):
+            if not release_claim.is_set():
+                claim_pending.set()
+                await release_claim.wait()
+            return await claim(*args, **kwargs)
+
+        monkeypatch.setattr(refresh, "_claim", hold_at_claim_start)
+    captured["clock"][0] = AT + timedelta(minutes=10)
+    await _set_test_insert_clock(factory, captured["clock"][0])
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            if phase == "claim":
+                refresh_task = tasks.create_task(invoke())
+                await asyncio.wait_for(claim_pending.wait(), timeout=10)
+                first_lock_query.clear()
+            async with factory() as holder, holder.begin():
+                await lock_portfolio_account(holder, pointer.account_id)
+                if phase == "claim":
+                    release_claim.set()
+                else:
+                    refresh_task = tasks.create_task(invoke())
+                await asyncio.wait_for(first_lock_query.wait(), timeout=10)
+                # Hold the real lock longer than the database's two-second lock timeout.
+                await asyncio.sleep(3)
+                assert not calls
+                if bucket_expires:
+                    captured["clock"][0] += timedelta(minutes=5)
+                    await asyncio.wait_for(refresh_task, timeout=10)
+        result = refresh_task.result()
+        assert result["model_requests"] == 0
+        assert result["job_created"] is False
+        if bucket_expires:
+            assert result["status"] == "missed_bucket", result
+            assert result["provider_requests"] == len(calls) == 0
+        else:
+            assert result["status"] == "refreshed", result
+            assert result["provider_requests"] == len(calls) == 2
+            assert (await invoke())["provider_requests"] == 0
+        async with factory() as session:
+            actions = tuple(
+                await session.scalars(
+                    select(AuditEvent.action)
+                    .where(AuditEvent.action.in_((refresh.CLAIM, refresh.RESULT)))
+                    .order_by(AuditEvent.event_seq)
+                )
+            )
+        assert actions == (() if bucket_expires else (refresh.CLAIM, refresh.RESULT))
+    finally:
+        await client.aclose()
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expires", [False, True], ids=["same-bucket", "expired-bucket"])
+async def test_host_preparation_preserves_sec_at_reconciliation_lock_contention(
+    migrated_database_url, monkeypatch, tmp_path, expires
+):
+    from nexus.ops import monitor_price_refresh, research_monitor, sec_atom_candidates
+    from nexus.paper.target_service import lock_portfolio_account
+
+    factory, _, captured, pointer, calls, client, invoke = await setup(
+        migrated_database_url, monkeypatch, tmp_path
+    )
+    lock_requested = asyncio.Event()
+    make_factory = research_monitor.session_factory
+
+    def observe_factory(settings):
+        observed_factory = make_factory(settings)
+
+        @event.listens_for(observed_factory.kw["bind"].sync_engine, "before_cursor_execute")
+        def account_lock(conn, cursor, statement, parameters, context, executemany):
+            if "advisory_xact_lock" in statement and ", 1818)" in statement:
+                lock_requested.set()
+
+        return observed_factory
+
+    async def inactive_source(*args, **kwargs):
+        return {"status": "skipped", "provider_requests": 0}
+
+    monkeypatch.setattr(research_monitor, "session_factory", observe_factory)
+    monkeypatch.setattr(sec_atom_candidates, "refresh_candidates", inactive_source)
+    monkeypatch.setattr(monitor_price_refresh, "refresh_price_observations", inactive_source)
+    captured["clock"][0] = AT + timedelta(minutes=10)
+    await _set_test_insert_clock(factory, captured["clock"][0])
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            async with factory.begin() as holder:
+                await lock_portfolio_account(holder, pointer.account_id)
+                tick = tasks.create_task(invoke(prepare_tick=True))
+                await asyncio.wait_for(lock_requested.wait(), timeout=10)
+                # Match the path that failed at the existing two-second lock timeout.
+                await asyncio.sleep(3)
+                assert not calls
+                if expires:
+                    captured["clock"][0] += timedelta(minutes=5)
+                    await asyncio.wait_for(tick, timeout=10)
+        outcome = tick.result()
+        if expires:
+            assert outcome["status"] == "missed_bucket", outcome
+            assert outcome["provider_requests"] == len(calls) == 0
+        else:
+            assert outcome["sources"]["disclosure"]["status"] == "refreshed", outcome
+            assert outcome["provider_requests"] == len(calls) == 2
+        assert outcome["model_requests"] == 0
+        assert outcome["job_created"] is False
+        async with factory() as session:
+            actions = tuple(
+                await session.scalars(
+                    select(AuditEvent.action)
+                    .where(AuditEvent.action.in_((refresh.CLAIM, refresh.RESULT)))
+                    .order_by(AuditEvent.event_seq)
+                )
+            )
+        assert actions == (() if expires else (refresh.CLAIM, refresh.RESULT))
     finally:
         await client.aclose()
         await factory.kw["bind"].dispose()

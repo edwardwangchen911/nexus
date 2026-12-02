@@ -30,6 +30,10 @@ async def test_normal_refresh_registered_rule_never_reads_old_plan(monkeypatch, 
     monkeypatch.setattr(refresh, "_scope", AsyncMock(return_value=(NOW, (INSTRUMENT,))))
     monkeypatch.setattr(refresh, "lock_security", AsyncMock())
     monkeypatch.setattr("nexus.paper.host_probe_state.require_host_admitting", AsyncMock())
+    held_disclosure_closed = AsyncMock()
+    monkeypatch.setattr(
+        "nexus.ops.monitor_probe_idle.require_held_disclosure_closed", held_disclosure_closed
+    )
     monkeypatch.setattr(host, "registered_rule", AsyncMock(return_value=rule()))
     claim = AsyncMock(return_value=outcome)
     monkeypatch.setattr(host, "claim_refresh", claim)
@@ -47,6 +51,7 @@ async def test_normal_refresh_registered_rule_never_reads_old_plan(monkeypatch, 
         contact="test@example.invalid",
     )
     assert got == outcome
+    held_disclosure_closed.assert_awaited_once_with(session, ACCOUNT)
     claim.assert_awaited_once()
 
 

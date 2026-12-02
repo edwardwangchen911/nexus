@@ -18,6 +18,7 @@ from nexus.api.schemas.research_monitoring import (
 from nexus.domain.decimal import DecimalString
 from nexus.domain.evidence import EvidenceRef
 from nexus.domain.time import require_utc
+from nexus.monitoring.daily_v2_context import DailyEventGap
 from nexus.providers.news import NewsArticle
 from nexus.research.liquidity_observation import LiquidityObservation
 from nexus.research.sec_exhibit_quarter_metrics import ExhibitQuarterMetrics
@@ -127,6 +128,7 @@ class ResearchRunResponse(_StrictAgentSchema):
     monitoring: ResearchMonitoringView | None = None
     disclosure_monitoring: ResearchDisclosureMonitoringView | None = None
     durable_disclosure: DurableSecView | None = None
+    daily_monitoring_gap: DailyEventGap | None = None
     inputs: "ResearchInputsSummary | None" = None
 
 

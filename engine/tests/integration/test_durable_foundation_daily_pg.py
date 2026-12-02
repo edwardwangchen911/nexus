@@ -6,6 +6,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import httpx
@@ -742,8 +743,67 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
             assert not tuple(await db.scalars(select(MonitorIncrement)))
             assert await db.scalar(select(func.count()).select_from(OutboxEvent)) == notices
             assert await db.scalar(select(func.count()).select_from(SecNotificationClaim)) == claims
+        if second_event is not None:
+            from nexus.persistence.models.runtime import AuditEvent
+
+            # A later supervisor pass can see the same completed daily run.
+            # Keep its original receipt and do not resolve the other event.
+            original_receipt_id = rows[0].id
+            repeated = await run(settings, argparse.Namespace(action="reconcile"))
+            assert repeated["unverified"] == 0, repeated
+            async with factory() as db:
+                receipts = tuple(await db.scalars(select(SecDurableDailyEventReceipt)))
+                assert [receipt.id for receipt in receipts] == [original_receipt_id]
+                assert (
+                    await db.scalar(
+                        select(func.count())
+                        .select_from(AuditEvent)
+                        .where(
+                            AuditEvent.action == "research.monitor.sec_daily_consumed",
+                            AuditEvent.payload["row_id"].astext == str(original_receipt_id),
+                        )
+                    )
+                    == 1
+                )
+                read_at = await db.scalar(select(func.clock_timestamp()))
+                assert await read_event_research_status(db, second_event, read_at) == "no_receipt"
+                assert not tuple(await db.scalars(select(MonitorIncrement)))
+                assert await db.scalar(select(func.count()).select_from(OutboxEvent)) == notices
+                assert (
+                    await db.scalar(select(func.count()).select_from(SecNotificationClaim))
+                    == claims
+                )
         stages = ["research", "critique", "synthesis"]
         assert calls == stages * 3
         assert seen == ([] if missing_index or late_content else stages)
+        if second_event is None and resolution in {"addressed", "unresolved"}:
+            from nexus.ops import monitor_disclosure_refresh
+
+            # Exercise the scheduler against the real committed daily receipt.
+            # Stub the expensive producer to detect unnecessary qualification.
+            with monkeypatch.context() as scheduled_pass:
+                scheduled_pass.setattr(
+                    monitor_disclosure_refresh,
+                    "_scope",
+                    AsyncMock(return_value=(finished, (pointer.instrument_id,))),
+                )
+                producer = AsyncMock(return_value=None)
+                scheduled_pass.setattr(bridge, "prepare_durable_sec_research_batch", producer)
+                next_bucket = finished.replace(
+                    minute=finished.minute // 5 * 5, second=0, microsecond=0
+                ) + timedelta(minutes=5)
+                result = await host.prepare_registered_research(
+                    settings,
+                    account_id=pointer.account_id,
+                    calendar_authority_id=CALENDAR_ID,
+                    scheduled_at=next_bucket,
+                )
+                if resolution == "addressed":
+                    producer.assert_not_awaited()
+                else:
+                    producer.assert_awaited_once()
+                assert result["items"] == [
+                    {"rule_id": str(rule.id), "status": "empty", "batch_id": None}
+                ]
     finally:
         await factory.kw["bind"].dispose()

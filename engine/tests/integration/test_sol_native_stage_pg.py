@@ -193,13 +193,21 @@ def install_sol_http(
     model_response=None,
     critique_instruction_bytes=0,
     before_headers=None,
+    fail_stream_close=False,
 ):
+    from inspect import isawaitable
+
     import httpx
     from nexus.agents import platform_native
     from unit.agents.test_codex_sdk import _assessment_payload, _restore_view, _staged_batch
     from unit.agents.test_http_stage_lifecycle import Body, terminal
 
     requests, clients = [], []
+
+    class FailedClose(Body):
+        async def aclose(self):
+            await super().aclose()
+            raise RuntimeError("controlled Responses stream close failure")
 
     async def handle(request):
         body = json.loads(request.content)
@@ -233,7 +241,9 @@ def install_sol_http(
                     }
                 )
         if model_response is not None:
-            model_response(response, payload)
+            update = model_response(response, payload)
+            if isawaitable(update):
+                await update
         # The normal formal prompt has no monitor fields. Omit only absent
         # optional-null fixture fields; keep every substantive value for validation.
         properties = body["text"]["format"]["schema"]["properties"]
@@ -257,7 +267,9 @@ def install_sol_http(
         return httpx.Response(
             200,
             headers={"content-type": "text/event-stream"},
-            stream=Body(("data: " + json.dumps(value) + "\n\n").encode()),
+            stream=(FailedClose if fail_stream_close else Body)(
+                ("data: " + json.dumps(value) + "\n\n").encode()
+            ),
         )
 
     def client():

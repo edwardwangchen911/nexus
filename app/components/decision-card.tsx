@@ -24,6 +24,7 @@ const stanceLabels = {
 } as const;
 
 const voteLabels = { support: "支持", oppose: "反对", abstain: "弃权" } as const;
+const stageLabels = { research: "研究", critique: "反证", synthesis: "综合" } as const;
 
 export function DecisionCard({ research }: { research: Research }): React.ReactElement {
   const [selected, setSelected] = useState<{ evidence: Evidence; excerpt: string | null } | null>(null);
@@ -31,6 +32,7 @@ export function DecisionCard({ research }: { research: Research }): React.ReactE
   const intent = research.intent;
   const isHongKongGap = intent?.display_symbol === "00656.HK";
   const terminalReason = research.budget_reason ?? research.abstention_reason;
+  const failedStageInput = research.failed_stage_input;
   const canShowTerminalAssessment = research.stage_trace == null || (
     research.stage_trace.status === "verified"
     && research.stage_trace.stages.every((stage) => stage.roles.length === 0)
@@ -93,7 +95,14 @@ export function DecisionCard({ research }: { research: Research }): React.ReactE
         <div className="decision-card__warning" role="note">
           <ShieldAlert aria-hidden="true" size={19} />
           <div><p>{terminalReason === "staged_action_semantics_unverified" ? "研究流程已完成，意图一致性未通过：" : "研究未完成："}<span>{reasonText(terminalReason)}</span>。保留已验证证据供排查，此状态不能支持策略目标。</p>
-          {research.failed_stage_input ? <details><summary>失败调用的输入记录</summary><p>阶段：{({ research: "研究", critique: "反证", synthesis: "综合" } as const)[research.failed_stage_input.stage]}</p><p>请求摘要：<code>{research.failed_stage_input.request_hash}</code></p><p>同源输入：<code>{research.failed_stage_input.frozen_inputs_hash}</code></p></details> : null}
+          {failedStageInput ? <>
+            <p>失败阶段：{stageLabels[failedStageInput.stage]}</p>
+            <details>
+              <summary>失败调用的输入记录</summary>
+              <p>请求摘要：<code>{failedStageInput.request_hash}</code></p>
+              <p>同源输入：<code>{failedStageInput.frozen_inputs_hash}</code></p>
+            </details>
+          </> : null}
           </div>
         </div>
       ) : null}
@@ -105,8 +114,8 @@ export function DecisionCard({ research }: { research: Research }): React.ReactE
           <p>仅展示已保存的阶段。各阶段使用同一冻结证据，阶段用量仅包含已保存输出，失败调用以总用量说明为准。</p>
           {research.stage_trace.status === "invalid" ? <p role="note">阶段记录校验失败，暂不展示论点。</p> : research.stage_trace.stages.map((stage) => (
             <details key={stage.stage} open={stage.stage === "synthesis"}>
-              <summary>{({ research: "研究", critique: "反证", synthesis: "综合" } as const)[stage.stage]} · {({ complete: "已保存完整输出", partial: "仅保存部分输出", unavailable: "未保存有效输出" } as const)[stage.status]}</summary>
-              <p>已保存输入 / 输出 tokens：{stage.input_tokens} / {stage.output_tokens}</p>
+              <summary>{stageLabels[stage.stage]} · {({ complete: "已保存完整输出", partial: "仅保存部分输出", unavailable: "未保存有效输出" } as const)[stage.status]}</summary>
+              {stage.status !== "unavailable" ? <p>已保存输入 / 输出 tokens：{stage.input_tokens} / {stage.output_tokens}</p> : null}
               {stage.input_hash ? <details><summary>本阶段输入摘要</summary><p>请求与输出格式版本：<code>{stage.input_hash}</code></p><p>同源输入：<code>{stage.frozen_inputs_hash}</code></p></details> : <p>未留存本阶段提交输入摘要。</p>}
               {stage.roles.map((role) => <section key={role.role} aria-label={`${roleLabel(role.role)}阶段论点`}>
                 <h4>{roleLabel(role.role)}</h4>

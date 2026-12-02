@@ -4,6 +4,24 @@ import { sanitizeEngineResponse } from "../../../app/lib/engine/client";
 import { briefEnvelope, decisionTime, fundObservationInputs, instrumentId, researchAdmissionData, researchAdmissionEnvelope, researchData, researchEnvelope, runId, sessionDate } from "./fixtures";
 
 describe("research Engine response boundary", () => {
+  it("preserves an optional frozen monitoring gap and rejects unrecognized evidence", async () => {
+    const path = `/internal/v1/research-runs/${runId}`;
+    const gap = {
+      purpose: "daily_monitor_gap_v2", scope: "whole_stock_typed_v2", max_pending: 32,
+      observed_at: decisionTime, pending_count: 3, reason: "MONITOR_CONTENT_MISSING",
+    };
+    const response = await sanitizeEngineResponse(json(researchEnvelope(researchData({
+      daily_monitoring_gap: gap,
+    }))), undefined, path);
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.daily_monitoring_gap).toEqual(gap);
+
+    const malformed = await sanitizeEngineResponse(json(researchEnvelope(researchData({
+      daily_monitoring_gap: { ...gap, reason: "unknown_rule" },
+    }))), undefined, path);
+    expect(malformed.status).toBe(500);
+  });
+
   it("preserves issuer fund units and unknowns through the real response boundary", async () => {
     const inputs = fundObservationInputs();
     const response = await sanitizeEngineResponse(

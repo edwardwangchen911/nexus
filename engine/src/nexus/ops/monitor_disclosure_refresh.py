@@ -3,7 +3,9 @@
 import asyncio
 import json
 import sys
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
@@ -12,7 +14,7 @@ from uuid import UUID, uuid4
 import httpx
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.audit.service import append_audit_event
 from nexus.domain.time import require_utc
@@ -32,7 +34,7 @@ from nexus.ops.sec_index_local import collect_index
 from nexus.paper.account_transaction_turn import account_transaction_turn
 from nexus.paper.agent_cycle_authority import load_agent_paper_service_calendar_authority
 from nexus.paper.candidate_batch import validate_agent_paper_candidate_batch
-from nexus.paper.target_service import lock_portfolio_account
+from nexus.paper.target_service import lock_portfolio_account, try_lock_portfolio_account
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD, SCHEMA_ADMISSION_LOCK_KEY
 from nexus.persistence.models.monitoring import MonitorPlan
 from nexus.persistence.models.paper import PaperAccountRecord
@@ -53,6 +55,10 @@ TOTAL_TIMEOUT_SECONDS = 90
 # SEC observation refresh runs before the remaining host preparation and scan.
 # Reserve their full 240s + 8s budgets within the unchanged 300s source window.
 REUSE_MAX_AGE_SECONDS = 300 - 240 - 8
+
+
+class _RefreshAccountLockBusy(Exception):
+    """The account lock was unavailable before any claim or external call."""
 
 
 def _client() -> httpx.AsyncClient:
@@ -80,6 +86,8 @@ async def _scope(
     account_id: UUID,
     calendar_id: UUID,
     scheduled: datetime,
+    *,
+    wait_for_account: bool = False,
 ) -> tuple[datetime, tuple[UUID, ...]]:
     await session.execute(text("SET LOCAL statement_timeout='5s'"))
     await session.execute(text("SET LOCAL lock_timeout='2s'"))
@@ -92,7 +100,14 @@ async def _scope(
         != CURRENT_MIGRATION_HEAD
     ):
         raise ValueError("MONITOR_SCHEMA_UNAVAILABLE")
-    await lock_portfolio_account(session, account_id)
+    if wait_for_account:
+        if not await try_lock_portfolio_account(session, account_id):
+            waiting_at = await session.scalar(select(func.clock_timestamp()))
+            if not isinstance(waiting_at, datetime) or _bucket(waiting_at) != scheduled:
+                raise ValueError("MONITOR_REFRESH_BUCKET_UNAVAILABLE")
+            raise _RefreshAccountLockBusy
+    else:
+        await lock_portfolio_account(session, account_id)
     now = await session.scalar(select(func.clock_timestamp()))
     if not isinstance(now, datetime) or _bucket(now) != scheduled:
         raise ValueError("MONITOR_REFRESH_BUCKET_UNAVAILABLE")
@@ -115,6 +130,22 @@ async def _scope(
     return now, tuple(sorted(candidate.instrument_ids, key=str))
 
 
+async def _refresh_transaction[T](
+    factory: async_sessionmaker[AsyncSession],
+    settings: EngineSettings,
+    operation: Callable[[AsyncSession], Awaitable[T]],
+) -> T:
+    # The enclosing refresh deadline still applies. Only a confirmed pre-write
+    # lock miss can wait; errors from executing or committing a claim propagate.
+    while True:
+        try:
+            async with account_transaction_turn(settings), factory() as session, session.begin():
+                return await operation(session)
+        except _RefreshAccountLockBusy:
+            # Release both the database transaction and the local scheduling turn.
+            await asyncio.sleep(1)
+
+
 async def _claim(
     session: AsyncSession,
     settings: EngineSettings,
@@ -128,8 +159,18 @@ async def _claim(
     candidate_keys: tuple[str, ...] = (),
     restricted_worker: str | None = None,
     expected_probe: "ResearchOnlyState | None" = None,
+    wait_for_account: bool = False,
 ) -> dict[str, object] | None:
-    now, instruments = await _scope(session, settings, account_id, calendar_id, scheduled)
+    if expected_probe is not None and restricted_worker != expected_probe.worker:
+        raise ValueError("MONITOR_SCOPE_INVALID")
+    now, instruments = await _scope(
+        session,
+        settings,
+        account_id,
+        calendar_id,
+        scheduled,
+        wait_for_account=wait_for_account,
+    )
     from nexus.ops.monitor_probe_idle import (
         require_held_disclosure_closed,
         require_monitor_probe_idle,
@@ -142,10 +183,13 @@ async def _claim(
         await require_monitor_only_capture(
             session, account_id, restricted_worker, expected_probe=expected_probe
         )
+    reviewed_closure = None
     if expected_probe is None:
         await require_held_disclosure_closed(session, account_id)
     else:
-        await require_monitor_probe_idle(session, account_id)
+        reviewed_closure = await require_monitor_probe_idle(
+            session, account_id, continuation_repo_root=repo_root
+        )
     if instrument_id not in instruments:
         return None
     await lock_security(session, account_id=account_id, instrument_id=instrument_id)
@@ -163,6 +207,7 @@ async def _claim(
             candidate_keys=candidate_keys,
             restricted_scope=(restricted_worker, calendar_id) if restricted_worker else None,
             restricted_probe_total=expected_probe.total if expected_probe is not None else None,
+            reviewed_closure=reviewed_closure,
         )
     if restricted_worker is not None:
         return None
@@ -373,10 +418,18 @@ async def refresh_disclosure_observations(
     point: _RefreshPoint = "scope"
     try:
         async with asyncio.timeout(TOTAL_TIMEOUT_SECONDS):
-            async with account_transaction_turn(settings), factory() as session, session.begin():
-                _, instruments = await _scope(
-                    session, settings, account_id, calendar_authority_id, scheduled_at
-                )
+            _, instruments = await _refresh_transaction(
+                factory,
+                settings,
+                partial(
+                    _scope,
+                    settings=settings,
+                    account_id=account_id,
+                    calendar_id=calendar_authority_id,
+                    scheduled=scheduled_at,
+                    wait_for_account=True,
+                ),
+            )
             if not instruments:
                 return _result("market_closed")
             if only_instrument is not None:
@@ -389,14 +442,12 @@ async def refresh_disclosure_observations(
             for instrument in instruments:
                 point = "claim"
                 try:
-                    async with (
-                        account_transaction_turn(settings),
-                        factory() as session,
-                        session.begin(),
-                    ):
-                        claim = await _claim(
-                            session,
-                            settings,
+                    claim = await _refresh_transaction(
+                        factory,
+                        settings,
+                        partial(
+                            _claim,
+                            settings=settings,
                             account_id=account_id,
                             calendar_id=calendar_authority_id,
                             instrument_id=instrument,
@@ -406,7 +457,9 @@ async def refresh_disclosure_observations(
                             candidate_keys=(candidate_hints or {}).get(instrument, ()),
                             restricted_worker=restricted_worker,
                             expected_probe=expected_probe,
-                        )
+                            wait_for_account=True,
+                        ),
+                    )
                 except ValueError as error:
                     _report_refresh_failure(scheduled_at, point, error)
                     items.append({"status": "unknown", "reason": "SEC_BASELINE_SCOPE_UNAVAILABLE"})

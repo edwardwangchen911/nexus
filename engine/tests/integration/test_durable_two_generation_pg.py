@@ -1,6 +1,7 @@
 """Two legal past NY sessions use ordinary source, native jobs and exact event receipts."""
 
 import argparse
+import asyncio
 import json
 import sys
 from datetime import UTC, datetime, timedelta
@@ -40,7 +41,11 @@ from nexus.persistence.models.monitoring import (
     MonitorPlan,
 )
 from nexus.persistence.models.runtime import Job, OutboxEvent
-from nexus.persistence.models.sec_monitor import SecDiscoveryEvent, SecNotificationClaim
+from nexus.persistence.models.sec_monitor import (
+    SecAutoIncrementDayClaim,
+    SecDiscoveryEvent,
+    SecNotificationClaim,
+)
 from nexus.persistence.models.sec_research import (
     SecEventConsumptionReceipt,
     SecEventResearchBinding,
@@ -62,6 +67,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "allocator",
         "send_refusal",
         "stage2_refusal",
+        "cleanup_unconfirmed",
         "host_handoff",
         "sec_expired_before_material",
         "sec_conflicting_before_material",
@@ -79,6 +85,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "shared-allocation",
         "send-refusal",
         "stage2-refusal",
+        "cleanup-unconfirmed",
         "host-open-handoff",
         "sec-expires-before-material",
         "sec-conflicting-before-material",
@@ -244,6 +251,20 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
         admission_errors = []
         from nexus.monitoring import mixed_admission
 
+        async def row_ids():
+            async with factory() as db:
+                return {
+                    label: set(await db.scalars(select(column)))
+                    for label, column in (
+                        ("run", AgentResearchRunRecord.id),
+                        ("job", Job.id),
+                        ("budget", AgentDailyBudgetReservationRecord.id),
+                        ("increment", MonitorIncrement.id),
+                        ("day_claim", SecAutoIncrementDayClaim.run_id),
+                        ("notice", OutboxEvent.id),
+                    )
+                }
+
         normal_admit = mixed_admission.admit_batch
 
         async def capture_admission(*args, **kwargs):
@@ -340,7 +361,12 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                     else None
                 )
 
-        calls, clients = install_sol_http(monkeypatch, store, model_response=model_response)
+        calls, clients = install_sol_http(
+            monkeypatch,
+            store,
+            model_response=model_response,
+            fail_stream_close=budget_pressure == "cleanup_unconfirmed",
+        )
         normal_mock = httpx.MockTransport.handle_async_request
 
         async def synthetic_headers(self, request):
@@ -761,15 +787,33 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                             )
                         )
                 assert calls == []
-            admitted = await run(
-                settings,
-                argparse.Namespace(
-                    action="admit-batch",
-                    batch_id=batch.id,
-                    materials_snapshot_id=UUID(material["snapshot_id"]),
-                    calendar_authority_id=CALENDAR_ID,
-                ),
+            admission = argparse.Namespace(
+                action="admit-batch",
+                batch_id=batch.id,
+                materials_snapshot_id=UUID(material["snapshot_id"]),
+                calendar_authority_id=CALENDAR_ID,
             )
+            if budget_pressure is False and index == 0:
+                before = await row_ids()
+                assert not before["day_claim"]
+                admitted, duplicate = await asyncio.gather(
+                    run(settings, admission), run(settings, admission)
+                )
+                assert admitted == duplicate
+                assert admitted["model_requests"] == admitted["provider_requests"] == 0
+                after = await row_ids()
+                assert all(before[label] <= values for label, values in after.items())
+                assert {label: len(values - before[label]) for label, values in after.items()} == {
+                    "run": 1,
+                    "job": 1,
+                    "budget": 1,
+                    "increment": 1,
+                    "day_claim": 1,
+                    "notice": 0,
+                }
+                assert after["day_claim"] == {UUID(admitted["run_id"])}
+            else:
+                admitted = await run(settings, admission)
             if budget_pressure is True:
                 assert admitted["status"] == "blocked", admitted
                 assert admitted["reason"] == "MONITOR_BUDGET_UNAVAILABLE", dict(
@@ -1013,6 +1057,42 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 )
                 assert calls == []
                 return
+            if budget_pressure == "cleanup_unconfirmed":
+                from nexus.agents.research_stages.proof import read_terminal_proof
+                from nexus.monitoring.admission import require_monitor_account_available
+                from nexus.ops.monitor_dispatch import confirm_monitor_shutdown
+
+                job_id, run_id = UUID(admitted["job_id"]), UUID(admitted["run_id"])
+                trigger_id = UUID(batch.trigger_ids[0])
+                assert await synchronized_worker(
+                    settings, job_ids=(job_id,), formal_stage_capacity=True
+                )
+                async with factory.begin() as db:
+                    child = await db.get(AgentResearchRunRecord, run_id)
+                    job = await db.get(Job, job_id)
+                    proof = await read_terminal_proof(db, run_id=run_id, now=controller.now())
+                    assert proof is not None and proof.known and proof.budget_settled
+                    assert not proof.cleanup_confirmed
+                    assert child.status == job.status == "failed"
+                    assert child.settled_cost_usd == Decimal("0.0299")
+                    assert (child.input_tokens, child.output_tokens) == (12000, 1000)
+                    assert job.attempt_count == 1 and job.manual_retry_count == 0
+                    with pytest.raises(ValueError, match="^MONITOR_ACCOUNT_BUSY_OR_UNKNOWN$"):
+                        await require_monitor_account_available(
+                            db, account_id=pointer.account_id, now=controller.now()
+                        )
+                finished = await run(
+                    settings, argparse.Namespace(action="finish", trigger_id=trigger_id)
+                )
+                assert finished["status"] == "admitted"
+                assert not await confirm_monitor_shutdown(
+                    settings, account_id=pointer.account_id, trigger_id=trigger_id
+                )
+                assert not await synchronized_worker(
+                    settings, job_ids=(job_id,), formal_stage_capacity=True
+                )
+                assert calls == ["research"]
+                return
             if budget_pressure == "stage2_refusal":
                 from nexus.agents.budget import BudgetExhausted
                 from nexus.agents.research_stages.proof import read_terminal_proof
@@ -1239,23 +1319,6 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                     == claims
                 )
             if budget_pressure is False and index == 0:
-                import asyncio
-
-                from nexus.persistence.models.sec_monitor import SecAutoIncrementDayClaim
-
-                async def row_ids():
-                    async with factory() as db:
-                        return {
-                            label: set(await db.scalars(select(column)))
-                            for label, column in (
-                                ("run", AgentResearchRunRecord.id),
-                                ("job", Job.id),
-                                ("budget", AgentDailyBudgetReservationRecord.id),
-                                ("increment", MonitorIncrement.id),
-                                ("notice", OutboxEvent.id),
-                            )
-                        }
-
                 stable = (await row_ids())["notice"]
                 received = controller.now().replace(second=0, microsecond=0)
                 received += timedelta(minutes=5 - received.minute % 5)

@@ -277,7 +277,7 @@ async def partial_daily(url, monkeypatch, root, *, before_reconcile=None):
         now,
         result,
         _,
-    ) = await native_fixture.unresolved_then_daily(url, monkeypatch, root, responses=True)
+    ) = await native_fixture.unresolved_then_daily(url, monkeypatch, root)
     captured = saved[0][2]
     async with factory() as session:
         runs = tuple(
@@ -537,6 +537,7 @@ async def test_partial_daily_next_normal_entry_and_damaged_historical_proof(
                 select(AgentResearchOutputRecord).where(
                     AgentResearchOutputRecord.run_id == old_run_id,
                     AgentResearchOutputRecord.role.is_(None),
+                    AgentResearchOutputRecord.status == "completed",
                 )
             )
             assert old_output.content_hash == old_hash
@@ -619,6 +620,7 @@ async def test_partial_daily_next_normal_entry_and_damaged_historical_proof(
                 select(AgentResearchOutputRecord).where(
                     AgentResearchOutputRecord.run_id == old_run_id,
                     AgentResearchOutputRecord.role.is_(None),
+                    AgentResearchOutputRecord.status == "completed",
                 )
             )
             assert original_output.content_hash == old_hash

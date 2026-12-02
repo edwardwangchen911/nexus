@@ -295,15 +295,28 @@ async def refresh_configured_observations(
     # normal guarded reconciliation within the existing preparation allowance,
     # before source capture; the subsequent scan keeps its eight-second bound
     # and still checks for results that completed after this transaction.
-    reconciled = await run(settings, argparse.Namespace(action="reconcile"))
+    bucket_deadline = (
+        sampled
+        + (min(bucket + timedelta(minutes=5), calendar.market_close_at) - now).total_seconds()
+    )
+    reconcile_args = argparse.Namespace(action="reconcile", scheduled_at=bucket)
+    async with asyncio.timeout_at(min(preparation, bucket_deadline)):
+        while True:
+            reconciled = await run(settings, reconcile_args)
+            if reconciled["status"] != "account_lock_busy":
+                break
+            # Only a confirmed miss before reconciliation writes is retryable.
+            # run() has released its transaction and local turn before this wait.
+            await asyncio.sleep(1)
+    if reconciled["status"] == "missed_bucket":
+        return {**reconciled, **fixed}
     from nexus.ops.sec_atom_candidates import refresh_candidates
 
     # Optional discovery hints never qualify an event or replace capture B.
     # An unseen hint can defeat the brief reuse window, never the bucket once gate.
     optional_deadline = _candidate_deadline(
         preparation,
-        sampled
-        + (min(bucket + timedelta(minutes=5), calendar.market_close_at) - now).total_seconds(),
+        bucket_deadline,
         loop.time(),
     )
     observed_items: list[dict[str, object]] = []
@@ -575,7 +588,7 @@ async def run(settings: EngineSettings, args: argparse.Namespace) -> dict[str, o
         or settings.agent_paper_account_id is None
     ):
         return await _run(settings, args)
-    bucket = None
+    bucket = getattr(args, "scheduled_at", None) if args.action == "reconcile" else None
     if args.action == "scan":
         _validate_local_database(settings.database_url)
         factory = session_factory(settings)
@@ -596,14 +609,14 @@ async def run(settings: EngineSettings, args: argparse.Namespace) -> dict[str, o
         finally:
             await factory.kw["bind"].dispose()
     async with account_transaction_turn(settings):
-        return await _run(settings, args, expected_scan_bucket=bucket)
+        return await _run(settings, args, expected_bucket=bucket)
 
 
 async def _run(
     settings: EngineSettings,
     args: argparse.Namespace,
     *,
-    expected_scan_bucket: datetime | None = None,
+    expected_bucket: datetime | None = None,
 ) -> dict[str, object]:
     if settings.agent_paper_account_id is None:
         raise ValueError("MONITOR_ACCOUNT_UNCONFIGURED")
@@ -681,13 +694,13 @@ async def _run(
             if not isinstance(now, datetime):
                 raise ValueError("MONITOR_CLOCK_UNAVAILABLE")
             if (
-                expected_scan_bucket is not None
+                expected_bucket is not None
                 and now.replace(minute=now.minute // 5 * 5, second=0, microsecond=0)
-                != expected_scan_bucket
+                != expected_bucket
             ):
                 return {
                     "status": "missed_bucket",
-                    "scheduled_at": expected_scan_bucket.isoformat(),
+                    "scheduled_at": expected_bucket.isoformat(),
                     "observed_at": now.isoformat(),
                     "checks": 0,
                     "model_requests": 0,
@@ -1330,7 +1343,16 @@ async def _run(
                 ):
                     raise ValueError("MONITOR_HOST_SCOPE_CHANGED")
                 from nexus.paper.host_probe_state import require_host_admitting
+                from nexus.paper.target_service import try_lock_portfolio_account
 
+                if (
+                    args.action == "reconcile"
+                    and expected_bucket is not None
+                    and not await try_lock_portfolio_account(
+                        session, settings.agent_paper_account_id
+                    )
+                ):
+                    return {"status": "account_lock_busy"}
                 await require_host_admitting(session, settings.agent_paper_account_id)
                 reconciled = await reconcile_account_results(
                     session,

@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexus.agents.research_only import is_research_only, require_research_only_snapshot
 from nexus.api.durable_sec_collection import read_latest_sec_collection
 from nexus.api.research_disclosure_monitoring import _account as _monitor_account
+from nexus.api.research_failure import read_failed_increment_terminal
 from nexus.api.schemas.durable_sec import (
     DurableSecCheckView,
     DurableSecEventView,
@@ -22,7 +23,7 @@ from nexus.monitoring.durable_sec_contracts import ACCEPTED_CUTOFF_EVALUATION, D
 from nexus.notifications.durable_sec import DURABLE_SEC_EVENT, DurableSecNotification
 from nexus.outbox.failure import FailureReason, read_delivery_failure
 from nexus.paper.research_request import read_research_manifest
-from nexus.persistence.models.agents import AgentResearchEventRecord, AgentResearchRunRecord
+from nexus.persistence.models.agents import AgentResearchRunRecord
 from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.manual_paper import (
     ManualPaperRequest,
@@ -538,18 +539,10 @@ async def _read_event_research(
                 or max(run.created_at, job.created_at) > now
             ):
                 return "unverified", None
-            if run.status == job.status == "failed" and job.finished_at is not None:
-                terminal = await session.scalar(
-                    select(AgentResearchEventRecord.state)
-                    .where(
-                        AgentResearchEventRecord.run_id == run.id,
-                        AgentResearchEventRecord.created_at <= now,
-                    )
-                    .order_by(AgentResearchEventRecord.sequence.desc())
-                    .limit(1)
-                )
-                if terminal == "failed" and bindings[0].bound_at <= job.finished_at <= now:
-                    return "increment_failed", None
+            if await read_failed_increment_terminal(
+                session, run=run, job=job, bound_at=bindings[0].bound_at, now=now
+            ):
+                return "increment_failed", None
     return "bound", None
 
 

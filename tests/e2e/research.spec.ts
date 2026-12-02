@@ -29,6 +29,29 @@ test("verified output limit remains a read-only failed result on the research pa
   expect(methods).toEqual(["GET", "GET"]);
 });
 
+test("the original daily monitoring gap survives a read-only refresh", async ({ page }) => {
+  await installShellFixture(page);
+  const methods: string[] = [];
+  const data = researchData({
+    daily_monitoring_gap: {
+      purpose: "daily_monitor_gap_v2", scope: "whole_stock_typed_v2", max_pending: 32,
+      observed_at: decisionTime, pending_count: 3, reason: "MONITOR_CONTENT_MISSING",
+    },
+  });
+  await page.route(`**/api/v1/research-runs/${runId}`, (route) => {
+    methods.push(route.request().method());
+    return route.fulfill({ json: researchEnvelope(data) });
+  });
+  await page.goto(`/research/${instrumentId}?run_id=${runId}`);
+  const gap = page.getByText(/本轮日研有 3 项监控触发未纳入复核/);
+  await expect(gap).toContainText("冻结时缺少所需批次材料");
+  await expect(gap.locator("time")).toHaveAttribute("datetime", decisionTime);
+  await page.getByRole("button", { name: "重新读取", exact: true }).click();
+  await expect.poll(() => methods.length).toBe(2);
+  await expect(gap).toBeVisible();
+  expect(methods).toEqual(["GET", "GET"]);
+});
+
 test("restricted SEC discovery stays visible through a later failed collection", async ({ page }) => {
   await installShellFixture(page);
   const at = "2026-11-17T03:00:00Z";
