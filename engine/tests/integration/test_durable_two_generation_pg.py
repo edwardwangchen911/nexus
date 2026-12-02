@@ -1,6 +1,7 @@
 """Two legal past NY sessions use ordinary source, native jobs and exact event receipts."""
 
 import argparse
+import asyncio
 import json
 import sys
 from datetime import UTC, datetime, timedelta
@@ -40,7 +41,11 @@ from nexus.persistence.models.monitoring import (
     MonitorPlan,
 )
 from nexus.persistence.models.runtime import Job, OutboxEvent
-from nexus.persistence.models.sec_monitor import SecDiscoveryEvent, SecNotificationClaim
+from nexus.persistence.models.sec_monitor import (
+    SecAutoIncrementDayClaim,
+    SecDiscoveryEvent,
+    SecNotificationClaim,
+)
 from nexus.persistence.models.sec_research import (
     SecEventConsumptionReceipt,
     SecEventResearchBinding,
@@ -245,6 +250,20 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
         install_errors = []
         admission_errors = []
         from nexus.monitoring import mixed_admission
+
+        async def row_ids():
+            async with factory() as db:
+                return {
+                    label: set(await db.scalars(select(column)))
+                    for label, column in (
+                        ("run", AgentResearchRunRecord.id),
+                        ("job", Job.id),
+                        ("budget", AgentDailyBudgetReservationRecord.id),
+                        ("increment", MonitorIncrement.id),
+                        ("day_claim", SecAutoIncrementDayClaim.run_id),
+                        ("notice", OutboxEvent.id),
+                    )
+                }
 
         normal_admit = mixed_admission.admit_batch
 
@@ -768,15 +787,33 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                             )
                         )
                 assert calls == []
-            admitted = await run(
-                settings,
-                argparse.Namespace(
-                    action="admit-batch",
-                    batch_id=batch.id,
-                    materials_snapshot_id=UUID(material["snapshot_id"]),
-                    calendar_authority_id=CALENDAR_ID,
-                ),
+            admission = argparse.Namespace(
+                action="admit-batch",
+                batch_id=batch.id,
+                materials_snapshot_id=UUID(material["snapshot_id"]),
+                calendar_authority_id=CALENDAR_ID,
             )
+            if budget_pressure is False and index == 0:
+                before = await row_ids()
+                assert not before["day_claim"]
+                admitted, duplicate = await asyncio.gather(
+                    run(settings, admission), run(settings, admission)
+                )
+                assert admitted == duplicate
+                assert admitted["model_requests"] == admitted["provider_requests"] == 0
+                after = await row_ids()
+                assert all(before[label] <= values for label, values in after.items())
+                assert {label: len(values - before[label]) for label, values in after.items()} == {
+                    "run": 1,
+                    "job": 1,
+                    "budget": 1,
+                    "increment": 1,
+                    "day_claim": 1,
+                    "notice": 0,
+                }
+                assert after["day_claim"] == {UUID(admitted["run_id"])}
+            else:
+                admitted = await run(settings, admission)
             if budget_pressure is True:
                 assert admitted["status"] == "blocked", admitted
                 assert admitted["reason"] == "MONITOR_BUDGET_UNAVAILABLE", dict(
@@ -1282,23 +1319,6 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                     == claims
                 )
             if budget_pressure is False and index == 0:
-                import asyncio
-
-                from nexus.persistence.models.sec_monitor import SecAutoIncrementDayClaim
-
-                async def row_ids():
-                    async with factory() as db:
-                        return {
-                            label: set(await db.scalars(select(column)))
-                            for label, column in (
-                                ("run", AgentResearchRunRecord.id),
-                                ("job", Job.id),
-                                ("budget", AgentDailyBudgetReservationRecord.id),
-                                ("increment", MonitorIncrement.id),
-                                ("notice", OutboxEvent.id),
-                            )
-                        }
-
                 stable = (await row_ids())["notice"]
                 received = controller.now().replace(second=0, microsecond=0)
                 received += timedelta(minutes=5 - received.minute % 5)
