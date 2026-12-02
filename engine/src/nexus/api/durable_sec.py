@@ -12,6 +12,7 @@ from nexus.api.research_disclosure_monitoring import _account as _monitor_accoun
 from nexus.api.research_failure import read_failed_increment_terminal
 from nexus.api.schemas.durable_sec import (
     DurableSecCheckView,
+    DurableSecCollectionView,
     DurableSecEventView,
     DurableSecNoticeView,
     DurableSecPreparationRejection,
@@ -107,7 +108,12 @@ async def _audited(session: AsyncSession, row: ViewFact, now: datetime) -> bool:
     )
 
 
-def project_check(row: SecDiscoveryCheck, now: datetime) -> DurableSecCheckView:
+def project_check(
+    row: SecDiscoveryCheck,
+    now: datetime,
+    *,
+    collection: DurableSecCollectionView | None = None,
+) -> DurableSecCheckView:
     if not row.scheduled_at <= row.checked_at <= now or row.created_at > now:
         raise ValueError("DURABLE_SEC_VIEW_INVALID")
     if row.result == "false" and row.coverage != "complete":
@@ -144,7 +150,7 @@ def project_check(row: SecDiscoveryCheck, now: datetime) -> DurableSecCheckView:
         )
     ):
         raise ValueError("DURABLE_SEC_VIEW_INVALID")
-    return DurableSecCheckView.model_validate(
+    view = DurableSecCheckView.model_validate(
         {
             "scheduled_at": row.scheduled_at,
             "checked_at": row.checked_at,
@@ -170,6 +176,18 @@ def project_check(row: SecDiscoveryCheck, now: datetime) -> DurableSecCheckView:
             "coverage_details": details,
         }
     )
+    if (
+        view.reason == "source_invalid"
+        and row.capture_id is None
+        and version == ACCEPTED_CUTOFF_EVALUATION
+        and collection is not None
+        and collection.status == "failed"
+        and collection.scheduled_at == row.scheduled_at
+        and collection.finished_at is not None
+        and collection.finished_at <= row.checked_at
+    ):
+        return view.model_copy(update={"reason": "collection_failed"})
+    return view
 
 
 def project_event(
@@ -733,7 +751,11 @@ async def read_durable_sec_view(
                 "state": state.state,
                 "effective_at": policy.effective_at,
                 "forms": policy.forms,
-                "latest_check": project_check(check, now) if check else None,
+                "latest_check": (
+                    project_check(check, now, collection=unknown.latest_collection)
+                    if check is not None
+                    else None
+                ),
                 "latest_collection": unknown.latest_collection,
                 "event_count": count or 0,
                 "events": events,

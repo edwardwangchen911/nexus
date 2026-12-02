@@ -46,6 +46,54 @@ def test_saved_unknown_reason_is_preserved_as_a_safe_category(code, expected):
     assert (view.result, view.coverage) == ("unknown", "partial")
 
 
+@pytest.mark.parametrize(
+    "receipt_status,receipt_offset,finished_after_check,has_capture,expected",
+    [
+        ("failed", 0, False, False, "collection_failed"),
+        ("failed", -5, False, False, "source_invalid"),
+        ("failed", 0, True, False, "source_invalid"),
+        ("failed", 0, False, True, "source_invalid"),
+        ("unknown", 0, False, False, "source_invalid"),
+        ("archived", 0, False, False, "source_invalid"),
+    ],
+)
+def test_unknown_check_explains_only_a_confirmed_same_bucket_collection_failure(
+    receipt_status, receipt_offset, finished_after_check, has_capture, expected
+):
+    db_reason = "DURABLE_SEC_SOURCE_INVALID"
+    checked_at = NOW + timedelta(seconds=2)
+    row = SecDiscoveryCheck(
+        scheduled_at=NOW,
+        checked_at=checked_at,
+        created_at=checked_at,
+        result="unknown",
+        coverage="unknown",
+        reason=db_reason,
+        capture_id=uuid4() if has_capture else None,
+        observation={
+            "evaluation_version": "accepted_cutoff_v1",
+            "accepted_complete_through_at": None,
+        },
+    )
+    scheduled_at = NOW + timedelta(minutes=receipt_offset)
+    collection = DurableSecCollectionView(
+        scheduled_at=scheduled_at,
+        claimed_at=scheduled_at,
+        finished_at=(
+            None
+            if receipt_status == "unknown"
+            else scheduled_at + timedelta(seconds=3 if finished_after_check else 1)
+        ),
+        status=receipt_status,
+    )
+
+    view = project_check(row, NOW + timedelta(seconds=5), collection=collection)
+
+    assert project_check(row, NOW + timedelta(seconds=5)).reason == "source_invalid"
+    assert (view.result, view.coverage, view.reason) == ("unknown", "unknown", expected)
+    assert row.reason == db_reason
+
+
 def test_partial_positive_is_not_recast_as_complete_or_unknown():
     row = SecDiscoveryCheck(
         scheduled_at=NOW,
