@@ -13,7 +13,7 @@ from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.market import Instrument, InstrumentAlias, UniverseSnapshot
 from nexus.persistence.session import session_factory
 from nexus.settings import EngineSettings
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 
 
 async def seed(factory, *, currency="USD", asset_type="common_stock"):
@@ -98,7 +98,19 @@ async def test_listing_revision_only_changes_explicit_current_consumer(
         assert {first.status, replay.status} == {"created", "existing"}
         module = importlib.import_module("nexus.market.current_listing_revision")
         async with factory() as s:
-            proof = await module.read_listing_revision(s, store, snapshot_id=first.snapshot_id)
+            connection = (await s.connection()).sync_connection
+            binding_queries: list[str] = []
+
+            def track_binding(_conn, _cursor, statement, _parameters, _context, _executemany):
+                if "FROM instrument_aliases" in statement or "FROM instruments" in statement:
+                    binding_queries.append(statement)
+
+            event.listen(connection, "before_cursor_execute", track_binding)
+            try:
+                proof = await module.read_listing_revision(s, store, snapshot_id=first.snapshot_id)
+            finally:
+                event.remove(connection, "before_cursor_execute", track_binding)
+            assert len(binding_queries) == 2
             assert proof.original_exchange == original_exchange
             assert proof.identity.exchange == "XNYS" and proof.instrument_id == identifier
             assert (await s.get(Instrument, identifier)).exchange == original_exchange
