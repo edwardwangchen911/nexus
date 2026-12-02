@@ -743,6 +743,36 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
             assert not tuple(await db.scalars(select(MonitorIncrement)))
             assert await db.scalar(select(func.count()).select_from(OutboxEvent)) == notices
             assert await db.scalar(select(func.count()).select_from(SecNotificationClaim)) == claims
+        if second_event is not None:
+            from nexus.persistence.models.runtime import AuditEvent
+
+            # A later supervisor pass can see the same completed daily run.
+            # Keep its original receipt and do not resolve the other event.
+            original_receipt_id = rows[0].id
+            repeated = await run(settings, argparse.Namespace(action="reconcile"))
+            assert repeated["unverified"] == 0, repeated
+            async with factory() as db:
+                receipts = tuple(await db.scalars(select(SecDurableDailyEventReceipt)))
+                assert [receipt.id for receipt in receipts] == [original_receipt_id]
+                assert (
+                    await db.scalar(
+                        select(func.count())
+                        .select_from(AuditEvent)
+                        .where(
+                            AuditEvent.action == "research.monitor.sec_daily_consumed",
+                            AuditEvent.payload["row_id"].astext == str(original_receipt_id),
+                        )
+                    )
+                    == 1
+                )
+                read_at = await db.scalar(select(func.clock_timestamp()))
+                assert await read_event_research_status(db, second_event, read_at) == "no_receipt"
+                assert not tuple(await db.scalars(select(MonitorIncrement)))
+                assert await db.scalar(select(func.count()).select_from(OutboxEvent)) == notices
+                assert (
+                    await db.scalar(select(func.count()).select_from(SecNotificationClaim))
+                    == claims
+                )
         stages = ["research", "critique", "synthesis"]
         assert calls == stages * 3
         assert seen == ([] if missing_index or late_content else stages)
