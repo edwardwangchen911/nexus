@@ -9,6 +9,7 @@ from uuid import UUID
 from pydantic import AwareDatetime
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from nexus.domain.time import require_utc
 from nexus.market.current_identity import (
@@ -69,9 +70,34 @@ async def _base_identity(
     session: AsyncSession, identity: CurrentCommonStockIdentity, cutoff: datetime
 ) -> tuple[Instrument, InstrumentAlias]:
     member = member_for(identity.symbol)
-    aliases = tuple(
-        await session.scalars(
-            select(InstrumentAlias).where(
+    day = cutoff.date()
+    other_ticker = aliased(InstrumentAlias)
+    expected_instrument_exists = (
+        select(Instrument.id).where(Instrument.id == member.instrument_id).correlate(None).exists()
+    )
+    conflicting_current_ticker = (
+        select(other_ticker.id)
+        .where(
+            other_ticker.id != InstrumentAlias.id,
+            other_ticker.alias_type == "ticker",
+            or_(
+                other_ticker.symbol == member.symbol,
+                other_ticker.instrument_id == InstrumentAlias.instrument_id,
+            ),
+            other_ticker.valid_from <= day,
+            or_(other_ticker.valid_to.is_(None), other_ticker.valid_to >= day),
+        )
+        .correlate(InstrumentAlias)
+        .exists()
+    )
+    # Resolve the original and current ticker checks against the same master-data snapshot.
+    bindings = (
+        await session.execute(
+            select(
+                InstrumentAlias, Instrument, expected_instrument_exists, conflicting_current_ticker
+            )
+            .outerjoin(Instrument, Instrument.id == InstrumentAlias.instrument_id)
+            .where(
                 InstrumentAlias.alias_type == "ticker",
                 or_(
                     InstrumentAlias.symbol == member.symbol,
@@ -79,38 +105,25 @@ async def _base_identity(
                 ),
             )
         )
-    )
+    ).all()
     current = [
-        a
-        for a in aliases
-        if a.valid_from <= cutoff.date() and (a.valid_to is None or a.valid_to >= cutoff.date())
+        row
+        for row in bindings
+        if row[0].valid_from <= day and (row[0].valid_to is None or row[0].valid_to >= day)
     ]
     if len(current) != 1:
         raise ValueError("CURRENT_LISTING_MASTER_CONFLICT")
-    alias = current[0]
-    current_binding = tuple(
-        await session.scalars(
-            select(InstrumentAlias).where(
-                InstrumentAlias.alias_type == "ticker",
-                or_(
-                    InstrumentAlias.symbol == member.symbol,
-                    InstrumentAlias.instrument_id == alias.instrument_id,
-                ),
-                InstrumentAlias.valid_from <= cutoff.date(),
-                or_(InstrumentAlias.valid_to.is_(None), InstrumentAlias.valid_to >= cutoff.date()),
-            )
-        )
-    )
-    if len(current_binding) != 1 or current_binding[0].id != alias.id:
-        raise ValueError("CURRENT_LISTING_MASTER_CONFLICT")
-    expected = await session.get(Instrument, member.instrument_id)
-    instrument = await session.get(Instrument, alias.instrument_id)
+    alias, instrument, expected_exists, conflicting_ticker = current[0]
     if (
-        instrument is None
+        conflicting_ticker
+        or instrument is None
         or instrument.created_at > cutoff
         or alias.created_at > cutoff
-        or any(a.symbol != member.symbol or a.instrument_id != alias.instrument_id for a in aliases)
-        or (expected is not None and expected.id != alias.instrument_id)
+        or any(
+            prior.symbol != member.symbol or prior.instrument_id != alias.instrument_id
+            for prior, _, _, _ in bindings
+        )
+        or (expected_exists and member.instrument_id != alias.instrument_id)
         or instrument.exchange not in US_EQUITY_EXCHANGES
         or instrument.asset_type != "common_stock"
         or instrument.currency != "USD"

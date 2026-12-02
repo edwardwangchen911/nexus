@@ -5694,6 +5694,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--service-project-name")
     parser.add_argument("--target-model-config-id", type=UUID)
     parser.add_argument("--record-original-nvda-proof")
+    parser.add_argument("--monitor-research-exit-attempt-id", type=UUID)
     parser.add_argument("--repo-root", type=Path)
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--recovery-generation")
@@ -5705,6 +5706,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--record-original-nvda-proof requires uncombined service exit apply")
     if args.target_model_config_id is not None and not args.service_exit_reconciliation:
         parser.error("--target-model-config-id requires --service-exit-reconciliation")
+    if args.monitor_research_exit_attempt_id is not None and (
+        not args.service_exit_reconciliation
+        or args.target_model_config_id is not None
+        or args.record_original_nvda_proof is not None
+    ):
+        parser.error("--monitor-research-exit-attempt-id requires uncombined service exit")
     if (
         (
             args.service_exit_reconciliation is not None
@@ -5794,6 +5801,11 @@ def main(argv: list[str] | None = None) -> int:
                     project=args.service_project_name,
                     check_only=args.service_exit_reconciliation == "check",
                     **(
+                        {"monitor_research_exit_attempt_id": args.monitor_research_exit_attempt_id}
+                        if args.monitor_research_exit_attempt_id is not None
+                        else {}
+                    ),
+                    **(
                         {"record_original_nvda_proof": args.record_original_nvda_proof}
                         if args.record_original_nvda_proof is not None
                         else {}
@@ -5822,6 +5834,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.service_recovery_check or args.service_research_only_check:
             from nexus.ops.agent_paper_recovery import (
                 inspect_monitor_replacement,
+                inspect_published_monitor_replacement,
                 inspect_recovery_readiness,
                 require_monitor_replacement_process_quiescence,
                 require_recovery_process_quiescence,
@@ -5854,6 +5867,7 @@ def main(argv: list[str] | None = None) -> int:
                     if research_only and (clean_stop is None or origin is not None):
                         raise ValueError(failure_code)
                     clean_replacement = None
+                    published_replacement = None
                     if clean_stop is not None:
                         if research_only:
                             failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
@@ -5874,23 +5888,34 @@ def main(argv: list[str] | None = None) -> int:
                     elif origin is None:
                         require_recovery_process_quiescence()
                     else:
+                        if len(origin) == 3:
+                            failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
+                            require_research_bark_disabled(env_file)
+                            failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
                         require_monitor_replacement_process_quiescence()
-                        asyncio.run(
-                            inspect_monitor_replacement(
-                                recovery_settings, origin[0], expected=origin[1]
-                            )
+                        published_replacement = asyncio.run(
+                            inspect_published_monitor_replacement(recovery_settings, origin)
                         )
                     failure_code = "AGENT_PAPER_RECOVERY_UNAVAILABLE"
                     result = asyncio.run(
                         inspect_recovery_readiness(
                             recovery_settings,
-                            sealed_monitor=clean_replacement
-                            if clean_replacement and clean_replacement.sealed_history
-                            else None,
+                            sealed_monitor=(
+                                published_replacement
+                                if origin is not None and len(origin) == 3
+                                else clean_replacement
+                                if clean_replacement and clean_replacement.sealed_history
+                                else None
+                            ),
                             **({"research_only": True} if research_only else {}),
                         )
                     )
                     if origin is not None:
+                        if len(origin) == 3 and result.get("status") == "monitor_only":
+                            failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
+                            require_research_bark_disabled(env_file)
+                            failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
+                            require_monitor_replacement_process_quiescence()
                         if (
                             result.get("status") != "monitor_only"
                             or result.get("paid_dispatch_ready") is not False

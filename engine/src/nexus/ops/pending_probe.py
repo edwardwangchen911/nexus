@@ -36,6 +36,8 @@ TERMINAL_PROOF_STEPS = frozenset(
         "owner_binding",
         "sec_baseline_storage_connection",
         "sec_baseline_storage_read_timeout",
+        "sec_baseline_storage_saturated",
+        "sec_baseline_storage_deadline_exceeded",
         "sec_baseline_storage_unavailable",
         "sec_baseline_rejected",
         "job_reservation",

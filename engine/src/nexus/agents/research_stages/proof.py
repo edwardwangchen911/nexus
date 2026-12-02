@@ -22,7 +22,6 @@ from nexus.agents.research_stages.protocol import (
 from nexus.agents.research_stages.routes import _selected_route_for_owner, owner
 from nexus.jobs.models import JOB_PRIORITIES, JobKeyV1, JobType, canonical_job_key, job_input_hash
 from nexus.jobs.repository import job_lease_consumed
-from nexus.monitoring import admission
 from nexus.ops.pending_probe import probe_terminal_proof_step
 from nexus.persistence.models.agents import (
     AgentDailyBudgetReservationRecord,
@@ -116,9 +115,11 @@ async def read_terminal_proof(
         raise ProtocolRejected(invalid)
     if scope != member["scope_id"]:
         raise ProtocolRejected(invalid)
-    if kind == "increment":
-        await admission.require_increment_binding(session, run)
-    elif await _selected_route_for_owner(session, run, job, scope, kind) is None:
+    # owner() already verifies the frozen evidence binding for increments.
+    if (
+        kind != "increment"
+        and await _selected_route_for_owner(session, run, job, scope, kind) is None
+    ):
         raise ProtocolRejected(invalid)
     from nexus.agents.platform_stage_accounting import read_stage_accounting_model
 
