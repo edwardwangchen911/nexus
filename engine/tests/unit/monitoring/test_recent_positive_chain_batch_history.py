@@ -125,6 +125,7 @@ async def saved_chain_batch(monkeypatch):
         return objects.get(identifier)
 
     session = SimpleNamespace(
+        info={},
         get=get,
         scalar=AsyncMock(return_value="on"),
         execute=AsyncMock(),
