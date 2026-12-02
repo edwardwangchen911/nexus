@@ -31,36 +31,56 @@ async def test_observation_only_has_database_fences(migrated_database_url):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "source",
+    ("source", "hold"),
     [
-        "new",
-        "failed",
-        "no_proven_cutoff",
-        "closed",
-        "missing_event",
-        "mismatched_event",
+        ("new", None),
+        ("failed", None),
+        ("no_proven_cutoff", None),
+        ("closed", None),
+        ("missing_event", None),
+        ("mismatched_event", None),
+        ("new", "committed_pause"),
+        ("new", "denial"),
+        ("failed", "denial"),
+        ("new", "other_rule_closed"),
+        ("new", "other_rule_open"),
+        ("new", "other_rule_unknown"),
+        ("new", "stale_proof"),
+        ("new", "observation_ack_unknown"),
+        ("new", "committed_observation_ack_unknown"),
+        ("new", "observation_ack_lost_after_commit"),
+        ("new", "reviewed_closures"),
+        ("new", "reviewed_closures_other_open"),
+        ("new", "reviewed_closures_missing_observation"),
     ],
 )
 async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
-    migrated_database_url, monkeypatch, tmp_path, source
+    migrated_database_url, monkeypatch, tmp_path, source, hold
 ):
     import json
+    from asyncio import to_thread
     from datetime import datetime, timedelta
+    from hashlib import sha256
+    from pathlib import Path
     from types import SimpleNamespace
     from uuid import uuid4
     from zoneinfo import ZoneInfo
 
     import httpx
+    from alembic import command
+    from alembic.config import Config
     from helpers.durable_test_clock import DisposableClock
     from integration.test_monitor_disclosure_refresh_pg import setup
     from nexus.api.durable_sec import read_durable_sec_view
     from nexus.audit.service import append_audit_event
+    from nexus.jobs.models import job_input_hash
     from nexus.monitoring import durable_sec_host as host
     from nexus.monitoring import durable_sec_storage as storage
     from nexus.monitoring.durable_sec_claims import claim_notice
     from nexus.monitoring.durable_sec_daily import freeze_durable_sec_pending
     from nexus.ops import durable_sec_index_local
     from nexus.ops import monitor_disclosure_refresh as refresh
+    from nexus.ops import monitor_probe_idle as idle
     from nexus.paper import host_probe_state as probe
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
     from nexus.persistence.models.agents import AgentResearchRunRecord
@@ -70,15 +90,22 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     )
     from nexus.persistence.models.monitoring import MonitorPlan
     from nexus.persistence.models.paper import AgentPaperCycleRecord
-    from nexus.persistence.models.runtime import AuditEvent, Job, OutboxEvent, WorkerHeartbeat
+    from nexus.persistence.models.runtime import (
+        AuditEvent,
+        IdempotencyRecord,
+        Job,
+        OutboxEvent,
+        WorkerHeartbeat,
+    )
     from nexus.persistence.models.sec_monitor import (
         SecDiscoveryCheck,
         SecDiscoveryEvent,
         SecNotificationClaim,
     )
     from sqlalchemy import func, select
-    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.exc import DBAPIError, IntegrityError
     from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.orm import SessionTransaction
 
     real_scalar = AsyncSession.scalar
     factory, store, captured, pointer, calls, client, invoke = await setup(
@@ -96,6 +123,29 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     operation = uuid4()
     worker = f"agent-paper-loop-{operation}:manual:test"
     calendar_id = uuid4()
+    missing_observation = hold in {
+        "observation_ack_unknown",
+        "committed_observation_ack_unknown",
+        "reviewed_closures_missing_observation",
+    }
+    reviewed_bindings = {}
+    reviewed_files = []
+    use_reviewed_closures = hold in {
+        "reviewed_closures",
+        "reviewed_closures_other_open",
+        "reviewed_closures_missing_observation",
+    }
+
+    async def check_downgrade_is_refused():
+        config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+        with pytest.raises(DBAPIError, match="SEC_PROBE_COMPATIBLE_READER_ROLLBACK_REQUIRED"):
+            await to_thread(command.downgrade, config, "0143_frozen_sol_reserve")
+        async with factory() as session:
+            assert (
+                await session.scalar(text("SELECT version_num FROM alembic_version"))
+                == CURRENT_MIGRATION_HEAD
+            )
+
     try:
         async with factory.begin() as session:
             plan = await session.scalar(select(MonitorPlan).where(MonitorPlan.kind == "disclosure"))
@@ -165,9 +215,140 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 recorded_at=now.isoformat(),
                 admitting=False,
             )
+            expected_probe = None
+            if hold is not None:
+                committed = hold in {"committed_pause", "committed_observation_ack_unknown"}
+                proof = probe.ResearchOnlyState(
+                    **state.model_dump(exclude={"admitting", "reason", "stage"}),
+                    clean_stop="a" * 64,
+                    source_hold="b" * 64,
+                    sealed_history="c" * 64,
+                    notifications_allowed=False,
+                    stage="independent_proof",
+                    reason="READ_PROBE_DEADLINE" if committed else probe.DENY_REASON,
+                    pause_outcome=None if committed else "commit_unknown",
+                )
+                bark = {"notifications_allowed": False, "seal": proof.sealed_history}
+                session.add(
+                    IdempotencyRecord(
+                        actor_id="synthetic-hold",
+                        route=probe.BARK_HOLD_ROUTE,
+                        idempotency_key=str(operation),
+                        schema_version="host_bark_hold_v1",
+                        request_hash=job_input_hash(bark),
+                        response_payload=bark,
+                    )
+                )
+                state = proof
+                expected_probe = proof
+                if hold == "stale_proof":
+                    expected_probe = proof.model_copy(update={"total": 2})
             await probe._store_state(
-                session, pointer.account_id, state, probe.MONITOR_SCHEMA, same=False, expected=None
+                session,
+                pointer.account_id,
+                state,
+                probe.RESEARCH_SCHEMA if hold is not None else probe.MONITOR_SCHEMA,
+                same=False,
+                expected=None,
             )
+            if use_reviewed_closures:
+                original = (
+                    b'{"status": "unavailable", "code": "IDENTITY_COLLECTION_FAILED", '
+                    b'"stage": "directory", "requests": 1, "authority_registered": false, '
+                    b'"execution_locked": true}'
+                )
+                assert sha256(original).hexdigest() == idle._DIRECTORY_FAILURE_RECEIPT_SHA256
+                for minutes in (10, 5):
+                    old_operation = str(uuid4())
+                    archive = (
+                        tmp_path
+                        / ".secrets"
+                        / "research-monitor-collections"
+                        / f"index-0001045810-{old_operation}"
+                    )
+                    archive.mkdir(mode=0o700, parents=True)
+                    archive.parent.chmod(0o700)
+                    archive.parent.parent.chmod(0o700)
+                    original_file = archive / "result.json"
+                    original_file.write_bytes(original)
+                    original_file.chmod(0o600)
+                    reviewed_files.append(original_file)
+                    old_claim = {
+                        "account_id": str(pointer.account_id),
+                        "operation_id": old_operation,
+                        "scheduled_at": (bucket - timedelta(minutes=minutes)).isoformat(),
+                        "listed_history": True,
+                        "issuer_cik": "0001045810",
+                        "archive_dir": str(archive),
+                    }
+                    claimed = await append_audit_event(
+                        session,
+                        actor_id="research-monitor",
+                        action=refresh.CLAIM,
+                        schema_version=refresh.SCHEMA,
+                        occurred_at=now,
+                        payload=old_claim,
+                    )
+                    finished = await append_audit_event(
+                        session,
+                        actor_id="research-monitor",
+                        action=refresh.RESULT,
+                        schema_version=refresh.SCHEMA,
+                        occurred_at=now,
+                        payload={
+                            **old_claim,
+                            "status": "failed",
+                            "reason": "SEC_INDEX_REFRESH_FAILED",
+                            "provider_requests": None,
+                        },
+                    )
+                    binding = job_input_hash(
+                        {
+                            "claim_id": str(claimed.id),
+                            "claim_hash": claimed.event_hash,
+                            "result_id": str(finished.id),
+                            "result_hash": finished.event_hash,
+                            "original_receipt_sha256": idle._DIRECTORY_FAILURE_RECEIPT_SHA256,
+                        }
+                    )
+                    reviewed_bindings[binding] = str(finished.id)
+                monkeypatch.setattr(
+                    idle, "_REVIEWED_DIRECTORY_FAILURES", frozenset(reviewed_bindings)
+                )
+            if hold in {
+                "other_rule_open",
+                "other_rule_unknown",
+                "other_rule_closed",
+                "reviewed_closures_other_open",
+            }:
+                past_claim = {
+                    "operation_id": str(uuid4()),
+                    "instrument_id": str(uuid4()),
+                    "account_id": str(pointer.account_id),
+                    "scheduled_at": (bucket - timedelta(minutes=5)).isoformat(),
+                }
+                await append_audit_event(
+                    session,
+                    actor_id="research-monitor",
+                    action=refresh.CLAIM,
+                    schema_version=refresh.SCHEMA,
+                    occurred_at=now,
+                    payload=past_claim,
+                )
+                if hold not in {"other_rule_open", "reviewed_closures_other_open"}:
+                    settled_count = None if hold == "other_rule_unknown" else 1
+                    await append_audit_event(
+                        session,
+                        actor_id="research-monitor",
+                        action=refresh.RESULT,
+                        schema_version=refresh.SCHEMA,
+                        occurred_at=now,
+                        payload={
+                            **past_claim,
+                            "status": "failed",
+                            "provider_requests": settled_count,
+                        },
+                    )
             job_count = await session.scalar(select(func.count()).select_from(Job))
         captured["clock"][0] = now
 
@@ -224,9 +405,188 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         monkeypatch.setattr(
             refresh, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(serve))
         )
+        if hold == "committed_pause":
+            await check_downgrade_is_refused()
+        if missing_observation:
+
+            async def missing_observation_acknowledgement(*_, **__):
+                raise OSError("controlled local write acknowledgement missing")
+
+            monkeypatch.setattr(
+                host, "record_restricted_discovery", missing_observation_acknowledgement
+            )
+        elif hold == "observation_ack_lost_after_commit":
+            real_record = host.record_restricted_discovery
+            real_commit = SessionTransaction.commit
+
+            async def capture_before_lost_ack(session, **kwargs):
+                check = await real_record(session, **kwargs)
+                session.info["lose_observation_ack"] = True
+                return check
+
+            def commit_without_ack(transaction, *args, **kwargs):
+                lose = transaction.parent is None and transaction.session.info.pop(
+                    "lose_observation_ack", False
+                )
+                committed = real_commit(transaction, *args, **kwargs)
+                if lose:
+                    raise OSError("controlled committed observation without acknowledgement")
+                return committed
+
+            monkeypatch.setattr(host, "record_restricted_discovery", capture_before_lost_ack)
+            monkeypatch.setattr(SessionTransaction, "commit", commit_without_ack)
+        if hold == "reviewed_closures":
+            async with factory.begin() as session:
+                with pytest.raises(ValueError, match="HOST_READ_PROBE_STATE_INVALID"):
+                    await idle.require_monitor_probe_idle(session, pointer.account_id)
+                for check in (
+                    lambda: probe.require_host_admitting(session, pointer.account_id),
+                    lambda: probe.require_host_send(
+                        session, pointer.account_id, native_research=True
+                    ),
+                    lambda: probe.require_bark_send(session),
+                    lambda: probe.require_monitor_only_capture(session, pointer.account_id, worker),
+                ):
+                    with pytest.raises(ValueError, match="MANUAL_HOST_NOT_READY"):
+                        await check()
+            evidence_file = reviewed_files[-1]
+            verified_bytes = evidence_file.read_bytes()
+            for changed in (False, True):
+                evidence_file.unlink()
+                if changed:
+                    evidence_file.write_bytes(
+                        verified_bytes.replace(b'"requests": 1', b'"requests": 2')
+                    )
+                    evidence_file.chmod(0o600)
+                rejected = await invoke(
+                    scheduled_at=bucket,
+                    calendar_id=calendar_id,
+                    restricted_worker=worker,
+                    expected_probe=expected_probe,
+                )
+                assert rejected["provider_requests"] == 0 and not calls
+                assert rejected["items"] and all(
+                    item == {"status": "unknown", "reason": "SEC_BASELINE_SCOPE_UNAVAILABLE"}
+                    for item in rejected["items"]
+                )
+                if not changed:
+                    evidence_file.write_bytes(verified_bytes)
+                    evidence_file.chmod(0o600)
+            evidence_file.write_bytes(verified_bytes)
         result = await invoke(
-            scheduled_at=bucket, calendar_id=calendar_id, restricted_worker=worker
+            scheduled_at=bucket,
+            calendar_id=calendar_id,
+            restricted_worker=worker,
+            expected_probe=expected_probe,
         )
+        if hold == "observation_ack_lost_after_commit":
+            from nexus.ops.monitor_probe_idle import require_monitor_probe_idle
+
+            assert result["status"] == "unknown"
+            assert result["reason"] == refresh.OBSERVATION_WRITE_UNCONFIRMED
+            assert len(calls) == 2
+            async with factory() as session:
+                check = (await session.scalars(select(SecDiscoveryCheck))).one()
+                receipt = (
+                    await session.scalars(
+                        select(AuditEvent).where(AuditEvent.action == refresh.RESULT)
+                    )
+                ).one()
+                assert check.observation["observation_receipt_id"] == str(receipt.id)
+                await require_monitor_probe_idle(session, pointer.account_id)
+            repeated = await invoke(
+                scheduled_at=bucket,
+                calendar_id=calendar_id,
+                restricted_worker=worker,
+                expected_probe=expected_probe,
+            )
+            assert repeated["items"] == [{"status": "already_claimed"}]
+            assert len(calls) == 2
+            return
+        if missing_observation:
+            assert result["status"] == "unknown"
+            assert result["reason"] == refresh.OBSERVATION_WRITE_UNCONFIRMED
+            assert len(calls) == 2
+            async with factory() as session:
+                assert await session.scalar(select(SecDiscoveryCheck)) is None
+                assert (
+                    await session.scalar(
+                        select(AuditEvent).where(AuditEvent.action == refresh.RESULT)
+                    )
+                    is not None
+                )
+                assert await session.scalar(select(OutboxEvent)) is None
+            # Even a fresh caller without the process-local latch cannot start
+            # another capture from the raw receipt alone.
+            repeated = await invoke(
+                scheduled_at=bucket,
+                calendar_id=calendar_id,
+                restricted_worker=worker,
+                expected_probe=expected_probe,
+            )
+            assert repeated["status"] == "unknown"
+            assert repeated["items"] and all(
+                item == {"status": "unknown", "reason": "SEC_BASELINE_SCOPE_UNAVAILABLE"}
+                for item in repeated["items"]
+            )
+            assert repeated["provider_requests"] == 0 and len(calls) == 2
+            await check_downgrade_is_refused()
+
+            await factory.kw["bind"].dispose()
+            clock = DisposableClock(migrated_database_url)
+            async with factory.begin() as session:
+                restarted_at = await clock.set(session, now + timedelta(minutes=1))
+            new_operation = uuid4()
+            new_worker = f"agent-paper-loop-{new_operation}:manual:test"
+            source_proof = probe.MonitorReplacement(operation, worker, "candidate-test", "b" * 64)
+            for publish, kwargs in (
+                (probe.publish_monitor_only_start, {}),
+                (probe.publish_research_only_start, {"source": source_proof, "model_id": uuid4()}),
+            ):
+                with pytest.raises(ValueError, match="HOST_READ_PROBE_STATE_INVALID"):
+                    async with factory.begin() as session:
+                        session.add(
+                            WorkerHeartbeat(
+                                worker_id=new_worker,
+                                queue="agent_paper",
+                                started_at=restarted_at,
+                                seen_at=restarted_at,
+                                process_version="candidate-test",
+                                migration_head=CURRENT_MIGRATION_HEAD,
+                            )
+                        )
+                        await session.flush()
+                        assert (
+                            await probe._verified_host(
+                                session,
+                                worker=new_worker,
+                                started=restarted_at,
+                                version="candidate-test",
+                            )
+                            >= restarted_at
+                        )
+                        await publish(
+                            session,
+                            account_id=pointer.account_id,
+                            worker=new_worker,
+                            started=restarted_at,
+                            version="candidate-test",
+                            operation_id=new_operation,
+                            **kwargs,
+                        )
+                async with factory() as session:
+                    assert await probe.latest_probe_state(session, pointer.account_id) == state
+            return
+        if hold in {
+            "other_rule_open",
+            "other_rule_unknown",
+            "stale_proof",
+            "reviewed_closures_other_open",
+        }:
+            assert not calls and result["provider_requests"] == 0
+            async with factory() as session:
+                assert await session.scalar(select(SecDiscoveryCheck)) is None
+            return
         if source == "closed":
             assert result["status"] == "market_closed"
             assert not calls
@@ -247,7 +607,10 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         assert "check_id" in result["items"][0], result
         captured_requests = len(calls)
         repeat = await invoke(
-            scheduled_at=bucket, calendar_id=calendar_id, restricted_worker=worker
+            scheduled_at=bucket,
+            calendar_id=calendar_id,
+            restricted_worker=worker,
+            expected_probe=expected_probe,
         )
         assert repeat["items"] == [{"status": "already_claimed"}]
         assert len(calls) == captured_requests
@@ -257,9 +620,34 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             event = await session.scalar(select(SecDiscoveryEvent))
             run = await session.get(AgentResearchRunRecord, pointer.source_run_id)
             receipt = (
-                await session.scalars(select(AuditEvent).where(AuditEvent.action == refresh.RESULT))
+                await session.scalars(
+                    select(AuditEvent).where(
+                        AuditEvent.action == refresh.RESULT,
+                        AuditEvent.payload["restricted_worker"].astext == worker,
+                    )
+                )
             ).one()
             assert check.observation["observation_receipt_id"] == str(receipt.id)
+            if hold is not None:
+                assert receipt.payload["restricted_probe_total"] == state.total
+            if use_reviewed_closures:
+                evidence = {
+                    "proof_version": "sec_directory_failure_closure_v1",
+                    "archive_sha256": idle._DIRECTORY_FAILURE_RECEIPT_SHA256,
+                    "result_bindings": reviewed_bindings,
+                }
+                assert receipt.payload["reviewed_legacy_closure"] == evidence
+                claim = await session.scalar(
+                    select(AuditEvent).where(
+                        AuditEvent.action == refresh.CLAIM,
+                        AuditEvent.payload["operation_id"].astext
+                        == receipt.payload["operation_id"],
+                    )
+                )
+                assert claim.payload["reviewed_legacy_closure"] == evidence
+                for result_id in reviewed_bindings.values():
+                    old_result = await session.get(AuditEvent, result_id)
+                    assert old_result.payload["provider_requests"] is None
             assert await session.scalar(select(func.count()).select_from(Job)) == job_count
             assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
             assert await session.scalar(select(func.count()).select_from(SecNotificationClaim)) == 0
@@ -320,6 +708,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 scheduled_at=refresh._bucket(now),
                 calendar_id=calendar_id,
                 restricted_worker=worker,
+                expected_probe=expected_probe,
             )
             assert recovered["status"] == "refreshed" and "check_id" in recovered["items"][0], (
                 recovered
@@ -355,6 +744,43 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 now=now,
             )
             event_id = event.id
+        if hold == "denial":
+            await check_downgrade_is_refused()
+            for race in ("newer_hold", "unmarked_event"):
+                with pytest.raises(IntegrityError, match="SEC_OBSERVATION_ORIGIN_INVALID"):
+                    async with factory.begin() as session:
+                        if race == "newer_hold":
+                            await session.execute(
+                                text("""
+                                  UPDATE idempotency_records
+                                  SET response_payload=jsonb_set(
+                                      response_payload,'{total}',
+                                      to_jsonb((response_payload->>'total')::int+1))
+                                  WHERE actor_id=:actor AND route=:route AND idempotency_key=:worker
+                                """),
+                                {
+                                    "actor": f"host-read-probe:{pointer.account_id}",
+                                    "route": probe.ROUTE,
+                                    "worker": worker,
+                                },
+                            )
+                        await session.execute(
+                            text("""
+                              INSERT INTO sec_discovery_events
+                              SELECT (jsonb_populate_record(
+                                NULL::public.sec_discovery_events,
+                                to_jsonb(event)||jsonb_build_object(
+                                  'id',CAST(:id AS uuid),
+                                  'observation_receipt_id',CAST(:receipt AS uuid))
+                              )).*
+                              FROM sec_discovery_events event WHERE event.id=:source
+                            """),
+                            {
+                                "id": uuid4(),
+                                "receipt": receipt.id if race == "newer_hold" else None,
+                                "source": event_id,
+                            },
+                        )
         with pytest.raises(IntegrityError, match="SEC_OBSERVATION_DOWNSTREAM_DENIED"):
             async with factory.begin() as session:
                 session.add(

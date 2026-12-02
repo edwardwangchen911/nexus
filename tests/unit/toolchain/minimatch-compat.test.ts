@@ -12,7 +12,7 @@ it("runs legacy glob calls through the installed upstream matcher", () => {
   const adapter = createRequire(fromRoot.resolve("minimatch"));
   const upstream = adapter("upstream-minimatch");
   const metadata = adapter("upstream-minimatch/package.json");
-  expect([metadata.name, metadata.version]).toEqual(["minimatch", "11.0.1"]);
+  expect([metadata.name, metadata.version]).toEqual(["minimatch", "11.0.8"]);
   for (const consumer of legacyConsumers) {
     const load = createRequire(fromRoot.resolve(consumer));
     const match = load("minimatch");

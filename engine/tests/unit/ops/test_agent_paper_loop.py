@@ -6364,3 +6364,69 @@ def test_pending_work_failure_has_safe_inspection_site(capsys, failure):
         "timeout" if isinstance(failure, TimeoutError) else "unexpected_exception"
     )
     assert "private-wake" not in str(data)
+
+
+@pytest.mark.parametrize("durable", [True, False])
+def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatch, durable):
+    from nexus.ops.pending_probe import ReadProbeDeadline
+
+    start = NOW
+    current = start
+    original_monitor = []
+    restricted = []
+    heartbeats = []
+    inspections = []
+    deadline = ReadProbeDeadline("independent_proof", 10_000, 15_000)
+
+    async def inspect():
+        inspections.append(current)
+        return loop.AgentPaperLoopSnapshot(
+            now=current, enabled=True, next_decision_window_start_at=start + timedelta(hours=2)
+        )
+
+    async def execute(*_):
+        pytest.fail("a held host attempted a paid action")
+
+    async def sleep(seconds):
+        nonlocal current
+        current += timedelta(seconds=seconds)
+
+    async def heartbeat(seen):
+        heartbeats.append(seen)
+
+    async def read(*_):
+        assert not restricted
+        return deadline
+
+    async def publish(value):
+        assert value is deadline
+        if not durable:
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+        return True
+
+    monkeypatch.setattr(loop, "bounded_probe", read)
+    monkeypatch.setattr(loop, "choose_loop_action", lambda _: A.WAIT_FOR_SLOT)
+    action = asyncio.run(
+        loop.run_foreground_loop(
+            inspect=inspect,
+            execute=execute,
+            sleep=sleep,
+            heartbeat=heartbeat,
+            clock=lambda: current,
+            monotonic=lambda: (current - start).total_seconds(),
+            wake_for_pending_work=lambda: asyncio.sleep(0),
+            record_probe=publish,
+            kick_monitor=original_monitor.append,
+            kick_restricted_monitor=restricted.append,
+            shutdown_requested=lambda: current >= start + timedelta(minutes=1),
+        )
+    )
+    assert inspections == [start]
+    assert original_monitor == [start]
+    if durable:
+        assert action is A.STOP_REQUESTED
+        assert restricted == [start + timedelta(seconds=30), start + timedelta(seconds=45)]
+        assert all(seen in heartbeats for seen in restricted)
+    else:
+        assert action is A.STOP_RESULT_UNKNOWN
+        assert not restricted

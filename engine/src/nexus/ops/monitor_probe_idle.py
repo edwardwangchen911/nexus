@@ -1,13 +1,19 @@
 """Recheck durable monitor activity under the same account lock used for new claims."""
 
+import os
+import stat
 from collections import defaultdict
+from contextlib import ExitStack
 from datetime import datetime
+from hashlib import sha256
+from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.audit.canonical import AuditChainInput, audit_event_hash, canonical_audit_event
+from nexus.jobs.models import job_input_hash
 from nexus.monitoring.original_occupancy import active_monitor_runs
 from nexus.ops import monitor_batch_prepare as material
 from nexus.ops import monitor_disclosure_refresh as disclosure
@@ -19,7 +25,131 @@ from nexus.persistence.models.runtime import AuditEvent
 INVALID = "HOST_READ_PROBE_STATE_INVALID"
 
 
-async def require_monitor_probe_idle(session: AsyncSession, account: UUID) -> None:
+# NEXUS-SEC-PROBE-LEGACY-TWO-20261119-R1: pinned original claim/result/receipt
+# bindings from the b10c441a deployment. Its directory failure terminated the
+# local operation before the listed-history collector could run.
+_DIRECTORY_FAILURE_RECEIPT_SHA256 = (
+    "42e9824fd911c53bb6a2dabf8114b48d9e445f8e3b79eca73fa2ca70047cae58"
+)
+_REVIEWED_DIRECTORY_FAILURES = frozenset(
+    {
+        "9658482770a35824e41035296b28b06f39eebbe14fe8e76a2d7b98158859a696",
+        "eac447814ee3322e2c72cf577e42889dd30fefed888d8fea045ae7a97fca1c9c",
+    }
+)
+
+
+def _original_directory_failure_binding(
+    repo_root: Path, claim: AuditEvent, terminal: AuditEvent
+) -> str | None:
+    if (
+        claim.payload.get("listed_history") is not True
+        or claim.payload.get("issuer_cik") != "0001045810"
+        or terminal.payload.get("status") != "failed"
+        or terminal.payload.get("reason") != "SEC_INDEX_REFRESH_FAILED"
+        or "provider_requests" not in terminal.payload
+        or terminal.payload["provider_requests"] is not None
+    ):
+        return None
+    binding = job_input_hash(
+        {
+            "claim_id": str(claim.id),
+            "claim_hash": claim.event_hash,
+            "result_id": str(terminal.id),
+            "result_hash": terminal.event_hash,
+            "original_receipt_sha256": _DIRECTORY_FAILURE_RECEIPT_SHA256,
+        }
+    )
+    if binding not in _REVIEWED_DIRECTORY_FAILURES:
+        return None
+    operation = claim.payload.get("operation_id")
+    if not isinstance(operation, str):
+        return None
+    try:
+        if str(UUID(operation)) != operation:
+            return None
+        directories = (".secrets", "research-monitor-collections", f"index-0001045810-{operation}")
+        if claim.payload.get("archive_dir") != str(repo_root.joinpath(*directories)):
+            return None
+        directory_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+        with ExitStack() as checked:
+            parent_fd = os.open(repo_root, directory_flags)
+            checked.callback(os.close, parent_fd)
+            for directory in directories:
+                parent_fd = os.open(directory, directory_flags, dir_fd=parent_fd)
+                checked.callback(os.close, parent_fd)
+                metadata = os.fstat(parent_fd)
+                if metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) != 0o700:
+                    return None
+            if os.listdir(parent_fd) != ["result.json"]:
+                return None
+            descriptor = os.open(
+                "result.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd
+            )
+            checked.callback(os.close, descriptor)
+            metadata = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != os.getuid()
+                or stat.S_IMODE(metadata.st_mode) != 0o600
+                or metadata.st_size != 157
+            ):
+                return None
+            raw = os.read(descriptor, 158)
+        # This fixed digest identifies the exact closed v1 fields, including
+        # directory stage and a single local attempt. It confers no SEC coverage.
+        if len(raw) == 157 and sha256(raw).hexdigest() == _DIRECTORY_FAILURE_RECEIPT_SHA256:
+            return binding
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+async def require_held_disclosure_closed(session: AsyncSession, account: UUID) -> None:
+    """An observation under a durable hold closes only with its exact persisted check."""
+    incomplete = await session.scalar(
+        text("""
+        SELECT EXISTS (
+          SELECT FROM public.audit_events fact
+          WHERE fact.action IN (:claim, :result)
+            AND fact.payload->>'account_id'=:account
+            AND fact.payload ? 'restricted_probe_total'
+            AND NOT EXISTS (
+              SELECT FROM public.audit_events receipt
+              JOIN public.sec_discovery_checks checked
+                ON checked.observation->>'observation_receipt_id'=receipt.id::text
+               AND checked.rule_id::text=receipt.payload->>'rule_id'
+              JOIN public.sec_monitor_rules rule
+                ON rule.id=checked.rule_id AND rule.account_id::text=:account
+              WHERE receipt.actor_id='research-monitor' AND receipt.schema_version=:schema
+                AND receipt.action=:result
+                AND receipt.payload->>'account_id'=:account
+                AND receipt.payload->>'operation_id'=fact.payload->>'operation_id'
+                AND jsonb_typeof(receipt.payload->'provider_requests')='number'
+                AND receipt.payload->>'provider_requests' ~ '^[0-9]+$'
+                AND checked.scheduled_at=(receipt.payload->>'scheduled_at')::timestamptz
+                AND ((fact.action=:result AND receipt.id=fact.id)
+                  OR (fact.action=:claim AND receipt.event_seq>fact.event_seq
+                    AND receipt.payload-ARRAY[
+                      'status','snapshot_id','snapshot_hash','reason','provider_requests'
+                    ]=fact.payload))
+            )
+        )
+        """),
+        {
+            "claim": disclosure.CLAIM,
+            "result": disclosure.RESULT,
+            "schema": disclosure.SCHEMA,
+            "account": str(account),
+        },
+    )
+    if incomplete is not False:
+        raise ValueError(INVALID)
+
+
+async def require_monitor_probe_idle(
+    session: AsyncSession, account: UUID, *, continuation_repo_root: Path | None = None
+) -> dict[str, object] | None:
     now = await session.scalar(select(func.clock_timestamp()))
     if not isinstance(now, datetime) or await active_monitor_runs(
         session, account_id=account, now=now
@@ -80,6 +210,7 @@ async def require_monitor_probe_idle(session: AsyncSession, account: UUID) -> No
             or latest.get("status") not in {"prepared", "blocked", "preparing"}
         ):
             raise ValueError(INVALID)
+    reviewed: dict[str, str] = {}
     for events in by_disclosure.values():
         if len(events) != 2:
             raise ValueError(INVALID)
@@ -89,7 +220,6 @@ async def require_monitor_probe_idle(session: AsyncSession, account: UUID) -> No
             or terminal.action != disclosure.RESULT
             or any(terminal.payload.get(k) != v for k, v in claim.payload.items())
             or terminal.payload.get("status") not in {"refreshed", "failed"}
-            or not isinstance(terminal.payload.get("provider_requests"), int)
         ):
             raise ValueError(INVALID)
         for event in events:
@@ -110,3 +240,36 @@ async def require_monitor_probe_idle(session: AsyncSession, account: UUID) -> No
                 or event.event_hash != audit_event_hash(event.previous_hash, canonical)
             ):
                 raise ValueError(INVALID)
+        if not isinstance(terminal.payload.get("provider_requests"), int):
+            if continuation_repo_root is None:
+                raise ValueError(INVALID)
+            binding = _original_directory_failure_binding(continuation_repo_root, claim, terminal)
+            if binding is None:
+                raise ValueError(INVALID)
+            for event in (claim, terminal):
+                previous = (
+                    "0" * 64
+                    if event.event_seq == 1
+                    else await session.scalar(
+                        select(AuditEvent.event_hash).where(
+                            AuditEvent.event_seq == event.event_seq - 1
+                        )
+                    )
+                )
+                if (
+                    event.occurred_at > now
+                    or event.chain_version != "audit_jcs_sha256_v1"
+                    or previous != event.previous_hash
+                ):
+                    raise ValueError(INVALID)
+            reviewed[binding] = str(terminal.id)
+    await require_held_disclosure_closed(session, account)
+    if not reviewed:
+        return None
+    if reviewed.keys() != _REVIEWED_DIRECTORY_FAILURES:
+        raise ValueError(INVALID)
+    return {
+        "proof_version": "sec_directory_failure_closure_v1",
+        "archive_sha256": _DIRECTORY_FAILURE_RECEIPT_SHA256,
+        "result_bindings": reviewed,
+    }

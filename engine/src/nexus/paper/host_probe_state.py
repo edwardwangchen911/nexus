@@ -481,6 +481,7 @@ async def publish_monitor_only_start(
     from nexus.agents.research_usage import require_research_accounting_clear
     from nexus.backtest.universe import universe_definition_parse_scope
     from nexus.market.current_identity import identity_parse_scope
+    from nexus.ops.monitor_probe_idle import require_held_disclosure_closed
     from nexus.paper.history_seal import read_aapl_monitor_seal, terminal_proof_read_scope
     from nexus.paper.manual_request import inspect_recovery_terminal_holds
     from nexus.research.artifact_read_scope import artifact_read_scope
@@ -489,6 +490,7 @@ async def publish_monitor_only_start(
 
     await lock_portfolio_account(session, account_id)
     now = await _verified_host(session, worker=worker, started=started, version=version)
+    await require_held_disclosure_closed(session, account_id)
     if (
         replacement is not None
         and await monitor_only_origin_hash(
@@ -562,6 +564,7 @@ async def publish_research_only_start(
     from nexus.agents.sol_price_authority import require_sol_paid_price
     from nexus.backtest.universe import universe_definition_parse_scope
     from nexus.market.current_identity import identity_parse_scope
+    from nexus.ops.monitor_probe_idle import require_held_disclosure_closed
     from nexus.paper.history_seal import read_aapl_monitor_seal, terminal_proof_read_scope
     from nexus.paper.manual_request import inspect_recovery_terminal_holds
     from nexus.research.artifact_read_scope import artifact_read_scope
@@ -570,6 +573,7 @@ async def publish_research_only_start(
 
     await lock_portfolio_account(session, account_id)
     now = await _verified_host(session, worker=worker, started=started, version=version)
+    await require_held_disclosure_closed(session, account_id)
     prior = await latest_probe_state(session, account_id)
     if (
         prior is None
@@ -671,10 +675,36 @@ async def publish_research_only_start(
 
 
 async def require_monitor_only_capture(
-    session: AsyncSession, account_id: UUID, worker: str
+    session: AsyncSession,
+    account_id: UUID,
+    worker: str,
+    *,
+    expected_probe: ResearchOnlyState | None = None,
 ) -> None:
     await lock_portfolio_account(session, account_id)
     state = await latest_probe_state(session, account_id)
+    if expected_probe is not None:
+        from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+
+        if (
+            not isinstance(state, ResearchOnlyState)
+            or state != expected_probe
+            or state.worker != worker
+            or not state.consecutive
+        ):
+            raise ValueError(PAUSED)
+        await verify_research_only_binding(session, state)
+        if (
+            await session.scalar(
+                select(WorkerHeartbeat.migration_head).where(
+                    WorkerHeartbeat.queue == "agent_paper",
+                    WorkerHeartbeat.worker_id == worker,
+                )
+            )
+            != CURRENT_MIGRATION_HEAD
+        ):
+            raise ValueError(PAUSED)
+        return
     if not isinstance(state, MonitorOnlyState) or state.worker != worker:
         raise ValueError(PAUSED)
     await verify_monitor_only_binding(session, state)

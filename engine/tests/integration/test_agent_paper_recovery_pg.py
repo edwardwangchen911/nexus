@@ -4,11 +4,12 @@ import importlib.util
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from integration.test_manual_paper_request_pg import AT
 from integration.test_portfolio_same_day_research_pg import seed_normal_path
+from nexus.audit.service import append_audit_event
 from nexus.ops.openai_local import prepare_database
 from nexus.paper.candidate_batch import create_agent_paper_candidate_batch
 from nexus.paper.manual_request import admit_manual_request
@@ -30,6 +31,7 @@ from unit.ops.test_formal_stage_registration import OPTIONS
         ("comparison_held", "RESEARCH_ACCOUNTING_UNSETTLED"),
         ("comparison_held_zero", "RESEARCH_ACCOUNTING_UNSETTLED"),
         ("old_unknown_claim", "MANUAL_PREPARATION_ACK_BLOCKED"),
+        ("unconfirmed_sec_observation", "MONITOR_ACCOUNT_BUSY_OR_UNKNOWN"),
         ("fresh_host", "AGENT_PAPER_RECOVERY_HOST_PRESENT"),
         ("bad_schema", "AGENT_PAPER_RECOVERY_SCHEMA_MISMATCH"),
         ("queued", "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"),
@@ -93,6 +95,27 @@ async def test_recovery_reads_actual_schema_host_and_cross_day_claims(
                         created_at=at - timedelta(days=1),
                     )
                 )
+            if shape == "unconfirmed_sec_observation":
+                from nexus.ops import monitor_disclosure_refresh as disclosure
+
+                claim = {
+                    "account_id": str(authority.account_id),
+                    "operation_id": str(uuid4()),
+                    "scheduled_at": at.isoformat(),
+                    "restricted_probe_total": 1,
+                }
+                for action, payload in (
+                    (disclosure.CLAIM, claim),
+                    (disclosure.RESULT, {**claim, "status": "failed", "provider_requests": 1}),
+                ):
+                    await append_audit_event(
+                        session,
+                        actor_id="research-monitor",
+                        action=action,
+                        schema_version=disclosure.SCHEMA,
+                        occurred_at=at,
+                        payload=payload,
+                    )
             if shape == "fresh_host":
                 session.add(
                     WorkerHeartbeat(

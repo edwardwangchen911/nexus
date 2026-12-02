@@ -4,7 +4,7 @@
   "private": true,
   "main": "index.cjs",
   "dependencies": {
-    "upstream-minimatch": "npm:minimatch@11.0.1"
+    "upstream-minimatch": "npm:minimatch@11.0.8"
   },
   "license": "UNLICENSED",
   "files": [
