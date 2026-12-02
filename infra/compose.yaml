@@ -317,6 +317,8 @@ services:
   bark-server:
     profiles: ["notifications"]
     image: ghcr.io/finb/bark-server:v2.3.5@sha256:32d65b07fa835c99b31a396b77727a04ed058377fc2482da3e9dc7397167ffc4
+    logging:
+      driver: "none"
     volumes:
       - bark-data:/data
     healthcheck:
