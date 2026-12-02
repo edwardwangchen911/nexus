@@ -18,6 +18,7 @@ from uuid import UUID
 
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
+from nexus.ops.agent_paper_recovery import PublishedMonitorOrigin
 from nexus.paper.host_probe_state import MonitorReplacement
 from nexus.paper.manual_entry import manual_host_scope
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -159,7 +160,7 @@ class RecoveryActivation:
 
     def _validate(
         self, effective: EngineSettings, *, readiness: dict[str, object] | None = None
-    ) -> tuple[dict[str, object], str] | None:
+    ) -> PublishedMonitorOrigin | None:
         if self.directory.is_symlink() or self.env_file.is_symlink():
             raise ValueError(_BLOCKED)
         value = _read(self.directory / "recovery.json")
@@ -175,7 +176,8 @@ class RecoveryActivation:
             or value.get("revision") != effective.release_revision
             or self.settings.release_revision != effective.release_revision
             or value.get("config_hash") != config_hash
-            or self.loaded_config_hash is not None and self.loaded_config_hash != config_hash
+            or self.loaded_config_hash is not None
+            and self.loaded_config_hash != config_hash
             or not isinstance(attempt, dict)
             or attempt.get("generation") != self.generation
             or attempt.get("id") != self.attempt_id
@@ -244,7 +246,7 @@ class RecoveryActivation:
             origin = helper.monitor_replacement_origin(
                 self.root, value, effective.release_revision, attempt=attempt
             )
-            return cast("tuple[dict[str, object], str] | None", origin)
+            return cast("PublishedMonitorOrigin | None", origin)
         return None
 
     def _save(
@@ -305,6 +307,7 @@ class RecoveryActivation:
     ) -> Literal["monitor_only", "research_only"] | None:
         from nexus.ops.agent_paper_recovery import (
             inspect_monitor_replacement,
+            inspect_published_monitor_replacement,
             inspect_recovery_readiness,
             require_monitor_replacement_process_quiescence,
             require_recovery_process_quiescence,
@@ -334,6 +337,7 @@ class RecoveryActivation:
             origin = self._validate(effective)
             clean_stop = self._checked_clean_stop
             research_only = self._research_only
+            research_exit = origin is not None and len(origin) == 3
             require_process_quiet = (
                 require_aapl_intake_processes_quiescent
                 if research_only
@@ -362,7 +366,7 @@ class RecoveryActivation:
                 os.fsync(stream.fileno())
             started = monotonic_ns()
             try:
-                if research_only:
+                if research_only or research_exit:
                     require_research_bark_disabled(self.env_file)
                 require_process_quiet()
             except (OSError, RuntimeError, ValueError):
@@ -370,7 +374,11 @@ class RecoveryActivation:
                 raise ValueError(_BLOCKED) from None
             check_started = monotonic_ns()
             replacement = None
-            if clean_stop is not None and clean_stop[5] is not None:
+            if research_exit:
+                assert origin is not None
+                replacement = await inspect_published_monitor_replacement(effective, origin)
+                result = await inspect_recovery_readiness(effective, sealed_monitor=replacement)
+            elif clean_stop is not None and clean_stop[5] is not None:
                 replacement = await inspect_monitor_replacement(
                     effective,
                     clean_stop[1],
@@ -401,10 +409,8 @@ class RecoveryActivation:
                 ):
                     reject("readiness", "AGENT_PAPER_RECOVERY_UNAVAILABLE", check_started, result)
                     raise ValueError(_BLOCKED)
-                if origin is not None:
-                    replacement = await inspect_monitor_replacement(
-                        effective, origin[0], expected=origin[1]
-                    )
+                if origin is not None and replacement is None:
+                    replacement = await inspect_published_monitor_replacement(effective, origin)
                 elif clean_stop is not None and replacement is None:
                     replacement = await inspect_monitor_replacement(
                         effective,
@@ -415,7 +421,7 @@ class RecoveryActivation:
                     )
             started = monotonic_ns()
             try:
-                if research_only:
+                if research_only or research_exit:
                     require_research_bark_disabled(self.env_file)
                 require_process_quiet()
             except (OSError, RuntimeError, ValueError):

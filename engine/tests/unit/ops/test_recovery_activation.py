@@ -94,13 +94,75 @@ def test_research_only_preflight_cannot_succeed_without_a_clean_stop(
         pytest.fail("research-only readiness ran without a proven clean stop")
 
     monkeypatch.setattr(agent_paper_recovery, "inspect_recovery_readiness", unexpected_readiness)
-    assert loop.main(
-        ["--repo-root", str(tmp_path), "--env-file", str(env), "--service-research-only-check"]
-    ) == 1
+    assert (
+        loop.main(
+            ["--repo-root", str(tmp_path), "--env-file", str(env), "--service-research-only-check"]
+        )
+        == 1
+    )
     output = json.loads(capsys.readouterr().out)
     assert output["status"] == "blocked"
     assert output["blocking_codes"] == ["AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"]
     assert "checked_config_hash" not in output
+
+
+@pytest.mark.parametrize("outcome", ["monitor_only", "paid", "changed_origin"])
+def test_research_exit_preflight_uses_the_verified_monitor_origin(
+    tmp_path, monkeypatch, capsys, outcome
+):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, Mock
+
+    from nexus.ops import agent_paper_loop as loop
+    from nexus.ops import agent_paper_recovery, managed_exit_reconciliation
+
+    env, _, _, _ = state(tmp_path, enabled_for_main=True)
+    (tmp_path / "infra").mkdir()
+    (tmp_path / "infra/compose.yaml").touch()
+    origin = {"runtime_mode": "research_only"}, "b" * 64, 1796231000.0
+    replacement = object()
+    origin_reads = Mock(
+        side_effect=[
+            origin,
+            (*origin[:2], origin[2] + 1) if outcome == "changed_origin" else origin,
+        ]
+    )
+    inspected = AsyncMock(return_value=replacement)
+    bark = Mock()
+    quiescent = Mock()
+
+    async def readiness(_settings, *, sealed_monitor):
+        assert sealed_monitor is replacement
+        return {
+            "status": "ready" if outcome == "paid" else "monitor_only",
+            "paid_dispatch_ready": outcome == "paid",
+            "blocking_codes": [],
+            "execution_locked": True,
+            "external_requests": 0,
+        }
+
+    monkeypatch.setattr(loop, "_validate_local_env", lambda *_: env)
+    monkeypatch.setattr(loop, "acquire_agent_paper_lock", nullcontext)
+    monkeypatch.setattr(managed_exit_reconciliation, "published_monitor_replacement", origin_reads)
+    monkeypatch.setattr(agent_paper_recovery, "require_research_bark_disabled", bark)
+    monkeypatch.setattr(
+        agent_paper_recovery, "require_monitor_replacement_process_quiescence", quiescent
+    )
+    monkeypatch.setattr(agent_paper_recovery, "inspect_published_monitor_replacement", inspected)
+    monkeypatch.setattr(agent_paper_recovery, "inspect_recovery_readiness", readiness)
+    result = loop.main(
+        ["--repo-root", str(tmp_path), "--env-file", str(env), "--service-recovery-check"]
+    )
+    output = json.loads(capsys.readouterr().out)
+    assert inspected.await_count == 1 and inspected.await_args.args[1] == origin
+    if outcome == "monitor_only":
+        assert result == 0 and output["status"] == "monitor_only"
+        assert output["monitor_only_origin"] == origin[1]
+        assert output["paid_dispatch_ready"] is False
+        assert bark.call_count == quiescent.call_count == 2
+    else:
+        assert result == 1 and output["status"] == "blocked"
+        assert "monitor_only_origin" not in output
 
 
 @pytest.mark.asyncio

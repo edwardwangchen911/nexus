@@ -207,9 +207,9 @@ async def test_monitor_claim_without_known_closure_blocks_pause(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lost_ack", [False, True])
+@pytest.mark.parametrize("monitor_commit", ["confirmed", "lost_ack", "rolled_back"])
 async def test_research_handoff_requires_and_preserves_independent_bark_hold(
-    migrated_database_url, monkeypatch, lost_ack
+    migrated_database_url, monkeypatch, tmp_path, monitor_commit
 ):
     from contextlib import asynccontextmanager
     from datetime import UTC, datetime
@@ -219,8 +219,8 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
     from nexus.agents import research_usage, sol_price_authority
     from nexus.jobs.models import job_input_hash
     from nexus.notifications.durable_sec_gate import DurableSecPublisher, notice_claim_guard
-    from nexus.ops import agent_paper_research_only
-    from nexus.ops.agent_paper_loop import agent_paper_host_identity
+    from nexus.ops import agent_paper_monitor_only, agent_paper_research_only, research_monitor
+    from nexus.ops.agent_paper_loop import AgentPaperLoopAction, agent_paper_host_identity
     from nexus.paper import history_seal, manual_request
     from nexus.paper.host_probe_state import (
         BARK_HOLD_ROUTE,
@@ -279,7 +279,7 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
         @asynccontextmanager
         async def begin(self):
             self.calls += 1
-            lose_this_commit = lost_ack and self.calls == 1
+            lose_this_commit = monitor_commit == "lost_ack" and self.calls == 1
             async with factory.begin() as session:
                 yield session
             if lose_this_commit:
@@ -397,5 +397,115 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
             await require_host_send(session, account, native_research=True)
             with pytest.raises(HostSendBlocked):
                 await require_bark_send(session)
+
+        async with factory.begin() as session:
+            exited_at = await session.scalar(select(func.clock_timestamp()))
+            await record_host_exit(
+                session,
+                worker_id=resumed.worker,
+                started_at=identity["started"],
+                process_version=resumed.version,
+            )
+            digest = await monitor_only_origin_hash(
+                session,
+                account_id=account,
+                operation_id=attempt,
+                worker=resumed.worker,
+                version=resumed.version,
+                exited_at=exited_at,
+                source_is_research=True,
+                source_seal=seal,
+            )
+        successor = uuid4()
+        successor_worker, _ = agent_paper_host_identity(
+            settings, worker_id=f"agent-paper-loop-{successor}", account_id=account
+        )
+        replacement = MonitorReplacement(
+            attempt,
+            resumed.worker,
+            resumed.version,
+            digest,
+            CURRENT_MIGRATION_HEAD,
+            exited_at,
+            seal,
+            source_is_research=True,
+        )
+        shutdown = asyncio.Event()
+        pulses: list[datetime] = []
+        capture = AsyncMock(return_value={"status": "archived"})
+        monkeypatch.setattr(
+            research_monitor, "load_host_settings", AsyncMock(return_value=settings)
+        )
+        monkeypatch.setattr(agent_paper_monitor_only, "refresh_disclosure_observations", capture)
+
+        class MonitorFactory(Factory):
+            @asynccontextmanager
+            async def begin(self):
+                if monitor_commit != "rolled_back":
+                    async with super().begin() as session:
+                        yield session
+                    return
+                self.calls += 1
+                async with factory.begin() as session:
+                    yield session
+                    if self.calls == 1:
+                        raise OSError("synthetic uncommitted monitor activation")
+
+        monkeypatch.setattr(agent_paper_monitor_only, "session_factory", lambda _: MonitorFactory())
+
+        async def wait_for_pulse(_seconds):
+            async with factory.begin() as session:
+                live = await session.scalar(
+                    select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == successor_worker)
+                )
+                current = await latest_probe_state(session, account)
+                assert isinstance(current, MonitorOnlyState)
+                assert current.operation_id == str(successor)
+                assert live is not None and live.started_at == datetime.fromisoformat(
+                    current.started
+                )
+                pulses.append(live.seen_at)
+                with pytest.raises(HostSendBlocked):
+                    await require_host_send(session, account, native_research=True)
+                with pytest.raises(HostSendBlocked):
+                    await require_bark_send(session)
+            if len(pulses) == 3:
+                shutdown.set()
+
+        run = agent_paper_monitor_only.run_monitor_only(
+            settings,
+            account_id=account,
+            calendar_authority_id=uuid4(),
+            repo_root=tmp_path,
+            env_file=tmp_path / ".env.test",
+            operation_id=successor,
+            verify_activation=lambda: None,
+            started_at=datetime.now(UTC),
+            clock=lambda: datetime.now(UTC),
+            shutdown=shutdown,
+            wait_sleep=wait_for_pulse,
+            replacement=replacement,
+        )
+        if monitor_commit == "rolled_back":
+            with pytest.raises(ValueError, match="AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED"):
+                await run
+            assert not pulses
+            capture.assert_not_awaited()
+            async with factory.begin() as session:
+                assert await latest_probe_state(session, account) == resumed
+                assert (
+                    await session.scalar(
+                        select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == successor_worker)
+                    )
+                    is None
+                )
+        else:
+            assert await run is AgentPaperLoopAction.STOP_REQUESTED
+            assert len(pulses) == 3 and pulses == sorted(set(pulses))
+            capture.assert_awaited_once()
+            assert capture.await_args.kwargs["restricted_worker"] == successor_worker
+            with pytest.raises(HostSendBlocked):
+                await DurableSecPublisher(factory, publish_notice)(SimpleNamespace())
+            publish_notice.assert_not_awaited()
     finally:
         await factory.kw["bind"].dispose()

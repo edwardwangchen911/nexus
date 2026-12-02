@@ -88,8 +88,9 @@ def test_recovery_check_cli_is_explicit_read_only_and_masks_failures(
         if fault == "process":
             raise RuntimeError("private-config-canary")
 
-    async def inspect(settings):
+    async def inspect(settings, *, sealed_monitor):
         assert fault == "none"
+        assert sealed_monitor is None
         return {
             "status": "ready",
             "blocking_codes": [],

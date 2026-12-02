@@ -713,6 +713,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--target-model-config-id")
     parser.add_argument("--record-original-nvda-proof")
+    parser.add_argument("--monitor-research-exit-attempt-id")
     args = parser.parse_args(argv)
     if (
         (
@@ -721,6 +722,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         or (args.acknowledge_unconfirmed and args.action != "stop")
         or (args.resume_research_only and args.action != "start")
+        or (
+            args.monitor_research_exit_attempt_id is not None
+            and (
+                args.action != "reconcile-exit"
+                or args.target_model_config_id is not None
+                or args.record_original_nvda_proof is not None
+            )
+        )
         or (
             args.record_original_nvda_proof is not None
             and (
@@ -760,6 +769,14 @@ def main(argv: list[str] | None = None) -> int:
                     *(
                         ["--target-model-config-id", args.target_model_config_id]
                         if args.target_model_config_id is not None
+                        else []
+                    ),
+                    *(
+                        [
+                            "--monitor-research-exit-attempt-id",
+                            args.monitor_research_exit_attempt_id,
+                        ]
+                        if args.monitor_research_exit_attempt_id is not None
                         else []
                     ),
                 ],

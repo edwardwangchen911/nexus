@@ -56,7 +56,7 @@ def _load_service(root: Path) -> ModuleType:
 
 def published_monitor_replacement(
     settings: EngineSettings, repo_root: Path, env_file: Path
-) -> tuple[dict[str, object], str] | None:
+) -> recovery.PublishedMonitorOrigin | None:
     state_path = repo_root / ".secrets/nexus-agent-paper/recovery.json"
     if not state_path.is_file():
         return None
@@ -83,7 +83,7 @@ def published_monitor_replacement(
         allow_retirement_pending=True,
     ):
         raise ValueError(_PREFIX + "SCOPE_INVALID")
-    return cast("tuple[dict[str, object], str]", origin)
+    return cast("recovery.PublishedMonitorOrigin", origin)
 
 
 def _same_config_or_bark_disabled(
@@ -107,7 +107,7 @@ def _is_first_nasdaq_port_append(contents: bytes, old_digest: object) -> bool:
     suffix = re.search(rb"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=([1-9][0-9]{0,4})\n\Z", contents)
     if suffix is None:
         return False
-    original = contents[:suffix.start()]
+    original = contents[: suffix.start()]
     if hashlib.sha256(original).hexdigest() != old_digest:
         return False
     port = suffix[1].decode("ascii")
@@ -248,6 +248,7 @@ def reconcile_managed_exit(
     check_only: bool,
     target_model_config_id: UUID | None = None,
     record_original_nvda_proof: str | None = None,
+    monitor_research_exit_attempt_id: UUID | None = None,
 ) -> dict[str, object]:
     """Hold both locks continuously through committed canonical inspection and proof publish."""
     from nexus.monitoring.original_occupancy import BLOCKED as ORIGINAL_OCCUPANCY_BLOCKED
@@ -269,9 +270,20 @@ def reconcile_managed_exit(
         }
 
     try:
+        research_exit = monitor_research_exit_attempt_id is not None
         if (
             type(check_only) is not bool
             or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", project) is None
+            or (
+                research_exit
+                and (
+                    project != "nexus-fosun-live"
+                    or not isinstance(monitor_research_exit_attempt_id, UUID)
+                    or target_model_config_id is not None
+                    or record_original_nvda_proof is not None
+                    or settings.agent_runtime_mode is not AgentRuntimeMode.RESPONSES
+                )
+            )
         ):
             raise ValueError(_PREFIX + "SCOPE_INVALID")
         service = _load_service(repo_root)
@@ -287,6 +299,8 @@ def reconcile_managed_exit(
             old_attempt = None
             origin_digest = None
             exited_at = None
+            research_exit_at = None
+            sealed_monitor = None
             if (
                 project == "nexus-fosun-live"
                 and target_model_config_id is None
@@ -296,8 +310,16 @@ def reconcile_managed_exit(
                 state = manager.read(repo_root)
                 if state is not None and state.get("attempt") is None:
                     active = state.get("active_attempt")
-                    if isinstance(active, dict) and active.get("runtime_mode") == "monitor_only":
+                    if isinstance(active, dict) and (
+                        active.get("runtime_mode")
+                        == ("research_only" if research_exit else "monitor_only")
+                    ):
                         old_attempt = active
+            if research_exit and (
+                old_attempt is None
+                or old_attempt.get("id") != str(monitor_research_exit_attempt_id)
+            ):
+                raise ValueError(_PREFIX + "SCOPE_INVALID")
             failure = _PREFIX + "PROCESS_UNCONFIRMED"
             if old_attempt is None:
                 recovery.require_recovery_process_quiescence()
@@ -310,14 +332,34 @@ def reconcile_managed_exit(
                     or capture.get("reconciliation_revision") != settings.release_revision
                 ):
                     raise ValueError(_PREFIX + "SCOPE_INVALID")
-                exited_at = datetime.fromtimestamp(
-                    helper.monitor_replacement_exited_at(repo_root, capture), tz=UTC
+                source_exit_at = helper.monitor_replacement_exited_at(
+                    repo_root, capture, **({"research_exit": True} if research_exit else {})
                 )
-                origin_digest = asyncio.run(
-                    recovery.inspect_monitor_replacement(settings, old_attempt, exited_at=exited_at)
-                ).digest
-                failure = _PREFIX + "PROCESS_UNCONFIRMED"
-                recovery.require_monitor_replacement_process_quiescence()
+                exited_at = datetime.fromtimestamp(source_exit_at, tz=UTC)
+                if research_exit:
+                    research_exit_at = source_exit_at
+                    failure = _PREFIX + "PROCESS_UNCONFIRMED"
+                    recovery.require_research_bark_disabled(env_file)
+                    recovery.require_monitor_replacement_process_quiescence()
+                    failure = _PREFIX + "BUSINESS_BLOCKED"
+                    sealed_monitor = asyncio.run(
+                        recovery.inspect_monitor_replacement(
+                            settings,
+                            old_attempt,
+                            source_schema=CURRENT_MIGRATION_HEAD,
+                            exited_at=exited_at,
+                            research_exit=True,
+                        )
+                    )
+                    origin_digest = sealed_monitor.digest
+                else:
+                    origin_digest = asyncio.run(
+                        recovery.inspect_monitor_replacement(
+                            settings, old_attempt, exited_at=exited_at
+                        )
+                    ).digest
+                    failure = _PREFIX + "PROCESS_UNCONFIRMED"
+                    recovery.require_monitor_replacement_process_quiescence()
             if record_original_nvda_proof is not None:
                 from nexus.ops.manual_paper import _require_maintenance_code
                 from nexus.ops.monitor_occupancy_local import record_for_managed_exit
@@ -362,7 +404,12 @@ def reconcile_managed_exit(
                 settings, target = asyncio.run(
                     _price_target(settings, source, env_file, target_model_config_id, capture)
                 )
-            readiness = asyncio.run(recovery.inspect_recovery_readiness(settings))
+            if sealed_monitor is None:
+                readiness = asyncio.run(recovery.inspect_recovery_readiness(settings))
+            else:
+                readiness = asyncio.run(
+                    recovery.inspect_recovery_readiness(settings, sealed_monitor=sealed_monitor)
+                )
             if old_attempt is not None and (
                 readiness.get("status") != "monitor_only"
                 or readiness.get("paid_dispatch_ready") is not False
@@ -395,10 +442,17 @@ def reconcile_managed_exit(
             if old_attempt is None:
                 recovery.require_recovery_process_quiescence()
             else:
+                if research_exit:
+                    recovery.require_research_bark_disabled(env_file)
                 recovery.require_monitor_replacement_process_quiescence()
                 asyncio.run(
                     recovery.inspect_monitor_replacement(
-                        settings, old_attempt, expected=origin_digest, exited_at=exited_at
+                        settings,
+                        old_attempt,
+                        expected=origin_digest,
+                        exited_at=exited_at,
+                        research_exit=research_exit,
+                        source_schema=CURRENT_MIGRATION_HEAD if research_exit else None,
                     )
                 )
             failure = _PREFIX + "UNAVAILABLE"
@@ -412,6 +466,11 @@ def reconcile_managed_exit(
                 readiness=readiness,
                 check_only=check_only,
                 **({"monitor_only_origin": origin_digest} if origin_digest is not None else {}),
+                **(
+                    {"monitor_research_exit_at": research_exit_at}
+                    if research_exit_at is not None
+                    else {}
+                ),
                 **(
                     {"price_target": target, "source_environment": source}
                     if target is not None
