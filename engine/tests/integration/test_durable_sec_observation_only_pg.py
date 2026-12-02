@@ -49,6 +49,9 @@ async def test_observation_only_has_database_fences(migrated_database_url):
         ("new", "observation_ack_unknown"),
         ("new", "committed_observation_ack_unknown"),
         ("new", "observation_ack_lost_after_commit"),
+        ("new", "reviewed_closures"),
+        ("new", "reviewed_closures_other_open"),
+        ("new", "reviewed_closures_missing_observation"),
     ],
 )
 async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
@@ -57,6 +60,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     import json
     from asyncio import to_thread
     from datetime import datetime, timedelta
+    from hashlib import sha256
     from pathlib import Path
     from types import SimpleNamespace
     from uuid import uuid4
@@ -76,6 +80,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     from nexus.monitoring.durable_sec_daily import freeze_durable_sec_pending
     from nexus.ops import durable_sec_index_local
     from nexus.ops import monitor_disclosure_refresh as refresh
+    from nexus.ops import monitor_probe_idle as idle
     from nexus.paper import host_probe_state as probe
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
     from nexus.persistence.models.agents import AgentResearchRunRecord
@@ -118,7 +123,18 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     operation = uuid4()
     worker = f"agent-paper-loop-{operation}:manual:test"
     calendar_id = uuid4()
-    missing_observation = hold in {"observation_ack_unknown", "committed_observation_ack_unknown"}
+    missing_observation = hold in {
+        "observation_ack_unknown",
+        "committed_observation_ack_unknown",
+        "reviewed_closures_missing_observation",
+    }
+    reviewed_bindings = {}
+    reviewed_files = []
+    use_reviewed_closures = hold in {
+        "reviewed_closures",
+        "reviewed_closures_other_open",
+        "reviewed_closures_missing_observation",
+    }
 
     async def check_downgrade_is_refused():
         config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
@@ -235,7 +251,76 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 same=False,
                 expected=None,
             )
-            if hold in {"other_rule_open", "other_rule_unknown", "other_rule_closed"}:
+            if use_reviewed_closures:
+                original = (
+                    b'{"status": "unavailable", "code": "IDENTITY_COLLECTION_FAILED", '
+                    b'"stage": "directory", "requests": 1, "authority_registered": false, '
+                    b'"execution_locked": true}'
+                )
+                assert sha256(original).hexdigest() == idle._DIRECTORY_FAILURE_RECEIPT_SHA256
+                for minutes in (10, 5):
+                    old_operation = str(uuid4())
+                    archive = (
+                        tmp_path
+                        / ".secrets"
+                        / "research-monitor-collections"
+                        / f"index-0001045810-{old_operation}"
+                    )
+                    archive.mkdir(mode=0o700, parents=True)
+                    archive.parent.chmod(0o700)
+                    archive.parent.parent.chmod(0o700)
+                    original_file = archive / "result.json"
+                    original_file.write_bytes(original)
+                    original_file.chmod(0o600)
+                    reviewed_files.append(original_file)
+                    old_claim = {
+                        "account_id": str(pointer.account_id),
+                        "operation_id": old_operation,
+                        "scheduled_at": (bucket - timedelta(minutes=minutes)).isoformat(),
+                        "listed_history": True,
+                        "issuer_cik": "0001045810",
+                        "archive_dir": str(archive),
+                    }
+                    claimed = await append_audit_event(
+                        session,
+                        actor_id="research-monitor",
+                        action=refresh.CLAIM,
+                        schema_version=refresh.SCHEMA,
+                        occurred_at=now,
+                        payload=old_claim,
+                    )
+                    finished = await append_audit_event(
+                        session,
+                        actor_id="research-monitor",
+                        action=refresh.RESULT,
+                        schema_version=refresh.SCHEMA,
+                        occurred_at=now,
+                        payload={
+                            **old_claim,
+                            "status": "failed",
+                            "reason": "SEC_INDEX_REFRESH_FAILED",
+                            "provider_requests": None,
+                        },
+                    )
+                    binding = job_input_hash(
+                        {
+                            "claim_id": str(claimed.id),
+                            "claim_hash": claimed.event_hash,
+                            "result_id": str(finished.id),
+                            "result_hash": finished.event_hash,
+                            "original_receipt_sha256": idle._DIRECTORY_FAILURE_RECEIPT_SHA256,
+                        }
+                    )
+                    reviewed_bindings[binding] = str(finished.id)
+                monkeypatch.setattr(
+                    idle, "_REVIEWED_DIRECTORY_FAILURES", frozenset(reviewed_bindings)
+                )
+            if hold in {
+                "other_rule_open",
+                "other_rule_unknown",
+                "other_rule_closed",
+                "reviewed_closures_other_open",
+            }:
                 past_claim = {
                     "operation_id": str(uuid4()),
                     "instrument_id": str(uuid4()),
@@ -250,7 +335,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     occurred_at=now,
                     payload=past_claim,
                 )
-                if hold != "other_rule_open":
+                if hold not in {"other_rule_open", "reviewed_closures_other_open"}:
                     settled_count = None if hold == "other_rule_unknown" else 1
                     await append_audit_event(
                         session,
@@ -350,6 +435,44 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
 
             monkeypatch.setattr(host, "record_restricted_discovery", capture_before_lost_ack)
             monkeypatch.setattr(SessionTransaction, "commit", commit_without_ack)
+        if hold == "reviewed_closures":
+            async with factory.begin() as session:
+                with pytest.raises(ValueError, match="HOST_READ_PROBE_STATE_INVALID"):
+                    await idle.require_monitor_probe_idle(session, pointer.account_id)
+                for check in (
+                    lambda: probe.require_host_admitting(session, pointer.account_id),
+                    lambda: probe.require_host_send(
+                        session, pointer.account_id, native_research=True
+                    ),
+                    lambda: probe.require_bark_send(session),
+                    lambda: probe.require_monitor_only_capture(session, pointer.account_id, worker),
+                ):
+                    with pytest.raises(ValueError, match="MANUAL_HOST_NOT_READY"):
+                        await check()
+            evidence_file = reviewed_files[-1]
+            verified_bytes = evidence_file.read_bytes()
+            for changed in (False, True):
+                evidence_file.unlink()
+                if changed:
+                    evidence_file.write_bytes(
+                        verified_bytes.replace(b'"requests": 1', b'"requests": 2')
+                    )
+                    evidence_file.chmod(0o600)
+                rejected = await invoke(
+                    scheduled_at=bucket,
+                    calendar_id=calendar_id,
+                    restricted_worker=worker,
+                    expected_probe=expected_probe,
+                )
+                assert rejected["provider_requests"] == 0 and not calls
+                assert rejected["items"] and all(
+                    item == {"status": "unknown", "reason": "SEC_BASELINE_SCOPE_UNAVAILABLE"}
+                    for item in rejected["items"]
+                )
+                if not changed:
+                    evidence_file.write_bytes(verified_bytes)
+                    evidence_file.chmod(0o600)
+            evidence_file.write_bytes(verified_bytes)
         result = await invoke(
             scheduled_at=bucket,
             calendar_id=calendar_id,
@@ -454,7 +577,12 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 async with factory() as session:
                     assert await probe.latest_probe_state(session, pointer.account_id) == state
             return
-        if hold in {"other_rule_open", "other_rule_unknown", "stale_proof"}:
+        if hold in {
+            "other_rule_open",
+            "other_rule_unknown",
+            "stale_proof",
+            "reviewed_closures_other_open",
+        }:
             assert not calls and result["provider_requests"] == 0
             async with factory() as session:
                 assert await session.scalar(select(SecDiscoveryCheck)) is None
@@ -502,6 +630,24 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             assert check.observation["observation_receipt_id"] == str(receipt.id)
             if hold is not None:
                 assert receipt.payload["restricted_probe_total"] == state.total
+            if use_reviewed_closures:
+                evidence = {
+                    "proof_version": "sec_directory_failure_closure_v1",
+                    "archive_sha256": idle._DIRECTORY_FAILURE_RECEIPT_SHA256,
+                    "result_bindings": reviewed_bindings,
+                }
+                assert receipt.payload["reviewed_legacy_closure"] == evidence
+                claim = await session.scalar(
+                    select(AuditEvent).where(
+                        AuditEvent.action == refresh.CLAIM,
+                        AuditEvent.payload["operation_id"].astext
+                        == receipt.payload["operation_id"],
+                    )
+                )
+                assert claim.payload["reviewed_legacy_closure"] == evidence
+                for result_id in reviewed_bindings.values():
+                    old_result = await session.get(AuditEvent, result_id)
+                    assert old_result.payload["provider_requests"] is None
             assert await session.scalar(select(func.count()).select_from(Job)) == job_count
             assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
             assert await session.scalar(select(func.count()).select_from(SecNotificationClaim)) == 0

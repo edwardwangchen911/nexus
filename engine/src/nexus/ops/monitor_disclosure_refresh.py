@@ -161,6 +161,8 @@ async def _claim(
     expected_probe: "ResearchOnlyState | None" = None,
     wait_for_account: bool = False,
 ) -> dict[str, object] | None:
+    if expected_probe is not None and restricted_worker != expected_probe.worker:
+        raise ValueError("MONITOR_SCOPE_INVALID")
     now, instruments = await _scope(
         session,
         settings,
@@ -181,10 +183,13 @@ async def _claim(
         await require_monitor_only_capture(
             session, account_id, restricted_worker, expected_probe=expected_probe
         )
+    reviewed_closure = None
     if expected_probe is None:
         await require_held_disclosure_closed(session, account_id)
     else:
-        await require_monitor_probe_idle(session, account_id)
+        reviewed_closure = await require_monitor_probe_idle(
+            session, account_id, continuation_repo_root=repo_root
+        )
     if instrument_id not in instruments:
         return None
     await lock_security(session, account_id=account_id, instrument_id=instrument_id)
@@ -202,6 +207,7 @@ async def _claim(
             candidate_keys=candidate_keys,
             restricted_scope=(restricted_worker, calendar_id) if restricted_worker else None,
             restricted_probe_total=expected_probe.total if expected_probe is not None else None,
+            reviewed_closure=reviewed_closure,
         )
     if restricted_worker is not None:
         return None

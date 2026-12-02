@@ -25,6 +25,7 @@ REVIEW_MATERIAL_SCHEMA_REVISIONS = frozenset(
         "0141_sol_price_authority",
         "0142_off_session_single_sol",
         "0143_frozen_sol_reserve",
+        "0144_sec_probe_hold",
     }
 )
 
