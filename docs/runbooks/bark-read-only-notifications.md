@@ -57,6 +57,7 @@ SPY 可使用收盘后、摘要冻结前已持久化的合格当日日线。两�
   `0.0.0.0`，不做路由器端口转发、Cloudflare Tunnel 或公网反向代理。完成后立即恢复稳态。
 - Bark 官方加密设置选择 AES-128-CBC；key 必须与 `infra/.env.local` 中的值一致且恰好 16 个 ASCII 字符。
 - device key 与加密 key 只写入受保护且 Git 忽略的 `infra/.env.local` 和 Bark App，不写入命令参数、聊天、日志、数据库或 Git。
+- Bark v2.3.5 的请求日志包含 URL 和请求体。Compose 为 Bark Server 使用 `logging.driver: "none"`，避免 Docker 保存这些请求日志。用 `/ping` 核对服务健康，用 NEXUS 的 outbox、尝试回执和固定失败原因核对投递。已有容器切换前先保全需要留存的旧证据，切换时保持通知 worker 停止。
 
 官方协议依据：[Bark V2 API](https://github.com/Finb/bark-server/blob/master/docs/API_V2.md)、
 [加密说明](https://github.com/Finb/Bark/blob/master/docs/en-us/encryption.md)、
