@@ -34,6 +34,15 @@ if TYPE_CHECKING:
     from nexus.ops.agent_paper_loop import AgentPaperLoopAction
 
 
+def sec_only_coordinator(
+    capture: Callable[[datetime], Awaitable[object]],
+) -> PriceMonitorCoordinator:
+    async def no_scan() -> object:
+        return {"status": "disabled", "model_requests": 0, "provider_requests": 0}
+
+    return PriceMonitorCoordinator(no_scan, prepare=capture)
+
+
 def _report_pulse_failure(phase: str, started: int, error: Exception) -> None:
     try:
         code = (
@@ -184,10 +193,7 @@ async def run_monitor_only(
             restricted_worker=worker,
         )
 
-    async def no_scan() -> object:
-        return {"status": "disabled", "model_requests": 0, "provider_requests": 0}
-
-    monitor = PriceMonitorCoordinator(no_scan, prepare=capture)
+    monitor = sec_only_coordinator(capture)
     try:
         while not shutdown.is_set():
             phase, phase_started = "activation", monotonic_ns()

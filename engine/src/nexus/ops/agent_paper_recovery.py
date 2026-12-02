@@ -20,6 +20,7 @@ from nexus.agents.sol_price_authority import PRICE_ERRORS, require_sol_paid_pric
 from nexus.backtest.universe import universe_definition_parse_scope
 from nexus.market.current_identity import identity_parse_scope
 from nexus.ops.agent_paper_once import _validate_local_database
+from nexus.ops.monitor_probe_idle import require_held_disclosure_closed
 from nexus.paper.candidate_batch import load_agent_paper_candidate_batch
 from nexus.paper.host_probe_state import MonitorReplacement, monitor_only_origin_hash
 from nexus.paper.manual_entry import manual_host_scope
@@ -283,6 +284,11 @@ async def inspect_recovery_readiness(
                     or not _recovery_model_identity_matches(model, now, sol=sol)
                 ):
                     raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                stage, started = "sec_observation_closeout", monotonic_ns()
+                try:
+                    await require_held_disclosure_closed(session, account.id)
+                except ValueError as error:
+                    raise ValueError("MONITOR_ACCOUNT_BUSY_OR_UNKNOWN") from error
                 stage, started = "daily_budget_scope", monotonic_ns()
                 from nexus.paper.single_sol_compat import inspect_service_budget_scope
 

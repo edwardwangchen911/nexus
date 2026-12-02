@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -43,10 +43,14 @@ from nexus.persistence.session import session_factory
 from nexus.research.sec_exhibit_storage import configured_exhibit_store
 from nexus.settings import EngineSettings
 
+if TYPE_CHECKING:
+    from nexus.paper.host_probe_state import ResearchOnlyState
+
 CLAIM = "research.monitor.disclosure_refresh_claimed"
 RESULT = "research.monitor.disclosure_refresh_result"
 SCHEMA = "monitor_disclosure_refresh_v1"
 FEED = "sec_disclosure_index"
+OBSERVATION_WRITE_UNCONFIRMED = "SEC_OBSERVATION_WRITE_UNCONFIRMED"
 TOTAL_TIMEOUT_SECONDS = 90
 # SEC observation refresh runs before the remaining host preparation and scan.
 # Reserve their full 240s + 8s budgets within the unchanged 300s source window.
@@ -154,8 +158,11 @@ async def _claim(
     contact: str | None,
     candidate_keys: tuple[str, ...] = (),
     restricted_worker: str | None = None,
+    expected_probe: "ResearchOnlyState | None" = None,
     wait_for_account: bool = False,
 ) -> dict[str, object] | None:
+    if expected_probe is not None and restricted_worker != expected_probe.worker:
+        raise ValueError("MONITOR_SCOPE_INVALID")
     now, instruments = await _scope(
         session,
         settings,
@@ -164,12 +171,25 @@ async def _claim(
         scheduled,
         wait_for_account=wait_for_account,
     )
+    from nexus.ops.monitor_probe_idle import (
+        require_held_disclosure_closed,
+        require_monitor_probe_idle,
+    )
     from nexus.paper.host_probe_state import require_host_admitting, require_monitor_only_capture
 
     if restricted_worker is None:
         await require_host_admitting(session, account_id)
     else:
-        await require_monitor_only_capture(session, account_id, restricted_worker)
+        await require_monitor_only_capture(
+            session, account_id, restricted_worker, expected_probe=expected_probe
+        )
+    reviewed_closure = None
+    if expected_probe is None:
+        await require_held_disclosure_closed(session, account_id)
+    else:
+        reviewed_closure = await require_monitor_probe_idle(
+            session, account_id, continuation_repo_root=repo_root
+        )
     if instrument_id not in instruments:
         return None
     await lock_security(session, account_id=account_id, instrument_id=instrument_id)
@@ -186,6 +206,8 @@ async def _claim(
             contact=contact,
             candidate_keys=candidate_keys,
             restricted_scope=(restricted_worker, calendar_id) if restricted_worker else None,
+            restricted_probe_total=expected_probe.total if expected_probe is not None else None,
+            reviewed_closure=reviewed_closure,
         )
     if restricted_worker is not None:
         return None
@@ -358,6 +380,7 @@ async def refresh_disclosure_observations(
     candidate_hints: dict[UUID, tuple[str, ...]] | None = None,
     only_instrument: UUID | None = None,
     restricted_worker: str | None = None,
+    expected_probe: "ResearchOnlyState | None" = None,
 ) -> dict[str, object]:
     """Refresh exact installed issuers once; failures never authorize research or execution."""
     if (
@@ -365,7 +388,9 @@ async def refresh_disclosure_observations(
         or settings.agent_paper_formal_model_config_id is None
     ):
         return _result("disabled")
-    if account_id != settings.agent_paper_account_id:
+    if account_id != settings.agent_paper_account_id or (
+        expected_probe is not None and restricted_worker != expected_probe.worker
+    ):
         return _result("blocked", reason="MONITOR_SCOPE_INVALID")
     scheduled_at = require_utc(scheduled_at)
     if _bucket(scheduled_at) != scheduled_at:
@@ -431,6 +456,7 @@ async def refresh_disclosure_observations(
                             contact=contact,
                             candidate_keys=(candidate_hints or {}).get(instrument, ()),
                             restricted_worker=restricted_worker,
+                            expected_probe=expected_probe,
                             wait_for_account=True,
                         ),
                     )
@@ -585,6 +611,7 @@ async def refresh_disclosure_observations(
                     from nexus.monitoring.durable_sec_host import record_restricted_discovery
 
                     point = "discovery"
+                    observation_ready = False
                     try:
                         async with (
                             account_transaction_turn(settings),
@@ -600,16 +627,34 @@ async def refresh_disclosure_observations(
                                 scheduled_at=scheduled_at,
                                 worker=restricted_worker,
                                 operation_id=UUID(str(claim["operation_id"])),
+                                expected_probe=expected_probe,
                             )
+                            observation_ready = True
                         item["check_id"] = str(check.id)
-                    except (ValueError, OSError, SQLAlchemyError) as error:
+                    except Exception as error:
                         # Keep the committed collection receipt; never retry the write
                         # or infer a check outcome from a missing acknowledgement.
                         _report_refresh_failure(scheduled_at, point, error)
+                        if expected_probe is not None and (
+                            observation_ready or not isinstance(error, ValueError)
+                        ):
+                            return _result(
+                                "unknown",
+                                reason=OBSERVATION_WRITE_UNCONFIRMED,
+                                provider_requests=requests,
+                                items=items,
+                            )
+                        if not isinstance(error, ValueError | OSError | SQLAlchemyError):
+                            raise
     except TimeoutError as error:
         _report_refresh_failure(scheduled_at, point, error)
         return _result(
-            "unknown", reason="SEC_INDEX_REFRESH_TIMEOUT", provider_requests=None, items=items
+            "unknown",
+            reason=OBSERVATION_WRITE_UNCONFIRMED
+            if expected_probe is not None and point == "discovery"
+            else "SEC_INDEX_REFRESH_TIMEOUT",
+            provider_requests=None,
+            items=items,
         )
     except Exception as error:
         missed = (
