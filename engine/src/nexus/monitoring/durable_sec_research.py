@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexus.audit.service import append_audit_event
 from nexus.domain.ids import new_uuid7
 from nexus.domain.time import require_utc
+from nexus.market.current_identity import identity_parse_scope
 from nexus.monitoring.durable_sec_storage import _lock, _time, rule_state
 from nexus.monitoring.source_qualification import load_qualified_source
 from nexus.persistence.models.data import DataSnapshot
@@ -33,8 +34,10 @@ from nexus.persistence.models.sec_research import (
     SecEventConsumptionReceipt,
     SecEventResearchBinding,
 )
+from nexus.research.artifact_read_scope import artifact_read_scope
 from nexus.research.sec_disclosure_index import SecIndexEntry
 from nexus.research.sec_exhibit_storage import configured_exhibit_store
+from nexus.workbench.evidence_read_scope import evidence_read_scope
 
 POLICY = "durable_sec_research_binding_v1"
 ROUTING = "durable_research_v2"
@@ -241,9 +244,12 @@ async def prepare_durable_sec_research_batch(
     proposal = await _bound_proposal(session, plan, now)
     if proposal.issuer_cik != rule.issuer_cik:
         raise ValueError(INVALID)
-    qualified = await load_qualified_source(
-        session, account_id=account_id, output_id=plan.source_output_id, now=now
-    )
+    # The source reader revalidates nested material several times. Share exact
+    # originals within that read and restore the store before preparing a batch.
+    with identity_parse_scope(), evidence_read_scope(session), artifact_read_scope(session):
+        qualified = await load_qualified_source(
+            session, account_id=account_id, output_id=plan.source_output_id, now=now
+        )
     if qualified.run.id != plan.source_run_id or qualified.output.content_hash != plan.source_hash:
         raise ValueError(INVALID)
     from nexus.research.durable_sec_index_storage import SOURCE, read_durable_index_capture

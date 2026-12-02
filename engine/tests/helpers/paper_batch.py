@@ -157,7 +157,7 @@ async def seed_paper_batch(
                     version="paper-batch-v1",
                     source="fixture",
                     range_start=month_start,
-                    range_end=max(month_end, calendar_through or month_end),
+                    range_end=max(month_end, execution_session, calendar_through or month_end),
                     query_parameters={},
                     completeness_status="complete",
                     content_hash="a" * 64,
