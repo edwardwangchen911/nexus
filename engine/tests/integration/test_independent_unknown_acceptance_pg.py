@@ -627,11 +627,11 @@ async def test_independent_acceptance_preserves_native_facts_and_history_gates(
                     (ReadTimeoutError(endpoint_url=endpoint), "sec_baseline_storage_read_timeout"),
                     (
                         ProviderObjectIOUnavailable("OBJECT_IO_DEADLINE_EXCEEDED"),
-                        "sec_baseline_storage_unavailable",
+                        "sec_baseline_storage_deadline_exceeded",
                     ),
                     (
                         ProviderObjectIOUnavailable("OBJECT_IO_SATURATED"),
-                        "sec_baseline_storage_unavailable",
+                        "sec_baseline_storage_saturated",
                     ),
                     (None, "sec_baseline_rejected"),
                 )

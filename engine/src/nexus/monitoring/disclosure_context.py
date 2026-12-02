@@ -181,8 +181,14 @@ async def validate_disclosure_baseline(
     except (store_errors.ConnectionError, store_errors.ConnectionClosedError):
         probe_terminal_proof_step("sec_baseline_storage_connection")
         return False
-    except ProviderObjectIOUnavailable:
-        probe_terminal_proof_step("sec_baseline_storage_unavailable")
+    except ProviderObjectIOUnavailable as error:
+        match error.error_code:
+            case "OBJECT_IO_SATURATED":
+                probe_terminal_proof_step("sec_baseline_storage_saturated")
+            case "OBJECT_IO_DEADLINE_EXCEEDED":
+                probe_terminal_proof_step("sec_baseline_storage_deadline_exceeded")
+            case _:
+                probe_terminal_proof_step("sec_baseline_storage_unavailable")
         return False
     except Exception:
         probe_terminal_proof_step("sec_baseline_rejected")
