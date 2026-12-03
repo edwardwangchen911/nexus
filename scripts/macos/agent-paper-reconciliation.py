@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -73,23 +74,36 @@ def _reject(suffix):
 def _target(evidence):
     if (
         type(evidence.get("version")) is not int
-        or evidence["version"] not in {1, 2, 3, 4, 5}
+        or evidence["version"] not in {1, 2, 3, 4, 5, 6}
         or evidence.get("historical_effects") != "not_determined"
         or evidence.get("business_disposition") != "unchanged"
         or evidence.get("execution_locked") is not True
         or evidence.get("replay_authorized") is not False
     ):
         _reject("PROOF_INVALID")
-    if evidence["version"] == 5:
+    if evidence["version"] in {5, 6}:
         capture = evidence.get("capture", {})
         producer = capture.get("producer", {})
         observed = evidence.get("observed_readiness", {})
+        research_exit = evidence["version"] == 6
+        exited_at = evidence.get("monitor_research_exit_at")
         if (
             "recovery_target" in evidence
             or "pending_attempt" in producer
-            or producer.get("active_attempt", {}).get("runtime_mode") != "monitor_only"
+            or producer.get("active_attempt", {}).get("runtime_mode")
+            != ("research_only" if research_exit else "monitor_only")
             or type(capture.get("exit_code")) is not int
             or capture["exit_code"] in {0, 75}
+            or (
+                research_exit
+                and (
+                    capture["exit_code"] != 1
+                    or type(exited_at) is not float
+                    or not math.isfinite(exited_at)
+                    or exited_at <= 0
+                )
+            )
+            or (not research_exit and "monitor_research_exit_at" in evidence)
             or not re.fullmatch(r"[0-9a-f]{40}", str(capture.get("reconciliation_revision")))
             or not re.fullmatch(r"[0-9a-f]{64}", str(evidence.get("monitor_only_origin")))
             or observed.get("status") != "monitor_only"
@@ -265,7 +279,7 @@ def validate_target_readiness(service, root, state, checked):
         checked.get("paid_dispatch_ready") is not False or target is not None
     ):
         _reject("BUSINESS_BLOCKED")
-    if proof["version"] == 5 and (
+    if proof["version"] in {5, 6} and (
         checked.get("monitor_only_origin") != proof["monitor_only_origin"]
         or checked.get("scope_hash") != proof["observed_readiness"].get("scope_hash")
     ):
@@ -432,14 +446,21 @@ def capture_exit(service, recovery, root, env_file, project):
     }
 
 
-def monitor_replacement_exited_at(root, capture):
+def monitor_replacement_exited_at(root, capture, *, research_exit=False):
     producer = capture["producer"]
     attempt = producer["active_attempt"]
     path = root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(attempt['id'])}.json"
     first = path.lstat()
     receipt, digest = _read(path)
     if (
-        attempt.get("runtime_mode") != "monitor_only"
+        attempt.get("runtime_mode") != ("research_only" if research_exit else "monitor_only")
+        or (
+            research_exit
+            and (
+                capture.get("exit_code") != 1
+                or not re.fullmatch(r"[0-9a-f]{64}", str(attempt.get("clean_monitor_seal")))
+            )
+        )
         or receipt.get("phase") != "exited"
         or receipt.get("reason") != "unclassified"
         or digest != producer["receipt_sha256"]
@@ -589,6 +610,7 @@ def publish_exit(
     price_target=None,
     source_environment=None,
     monitor_only_origin=None,
+    monitor_research_exit_at=None,
 ):
     monitor_only = readiness.get("status") == "monitor_only"
     if (
@@ -609,6 +631,12 @@ def publish_exit(
         _reject("BUSINESS_BLOCKED")
     if monitor_only_origin is not None and not monitor_only:
         _reject("BUSINESS_BLOCKED")
+    if monitor_research_exit_at is not None and (
+        monitor_only_origin is None
+        or monitor_replacement_exited_at(root, capture, research_exit=True)
+        != monitor_research_exit_at
+    ):
+        _reject("BINDING_CHANGED")
     if "pending_attempt" in capture["producer"]:
         if price_target is not None:
             _reject("STATE_INVALID")
@@ -677,6 +705,7 @@ def publish_exit(
         if (
             _target(evidence) != recovery_target
             or evidence.get("monitor_only_origin") != monitor_only_origin
+            or evidence.get("monitor_research_exit_at") != monitor_research_exit_at
         ):
             _reject("SCHEMA_MISMATCH")
         _matching_pointer(state, attempt_id, digest)
@@ -702,7 +731,7 @@ def publish_exit(
     else:
         version = 4 if price_target is not None else 1 if recovery_target is None else 2
         if monitor_only_origin is not None:
-            version = 5
+            version = 6 if monitor_research_exit_at is not None else 5
         evidence = {
             "version": version,
             "capture": capture,
@@ -718,6 +747,8 @@ def publish_exit(
             evidence["recovery_target"] = recovery_target
         if monitor_only_origin is not None:
             evidence["monitor_only_origin"] = monitor_only_origin
+        if monitor_research_exit_at is not None:
+            evidence["monitor_research_exit_at"] = monitor_research_exit_at
         _target(evidence)
         _publish(target, evidence)
         _, digest = _read(target)
@@ -761,7 +792,7 @@ def qualified_exit(
     if pointer.get("consumed_by") is not None:
         return False
     _validate_original(root, state, pointer)
-    if evidence["version"] == 5 and (
+    if evidence["version"] in {5, 6} and (
         service._checkout_revision(root) != evidence["capture"]["reconciliation_revision"]
     ):
         _reject("BINDING_CHANGED")
@@ -874,7 +905,11 @@ def _validate_consumption_binding(root, state, attempt):
     if attempt.get("old_instance") != state.get("instance"):
         _reject("BINDING_CHANGED")
     evidence = _validate_original(root, state, pointer)
-    if evidence["version"] == 5 and attempt.get("runtime_mode") != "monitor_only":
+    if evidence["version"] in {5, 6} and attempt.get("runtime_mode") != "monitor_only":
+        _reject("BINDING_CHANGED")
+    if evidence["version"] == 6 and (
+        attempt.get("revision") != evidence["capture"]["reconciliation_revision"]
+    ):
         _reject("BINDING_CHANGED")
     target = _target(evidence)
     if target is not None and (
@@ -890,7 +925,7 @@ def monitor_replacement_origin(root, state, revision, *, attempt=None):
     if pointer is None:
         return None
     evidence = _bound_proof(root, state)
-    if evidence["version"] != 5:
+    if evidence["version"] not in {5, 6}:
         return None
     if attempt is None:
         _validate_original(root, state, pointer)
@@ -901,7 +936,10 @@ def monitor_replacement_origin(root, state, revision, *, attempt=None):
     capture = evidence["capture"]
     if capture.get("reconciliation_revision") != revision:
         _reject("BINDING_CHANGED")
-    return capture["producer"]["active_attempt"], evidence["monitor_only_origin"]
+    origin = capture["producer"]["active_attempt"], evidence["monitor_only_origin"]
+    if evidence["version"] == 6:
+        return (*origin, evidence["monitor_research_exit_at"])
+    return origin
 
 
 def validate_pending_activation(root, state, attempt):
@@ -973,6 +1011,11 @@ def _validate_original(root, state, pointer):
         _reject("BINDING_CHANGED")
     _, receipt_hash = _read(receipt_path)
     if pending.exists() or pending.is_symlink() or receipt_hash != producer.get("receipt_sha256"):
+        _reject("BINDING_CHANGED")
+    if evidence["version"] == 6 and (
+        monitor_replacement_exited_at(root, evidence["capture"], research_exit=True)
+        != evidence["monitor_research_exit_at"]
+    ):
         _reject("BINDING_CHANGED")
     return evidence
 
@@ -1356,7 +1399,7 @@ def validate_unused_prior_boot(root, state, current_boot):
         return
     if current_boot == state["boot"] or state.get("attempt") is not None:
         _reject("STATE_INVALID")
-    if _validate_original(root, state, pointer)["version"] == 5:
+    if _validate_original(root, state, pointer)["version"] in {5, 6}:
         _reject("BINDING_CHANGED")
     return pointer
 

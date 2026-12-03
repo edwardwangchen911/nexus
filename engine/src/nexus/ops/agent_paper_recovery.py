@@ -55,6 +55,8 @@ _KNOWN_CODES = frozenset(
     }
 )
 
+type PublishedMonitorOrigin = tuple[dict[str, object], str] | tuple[dict[str, object], str, float]
+
 
 def require_recovery_process_quiescence() -> None:
     """Reuse exact SDK process identity checks; never stop or acknowledge a process."""
@@ -114,6 +116,7 @@ async def inspect_monitor_replacement(
     exited_at: datetime | None = None,
     source_schema: str | None = None,
     clean_stop: str | None = None,
+    research_exit: bool = False,
 ) -> MonitorReplacement:
     from nexus.ops.agent_paper_loop import agent_paper_host_identity
     from nexus.paper.history_seal import read_aapl_monitor_seal, terminal_proof_read_scope
@@ -125,7 +128,16 @@ async def inspect_monitor_replacement(
         account is None
         or not native_runtime_matches(settings)
         or old_attempt.get("runtime_mode") not in {"monitor_only", "research_only"}
-        or (source_is_research and clean_stop is None)
+        or (source_is_research and clean_stop is None and not research_exit)
+        or (
+            research_exit
+            and (
+                not source_is_research
+                or clean_stop is not None
+                or exited_at is None
+                or source_schema != CURRENT_MIGRATION_HEAD
+            )
+        )
         or not isinstance(revision, str)
         or re.fullmatch(r"[0-9a-f]{40}", revision) is None
     ):
@@ -155,7 +167,7 @@ async def inspect_monitor_replacement(
                 if source_is_research
                 else None,
             )
-            if clean_stop is not None:
+            if clean_stop is not None or research_exit:
                 now = await session.scalar(select(func.clock_timestamp()))
                 if not isinstance(now, datetime):
                     raise ValueError("AGENT_PAPER_RECOVERY_UNAVAILABLE")
@@ -164,11 +176,14 @@ async def inspect_monitor_replacement(
                         session, account_id=account, now=now, read_only=True
                     )
                 if seal is not None and (
-                    (seal.payload.get("clean_stop"), seal.payload.get("monitor_hold"))
+                    clean_stop is not None
+                    and (seal.payload.get("clean_stop"), seal.payload.get("monitor_hold"))
                     == (clean_stop, digest)
                     or old_attempt.get("clean_monitor_seal") == seal.event_hash
                 ):
                     sealed = seal.event_hash
+            if research_exit and sealed is None:
+                raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
         if expected is not None and digest != expected:
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
         return MonitorReplacement(
@@ -184,6 +199,21 @@ async def inspect_monitor_replacement(
         )
     finally:
         await factory.kw["bind"].dispose()
+
+
+async def inspect_published_monitor_replacement(
+    settings: EngineSettings, origin: PublishedMonitorOrigin
+) -> MonitorReplacement:
+    if len(origin) == 2:
+        return await inspect_monitor_replacement(settings, origin[0], expected=origin[1])
+    return await inspect_monitor_replacement(
+        settings,
+        origin[0],
+        expected=origin[1],
+        source_schema=CURRENT_MIGRATION_HEAD,
+        exited_at=datetime.fromtimestamp(origin[2], tz=UTC),
+        research_exit=True,
+    )
 
 
 def _recovery_model_identity_matches(

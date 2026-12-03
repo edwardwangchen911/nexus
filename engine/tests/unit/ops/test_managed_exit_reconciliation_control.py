@@ -93,6 +93,103 @@ def test_reconciliation_check_does_not_rewrite_old_activation_or_start(tmp_path)
     assert starts(root) == []
 
 
+def test_research_exit_proof_binds_original_timestamp_and_forbids_paid_start(tmp_path, monkeypatch):
+    import os
+    from uuid import uuid4
+
+    from nexus.ops.managed_exit_reconciliation import _load_service
+
+    root, env, state_path, receipt_path = ended_activated_host(tmp_path)
+    for name in ("HOME", "PATH"):
+        monkeypatch.setenv(name, env[name])
+    original = json.loads(state_path.read_text())
+    old = original["active_attempt"]
+    old.update(
+        runtime_mode="research_only",
+        clean_monitor_stop="a" * 64,
+        clean_monitor_stop_hold="b" * 64,
+        clean_monitor_seal="c" * 64,
+    )
+    original["attempts"][-1] = old
+    state_path.write_text(json.dumps(original))
+    receipt = json.loads(receipt_path.read_text())
+    receipt.update(phase="exited", reason="unclassified")
+    receipt_path.write_text(json.dumps(receipt))
+    original_receipt = receipt_path.read_bytes()
+    service = _load_service(root)
+    manager = service._recovery_module()
+    helper = service._reconciliation_module()
+    env_file = root / "infra/.env.test"
+    capture = helper.capture_exit(service, manager, root, env_file, "nexus-test")
+    with pytest.raises(ValueError, match="BINDING_CHANGED"):
+        helper.monitor_replacement_exited_at(root, capture)
+    exited_at = helper.monitor_replacement_exited_at(root, capture, research_exit=True)
+    readiness = {
+        "status": "monitor_only",
+        "paid_dispatch_ready": False,
+        "blocking_codes": [],
+        "execution_locked": True,
+        "external_requests": 0,
+        "migration_head": CURRENT_MIGRATION_HEAD,
+        "scope_hash": "e" * 64,
+        "monitor_only_origin": "d" * 64,
+    }
+    for check_only in (True, False):
+        proof = helper.publish_exit(
+            service,
+            manager,
+            root,
+            env_file,
+            "nexus-test",
+            capture=capture,
+            readiness=readiness,
+            check_only=check_only,
+            monitor_only_origin="d" * 64,
+            monitor_research_exit_at=exited_at,
+        )
+        assert proof["status"] == ("eligible_at_check" if check_only else "reconciled")
+        if check_only:
+            assert json.loads(state_path.read_text()) == original
+    state = manager.read(root)
+    assert state["active_attempt"] == old
+    assert receipt_path.read_bytes() == original_receipt
+    assert helper.monitor_replacement_origin(root, state, capture["reconciliation_revision"]) == (
+        old,
+        "d" * 64,
+        exited_at,
+    )
+    helper.validate_target_readiness(service, root, state, readiness)
+    with pytest.raises(ValueError, match="BUSINESS_BLOCKED"):
+        helper.validate_target_readiness(
+            service, root, state, readiness | {"status": "ready", "paid_dispatch_ready": True}
+        )
+    pointer = state["exit_reconciliation"]
+    attempt = {
+        "id": str(uuid4()),
+        "generation": str(uuid4()),
+        "old_instance": state["instance"],
+        "runtime_mode": "monitor_only",
+        "revision": capture["reconciliation_revision"],
+        "exit_reconciliation_sha256": pointer["evidence_sha256"],
+    }
+    pointer.update(consumed_by=attempt["id"], enable_generation=attempt["generation"])
+    assert helper.monitor_replacement_origin(root, state, attempt["revision"], attempt=attempt) == (
+        old,
+        "d" * 64,
+        exited_at,
+    )
+    for changed in ({"runtime_mode": "research_only"}, {"revision": "9" * 40}):
+        with pytest.raises(ValueError, match="BINDING_CHANGED"):
+            helper.monitor_replacement_origin(
+                root, state, attempt["revision"], attempt=attempt | changed
+            )
+    os.utime(receipt_path, (exited_at, exited_at - 1))
+    with pytest.raises(ValueError, match="BINDING_CHANGED"):
+        helper.monitor_replacement_origin(root, state, attempt["revision"], attempt=attempt)
+    assert receipt_path.read_bytes() == original_receipt
+    assert starts(root) == []
+
+
 def test_apply_is_immutable_and_explicit_enable_consumes_once(tmp_path):
     root, env, state_path, receipt_path = ended_activated_host(tmp_path)
     original_activation = receipt_path.read_bytes()
