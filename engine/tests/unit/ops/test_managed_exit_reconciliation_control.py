@@ -94,6 +94,7 @@ def test_reconciliation_check_does_not_rewrite_old_activation_or_start(tmp_path)
 
 
 def test_research_exit_proof_binds_original_timestamp_and_forbids_paid_start(tmp_path, monkeypatch):
+    import copy
     import os
     from uuid import uuid4
 
@@ -167,6 +168,7 @@ def test_research_exit_proof_binds_original_timestamp_and_forbids_paid_start(tmp
     attempt = {
         "id": str(uuid4()),
         "generation": str(uuid4()),
+        "boot": state["boot"],
         "old_instance": state["instance"],
         "runtime_mode": "monitor_only",
         "revision": capture["reconciliation_revision"],
@@ -183,9 +185,57 @@ def test_research_exit_proof_binds_original_timestamp_and_forbids_paid_start(tmp
             helper.monitor_replacement_origin(
                 root, state, attempt["revision"], attempt=attempt | changed
             )
+    instance = {"pid": 1024, "started": "Mon Oct 12 10:00:00 2026"}
+    stopped = copy.deepcopy(state)
+    stopped["attempts"].append(attempt)
+    helper.archive_consumed(
+        root,
+        stopped,
+        attempt,
+        reason="SUCCESSOR_ACTIVATED",
+        observed_at=exited_at + 1,
+        confirmed_instance=instance,
+    )
+    stopped.update(active_attempt=attempt, instance=instance)
+    frozen_archive = copy.deepcopy(stopped)
+    check = helper.archived_v6_monitor_seal
+    assert check(root, stopped, attempt, state["boot"]) == old["clean_monitor_seal"]
+    assert stopped == frozen_archive
+    for field, value in (
+        ("archive_reason", "SUCCESSOR_STOPPED"),
+        ("confirmed_instance", {"pid": 1025, "started": instance["started"]}),
+        ("evidence_sha256", "0" * 64),
+        ("consumer_attempt", attempt | {"revision": "9" * 40}),
+    ):
+        wrong = copy.deepcopy(stopped)
+        wrong["exit_reconciliation_history"][-1][field] = value
+        with pytest.raises(ValueError):
+            check(root, wrong, attempt, state["boot"])
+    with pytest.raises(ValueError):
+        check(root, stopped, attempt, str(uuid4()))
+    for changed_state in (
+        {"config_hash": "0" * 64},
+        {"schema": "other-schema"},
+        {"exit_reconciliation_history": []},
+    ):
+        with pytest.raises(ValueError):
+            check(root, stopped | changed_state, attempt, state["boot"])
+    wrong_parent = attempt | {"old_instance": instance}
+    wrong = copy.deepcopy(stopped)
+    wrong["active_attempt"] = wrong_parent
+    wrong["attempts"][-1] = wrong_parent
+    wrong["exit_reconciliation_history"][-1]["consumer_attempt"] = wrong_parent
+    with pytest.raises(ValueError):
+        check(root, wrong, wrong_parent, state["boot"])
+    duplicate = copy.deepcopy(stopped)
+    duplicate["exit_reconciliation_history"].append(duplicate["exit_reconciliation_history"][-1])
+    with pytest.raises(ValueError):
+        check(root, duplicate, attempt, state["boot"])
     os.utime(receipt_path, (exited_at, exited_at - 1))
     with pytest.raises(ValueError, match="BINDING_CHANGED"):
         helper.monitor_replacement_origin(root, state, attempt["revision"], attempt=attempt)
+    with pytest.raises(ValueError, match="BINDING_CHANGED"):
+        check(root, stopped, attempt, state["boot"])
     assert receipt_path.read_bytes() == original_receipt
     assert starts(root) == []
 

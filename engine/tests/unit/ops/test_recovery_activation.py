@@ -762,7 +762,9 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
     )
     monkeypatch.setattr(agent_paper_recovery, "require_research_bark_disabled", lambda _: None)
     monkeypatch.setattr(
-        history_seal, "require_aapl_intake_processes_quiescent", lambda: checked.append("research")
+        history_seal,
+        "require_research_intake_processes_quiescent",
+        lambda: checked.append("research"),
     )
 
     async def inspect(_, *, sealed_monitor=None, research_only=False):

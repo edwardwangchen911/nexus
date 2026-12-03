@@ -980,6 +980,57 @@ def validate_activation_scope(root, state, attempt, scope_hash, checked=None):
         _reject("BINDING_CHANGED")
 
 
+def archived_v6_monitor_seal(root, state, attempt, current_boot):
+    """Read the original seal behind a cleanly stopped direct v6 monitor successor."""
+    if attempt.get("runtime_mode") != "monitor_only":
+        return None
+    digest = attempt.get("exit_reconciliation_sha256")
+    if digest is None:
+        return None
+    archives = [
+        item
+        for item in state.get("exit_reconciliation_history", [])
+        if item.get("consumed_by") == attempt.get("id")
+    ]
+    if len(archives) != 1:
+        _reject("PROOF_INVALID")
+    pointer = archives[0]
+    evidence, observed_digest = _read(_proof_path(root, pointer["attempt_id"]))
+    if observed_digest != digest or pointer.get("evidence_sha256") != digest:
+        _reject("BINDING_CHANGED")
+    if evidence["version"] != 6:
+        return None
+    capture = evidence["capture"]
+    producer = capture["producer"]
+    original = producer["active_attempt"]
+    original_instance = attempt.get("old_instance")
+    seal = original.get("clean_monitor_seal")
+    if (
+        state.get("active_attempt") != attempt
+        or state.get("boot") != current_boot
+        or attempt.get("boot") != current_boot
+        or original.get("boot") != current_boot
+        or pointer.get("archive_reason") != "SUCCESSOR_ACTIVATED"
+        or pointer.get("consumer_attempt") != attempt
+        or pointer.get("confirmed_instance") != state.get("instance")
+        or pointer.get("enable_generation") != attempt.get("generation")
+        or state.get("attempts", []).count(attempt) != 1
+        or state.get("attempts", []).count(original) != 1
+        or original_instance != producer.get("instance")
+        or original.get("id") != pointer.get("attempt_id")
+        or original.get("runtime_mode") != "research_only"
+        or attempt.get("revision") != capture.get("reconciliation_revision")
+        or not isinstance(seal, str)
+        or re.fullmatch(r"[0-9a-f]{64}", seal) is None
+    ):
+        _reject("BINDING_CHANGED")
+    # Validate the immutable producer receipt against the original instance.
+    # The live management state and archived consumer remain unchanged.
+    original_state = {**state, "active_attempt": original, "instance": original_instance}
+    _validate_original(root, original_state, pointer)
+    return seal
+
+
 def _validate_original(root, state, pointer):
     evidence, digest = _read(_proof_path(root, pointer["attempt_id"]))
     _check_schema_binding(evidence, state, pointer)

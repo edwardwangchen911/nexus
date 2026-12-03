@@ -208,6 +208,19 @@ def read_clean_monitor_stop(
         ):
             return None
     attempt = state["active_attempt"]
+    current_boot = manager.boot_id()
+    if (
+        attempt.get("runtime_mode") == "monitor_only"
+        and attempt.get("clean_monitor_seal") is None
+        and attempt.get("exit_reconciliation_sha256") is not None
+        and state.get("boot") == current_boot
+        and hashlib.sha256(contents).hexdigest() == old_digest
+    ):
+        seal = service._reconciliation_module().archived_v6_monitor_seal(
+            repo_root, state, attempt, current_boot
+        )
+        if seal is not None:
+            attempt = {**attempt, "clean_monitor_seal": seal}
     revision = attempt["revision"]
     if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         raise ValueError(_PREFIX + "SCOPE_INVALID")
