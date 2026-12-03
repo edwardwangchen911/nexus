@@ -5844,7 +5844,7 @@ def main(argv: list[str] | None = None) -> int:
                 published_monitor_replacement,
                 read_clean_monitor_stop,
             )
-            from nexus.paper.history_seal import require_aapl_intake_processes_quiescent
+            from nexus.paper.history_seal import require_research_intake_processes_quiescent
 
             failure_code = "AGENT_PAPER_RECOVERY_SCOPE_INVALID"
             research_only = args.service_research_only_check
@@ -5873,7 +5873,7 @@ def main(argv: list[str] | None = None) -> int:
                             failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
                             require_research_bark_disabled(env_file)
                             failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
-                            require_aapl_intake_processes_quiescent()
+                            require_research_intake_processes_quiescent()
                         else:
                             require_monitor_replacement_process_quiescence()
                         clean_replacement = asyncio.run(

@@ -313,7 +313,7 @@ class RecoveryActivation:
             require_recovery_process_quiescence,
             require_research_bark_disabled,
         )
-        from nexus.paper.history_seal import require_aapl_intake_processes_quiescent
+        from nexus.paper.history_seal import require_research_intake_processes_quiescent
 
         activation_started = monotonic_ns()
 
@@ -339,7 +339,7 @@ class RecoveryActivation:
             research_only = self._research_only
             research_exit = origin is not None and len(origin) == 3
             require_process_quiet = (
-                require_aapl_intake_processes_quiescent
+                require_research_intake_processes_quiescent
                 if research_only
                 else require_monitor_replacement_process_quiescence
                 if origin is not None or clean_stop
