@@ -58,6 +58,13 @@ _APERITIF = (
         "aapl_changed_inode",
         "aapl_replaced_process",
         "aapl_container_codex",
+        "intake_valid",
+        "intake_wrong_version",
+        "intake_bad_live_signature",
+        "intake_bad_disk_signature",
+        "intake_second_signature_failure",
+        "intake_replaced_process",
+        "intake_container_codex",
     ],
 )
 def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, scenario):
@@ -68,8 +75,9 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
 
     replacement = scenario.startswith("replacement_")
     aapl = scenario.startswith("aapl_")
-    scenario = scenario.removeprefix("replacement_").removeprefix("aapl_")
-    helper = _APERITIF.replace(".37/", ".89/") if aapl else _APERITIF
+    intake = scenario.startswith("intake_")
+    scenario = scenario.removeprefix("replacement_").removeprefix("aapl_").removeprefix("intake_")
+    helper = _APERITIF.replace(".37/", ".89/") if aapl or intake else _APERITIF
     paths = {
         201: _DESKTOP,
         202: helper,
@@ -78,7 +86,8 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
     if scenario == "wrong_installation":
         paths[202] = _APERITIF.replace("/Applications/", "/tmp/Applications/")
     if scenario == "wrong_version":
-        paths[202] = helper.replace("158.0.8127.89" if aapl else "158.0.8127.37", "158.0.8127.38")
+        version = "158.0.8127.89" if aapl or intake else "158.0.8127.37"
+        paths[202] = helper.replace(version, "158.0.8127.38")
     pids = {201: 202, 202: 203, 203: 1}
     if scenario == "inserted_parent":
         pids[202] = 204
@@ -111,6 +120,15 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
             history_seal._DESKTOP_PARENT: (
                 "com.openai.codex",
                 "0e026cbe154d7efca1c73333657415106aea67ae",
+            ),
+        }
+    if intake:
+        identifiers = {
+            _DESKTOP: ("codex", "aa814219fe6804d152aef390caec04f033a2f677"),
+            helper: ("com.openai.codex.helper", "b3b177a8127c7efd022e61d41f70a652f8037f86"),
+            history_seal._DESKTOP_PARENT: (
+                "com.openai.codex",
+                "b78a0bf62344daa91b5fb74793d0d2ceb33ed0e1",
             ),
         }
     snapshots = 0
@@ -212,6 +230,8 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
     )
     if aapl:
         check = history_seal.require_aapl_intake_processes_quiescent
+    if intake:
+        check = history_seal.require_research_intake_processes_quiescent
     if scenario == "valid" or replacement and scenario == "wrong_version":
         check()
         assert snapshots == 2 and container_checks == 1

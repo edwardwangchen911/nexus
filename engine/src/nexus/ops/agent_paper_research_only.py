@@ -50,7 +50,7 @@ async def start_research_only(
     verify_activation: Callable[[], None],
 ) -> None:
     from nexus.ops.agent_paper_loop import agent_paper_host_identity
-    from nexus.paper.history_seal import require_aapl_intake_processes_quiescent
+    from nexus.paper.history_seal import require_research_intake_processes_quiescent
 
     model_id = settings.agent_paper_formal_model_config_id
     if (
@@ -94,7 +94,7 @@ async def start_research_only(
                     model_id=model_id,
                 )
                 stage, began = "research_handoff_process_recheck", monotonic_ns()
-                await asyncio.to_thread(require_aapl_intake_processes_quiescent)
+                await asyncio.to_thread(require_research_intake_processes_quiescent)
                 stage, began = "research_handoff_activation_recheck", monotonic_ns()
                 await asyncio.to_thread(verify_activation)
                 # Only failures after this point can be a lost commit acknowledgment.
