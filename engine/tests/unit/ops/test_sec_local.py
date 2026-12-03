@@ -112,3 +112,73 @@ def test_8k_cli_reaches_contact_guard_without_loading_model_key(tmp_path, monkey
     )
     assert main() == 1
     assert json.loads(capsys.readouterr().out)["code"] == "SEC_CONTACT_REQUIRED"
+
+
+def test_saved_financial_filing_cli_never_loads_the_model_key(monkeypatch, capsys):
+    from uuid import UUID
+
+    from nexus.ops import openai_local, sec_local
+
+    capture_id = UUID(int=10)
+    accession = "0000320193-25-000079"
+    settings = object()
+
+    def load(root, **kwargs):
+        assert kwargs["load_model_key"] is False
+        return settings
+
+    async def import_filing(config, **kwargs):
+        assert config is settings
+        assert kwargs == {
+            "capture_id": capture_id,
+            "accession": accession,
+            "company_facts_uri": "s3://frozen-facts",
+            "submissions_uri": "s3://frozen-submissions",
+        }
+        return {"filings_created": 1, "model_requests": 0, "provider_requests": 0}
+
+    monkeypatch.setattr(openai_local, "local_settings", load)
+    monkeypatch.setattr(sec_local, "import_saved_sec_filing", import_filing)
+    argv = [
+        "nexus-openai-local",
+        "import-saved-sec-filing",
+        "--accession",
+        accession,
+        "--sec-financial-capture",
+        str(capture_id),
+        "--sec-companyfacts-uri",
+        "s3://frozen-facts",
+        "--sec-financial-submissions-uri",
+        "s3://frozen-submissions",
+    ]
+    monkeypatch.setattr("sys.argv", argv)
+    assert openai_local.main() == 0
+    assert json.loads(capsys.readouterr().out)["provider_requests"] == 0
+    monkeypatch.setattr("sys.argv", [*argv, "--as-of", "2026-01-01T00:00:00+00:00"])
+    assert openai_local.main() == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "SEC_SAVED_FILING_ARGUMENTS_INVALID"
+
+
+@pytest.mark.parametrize(
+    ("facts_scope", "submissions_day"),
+    [
+        ("1234567890", "2026/12/03"),
+        ("0000320193", "2026/12/02"),
+        ("0000320193", "2026/12/04"),
+    ],
+)
+def test_saved_financial_archive_rejects_wrong_issuer_or_archive_day(facts_scope, submissions_day):
+    from datetime import date
+
+    from nexus.ops.sec_local import _saved_financial_archive_keys
+
+    digest = "a" * 64
+    base = "s3://fixture/provider/market/raw/sec"
+    with pytest.raises(ValueError, match="SEC_SAVED_FILING_SCOPE_INVALID"):
+        _saved_financial_archive_keys(
+            f"{base}/2026/12/03/companyfacts-{facts_scope}/{digest}.json?versionId=v1",
+            f"{base}/{submissions_day}/submissions-0000320193-0/{digest}.json?versionId=v2",
+            prefix="provider/market",
+            issuer="0000320193",
+            today=date(2026, 12, 3),
+        )

@@ -447,6 +447,24 @@ PYTHONPATH=engine/src .venv/bin/python -m nexus.ops.fred_local --repo-root "$PWD
 命令只返回安全状态、数量及 ID；不运行模型、创建订单或改旧研究快照。`FRED_RESULT_UNKNOWN`
 不代表已回滚，原件或数据库提交可能已存在，应先核对原目录及命令状态，不自动重试。
 
+### 从已归档原件恢复一份 SEC 财报
+
+整批刷新遇到既有报告的 `SEC_EVIDENCE_CONFLICT` 时，先核对原收藏日期的两份已归档对象及
+研究库。只有这次归档已经落盘，且同一发行人的已核验 SEC 采集能证明目标为该类型的最新
+10-K 或 10-Q，才用一次精确导入：
+
+```bash
+PYTHONPATH=engine/src .venv/bin/python -m nexus.ops.openai_local import-saved-sec-filing \
+  --accession '<SEC accession>' --sec-financial-capture '<verified capture UUID>' \
+  --sec-companyfacts-uri '<versioned companyfacts archive URI>' \
+  --sec-financial-submissions-uri '<versioned submissions archive URI>'
+```
+
+命令只读配置中的本机对象库存储，核对对象版本、原件摘要、同归档日和发行人身份，再走原财务
+事实导入。导入按本机实际时间起效，旧 Filing、事实和冻结快照保留。相同目标和内容幂等，
+目标自身出现冲突时仍拒绝。完成后核对 `filings_created`、目标报告与财务事实，新的日研仍以
+正常入口重新冻结。该入口不外呼 SEC，不创建研究或发送通知。
+
 ## 更新所属本地 API
 
 确认实际 Compose project、源码提交和服务归属后，先为当前可寻址的镜像保留独立回滚
