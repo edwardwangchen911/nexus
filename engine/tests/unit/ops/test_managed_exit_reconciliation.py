@@ -129,8 +129,11 @@ def test_monitor_replacement_requires_the_same_origin_and_denied_readiness(
     monkeypatch.setattr(helper, "capture_exit", lambda *_: capture)
     monkeypatch.setattr(helper, "monitor_replacement_exited_at", lambda *_: 500, raising=False)
 
-    async def origin(_settings, prior, *, expected=None, exited_at=None):
+    async def origin(
+        _settings, prior, *, expected=None, exited_at=None, research_exit=False, source_schema=None
+    ):
         assert prior == attempt and exited_at == datetime.fromtimestamp(500, tz=UTC)
+        assert research_exit is False and source_schema is None
         events.append("old_origin")
         if fault == "changed_origin" and expected is not None:
             raise ValueError("private-origin-detail")
@@ -263,11 +266,16 @@ def test_actual_canonical_entry_is_read_only_and_commits_before_publish(
                 return SimpleNamespace(mappings=lambda: SimpleNamespace(one_or_none=lambda: None))
 
         async def scalar(self, statement, parameters=None):
-            if "formal_intraday_intents" in str(statement):
+            sql = str(statement)
+            if "FROM public.audit_events fact" in sql and "restricted_probe_total" in sql:
+                assert parameters["account"] == str(config.agent_paper_account_id)
+                events.append("canonical_sec_closeout")
+                return False  # All observations under the hold have persisted checks.
+            if "formal_intraday_intents" in sql:
                 assert parameters["account"] == config.agent_paper_account_id
                 assert parameters["model"] == config.agent_paper_formal_model_config_id
                 return None  # No live frozen intent.
-            if "to_regclass('research_stage_terminal')" in str(statement):
+            if "to_regclass('research_stage_terminal')" in sql:
                 events.append("canonical_accounting")
                 return "research_stage_terminal"
             return next(values)
@@ -328,6 +336,7 @@ def test_actual_canonical_entry_is_read_only_and_commits_before_publish(
         config, repo_root=tmp_path, env_file=tmp_path / "env", project="nexus", check_only=True
     )
     assert "SET TRANSACTION READ ONLY" in statements
+    assert events.index("canonical_sec_closeout") < events.index("canonical_budget_scope")
     assert events.index("canonical_budget_scope") < events.index("canonical_account_admission")
     assert events.index("canonical_account_admission") < events.index("canonical_accounting")
     assert result["status"] == ("blocked" if commit_fails else "eligible_at_check")
