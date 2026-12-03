@@ -1,5 +1,6 @@
 """The single-company local path must reach persisted research without unrelated keys."""
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -799,3 +800,205 @@ async def test_fund_identity_mismatch_never_becomes_research(migrated_database_u
     async with session_factory(settings)() as session:
         assert await session.scalar(select(func.count()).select_from(Filing)) == 0
         assert await session.scalar(select(func.count()).select_from(DataSnapshot)) == 0
+
+
+@pytest.mark.asyncio
+async def test_saved_sec_annual_import_isolates_an_existing_quarter_conflict(
+    migrated_database_url, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from nexus.ops import sec_local
+    from nexus.providers.sec import SecInstrumentIdentity, SecRawDocument
+
+    settings = EngineSettings(
+        database_url=migrated_database_url, object_store_endpoint="http://127.0.0.1:9000"
+    )
+    await seed_instrument(settings)
+    store = InMemoryRawEvidenceStore()
+    requests = []
+    respond = sec_responder(requests)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        await sec_local.refresh_sec_research(
+            settings,
+            INSTRUMENT,
+            contact="test@example.invalid",
+            http_client=client,
+            store=store,
+        )
+    respond = sec_responder([], annual_history=True)
+    header = {"User-Agent": "NEXUS test@example.invalid"}
+    facts = respond(
+        httpx.Request(
+            "GET", "https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json", headers=header
+        )
+    ).json()
+    submissions = respond(
+        httpx.Request("GET", "https://data.sec.gov/submissions/CIK0000320193.json", headers=header)
+    ).content
+    eps = facts["facts"]["us-gaap"]["EarningsPerShareDiluted"]["units"]["USD/shares"]
+    eps[0]["frame"] = "CY2025Q3"
+    available_at = datetime.now(UTC)
+    captured_facts = SecRawDocument(
+        raw_payload=json.dumps(facts).encode(), received_at=available_at
+    )
+    captured_submissions = SecRawDocument(raw_payload=submissions, received_at=available_at)
+    identity = SecInstrumentIdentity(INSTRUMENT, "0000320193", "AAPL", "XNAS", "USD")
+    archive_day = available_at.strftime("%Y/%m/%d")
+    path = f"raw/sec/{archive_day}"
+    saved = {}
+    for label, doc in (
+        ("companyfacts-0000320193", captured_facts),
+        ("submissions-0000320193-0", captured_submissions),
+    ):
+        key = f"{path}/{label}/{sha256(doc.raw_payload).hexdigest()}.json"
+        saved[key] = doc.raw_payload
+    facts_key, submissions_key = saved
+    facts_uri, submissions_uri = (
+        f"s3://fixture/provider/market/{key}?versionId=frozen" for key in saved
+    )
+    capture_id = UUID(int=921)
+    accession = "0000320193-25-000079"
+
+    original_reads = []
+
+    async def read_raw(key, *, uri):
+        assert uri in (facts_uri, submissions_uri)
+        async with factory.begin() as db:
+            sampled_at = await db.scalar(select(func.clock_timestamp()))
+        original_reads.append((key, sampled_at))
+        return saved[key]
+
+    async def read_capture(db, actual_store, *, snapshot_id, as_of):
+        assert actual_store is store and snapshot_id == capture_id and as_of >= available_at
+        return None, SimpleNamespace(
+            index=SimpleNamespace(
+                issuer_cik=identity.cik,
+                instrument_id=INSTRUMENT,
+                identity_snapshot_id=UUID(int=920),
+            ),
+            metadata_entries=(
+                SimpleNamespace(
+                    accession_number=accession,
+                    form="10-K",
+                    accepted_at=datetime(2025, 10, 31, 10, 1, 26, tzinfo=UTC),
+                    filed_at=datetime(2025, 10, 31, tzinfo=UTC),
+                ),
+            ),
+            issues=(),
+        )
+
+    async def read_identity(*args, **kwargs):
+        return SimpleNamespace(identity=identity)
+
+    monkeypatch.setattr(store, "read_raw", read_raw, raising=False)
+    monkeypatch.setattr(sec_local, "S3ProviderEvidenceStore", lambda *a, **k: store)
+    monkeypatch.setattr(sec_local, "read_durable_index_capture", read_capture)
+    monkeypatch.setattr(sec_local, "_read_identity", read_identity)
+    scope = dict(
+        capture_id=capture_id,
+        accession=accession,
+        company_facts_uri=facts_uri,
+        submissions_uri=submissions_uri,
+    )
+    factory = session_factory(settings)
+    try:
+        async with factory.begin() as db:
+            original = (
+                await db.scalars(
+                    select(ResearchEvidenceRef).where(ResearchEvidenceRef.source == "sec")
+                )
+            ).one()
+            original_id, old_hash, old_accession = (
+                original.id,
+                original.content_hash,
+                original.provider_object_id,
+            )
+        original_bytes = saved[facts_key]
+        saved[facts_key] += b" "
+        with pytest.raises(ValueError, match="SEC_SAVED_FILING_HASH_MISMATCH"):
+            await sec_local.import_saved_sec_filing(settings, **scope)
+        saved[facts_key] = original_bytes
+        original_reads.clear()
+        results = await asyncio.gather(
+            sec_local.import_saved_sec_filing(settings, **scope),
+            sec_local.import_saved_sec_filing(settings, **scope),
+        )
+        assert sorted((row["filings_created"], row["filings_replayed"]) for row in results) == [
+            (0, 1),
+            (1, 0),
+        ]
+        assert all(row["model_requests"] == row["provider_requests"] == 0 for row in results)
+        assert len(original_reads) == 4
+        received_before_write = min(at for key, at in original_reads if key == submissions_key)
+        async with factory.begin() as db:
+            assert (await db.get(ResearchEvidenceRef, original_id)).content_hash == old_hash
+            filings = (await db.scalars(select(Filing))).all()
+            assert {filing.form for filing in filings} == {"10-K", "10-Q"} and len(filings) == 2
+            annual = next(filing for filing in filings if filing.form == "10-K")
+            annual_ref = await db.get(ResearchEvidenceRef, annual.evidence_ref_id)
+            assert annual_ref.available_at >= received_before_write > annual.accepted_at
+            overspecified = json.loads(captured_facts.raw_payload)
+            for row in overspecified["facts"]["us-gaap"]["EarningsPerShareDiluted"]["units"][
+                "USD/shares"
+            ]:
+                if row["accn"] == accession:
+                    row["val"] = 1.1234567890123
+            with pytest.raises(ValueError, match="SEC_SAVED_FILING_PRECISION_INVALID"):
+                await sec_local.import_captured_sec_filing(
+                    db,
+                    store=store,
+                    identity=identity,
+                    company_facts=SecRawDocument(json.dumps(overspecified).encode(), available_at),
+                    submissions=captured_submissions,
+                    accession=accession,
+                    filed_at=datetime(2025, 10, 31, tzinfo=UTC),
+                )
+            assert annual_ref.available_at == annual_ref.created_at == annual.created_at
+            with pytest.raises(ValueError, match="SEC_SAVED_FILING_OWNER_INVALID"):
+                await sec_local.import_captured_sec_filing(
+                    db,
+                    store=store,
+                    identity=SecInstrumentIdentity(
+                        UUID(int=338), "0000320193", "AAPL", "XNAS", "USD"
+                    ),
+                    company_facts=captured_facts,
+                    submissions=captured_submissions,
+                    accession=accession,
+                    filed_at=datetime(2025, 10, 31, tzinfo=UTC),
+                )
+            with pytest.raises(ValueError, match="SEC_SAVED_FILING_SCOPE_INVALID"):
+                await sec_local.import_captured_sec_filing(
+                    db,
+                    store=store,
+                    identity=identity,
+                    company_facts=captured_facts,
+                    submissions=captured_submissions,
+                    accession=accession,
+                    filed_at=datetime(2025, 10, 30, tzinfo=UTC),
+                )
+            with pytest.raises(RuntimeError, match="SEC_EVIDENCE_CONFLICT"):
+                await sec_local.import_captured_sec_filing(
+                    db,
+                    store=store,
+                    identity=identity,
+                    company_facts=captured_facts,
+                    submissions=captured_submissions,
+                    accession=old_accession,
+                    filed_at=datetime(2026, 8, 20, tzinfo=UTC),
+                )
+            with pytest.raises(ValueError, match="SEC_SAVED_FILING_SCOPE_INVALID"):
+                await sec_local.import_captured_sec_filing(
+                    db,
+                    store=store,
+                    identity=identity,
+                    company_facts=captured_facts,
+                    submissions=captured_submissions,
+                    accession="0000320193-24-000123",
+                    filed_at=datetime(2024, 11, 1, tzinfo=UTC),
+                )
+            assert len((await db.scalars(select(Filing))).all()) == 2
+            assert await db.scalar(select(func.count()).select_from(AgentResearchRunRecord)) == 0
+        assert len(requests) == 3
+    finally:
+        await factory.kw["bind"].dispose()
