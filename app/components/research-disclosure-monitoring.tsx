@@ -1,5 +1,6 @@
 import type { components } from "../lib/generated/schema";
 import { formatDisplayTime } from "../lib/display-format";
+import { noticeFailureLabels } from "./durable-sec-discovery";
 import { Badge } from "./ui/badge";
 import { blockedReasons, coverageReasons, notificationStatuses, researchHref, researchStatuses, stateLabels, usageStatuses } from "./research-monitoring";
 
@@ -79,6 +80,9 @@ export function ResearchDisclosureMonitoring({ monitoring, instrumentId }: { mon
                 <div><dt>研究用量</dt><dd>{usageStatuses[trigger.usage_status]}</dd></div>
                 <div><dt>通知处理</dt><dd>{notificationStatuses[trigger.notification_status]}</dd></div>
               </dl>
+              {trigger.notification_status === "dead_letter" && trigger.notification_failure_reason
+                ? <p>{noticeFailureLabels[trigger.notification_failure_reason]}</p>
+                : null}
               {trigger.blocked_reason ? <p>{blockedReasons[trigger.blocked_reason]}</p> : null}
               <p>设备送达状态未知；通知处理状态不能证明设备已收到。</p>
               {trigger.run_id ? <a href={researchHref(instrumentId, trigger.run_id)}>查看本次事件的研究</a> : null}

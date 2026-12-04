@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, or_, select
@@ -374,6 +374,12 @@ async def scan_registered(
 class _BridgeGap(Exception):
     """Only a known pre-publication bridge rejection, never a commit exception."""
 
+    def __init__(
+        self, reason: str, *, status: Literal["blocked", "unavailable"] = "blocked"
+    ) -> None:
+        super().__init__(reason)
+        self.status = status
+
 
 async def _has_unconsumed_unsubmitted_event(
     session: AsyncSession, *, account_id: UUID, instrument_id: UUID
@@ -495,6 +501,8 @@ async def prepare_registered_research(
                             batch = await prepare_durable_sec_research_batch(
                                 session, account_id=account_id, rule_id=rule.id
                             )
+                        except ProviderObjectIOUnavailable as error:
+                            raise _BridgeGap(error.error_code, status="unavailable") from error
                         except ValueError as error:
                             if str(error) not in expected_gaps:
                                 raise
@@ -508,9 +516,15 @@ async def prepare_registered_research(
                 results.append(result)
             except _BridgeGap as error:
                 results.append(
-                    {"instrument_id": str(instrument_id), "status": "blocked", "reason": str(error)}
+                    {
+                        "instrument_id": str(instrument_id),
+                        "status": error.status,
+                        "reason": str(error),
+                    }
                 )
+        incomplete = any(item["status"] == "unavailable" for item in results)
         return {
+            "status": "partial" if incomplete else "prepared",
             "items": results,
             "model_requests": 0,
             "provider_requests": 0,
