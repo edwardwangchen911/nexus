@@ -381,7 +381,12 @@ async def validate_durable_sec_pending(
 
 
 async def record_durable_sec_daily_consumption(
-    session: AsyncSession, *, qualified: "QualifiedSource", account_id: UUID, now: datetime
+    session: AsyncSession,
+    *,
+    qualified: "QualifiedSource",
+    account_id: UUID,
+    now: datetime,
+    unclaimed_only: bool = False,
 ) -> int:
     from nexus.agents.paper_context import AgentPaperResearchContext
     from nexus.audit.service import append_audit_event
@@ -452,7 +457,7 @@ async def record_durable_sec_daily_consumption(
             )
         )
         if old is not None:
-            if old.run_id != qualified.run.id:
+            if old.run_id != qualified.run.id and not unclaimed_only:
                 raise ValueError("DURABLE_SEC_ALREADY_CONSUMED")
             continue
         if await session.scalar(
@@ -460,6 +465,8 @@ async def record_durable_sec_daily_consumption(
             .where(SecEventResearchBinding.event_id == event.id)
             .limit(1)
         ):
+            if unclaimed_only:
+                continue
             raise ValueError("DURABLE_SEC_ALREADY_BOUND")
         fact_at = await session.scalar(select(func.clock_timestamp()))
         if not isinstance(fact_at, datetime):

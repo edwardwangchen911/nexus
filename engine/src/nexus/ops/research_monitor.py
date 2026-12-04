@@ -1359,6 +1359,7 @@ async def _run(
                     account_id=settings.agent_paper_account_id,
                     instrument_ids=batch.instrument_ids,
                     now=now,
+                    reconcile_earlier_daily_sec=args.action == "reconcile",
                 )
                 if args.action == "reconcile":
                     return reconciled

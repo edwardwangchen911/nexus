@@ -28,10 +28,12 @@ from nexus.monitoring import durable_sec_storage as durable
 from nexus.ops.research_monitor import run
 from nexus.persistence.models.agents import (
     AgentDailyBudgetReservationRecord,
+    AgentResearchOutputRecord,
     AgentResearchRunRecord,
 )
 from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
 from nexus.persistence.models.monitoring import (
+    MonitorCoverageReceipt,
     MonitorIncrement,
     MonitorPlan,
 )
@@ -43,7 +45,7 @@ from nexus.persistence.models.sec_research import (
 from nexus.research.durable_sec_index_storage import persist_durable_index_archive
 from nexus.settings import AgentRuntimeMode
 from pydantic import SecretStr
-from sqlalchemy import func, select, text
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -123,6 +125,8 @@ async def accept_fixture_notices(database_url, day, event_ids):
         "issue",
         "adopted_graphic",
         "collected",
+        "newer_failed_run",
+        "newer_failed_run_after_claim",
         "missing_index",
         "late_content",
     ),
@@ -131,7 +135,9 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
     migrated_database_url, monkeypatch, tmp_path, resolution
 ):
     adopted_graphic = resolution == "adopted_graphic"
-    collected = resolution == "collected"
+    earlier_event_claimed = resolution == "newer_failed_run_after_claim"
+    newer_failed_run = resolution == "newer_failed_run" or earlier_event_claimed
+    collected = resolution == "collected" or newer_failed_run
     missing_index = resolution == "missing_index"
     late_content = resolution == "late_content"
     if adopted_graphic or collected:
@@ -636,7 +642,9 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                             role["durable_sec_pending_proposal"]["items"].append(
                                 {
                                     "event_id": str(second_event.id),
-                                    "status": "unresolved",
+                                    "status": "addressed"
+                                    if earlier_event_claimed
+                                    else "unresolved",
                                     "rationale": "The second filing's impact is unresolved.",
                                     "citations": [reference],
                                 }
@@ -713,22 +721,107 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 and proof.budget_settled
                 and proof.cleanup_confirmed
             )
-        await run(settings, argparse.Namespace(action="reconcile"))
+        if newer_failed_run:
+            from nexus.monitoring.reconciliation import _earlier_daily_sec_runs
+
+            # The earlier result came through all native stages. Model an intervening
+            # failed Run with no output in this isolated database before reconciliation.
+            async with factory.begin() as db:
+                older = await db.get(AgentResearchRunRecord, target.id)
+                assert older is not None and finished > older.decision_time
+                fields = {
+                    column.key: getattr(older, column.key)
+                    for column in inspect(AgentResearchRunRecord).column_attrs
+                }
+                fields.update(
+                    id=uuid4(),
+                    idempotency_key="intervening-failed-source",
+                    status="failed",
+                    decision_time=finished,
+                    created_at=finished,
+                    settled_cost_usd=None,
+                    input_tokens=None,
+                    output_tokens=None,
+                )
+                newer = AgentResearchRunRecord(**fields)
+                db.add(newer)
+                await db.flush()
+                assert (
+                    await db.scalar(select(func.count()).select_from(SecDurableDailyEventReceipt))
+                    == 0
+                )
+                terminal = await db.scalar(
+                    select(AgentResearchOutputRecord).where(
+                        AgentResearchOutputRecord.run_id == older.id,
+                        AgentResearchOutputRecord.role.is_(None),
+                        AgentResearchOutputRecord.status == "completed",
+                    )
+                )
+                assert terminal is not None and terminal.intent is not None
+                expires = datetime.fromisoformat(terminal.intent["valid_until"])
+                scope = {
+                    "account_id": pointer.account_id,
+                    "instrument_ids": (pointer.instrument_id,),
+                    "latest_ids": (newer.id,),
+                }
+                assert await _earlier_daily_sec_runs(db, now=finished, **scope) == (older,)
+                assert not await _earlier_daily_sec_runs(
+                    db, now=expires + timedelta(microseconds=1), **scope
+                )
+
+        async def reconcile():
+            if not earlier_event_claimed:
+                return await run(settings, argparse.Namespace(action="reconcile"))
+            # Simulate an ownership check that sees a competing binding after the
+            # earlier proposal was selected. The sibling receipt still writes to PG.
+            current_scalar = AsyncSession.scalar
+
+            async def with_competing_binding(db, statement, *args, **kwargs):
+                columns = getattr(statement, "column_descriptions", ())
+                if (
+                    len(columns) == 1
+                    and columns[0].get("entity") is SecEventResearchBinding
+                    and columns[0].get("name") == "id"
+                    and event.id in statement.compile().params.values()
+                ):
+                    return event.id
+                return await current_scalar(db, statement, *args, **kwargs)
+
+            with monkeypatch.context() as late_claim:
+                late_claim.setattr(AsyncSession, "scalar", with_competing_binding)
+                return await run(settings, argparse.Namespace(action="reconcile"))
+
+        await reconcile()
+        addressed_event = second_event if earlier_event_claimed else event
+        pending_event = event if earlier_event_claimed else second_event
         async with factory() as db:
             from nexus.api.durable_sec import _read_notice, read_event_research_status
 
             read_at = await db.scalar(select(func.clock_timestamp()))
             rows = tuple(await db.scalars(select(SecDurableDailyEventReceipt)))
             if resolution in {"addressed", "issue"}:
+                assert addressed_event is not None
                 assert (
-                    len(rows) == 1 and rows[0].event_id == event.id and rows[0].run_id == child.id
+                    len(rows) == 1
+                    and rows[0].event_id == addressed_event.id
+                    and rows[0].run_id == child.id
                 )
-                assert await read_event_research_status(db, event, read_at) == "addressed_daily"
+                assert (
+                    await read_event_research_status(db, addressed_event, read_at)
+                    == "addressed_daily"
+                )
+                if newer_failed_run:
+                    assert not await db.scalar(
+                        select(MonitorCoverageReceipt.id).where(
+                            MonitorCoverageReceipt.run_id == child.id
+                        )
+                    )
             else:
                 assert not rows
                 assert await read_event_research_status(db, event, read_at) == "no_receipt"
             if second_event is not None:
-                assert await read_event_research_status(db, second_event, read_at) == "no_receipt"
+                assert pending_event is not None
+                assert await read_event_research_status(db, pending_event, read_at) == "no_receipt"
                 for discovered_event in (event, second_event):
                     notice = await _read_notice(db, discovered_event, read_at)
                     assert notice is not None
@@ -749,7 +842,8 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 )
             elif second_event is not None:
                 assert gap is None and pending is not None
-                assert tuple(x.event_id for x in pending.events) == (second_event.id,)
+                assert pending_event is not None
+                assert tuple(x.event_id for x in pending.events) == (pending_event.id,)
             else:
                 assert gap is None
                 assert (pending is None) is (resolution == "addressed")
@@ -776,7 +870,7 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
             # A later supervisor pass can see the same completed daily run.
             # Keep its original receipt and do not resolve the other event.
             original_receipt_id = rows[0].id
-            repeated = await run(settings, argparse.Namespace(action="reconcile"))
+            repeated = await reconcile()
             assert repeated["unverified"] == 0, repeated
             async with factory() as db:
                 receipts = tuple(await db.scalars(select(SecDurableDailyEventReceipt)))
@@ -793,7 +887,8 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                     == 1
                 )
                 read_at = await db.scalar(select(func.clock_timestamp()))
-                assert await read_event_research_status(db, second_event, read_at) == "no_receipt"
+                assert pending_event is not None
+                assert await read_event_research_status(db, pending_event, read_at) == "no_receipt"
                 assert not tuple(await db.scalars(select(MonitorIncrement)))
                 assert await db.scalar(select(func.count()).select_from(OutboxEvent)) == notices
                 assert (
