@@ -1,6 +1,7 @@
 """Repair missing SEC projections through the normal local entry without rewriting research."""
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from uuid import UUID
 
 import httpx
@@ -35,7 +36,8 @@ class ProjectionStore(InMemoryRawEvidenceStore):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "damage", ["hash", "length", "equal_basis", "different_basis", "missing_owner"]
+    "damage",
+    ["hash", "length", "equal_basis", "different_basis", "missing_owner", "unrepresentable"],
 )
 async def test_saved_sec_projection_rejects_damage_without_any_fact_changes(
     migrated_database_url,
@@ -59,6 +61,8 @@ async def test_saved_sec_projection_rejects_damage_without_any_fact_changes(
                 tags[TAG]["units"]["USD"][0]["val"] = 80
         else:
             tags[TAG] = tags.pop("Revenues")
+        if damage == "unrepresentable":
+            tags[TAG]["units"]["USD"][0]["val"] = "1.1234567890123"
         return httpx.Response(200, json=body)
 
     store = ProjectionStore()
@@ -86,7 +90,12 @@ async def test_saved_sec_projection_rejects_damage_without_any_fact_changes(
                 store.objects[key] = b" " + raw if damage == "length" else b"!" + raw[1:]
     if damage == "missing_owner":
         filing_id = UUID(int=0)
-    with pytest.raises(ValueError, match="SEC_|AMBIGUOUS_REVENUE_BASIS"):
+    reason = (
+        "SEC_FACT_PROJECTION_PRECISION_INVALID"
+        if damage == "unrepresentable"
+        else "SEC_|AMBIGUOUS_REVENUE_BASIS"
+    )
+    with pytest.raises(ValueError, match=reason):
         await sec_local.project_saved_sec_facts(settings, filing_id, store=store)
     async with factory() as session:
         after = {
@@ -114,6 +123,7 @@ async def test_saved_sec_projection_is_append_only_idempotent_and_cutoff_safe(
             body = response.json()
             tags = body["facts"]["us-gaap"]
             tags[TAG] = tags.pop("Revenues")
+            tags[TAG]["units"]["USD"][0]["val"] = "123.456789012345"
             return httpx.Response(200, json=body)
         return response
 
@@ -164,6 +174,7 @@ async def test_saved_sec_projection_is_append_only_idempotent_and_cutoff_safe(
             else:
                 assert row.raw_tag == TAG and row.created_at > old_cutoff
                 assert row.accepted_at < row.created_at
+                assert row.value == Decimal("123.456789012345")
         snapshot = await session.get(DataSnapshot, snapshot.id)
         assert (snapshot.revision, snapshot.payload) == old_snapshot
         new_snapshot = await prepare_research_snapshot(session, INSTRUMENT, as_of=datetime.now(UTC))
@@ -445,6 +456,8 @@ async def test_new_component_fact_prevents_schema_downgrade(migrated_database_ur
     factory = session_factory(settings)
     try:
         async with factory() as session:
+            before_revision = await session.scalar(text("SELECT version_num FROM alembic_version"))
+            assert before_revision is not None
             before = tuple(
                 await session.scalars(
                     select(FinancialFactRecord.id).order_by(FinancialFactRecord.id)
@@ -464,9 +477,8 @@ async def test_new_component_fact_prevents_schema_downgrade(migrated_database_ur
                 command.downgrade, Config("engine/alembic.ini"), "0120_sol_formal_output_binding"
             )
         async with factory() as session:
-            assert (
-                await session.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0121_sec_cash_flow_components"
+            assert await session.scalar(text("SELECT version_num FROM alembic_version")) == (
+                before_revision
             )
             assert (
                 tuple(
