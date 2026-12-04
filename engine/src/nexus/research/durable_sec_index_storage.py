@@ -231,11 +231,12 @@ async def read_durable_index_capture(
         issuer_cik=cik,
         now=row.available_at,
     )
+    # The stored capture and rebuilt originals have both validated their row models.
     if (
-        rebuilt
-        != DurableIndexEvidence.model_validate(
-            capture.model_dump(exclude={"originals", "schema_version"})
-        )
+        rebuilt.index != capture.index
+        or rebuilt.metadata_entries != capture.metadata_entries
+        or rebuilt.issues != capture.issues
+        or rebuilt.raw_content_hash != capture.raw_content_hash
         or row.observed_at != rebuilt.index.received_at
         or (
             row.provider_object_id != f"{identity.instrument_id}:{sha256(originals[3]).hexdigest()}"

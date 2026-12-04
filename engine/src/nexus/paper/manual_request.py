@@ -1,6 +1,8 @@
 """Normal manual request admission. No provider/model calls or execution in GET/POST."""
 
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
@@ -13,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.codex_formal_stage import require_formal_stage_model_profile
 from nexus.jobs.models import job_input_hash
+from nexus.market.current_identity import identity_parse_scope
 from nexus.paper.candidate_batch import validate_agent_paper_candidate_batch
 from nexus.paper.current_preparation_recovery import PreparationRecoveryView
 from nexus.paper.projection import load_paper_projection
@@ -34,6 +37,7 @@ from nexus.settings import EngineSettings
 ManualMode = Literal["research_only", "research_and_paper", "research_and_monitor"]
 ManualStatus = Literal["queued", "preparing", "active", "completed", "unavailable", "unknown"]
 _TERMINAL = {"completed", "unavailable", "unknown"}
+_HISTORY_EVIDENCE_SCOPE = "nexus_account_history_evidence_scope"
 _TRANSITIONS = {
     "queued": {"preparing", "unavailable"},
     "preparing": {"active", "unavailable", "unknown"},
@@ -369,17 +373,18 @@ async def require_manual_account_available(
     await lock_portfolio_account(session, account_id)
     # Keep the primary request/occupancy diagnostic before its auxiliary claim.
     # Both guards remain required before admitting any new request.
-    await require_manual_account_state_available(
-        session,
-        account_id=account_id,
-        now=now,
-        excluding_request_id=excluding_request_id,
-        allow_scheduled_completion=allow_scheduled_completion,
-        read_only=read_only,
-    )
-    await require_acknowledged_native_claims(
-        session, account_id=account_id, now=now, excluding_request_id=excluding_request_id
-    )
+    with account_history_evidence_scope(session):
+        await require_manual_account_state_available(
+            session,
+            account_id=account_id,
+            now=now,
+            excluding_request_id=excluding_request_id,
+            allow_scheduled_completion=allow_scheduled_completion,
+            read_only=read_only,
+        )
+        await require_acknowledged_native_claims(
+            session, account_id=account_id, now=now, excluding_request_id=excluding_request_id
+        )
 
 
 async def require_manual_account_state_available(
@@ -402,6 +407,33 @@ async def require_manual_account_state_available(
     )
 
 
+@contextmanager
+def account_history_evidence_scope(session: AsyncSession) -> Iterator[None]:
+    """Share immutable evidence inputs for one check; retain no admission result."""
+    from nexus.backtest.universe import universe_definition_parse_scope
+    from nexus.research.artifact_read_scope import artifact_read_scope
+    from nexus.research.durable_sec_index import durable_sec_row_parse_scope
+    from nexus.research.identity_sources import identity_source_parse_scope
+    from nexus.workbench.evidence_read_scope import evidence_read_scope
+
+    if session.info.get(_HISTORY_EVIDENCE_SCOPE):
+        yield
+        return
+    with (
+        identity_parse_scope(reuse_active=True),
+        identity_source_parse_scope(),
+        durable_sec_row_parse_scope(),
+        artifact_read_scope(session),
+        evidence_read_scope(session),
+        universe_definition_parse_scope(),
+    ):
+        session.info[_HISTORY_EVIDENCE_SCOPE] = True
+        try:
+            yield
+        finally:
+            session.info.pop(_HISTORY_EVIDENCE_SCOPE, None)
+
+
 async def _require_account_state(
     session: AsyncSession,
     *,
@@ -415,18 +447,19 @@ async def _require_account_state(
     await lock_portfolio_account(session, account_id)
     from nexus.monitoring.admission import require_monitor_account_available
 
-    await require_monitor_account_available(session, account_id=account_id, now=now)
-    await require_manual_request_history(
-        session, account_id=account_id, now=now, excluding_request_id=excluding_request_id
-    )
-    await require_settled_account_cycle_history(
-        session,
-        account_id=account_id,
-        now=now,
-        allow_scheduled_completion=allow_scheduled_completion,
-        read_only=read_only,
-        _terminal_holds=terminal_holds,
-    )
+    with account_history_evidence_scope(session):
+        await require_monitor_account_available(session, account_id=account_id, now=now)
+        await require_manual_request_history(
+            session, account_id=account_id, now=now, excluding_request_id=excluding_request_id
+        )
+        await require_settled_account_cycle_history(
+            session,
+            account_id=account_id,
+            now=now,
+            allow_scheduled_completion=allow_scheduled_completion,
+            read_only=read_only,
+            _terminal_holds=terminal_holds,
+        )
     projection = await load_paper_projection(session, account_id=account_id, as_of=now)
     await require_no_unknown_cancel_requests(session, account_id=account_id, as_of=now)
     await require_activation_projection_unoccupied(
@@ -557,17 +590,18 @@ async def inspect_recovery_terminal_holds(
 
     await lock_portfolio_account(session, account_id)
     holds: list[UUID] = []
-    await _require_account_state(
-        session,
-        account_id=account_id,
-        now=now,
-        allow_scheduled_completion=True,
-        read_only=read_only,
-        terminal_holds=holds,
-    )
-    await require_acknowledged_native_claims(
-        session, account_id=account_id, now=now, excluding_request_id=None
-    )
+    with account_history_evidence_scope(session):
+        await _require_account_state(
+            session,
+            account_id=account_id,
+            now=now,
+            allow_scheduled_completion=True,
+            read_only=read_only,
+            terminal_holds=holds,
+        )
+        await require_acknowledged_native_claims(
+            session, account_id=account_id, now=now, excluding_request_id=None
+        )
     return tuple(holds)
 
 
@@ -1237,7 +1271,6 @@ async def require_scheduled_account_available(
     now: datetime | None = None,
 ) -> None:
     """Check current occupancy and frozen history in the current admission transaction."""
-    from nexus.market.current_identity import identity_parse_scope
     from nexus.research.artifact_read_scope import artifact_read_scope
     from nexus.research.identity_sources import identity_source_parse_scope
     from nexus.workbench.evidence_read_scope import evidence_read_scope

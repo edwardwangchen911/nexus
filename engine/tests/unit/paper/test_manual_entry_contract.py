@@ -20,6 +20,41 @@ def test_manual_request_api_is_explicit_authenticated_and_cannot_choose_scope():
     assert EngineSettings.for_test().agent_paper_manual_enabled is False
 
 
+@pytest.mark.asyncio
+async def test_account_check_reuses_identity_parsing_only_within_one_check(monkeypatch):
+    from unittest.mock import AsyncMock, patch
+
+    from helpers.current_identity import filing, profile
+    from nexus.market import current_identity as identity
+    from nexus.monitoring import admission
+    from nexus.paper import manual_request
+
+    async def read_original(*args, **kwargs):
+        identity.parse_current_common_stock(symbol="AAPL", fmp_raw=profile(), sec_raw=filing())
+
+    monkeypatch.setattr(admission, "require_monitor_account_available", AsyncMock())
+    for name in (
+        "lock_portfolio_account",
+        "load_paper_projection",
+        "require_no_unknown_cancel_requests",
+        "require_activation_projection_unoccupied",
+    ):
+        monkeypatch.setattr(manual_request, name, AsyncMock())
+    monkeypatch.setattr(manual_request, "require_manual_request_history", read_original)
+    monkeypatch.setattr(manual_request, "require_settled_account_cycle_history", read_original)
+
+    with patch.object(
+        identity._Cover, "feed", autospec=True, side_effect=identity._Cover.feed
+    ) as feed:
+        session = SimpleNamespace(info={})
+        for expected in (1, 2):
+            await manual_request.require_manual_account_state_available(
+                session, account_id=UUID(int=1), now=datetime(2026, 12, 4, tzinfo=UTC)
+            )
+            assert feed.call_count == expected
+            assert session.info == {}
+
+
 @pytest.mark.parametrize(
     "bad", ["stale", "future", "version", "schema", "protocol", "missing-sha", "scope"]
 )

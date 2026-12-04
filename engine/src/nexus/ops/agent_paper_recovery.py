@@ -17,25 +17,22 @@ from nexus.agents.platform_native import native_runtime_matches
 from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.agents.research_usage import require_research_accounting_clear
 from nexus.agents.sol_price_authority import PRICE_ERRORS, require_sol_paid_price
-from nexus.backtest.universe import universe_definition_parse_scope
-from nexus.market.current_identity import identity_parse_scope
 from nexus.ops.agent_paper_once import _validate_local_database
 from nexus.ops.monitor_probe_idle import require_held_disclosure_closed
 from nexus.paper.candidate_batch import load_agent_paper_candidate_batch
 from nexus.paper.host_probe_state import MonitorReplacement, monitor_only_origin_hash
 from nexus.paper.manual_entry import manual_host_scope
 from nexus.paper.manual_host_exit import valid_host_exit
-from nexus.paper.manual_request import inspect_recovery_terminal_holds
+from nexus.paper.manual_request import (
+    account_history_evidence_scope,
+    inspect_recovery_terminal_holds,
+)
 from nexus.paper.read_service import PaperReadService
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.persistence.models.runtime import WorkerHeartbeat
 from nexus.persistence.session import session_factory
-from nexus.research.artifact_read_scope import artifact_read_scope
-from nexus.research.durable_sec_index import durable_sec_row_parse_scope
-from nexus.research.identity_sources import identity_source_parse_scope
 from nexus.settings import AgentRuntimeMode, EngineSettings
-from nexus.workbench.evidence_read_scope import evidence_read_scope
 
 _KNOWN_CODES = frozenset(
     {
@@ -332,15 +329,7 @@ async def inspect_recovery_readiness(
                     terminal_proof_read_scope,
                 )
 
-                with (
-                    terminal_proof_read_scope(session),
-                    identity_parse_scope(),
-                    identity_source_parse_scope(),
-                    durable_sec_row_parse_scope(),
-                    artifact_read_scope(session),
-                    evidence_read_scope(session),
-                    universe_definition_parse_scope(),
-                ):
+                with terminal_proof_read_scope(session), account_history_evidence_scope(session):
                     monitor_only = bool(
                         await inspect_recovery_terminal_holds(
                             session,
