@@ -176,8 +176,10 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
         monkeypatch.setattr(observation_identity_storage, "func", func)
         async with session_factory(settings).begin() as setup_db:
             await controller.set(setup_db, worker.datetime.now(UTC), running=True)
-        monkeypatch.setattr(AsyncSession, "scalar", dbclock)
-        return await normal_prepare(db, settings, **kwargs)
+        # Identity inserts and their visibility cutoff must use the same database clock.
+        with monkeypatch.context() as preparation:
+            preparation.setattr(AsyncSession, "scalar", scalar)
+            return await normal_prepare(db, settings, **kwargs)
 
     monkeypatch.setattr(research_request, "prepare_research_request", synchronized_prepare)
     factory, settings, store, captured, pointer = await batches.installed(
