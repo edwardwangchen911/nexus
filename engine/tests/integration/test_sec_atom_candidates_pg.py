@@ -6,7 +6,6 @@ import json
 import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from types import SimpleNamespace
 from uuid import UUID
 
 import httpx
@@ -134,15 +133,16 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
             store=store,
         )
         calls = []
-        host_window = asyncio.timeout(None)
+        host_window: asyncio.Timeout | None = None
         if cross_bucket == "host_window_timeout":
-            monkeypatch.setattr(
-                research_monitor,
-                "asyncio",
-                SimpleNamespace(
-                    get_running_loop=asyncio.get_running_loop, timeout_at=lambda _: host_window
-                ),
-            )
+            refresh_candidates = atom.refresh_candidates
+
+            async def capture_candidate_window(*args, **kwargs):
+                nonlocal host_window
+                host_window = kwargs.get("candidate_window")
+                return await refresh_candidates(*args, **kwargs)
+
+            monkeypatch.setattr(atom, "refresh_candidates", capture_candidate_window)
 
         async def request(req):
             if cross_bucket == "host_latency":
@@ -156,6 +156,7 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
                 await trace("http11.send_request_headers.started", {})
                 await trace("http11.receive_response_headers.started", {"untrusted": "do-not-log"})
                 if cross_bucket == "host_window_timeout":
+                    assert isinstance(host_window, asyncio.Timeout)
                     host_window.reschedule(asyncio.get_running_loop().time())
                     await asyncio.Future()
                 raise asyncio.CancelledError
