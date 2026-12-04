@@ -26,7 +26,12 @@ from nexus.agents.execution_authority import (
     load_frozen_prompts,
     load_frozen_symbol,
 )
-from nexus.agents.paper_context import AgentPaperResearchContext, read_agent_paper_research_context
+from nexus.agents.paper_context import (
+    AgentPaperResearchContext,
+    FrozenAgentPaperContextStatus,
+    _validate_frozen_paper_binding,
+    read_agent_paper_research_context,
+)
 from nexus.agents.persistence import _schema_hash
 from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.agents.portfolio_context import read_portfolio_context
@@ -91,6 +96,7 @@ async def _qualify_source(
         | MixedMonitorContext
         | IndependentMonitorContext
     )
+    paper = None
     if is_monitor_snapshot(snapshot):
         member = await require_increment_binding(session, run)
         monitor = await read_monitor_context(
@@ -225,10 +231,6 @@ async def _qualify_source(
         )
     )
     records = await load_frozen_evidence(session, run, allow_fixture_evidence=False)
-    from nexus.agents.paper_context import (
-        FrozenAgentPaperContextStatus,
-        revalidate_frozen_agent_paper_context,
-    )
     from nexus.agents.price_authority import (
         FrozenPriceAuthorityStatus,
         revalidate_frozen_price_authority,
@@ -247,7 +249,9 @@ async def _qualify_source(
         ):
             raise ValueError(invalid)
     elif not isinstance(context, IndependentMonitorContext) and (
-        await revalidate_frozen_agent_paper_context(session, run=run, evidence_records=records)
+        await _validate_frozen_paper_binding(
+            session, run=run, context=paper, evidence_records=records
+        )
         is not FrozenAgentPaperContextStatus.VALID
     ):
         raise ValueError(invalid)

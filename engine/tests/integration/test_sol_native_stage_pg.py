@@ -1001,13 +1001,19 @@ async def test_native_parallel_manifest_requires_original_dispatch_authority(
 async def test_native_formal_worker_retains_original_cycle_and_output_gate(
     migrated_database_url, monkeypatch
 ):
+    from unittest.mock import AsyncMock
+
     from integration.test_sol_native_preparation_pg import (
         test_formal_root_preserves_cycle_owner_and_freezes_native_sol_routes as prepare,
     )
     from nexus import worker
+    from nexus.agents import paper_context
     from nexus.agents.capacity_cycle import capacity_output_mode_qualified
     from nexus.agents.codex_formal_stage import formal_stage_output_qualified
     from nexus.api.research_stages import read_stage_trace
+    from nexus.monitoring import source_qualification
+    from nexus.persistence.models.agents import AgentResearchOutputRecord
+    from nexus.strategy.intents import ResearchIntent
     from sqlalchemy import func
 
     requests, clients = install_sol_http(monkeypatch, None)
@@ -1073,6 +1079,52 @@ async def test_native_formal_worker_retains_original_cycle_and_output_gate(
                 assert not await capacity_output_mode_qualified(session, run, formal=False)
                 trace = await read_stage_trace(session, run)
                 assert trace.status == "verified"
+                if rid == routes[0].run_id:
+                    output = (
+                        await session.scalars(
+                            select(AgentResearchOutputRecord).where(
+                                AgentResearchOutputRecord.run_id == rid,
+                                AgentResearchOutputRecord.status == "completed",
+                                AgentResearchOutputRecord.role.is_(None),
+                            )
+                        )
+                    ).one()
+                    read_context = AsyncMock(
+                        wraps=source_qualification.read_agent_paper_research_context
+                    )
+                    read_context_again = AsyncMock(
+                        wraps=paper_context.revalidate_frozen_agent_paper_context
+                    )
+                    intent = ResearchIntent.model_validate(output.intent)
+                    with monkeypatch.context() as observed:
+                        observed.setattr(
+                            source_qualification, "read_agent_paper_research_context", read_context
+                        )
+                        observed.setattr(
+                            paper_context,
+                            "revalidate_frozen_agent_paper_context",
+                            read_context_again,
+                        )
+                        context, _, _ = await source_qualification._qualify_source(
+                            session,
+                            run=run,
+                            output=output,
+                            intent=intent,
+                            account_id=cycle.account_id,
+                            now=now,
+                        )
+                    assert context.cycle_id == cycle_id
+                    read_context.assert_awaited_once()
+                    read_context_again.assert_not_awaited()
+                    with pytest.raises(ValueError, match="^MONITOR_SOURCE_INVALID$"):
+                        await source_qualification._qualify_source(
+                            session,
+                            run=run,
+                            output=output,
+                            intent=intent,
+                            account_id=uuid4(),
+                            now=now,
+                        )
         assert len(requests) == 9 and all(c.is_closed for c in clients)
 
     await prepare(migrated_database_url, monkeypatch, after_prepared=validate)
