@@ -12,6 +12,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
 
 from nexus.agents.sol_price_authority import PRICE_ERRORS
+from nexus.monitoring.durable_sec_refreeze import SUPERSEDED as SEC_BATCH_SUPERSEDED
 from nexus.monitoring.installation import install_plan_from_output
 from nexus.monitoring.scanning import scan_account
 from nexus.ops.agent_paper_loop import _FileEngineSettings, load_agent_paper_service_environment
@@ -1135,6 +1136,7 @@ async def _run(
                         in {
                             "SINGLE_MONITOR_INCREMENT_ONCE_CONSUMED",
                             "DURABLE_SEC_DAY_ALREADY_CLAIMED",
+                            SEC_BATCH_SUPERSEDED,
                         }
                         else "MONITOR_DAILY_LIMIT_REACHED"
                         if failure_code == "MONITOR_DAILY_CALL_LIMIT"
@@ -1153,6 +1155,7 @@ async def _run(
                         "MONITOR_DAILY_CALL_LIMIT",
                         "SINGLE_MONITOR_INCREMENT_ONCE_CONSUMED",
                         "DURABLE_SEC_DAY_ALREADY_CLAIMED",
+                        SEC_BATCH_SUPERSEDED,
                         "MONITOR_CURRENT_INPUTS_UNAVAILABLE",
                         "MONITOR_MARKET_CLOSED",
                         "MONITOR_SOURCE_INVALID",
