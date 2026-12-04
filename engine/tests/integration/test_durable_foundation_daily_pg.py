@@ -6,7 +6,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import httpx
@@ -553,6 +553,33 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 assert {
                     x["event_id"] for x in paper["pending_durable_sec"]["events"]
                 } == expected_events
+                if second_event is not None:
+                    from nexus.monitoring.durable_sec_daily import (
+                        DurableSecPendingContext,
+                        validate_durable_sec_pending,
+                    )
+                    from nexus.research import durable_sec_index, durable_sec_index_storage
+
+                    context = DurableSecPendingContext.model_validate(paper["pending_durable_sec"])
+                    first, second = context.events
+                    assert first.capture_id == second.capture_id
+                    parse = Mock(wraps=durable_sec_index._parse_durable_rows)
+                    read = AsyncMock(wraps=durable_sec_index_storage.read_durable_index_capture)
+                    with monkeypatch.context() as proof_scope:
+                        proof_scope.setattr(durable_sec_index, "_parse_durable_rows", parse)
+                        proof_scope.setattr(
+                            durable_sec_index_storage, "read_durable_index_capture", read
+                        )
+                        assert await validate_durable_sec_pending(db, context)
+                        assert read.await_count == 2
+                        assert parse.call_count == 1
+
+                        wrong_hash = sha256((second.capture_hash + "wrong").encode()).hexdigest()
+                        mismatched = second.model_copy(update={"capture_hash": wrong_hash})
+                        changed = context.model_copy(update={"events": (first, mismatched)})
+                        assert not await validate_durable_sec_pending(db, changed)
+                        assert read.await_count == 4
+                        assert parse.call_count == 2
             if resolution == "issue":
                 assert [x["event_key"] for x in paper["pending_durable_sec"]["issues"]] == [
                     f"sec:{rule.issuer_cik}:0000123456-26-000098"

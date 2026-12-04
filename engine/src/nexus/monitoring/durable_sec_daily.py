@@ -1,5 +1,6 @@
 """Unbound SEC events in normal daily input; no synthetic trigger or permanent plan."""
 
+from contextlib import ExitStack
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
@@ -288,9 +289,12 @@ async def validate_durable_sec_pending(
     session: AsyncSession, context: DurableSecPendingContext
 ) -> bool:
     """Historical raw custody, without rewriting today's state into the old input."""
+    from nexus.market.current_identity import identity_parse_scope
     from nexus.monitoring.durable_sec_research import verify_event_evidence
     from nexus.persistence.models.paper import AgentPaperCycleRecord
+    from nexus.research.durable_sec_index import durable_sec_row_parse_scope
     from nexus.research.durable_sec_index_storage import read_durable_index_capture
+    from nexus.research.identity_sources import identity_source_parse_scope
     from nexus.research.sec_exhibit_storage import configured_exhibit_store
 
     cycle = await session.get(AgentPaperCycleRecord, context.cycle_id)
@@ -310,61 +314,69 @@ async def validate_durable_sec_pending(
             or original.first_seen_at > context.decision_time
         ):
             return False
-    for item in context.events:
-        event = await session.get(SecDiscoveryEvent, item.event_id)
-        if (
-            event is None
-            or event.observation_receipt_id is not None
-            or event.first_seen_at > context.decision_time
-            or (
-                event.account_id,
-                event.instrument_id,
-                event.rule_id,
-                event.event_key,
-                event.metadata_hash,
-                event.entry,
-                event.first_seen_at,
-            )
-            != (
-                context.account_id,
-                context.instrument_id,
-                item.rule_id,
-                item.event_key,
-                item.metadata_hash,
-                item.entry,
-                item.first_seen_at,
-            )
-        ):
-            return False
-        try:
-            row, capture = await read_durable_index_capture(
-                session,
-                configured_exhibit_store(session),
-                snapshot_id=item.capture_id,
-                as_of=context.decision_time,
-            )
-            entry = verify_event_evidence(event, capture, now=context.decision_time)
-            rule = await session.get(SecMonitorRule, event.rule_id)
+    with ExitStack() as parsing:
+        if len(context.events) > 1:
+            # Share syntax for exact originals only. Keep separate custody,
+            # receipt and filing checks for each event.
+            parsing.enter_context(identity_parse_scope(reuse_active=True))
+            parsing.enter_context(identity_source_parse_scope())
+            parsing.enter_context(durable_sec_row_parse_scope())
+        for item in context.events:
+            event = await session.get(SecDiscoveryEvent, item.event_id)
             if (
-                rule is None
-                or (rule.account_id, rule.instrument_id) != (event.account_id, event.instrument_id)
-                or capture.index.issuer_cik != rule.issuer_cik
+                event is None
+                or event.observation_receipt_id is not None
+                or event.first_seen_at > context.decision_time
+                or (
+                    event.account_id,
+                    event.instrument_id,
+                    event.rule_id,
+                    event.event_key,
+                    event.metadata_hash,
+                    event.entry,
+                    event.first_seen_at,
+                )
+                != (
+                    context.account_id,
+                    context.instrument_id,
+                    item.rule_id,
+                    item.event_key,
+                    item.metadata_hash,
+                    item.entry,
+                    item.first_seen_at,
+                )
             ):
                 return False
-            content = await read_filing_content(
-                session, snapshot_id=item.content.snapshot_id, as_of=context.decision_time
-            )
-            if (
-                row.revision != item.capture_hash
-                or content != item.content
-                or content is None
-                or content.archive.instrument_id != event.instrument_id
-                or content.archive.issuer_cik != rule.issuer_cik
-                or content.archive.entry != entry
-            ):
+            try:
+                row, capture = await read_durable_index_capture(
+                    session,
+                    configured_exhibit_store(session),
+                    snapshot_id=item.capture_id,
+                    as_of=context.decision_time,
+                )
+                entry = verify_event_evidence(event, capture, now=context.decision_time)
+                rule = await session.get(SecMonitorRule, event.rule_id)
+                if (
+                    rule is None
+                    or (rule.account_id, rule.instrument_id)
+                    != (event.account_id, event.instrument_id)
+                    or capture.index.issuer_cik != rule.issuer_cik
+                ):
+                    return False
+                content = await read_filing_content(
+                    session, snapshot_id=item.content.snapshot_id, as_of=context.decision_time
+                )
+                if (
+                    row.revision != item.capture_hash
+                    or content != item.content
+                    or content is None
+                    or content.archive.instrument_id != event.instrument_id
+                    or content.archive.issuer_cik != rule.issuer_cik
+                    or content.archive.entry != entry
+                ):
+                    return False
+            except _EVIDENCE_READ_ERRORS:
                 return False
-        except _EVIDENCE_READ_ERRORS:
-            return False
     return True
 
 
