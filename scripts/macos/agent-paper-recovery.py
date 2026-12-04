@@ -62,6 +62,16 @@ _READINESS_DETAIL_CODES = _READINESS_CODES | {
     "RECOVERY_DEPENDENCY_TIMEOUT",
     "RECOVERY_QUERY_CANCELLED",
 }
+_START_DIAGNOSTIC_CHECKS = frozenset(
+    {
+        "engine_readiness",
+        "migration_head",
+        "configuration_binding",
+        "clean_stop_proof",
+        "clean_stop_lineage",
+        "clean_stop_recheck",
+    }
+)
 _HEARTBEAT_STATUS_CODES = {
     "missing": "HEARTBEAT_MISSING",
     "stale": "HEARTBEAT_STALE",
@@ -852,6 +862,23 @@ def summary(root):
         key: state.get(key)
         for key in ("desired", "reason", "checked_at", "next_start_at", "attempt")
     }
+    diagnostic = state.get("last_start_diagnostic")
+    if isinstance(diagnostic, dict):
+        check = diagnostic.get("check")
+        mode = diagnostic.get("mode")
+        observed_at = diagnostic.get("observed_at")
+        if (
+            isinstance(check, str)
+            and check in _START_DIAGNOSTIC_CHECKS
+            and mode in ("automatic", "research_only")
+            and type(observed_at) in {int, float}
+            and 0 <= observed_at <= state["checked_at"]
+        ):
+            result["last_start_diagnostic"] = {
+                **StartDependencyBlocked(check, diagnostic).diagnostic,
+                "mode": mode,
+                "observed_at": observed_at,
+            }
     diagnostic = state.get("last_health_diagnostic")
     if isinstance(diagnostic, dict):
         code = diagnostic.get("code")
@@ -1045,6 +1072,18 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
             service._emit({"status": "observed", "reason": reason, "label": LABEL})
         return 0
 
+    def start_blocked(check_name, checked=None):
+        blocked = StartDependencyBlocked(check_name, checked if checked is not None else {})
+        state["last_start_diagnostic"] = {
+            **blocked.diagnostic,
+            "mode": "research_only" if research_only else "automatic",
+            "observed_at": now,
+        }
+        result = finish("BUSINESS_OR_DEPENDENCY_BLOCKED")
+        if not report:
+            raise blocked
+        return result
+
     if status == "running":
         owner = identity(service, root, env_file, project)
         if state.get("attempt") is not None:
@@ -1215,7 +1254,7 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
         return finish("RATE_LIMITED")
     clean_stop = stopped_monitor_proof(root, state, status, last_exit) or unpublished
     if research_only and (clean_stop is None or state.get("boot") != current_boot):
-        return finish("BUSINESS_OR_DEPENDENCY_BLOCKED")
+        return start_blocked("clean_stop_proof")
     try:
         check = engine_check(
             service,
@@ -1225,11 +1264,14 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         return finish("INSPECTION_UNAVAILABLE")
+    if not _ready_for_start(check, research_only=research_only):
+        return start_blocked("engine_readiness", check)
+    if check.get("migration_head") != state["schema"]:
+        return start_blocked("migration_head")
+    if research_only and check.get("checked_config_hash") != state.get("config_hash"):
+        return start_blocked("configuration_binding")
     if (
-        not _ready_for_start(check, research_only=research_only)
-        or check.get("migration_head") != state["schema"]
-        or research_only and check.get("checked_config_hash") != state.get("config_hash")
-        or unpublished is not None
+        unpublished is not None
         and (
             check.get("clean_monitor_stop_hold") != pending.get("clean_monitor_stop_hold")
             or check.get("clean_monitor_seal") != pending.get("clean_monitor_seal")
@@ -1238,7 +1280,7 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
             state, clean_stop, check, research_only=research_only, fallback=unpublished is not None
         )
     ):
-        return finish("BUSINESS_OR_DEPENDENCY_BLOCKED")
+        return start_blocked("clean_stop_lineage")
     if research_only:
         bound(service, root, env_file, project, state)
     if reconciled:
@@ -1304,7 +1346,7 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
                 root, observed_state, observed_status, observed_exit
             )
         if observed_clean != clean_stop:
-            return finish("BUSINESS_OR_DEPENDENCY_BLOCKED")
+            return start_blocked("clean_stop_recheck")
         attempt["clean_monitor_stop"] = clean_stop[0]
         attempt["clean_monitor_stop_hold"] = check["clean_monitor_stop_hold"]
         if check.get("clean_monitor_seal") is not None:
