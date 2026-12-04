@@ -207,6 +207,7 @@ describe("central product-state vocabulary", () => {
 
   it.each([
     ["online", null, "online", "循环在线", "30 秒内收到心跳"],
+    ["degraded", "RESEARCH_SETTLEMENT_HOLD", "degraded", "只读 SEC 监控", "按有效时段检查 SEC"],
     ["offline", "HEARTBEAT_STALE", "offline", "循环离线", "心跳已经过期"],
     ["offline", "HEARTBEAT_INCOMPATIBLE", "offline", "循环版本不兼容", "循环报告的版本与当前代码预期不匹配"],
     ["unknown", "HEARTBEAT_MISSING", "unknown", "循环状态未知", "未找到循环心跳"],
