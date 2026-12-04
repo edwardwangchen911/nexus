@@ -17,6 +17,7 @@ from nexus.agents.paper_context import (
     _validate_frozen_paper_binding,
     read_agent_paper_research_context,
 )
+from nexus.agents.research_stages.catalog import uses_current_stage_schema
 from nexus.agents.research_stages.protocol import (
     ProtocolRejected,
     ensure_schema,
@@ -36,6 +37,17 @@ if TYPE_CHECKING:
     from nexus.agents.platform_wire import PlatformAllocation
 
 VERSION = "research-stages-v1"
+_CURRENT_ROUTE = text("""
+    SELECT r.run_id, r.job_id, r.scope_id, r.kind, r.version, r.platform_binding,
+           CASE WHEN r.platform_binding IS NULL OR r.platform_binding = 'null'::jsonb
+                THEN true ELSE public.nexus_sol_native_route_valid(r) END AS binding_valid
+    FROM public.research_stage_route r WHERE r.job_id = :job
+""")
+_LEGACY_ROUTE = text("""
+    SELECT run_id,job_id,scope_id,kind,version,
+           to_jsonb(r)->'platform_binding' AS platform_binding
+    FROM research_stage_route r WHERE job_id=:job
+""")
 _SINGLE_RESEARCH_VERSION = {
     "local-single-sol-research-v1": 4,
     "local-budgeted-single-sol-v1": 5,
@@ -262,16 +274,16 @@ async def _register_business_scope(session: AsyncSession, scope: UUID, kind: str
 
 
 async def _selected_route_row(session: AsyncSession, job_id: UUID) -> Mapping[str, Any] | None:
-    if await session.scalar(text("SELECT to_regclass('research_stage_route')")) is None:
+    current = await uses_current_stage_schema(session)
+    if (
+        not current
+        and await session.scalar(text("SELECT to_regclass('research_stage_route')")) is None
+    ):
         return None
     row = (
         (
             await session.execute(
-                text(
-                    "SELECT run_id,job_id,scope_id,kind,version,"
-                    "to_jsonb(r)->'platform_binding' AS platform_binding "
-                    "FROM research_stage_route r WHERE job_id=:job"
-                ),
+                _CURRENT_ROUTE if current else _LEGACY_ROUTE,
                 {"job": job_id},
             )
         )
@@ -280,14 +292,18 @@ async def _selected_route_row(session: AsyncSession, job_id: UUID) -> Mapping[st
     )
     if row is None:
         return None
-    if row.get("platform_binding") is not None and not await session.scalar(
+    result = dict(row)
+    if current:
+        if result.pop("binding_valid") is not True:
+            raise ProtocolRejected("PLATFORM_NATIVE_ROUTE_INVALID")
+    elif row.get("platform_binding") is not None and not await session.scalar(
         text(
             "SELECT nexus_sol_native_route_valid(r) FROM research_stage_route r WHERE job_id=:job"
         ),
         {"job": job_id},
     ):
         raise ProtocolRejected("PLATFORM_NATIVE_ROUTE_INVALID")
-    return dict(row)
+    return result
 
 
 def _bind_selected_route(

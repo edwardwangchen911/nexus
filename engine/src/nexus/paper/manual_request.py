@@ -410,6 +410,7 @@ async def require_manual_account_state_available(
 @contextmanager
 def account_history_evidence_scope(session: AsyncSession) -> Iterator[None]:
     """Share immutable evidence inputs for one check; retain no admission result."""
+    from nexus.agents.research_stages.catalog import stage_catalog_scope
     from nexus.backtest.universe import universe_definition_parse_scope
     from nexus.research.artifact_read_scope import artifact_read_scope
     from nexus.research.durable_sec_index import durable_sec_row_parse_scope
@@ -420,6 +421,7 @@ def account_history_evidence_scope(session: AsyncSession) -> Iterator[None]:
         yield
         return
     with (
+        stage_catalog_scope(session),
         identity_parse_scope(reuse_active=True),
         identity_source_parse_scope(),
         durable_sec_row_parse_scope(),

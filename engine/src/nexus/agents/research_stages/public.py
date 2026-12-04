@@ -6,6 +6,7 @@ from uuid import UUID
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from nexus.agents.research_stages.catalog import uses_current_stage_schema
 from nexus.agents.research_stages.proof import read_terminal_proof
 from nexus.agents.research_stages.protocol import ProtocolRejected
 from nexus.agents.research_stages.routes import owner, selected_route
@@ -27,7 +28,10 @@ async def _zero_call_increment(session: Any, *, run_id: Any, now: Any) -> bool:
     from nexus.monitoring.preclaim import preclaim_rejection_qualified
     from nexus.persistence.models.agents import AgentResearchRunRecord
 
-    if await session.scalar(text("SELECT to_regclass('research_stage_route')")) is None:
+    if (
+        not await uses_current_stage_schema(session)
+        and await session.scalar(text("SELECT to_regclass('research_stage_route')")) is None
+    ):
         return False
     run = await session.get(AgentResearchRunRecord, run_id)
     if run is None or not await preclaim_rejection_qualified(session, run=run, now=now):
@@ -362,9 +366,9 @@ async def _selected_member_settled(
 
 async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
     run_ids = await manual_request._legacy_require_cycle_jobs_settled(session, **kwargs)
-    if (
-        not run_ids
-        or await session.scalar(text("SELECT to_regclass('research_stage_route')")) is None
+    if not run_ids or (
+        not await uses_current_stage_schema(session)
+        and await session.scalar(text("SELECT to_regclass('research_stage_route')")) is None
     ):
         return
     from types import SimpleNamespace
