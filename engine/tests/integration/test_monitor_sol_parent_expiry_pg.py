@@ -1,17 +1,20 @@
-"""Normal Sol parent remains immutable when a refreshed Sol target is registered."""
+"""A completed Sol parent keeps its evidence across fee changes."""
 
 from datetime import timedelta
+from hashlib import sha256
 
 import httpx
 import pytest
 from integration import test_sol_native_preparation_pg as preparation
 from integration.test_sol_native_stage_pg import install_sol_http
-from integration.test_sol_profile_pg import SOURCE, current_record
+from integration.test_sol_pricing_refresh_pg import _DOCUMENT
+from integration.test_sol_profile_pg import current_record
 from nexus import worker
 from nexus.agents.codex_formal_stage import require_formal_stage_model_profile
 from nexus.agents.platform_native import native_increment_model_allowed
 from nexus.agents.platform_profile import register_sol_business_profile
 from nexus.monitoring.source_qualification import load_qualified_source
+from nexus.ops import sol_pricing_refresh
 from nexus.paper.manual_request import admit_manual_request
 from nexus.paper.research_request import finish_research_request, prepare_research_request
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchOutputRecord
@@ -47,7 +50,7 @@ async def original_rows(session, old_model_id):
 
 
 @pytest.mark.asyncio
-async def test_completed_sol_source_survives_expiry_but_new_child_requires_current_price(
+async def test_completed_sol_source_survives_expiry_and_fee_change(
     migrated_database_url, monkeypatch, tmp_path
 ):
     network_calls = []
@@ -115,6 +118,26 @@ async def test_completed_sol_source_survives_expiry_but_new_child_requires_curre
             assert source.intent.valid_until > expires
             before = await original_rows(session, old.id)
             old_id, output_id = old.id, output.id
+
+        # Register and publish at real database time. Advancing the readiness
+        # clock must not create a future-dated price audit event.
+        document = _DOCUMENT.replace("$10.00", "$11.00", 1)
+        source_evidence = document.encode()
+        record = await current_record(factory)
+        async with factory.begin() as session:
+            new = await register_sol_business_profile(
+                session,
+                price_record=record
+                | {
+                    "output_usd_per_million": "11",
+                    "source_evidence_sha256": sha256(source_evidence).hexdigest(),
+                },
+                source_evidence=source_evidence,
+            )
+            new_id = new.id
+            assert new_id != old_id
+            assert new.pricing_available_at <= expires < new.pricing_expires_at
+
         real_scalar = AsyncSession.scalar
 
         async def advanced_clock(session, statement, *args, **kwargs):
@@ -125,54 +148,62 @@ async def test_completed_sol_source_survives_expiry_but_new_child_requires_curre
                 return expires
             return await real_scalar(session, statement, *args, **kwargs)
 
-        monkeypatch.setattr(AsyncSession, "scalar", advanced_clock)
-        record = await current_record(factory)
-        async with factory.begin() as session:
+        async with factory() as session:
             session.info["sec_exhibit_store"] = store
-            new = await register_sol_business_profile(
-                session, price_record=record, source_evidence=SOURCE
-            )
-            assert new.id != old_id
-            assert new.pricing_available_at <= expires < new.pricing_expires_at
-            assert await native_increment_model_allowed(
-                session, parent=source.run, model_config_id=new.id
-            )
-            renewed_source = await load_qualified_source(
-                session,
-                account_id=settings.agent_paper_account_id,
-                output_id=output_id,
-                now=expires,
-            )
-            assert renewed_source.run.id == source.run.id
-            assert renewed_source.intent == source.intent
-
-            async def no_terminal_proof(*args, **kwargs):
-                return None
-
-            with monkeypatch.context() as missing_proof:
-                missing_proof.setattr(
-                    "nexus.agents.research_stages.proof.read_terminal_proof", no_terminal_proof
+            with monkeypatch.context() as clock:
+                clock.setattr(AsyncSession, "scalar", advanced_clock)
+                renewed_source = await load_qualified_source(
+                    session,
+                    account_id=settings.agent_paper_account_id,
+                    output_id=output_id,
+                    now=expires,
                 )
+                assert renewed_source.run.id == source.run.id
+                assert renewed_source.intent == source.intent
+                assert (
+                    await require_formal_stage_model_profile(
+                        session, model_config_id=old_id, now=expires
+                    )
+                ).id == old_id
+
+                async def no_terminal_proof(*args, **kwargs):
+                    return None
+
+                with monkeypatch.context() as missing_proof:
+                    missing_proof.setattr(
+                        "nexus.agents.research_stages.proof.read_terminal_proof", no_terminal_proof
+                    )
+                    with pytest.raises(ValueError, match="^MONITOR_SOURCE_INVALID$"):
+                        await load_qualified_source(
+                            session,
+                            account_id=settings.agent_paper_account_id,
+                            output_id=output_id,
+                            now=expires,
+                        )
                 with pytest.raises(ValueError, match="^MONITOR_SOURCE_INVALID$"):
                     await load_qualified_source(
                         session,
                         account_id=settings.agent_paper_account_id,
                         output_id=output_id,
-                        now=expires,
+                        now=expires + timedelta(seconds=1),
                     )
-            with pytest.raises(ValueError, match="^MONITOR_SOURCE_INVALID$"):
-                await load_qualified_source(
-                    session,
-                    account_id=settings.agent_paper_account_id,
-                    output_id=output_id,
-                    now=expires + timedelta(seconds=1),
-                )
+
+        async def read_changed_document():
+            return document
+
+        monkeypatch.setattr(sol_pricing_refresh, "_read_official_document", read_changed_document)
+        refreshed = await sol_pricing_refresh.refresh_sol_prices(factory)
+        assert refreshed["status"] == "verified"
+        async with factory.begin() as session:
+            session.info["sec_exhibit_store"] = store
+            now = await session.scalar(text("SELECT clock_timestamp()"))
+            assert await native_increment_model_allowed(
+                session, parent=source.run, model_config_id=new_id
+            )
             assert (
-                await require_formal_stage_model_profile(
-                    session, model_config_id=new.id, now=expires
-                )
-            ).id == new.id
-            with pytest.raises(ValueError, match="^CODEX_FORMAL_AUTHORITY_INVALID$"):
+                await require_formal_stage_model_profile(session, model_config_id=new_id, now=now)
+            ).id == new_id
+            with pytest.raises(ValueError, match="^PLATFORM_PRICE_CHANGED$"):
                 await admit_manual_request(
                     session,
                     account_id=settings.agent_paper_account_id,
@@ -180,11 +211,18 @@ async def test_completed_sol_source_survives_expiry_but_new_child_requires_curre
                     model_config_id=old_id,
                     mode="research_and_monitor",
                     contract_version=3,
-                    idempotency_key="expired-parent-is-not-child-permission",
+                    idempotency_key="old-price-after-confirmed-fee-change",
                     runtime_mode="responses",
                     daily_limit_usd=settings.agent_daily_budget_usd,
                     two_flight=False,
                 )
+            historical = await load_qualified_source(
+                session,
+                account_id=settings.agent_paper_account_id,
+                output_id=output_id,
+                now=now,
+            )
+            assert historical.run.id == source.run.id and historical.intent == source.intent
             assert await original_rows(session, old_id) == before
             assert requests == ["research", "critique", "synthesis"] * 3
             assert network_calls == []
