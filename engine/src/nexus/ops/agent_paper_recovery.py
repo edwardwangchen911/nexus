@@ -32,6 +32,7 @@ from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.persistence.models.runtime import WorkerHeartbeat
 from nexus.persistence.session import session_factory
 from nexus.research.artifact_read_scope import artifact_read_scope
+from nexus.research.durable_sec_index import durable_sec_row_parse_scope
 from nexus.research.identity_sources import identity_source_parse_scope
 from nexus.settings import AgentRuntimeMode, EngineSettings
 from nexus.workbench.evidence_read_scope import evidence_read_scope
@@ -335,6 +336,7 @@ async def inspect_recovery_readiness(
                     terminal_proof_read_scope(session),
                     identity_parse_scope(),
                     identity_source_parse_scope(),
+                    durable_sec_row_parse_scope(),
                     artifact_read_scope(session),
                     evidence_read_scope(session),
                     universe_definition_parse_scope(),

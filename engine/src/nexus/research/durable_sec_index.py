@@ -5,7 +5,12 @@ archive originals. This parser cannot by itself grant notification or research.
 """
 
 import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
+from functools import lru_cache
 from hashlib import sha256
 from typing import Literal
 from uuid import UUID
@@ -61,6 +66,39 @@ class DurableIndexEvidence(BaseModel):
     raw_content_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+@dataclass(frozen=True, slots=True)
+class _ParsedRows:
+    metadata: tuple[SecMetadataFact, ...]
+    entries: tuple[SecIndexEntry, ...]
+    issues: tuple[SecRowIssue, ...]
+    history_complete: bool
+
+
+_ROW_PARSER: ContextVar[Callable[[bytes, str, datetime], _ParsedRows] | None] = ContextVar(
+    "durable_sec_row_parser", default=None
+)
+
+
+@contextmanager
+def durable_sec_row_parse_scope() -> Iterator[None]:
+    """Reuse parsed rows while each call checks its own receipt and capture binding."""
+    memo = lru_cache(maxsize=24)(_parse_durable_rows)
+    active = True
+
+    def parse(raw: bytes, issuer_cik: str, received: datetime) -> _ParsedRows:
+        if active and type(raw) is bytes and len(raw) <= 512 * 1024:
+            return memo(raw, issuer_cik, received)
+        return _parse_durable_rows(raw, issuer_cik, received)
+
+    token = _ROW_PARSER.set(parse)
+    try:
+        yield
+    finally:
+        active = False
+        memo.cache_clear()
+        _ROW_PARSER.reset(token)
+
+
 def coverage_details(raw: bytes, evidence: DurableIndexEvidence) -> dict[str, object]:
     """Explain this verified capture only; never infer completeness or eligibility."""
     if sha256(raw).hexdigest() != evidence.raw_content_hash:
@@ -87,6 +125,29 @@ def build_durable_index(
     received = _receipt(
         raw, receipt, source_url=f"https://data.sec.gov/submissions/CIK{issuer_cik}.json", now=now
     )
+    parse = _ROW_PARSER.get() or _parse_durable_rows
+    rows = parse(raw, issuer_cik, received)
+    content_hash = sha256(raw).hexdigest()
+    index = SecDisclosureIndex(
+        instrument_id=instrument_id,
+        identity_snapshot_id=identity_snapshot_id,
+        issuer_cik=issuer_cik,
+        received_at=received,
+        source_url=f"https://data.sec.gov/submissions/CIK{issuer_cik}.json",
+        raw_content_hash=content_hash,
+        entries=rows.entries,
+        coverage_start_at=min((e.accepted_at for e in rows.entries), default=None),
+        history_complete=rows.history_complete,
+    )
+    return DurableIndexEvidence(
+        index=index,
+        metadata_entries=rows.metadata,
+        issues=rows.issues,
+        raw_content_hash=content_hash,
+    )
+
+
+def _parse_durable_rows(raw: bytes, issuer_cik: str, received: datetime) -> _ParsedRows:
     document = _object(raw)
     if type(document.get("cik")) not in (str, int) or str(document["cik"]).zfill(10) != issuer_cik:
         raise ValueError("SEC_DURABLE_ISSUER_INVALID")
@@ -165,18 +226,9 @@ def build_durable_index(
             )
     if len(entries) > MAX_ENTRIES:
         raise ValueError("SEC_DURABLE_CAPACITY_UNAVAILABLE")
-    content_hash = sha256(raw).hexdigest()
-    index = SecDisclosureIndex(
-        instrument_id=instrument_id,
-        identity_snapshot_id=identity_snapshot_id,
-        issuer_cik=issuer_cik,
-        received_at=received,
-        source_url=f"https://data.sec.gov/submissions/CIK{issuer_cik}.json",
-        raw_content_hash=content_hash,
+    return _ParsedRows(
+        metadata=metadata,
         entries=tuple(entries),
-        coverage_start_at=min((e.accepted_at for e in entries), default=None),
+        issues=tuple(issues),
         history_complete=filings.get("files") == [] and not issues,
-    )
-    return DurableIndexEvidence(
-        index=index, metadata_entries=metadata, issues=tuple(issues), raw_content_hash=content_hash
     )
