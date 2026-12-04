@@ -16,6 +16,78 @@ from tempfile import NamedTemporaryFile
 from uuid import UUID, uuid4
 
 LABEL = "com.nexus.agent-paper-recovery"
+_READINESS_CODES = frozenset(
+    {
+        "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED",
+        "AGENT_PAPER_RECOVERY_HOST_PRESENT",
+        "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED",
+        "AGENT_PAPER_RECOVERY_SCHEMA_MISMATCH",
+        "AGENT_PAPER_RECOVERY_SCOPE_INVALID",
+        "AGENT_PAPER_RECOVERY_UNAVAILABLE",
+        "INITIAL_PROJECTION_OCCUPANCY_AUTHORITY_CONFLICT",
+        "INITIAL_PROJECTION_OCCUPIED_OR_UNKNOWN",
+        "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN",
+        "MANUAL_PREPARATION_ACK_BLOCKED",
+        "MANUAL_PREPARATION_RECOVERY_BLOCKED",
+        "MONITOR_ACCOUNT_BUSY_OR_UNKNOWN",
+        "PLATFORM_PRICE_CHANGED",
+        "PLATFORM_PRICE_SCOPE_UNCONFIRMED",
+        "PLATFORM_PRICE_SOURCE_MISSING",
+        "PLATFORM_PRICE_WINDOW_INVALID",
+        "RESEARCH_ACCOUNTING_UNSETTLED",
+        "SINGLE_SOL_BUDGET_SCOPE_INVALID",
+        "SINGLE_SOL_FROZEN_MODEL_CONFLICT",
+        "SINGLE_SOL_SERVICE_SCOPE_MISMATCH",
+    }
+)
+_READINESS_STAGES = frozenset(
+    {
+        "account_occupancy",
+        "account_scope",
+        "configuration",
+        "daily_budget_scope",
+        "database_clock",
+        "database_close",
+        "database_session",
+        "host_heartbeat",
+        "paid_price",
+        "research_accounting",
+        "schema",
+        "sec_observation_closeout",
+    }
+)
+_READINESS_DETAIL_CODES = _READINESS_CODES | {
+    "RECOVERY_CHECK_DEADLINE_EXCEEDED",
+    "RECOVERY_DB_LOCK_UNAVAILABLE",
+    "RECOVERY_DEPENDENCY_TIMEOUT",
+    "RECOVERY_QUERY_CANCELLED",
+}
+
+
+class StartDependencyBlocked(ValueError):
+    """Preserve the fixed readiness rejection without exposing the raw engine reply."""
+
+    def __init__(self, check, result):
+        super().__init__("AGENT_PAPER_RECOVERY_DEPENDENCY_BLOCKED")
+        self.diagnostic = {"check": check}
+        if check != "engine_readiness":
+            return
+        codes = result.get("blocking_codes")
+        if isinstance(codes, list):
+            self.diagnostic["blocking_codes"] = list(
+                dict.fromkeys(
+                    code for code in codes if isinstance(code, str) and code in _READINESS_CODES
+                )
+            )
+        stage = result.get("failed_stage")
+        if isinstance(stage, str) and stage in _READINESS_STAGES:
+            self.diagnostic["failed_stage"] = stage
+        code = result.get("safe_code")
+        if isinstance(code, str) and code in _READINESS_DETAIL_CODES:
+            self.diagnostic["safe_code"] = code
+        elapsed = result.get("stage_elapsed_ms")
+        if type(elapsed) is int and 0 <= elapsed <= 45_000:
+            self.diagnostic["stage_elapsed_ms"] = elapsed
 
 
 def path(root):
@@ -426,14 +498,12 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
             "--service-research-only-check" if research_only else "--service-recovery-check"
         )
         checked = engine_check(service, root, env_file, check_argument)
-        if not _ready_for_start(
-            checked, research_only=research_only
-        ) or not clean_monitor_readiness(
-            previous, clean_stop, checked, research_only=research_only
-        ):
-            raise ValueError("AGENT_PAPER_RECOVERY_DEPENDENCY_BLOCKED")
+        if not _ready_for_start(checked, research_only=research_only):
+            raise StartDependencyBlocked("engine_readiness", checked)
+        if not clean_monitor_readiness(previous, clean_stop, checked, research_only=research_only):
+            raise StartDependencyBlocked("clean_stop_lineage", checked)
         if not isinstance(checked.get("migration_head"), str):
-            raise ValueError("AGENT_PAPER_RECOVERY_DEPENDENCY_BLOCKED")
+            raise StartDependencyBlocked("migration_head", checked)
         if prior_boot_unused:
             current_binding = binding(service, root, env_file, project)
             if (

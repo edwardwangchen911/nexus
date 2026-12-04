@@ -301,6 +301,9 @@ def _start_managed(root: Path, env_file: Path, project: str, *, research_only: b
             **({"research_only": True} if research_only else {}),
         )
         after, last_exit = _launchctl_inspection("launchctl", root, env_file, project)
+    except recovery.StartDependencyBlocked as error:
+        _emit({"error_code": str(error), "diagnostic": error.diagnostic})
+        return 1
     except (RuntimeError, subprocess.TimeoutExpired) as error:
         if (
             isinstance(error, RuntimeError)

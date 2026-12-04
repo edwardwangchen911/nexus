@@ -83,6 +83,8 @@ def recovery_root(tmp_path, *, schema=CURRENT_MIGRATION_HEAD):
             + "    print(json.dumps({'status':options.get('recovery_status','ready'), "
             f"'migration_head':{schema!r}, "
             "'blocking_codes':options.get('blocking_codes',[]), "
+            "'failed_stage':options.get('failed_stage'), 'safe_code':options.get('safe_code'), "
+            "'stage_elapsed_ms':options.get('stage_elapsed_ms'), "
             "'paid_dispatch_ready':options.get('paid_dispatch_ready'), "
             "'execution_locked':True, 'external_requests':0, "
             "'checked_config_hash':digest, "
@@ -1189,6 +1191,7 @@ def test_prior_boot_reenable_rechecks_evidence_after_external_boundaries(tmp_pat
         "explicit_research",
         "research_other_boot",
         "research_missing_seal",
+        "research_dependency_timeout",
         "research_unpublished",
         "research_commit_unknown",
         "research_config_changed_after_check",
@@ -1229,6 +1232,7 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         "same_boot_reused_pid",
         "explicit_research",
         "research_missing_seal",
+        "research_dependency_timeout",
         "research_unpublished",
         "research_commit_unknown",
         "research_config_changed_after_check",
@@ -1261,7 +1265,9 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
     ).hexdigest()
     options(
         root,
-        recovery_status="research_only"
+        recovery_status="blocked"
+        if case == "research_dependency_timeout"
+        else "research_only"
         if research
         else "ready"
         if case == "paid"
@@ -1280,6 +1286,14 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
             "bad_seal": "wrong",
         }.get(case),
         recovery_mutate_env=case == "research_config_changed_after_check",
+        failed_stage="account_occupancy" if case == "research_dependency_timeout" else None,
+        safe_code="RECOVERY_CHECK_DEADLINE_EXCEEDED"
+        if case == "research_dependency_timeout"
+        else None,
+        blocking_codes=["AGENT_PAPER_RECOVERY_UNAVAILABLE", "synthetic private fixture detail"]
+        if case == "research_dependency_timeout"
+        else [],
+        stage_elapsed_ms=9_017 if case == "research_dependency_timeout" else None,
     )
     if case == "research_first_nasdaq_port":
         with Path(state["env_file"]).open("ab") as stream:
@@ -1290,6 +1304,21 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
     assert receipt.read_bytes() == before_receipt
     assert after["stop_proof"] == state["stop_proof"]
     assert after["active_attempt"] == old
+    if case == "research_dependency_timeout":
+        assert result.returncode == 1
+        assert json.loads(result.stdout) == {
+            "error_code": "AGENT_PAPER_RECOVERY_DEPENDENCY_BLOCKED",
+            "diagnostic": {
+                "check": "engine_readiness",
+                "blocking_codes": ["AGENT_PAPER_RECOVERY_UNAVAILABLE"],
+                "failed_stage": "account_occupancy",
+                "safe_code": "RECOVERY_CHECK_DEADLINE_EXCEEDED",
+                "stage_elapsed_ms": 9_017,
+            },
+        }
+        assert after == state
+        assert starts(root) == []
+        return
     if case in {"research_unpublished", "research_commit_unknown"}:
         assert len(starts(root)) == 1, result.stdout + result.stderr
         failed = after["attempt"]
