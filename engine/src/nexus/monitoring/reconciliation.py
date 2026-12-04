@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import Select, String, cast, or_, select, text
+from sqlalchemy import DateTime, Select, String, case, cast, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.committee import MONITORING_SCOPE_PROMPT_VERSIONS
@@ -32,6 +32,10 @@ from nexus.persistence.models.monitoring import (
 )
 from nexus.persistence.models.paper import AgentPaperCycleRecord
 from nexus.persistence.models.runtime import Job, JobLease
+from nexus.persistence.models.sec_conflicts import SecDisclosureKeyConflict
+from nexus.persistence.models.sec_daily import SecDurableDailyEventReceipt
+from nexus.persistence.models.sec_monitor import SecDiscoveryEvent, SecDiscoveryEventRevision
+from nexus.persistence.models.sec_research import SecEventResearchBinding
 from nexus.research.artifact_read_scope import artifact_read_scope
 from nexus.research.identity_sources import identity_source_parse_scope
 from nexus.workbench.evidence_read_scope import evidence_read_scope
@@ -243,7 +247,12 @@ async def _scope_evidence(
 
 
 async def reconcile_account_results(
-    session: AsyncSession, *, account_id: UUID, instrument_ids: tuple[UUID, ...], now: datetime
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    instrument_ids: tuple[UUID, ...],
+    now: datetime,
+    reconcile_earlier_daily_sec: bool = False,
 ) -> dict[str, object]:
     with (
         identity_parse_scope(),
@@ -252,12 +261,148 @@ async def reconcile_account_results(
         artifact_read_scope(session),
     ):
         return await _reconcile_candidates(
-            session, account_id=account_id, instrument_ids=instrument_ids, now=now
+            session,
+            account_id=account_id,
+            instrument_ids=instrument_ids,
+            now=now,
+            reconcile_earlier_daily_sec=reconcile_earlier_daily_sec,
         )
 
 
+async def _reconcile_daily_sec_receipts(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    run: AgentResearchRunRecord,
+    now: datetime,
+    unclaimed_only: bool = False,
+) -> None:
+    from nexus.monitoring.durable_sec_daily import record_durable_sec_daily_consumption
+    from nexus.monitoring.source_qualification import load_qualified_source
+
+    async with session.begin_nested():
+        if not await _native_finished(session, run, now):
+            return
+        output = await session.scalar(
+            select(AgentResearchOutputRecord).where(
+                AgentResearchOutputRecord.run_id == run.id,
+                AgentResearchOutputRecord.role.is_(None),
+                AgentResearchOutputRecord.status == "completed",
+            )
+        )
+        if output is not None:
+            qualified = await load_qualified_source(
+                session, account_id=account_id, output_id=output.id, now=now
+            )
+            await record_durable_sec_daily_consumption(
+                session,
+                qualified=qualified,
+                account_id=account_id,
+                now=now,
+                unclaimed_only=unclaimed_only,
+            )
+
+
+async def _earlier_daily_sec_runs(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    instrument_ids: tuple[UUID, ...],
+    latest_ids: tuple[UUID, ...],
+    now: datetime,
+) -> tuple[AgentResearchRunRecord, ...]:
+    """Find unrecorded receipts independently of the latest plan candidate per stock."""
+    context = DataSnapshot.payload["agent_paper_context"]
+    expiry = AgentResearchOutputRecord.intent["valid_until"].astext
+    valid_until = case(
+        (
+            func.pg_input_is_valid(expiry, "timestamp with time zone"),
+            cast(expiry, DateTime(timezone=True)),
+        )
+    )
+    event_id = cast(SecDiscoveryEvent.id, String)
+    frozen_item = func.jsonb_build_array(func.jsonb_build_object("event_id", event_id))
+    addressed_item = func.jsonb_build_array(
+        func.jsonb_build_object("event_id", event_id, "status", "addressed")
+    )
+    eligible_event = (
+        select(SecDiscoveryEvent.id)
+        .where(
+            SecDiscoveryEvent.account_id == account_id,
+            SecDiscoveryEvent.instrument_id == AgentResearchRunRecord.instrument_id,
+            SecDiscoveryEvent.observation_receipt_id.is_(None),
+            SecDiscoveryEvent.first_seen_at <= AgentResearchRunRecord.decision_time,
+            func.sec_durable_active(SecDiscoveryEvent.rule_id),
+            context["pending_durable_sec"]["events"].contains(frozen_item),
+            AgentResearchOutputRecord.intent["durable_sec_pending_proposal"]["items"].contains(
+                addressed_item
+            ),
+            ~select(SecDurableDailyEventReceipt.id)
+            .where(SecDurableDailyEventReceipt.event_id == SecDiscoveryEvent.id)
+            .exists(),
+            ~select(SecEventResearchBinding.id)
+            .where(SecEventResearchBinding.event_id == SecDiscoveryEvent.id)
+            .exists(),
+            ~select(SecDiscoveryEventRevision.id)
+            .where(SecDiscoveryEventRevision.event_id == SecDiscoveryEvent.id)
+            .exists(),
+            ~select(SecDisclosureKeyConflict.id)
+            .where(
+                SecDisclosureKeyConflict.account_id == SecDiscoveryEvent.account_id,
+                SecDisclosureKeyConflict.instrument_id == SecDiscoveryEvent.instrument_id,
+                SecDisclosureKeyConflict.event_key == SecDiscoveryEvent.event_key,
+            )
+            .exists(),
+        )
+        .correlate(AgentResearchRunRecord, AgentResearchOutputRecord, DataSnapshot)
+        .exists()
+    )
+    terminal_output = (
+        select(AgentResearchOutputRecord.id)
+        .where(
+            AgentResearchOutputRecord.run_id == AgentResearchRunRecord.id,
+            AgentResearchOutputRecord.role.is_(None),
+            AgentResearchOutputRecord.status == "completed",
+            AgentResearchOutputRecord.created_at <= now,
+            valid_until >= now,
+            eligible_event,
+        )
+        .correlate(AgentResearchRunRecord, DataSnapshot)
+        .exists()
+    )
+    return tuple(
+        await session.scalars(
+            select(AgentResearchRunRecord)
+            .join(DataSnapshot, DataSnapshot.id == AgentResearchRunRecord.data_snapshot_id)
+            .join(
+                AgentPaperCycleRecord,
+                cast(AgentPaperCycleRecord.id, String) == context["cycle_id"].astext,
+            )
+            .where(
+                AgentPaperCycleRecord.account_id == account_id,
+                AgentResearchRunRecord.instrument_id.in_(instrument_ids),
+                AgentResearchRunRecord.id.not_in(latest_ids),
+                AgentResearchRunRecord.status == "completed",
+                AgentResearchRunRecord.settled_cost_usd.is_not(None),
+                AgentResearchRunRecord.decision_time <= now,
+                AgentResearchRunRecord.created_at <= now,
+                AgentResearchRunRecord.prompt_manifest["portfolio"]["version"].astext.in_(
+                    MONITORING_SCOPE_PROMPT_VERSIONS
+                ),
+                terminal_output,
+            )
+            .order_by(AgentResearchRunRecord.decision_time.desc(), AgentResearchRunRecord.id.desc())
+        )
+    )
+
+
 async def _reconcile_candidates(
-    session: AsyncSession, *, account_id: UUID, instrument_ids: tuple[UUID, ...], now: datetime
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    instrument_ids: tuple[UUID, ...],
+    now: datetime,
+    reconcile_earlier_daily_sec: bool,
 ) -> dict[str, object]:
     from nexus.paper.candidate_batch import CandidateBatchInput
 
@@ -325,26 +470,10 @@ async def _reconcile_candidates(
             and paper.get("pending_durable_sec") is not None
             and run.status == "completed"
         ):
-            from nexus.monitoring.durable_sec_daily import record_durable_sec_daily_consumption
-            from nexus.monitoring.source_qualification import load_qualified_source
-
             try:
-                async with session.begin_nested():
-                    if await _native_finished(session, run, now):
-                        sec_terminal = await session.scalar(
-                            select(AgentResearchOutputRecord).where(
-                                AgentResearchOutputRecord.run_id == run.id,
-                                AgentResearchOutputRecord.role.is_(None),
-                                AgentResearchOutputRecord.status == "completed",
-                            )
-                        )
-                        if sec_terminal is not None:
-                            sec_qualified = await load_qualified_source(
-                                session, account_id=account_id, output_id=sec_terminal.id, now=now
-                            )
-                            await record_durable_sec_daily_consumption(
-                                session, qualified=sec_qualified, account_id=account_id, now=now
-                            )
+                await _reconcile_daily_sec_receipts(
+                    session, account_id=account_id, run=run, now=now
+                )
             except ValueError:
                 counts["unverified"] += 1
         if isinstance(paper, dict) and paper.get("pending_monitoring_v2") is not None:
@@ -557,6 +686,23 @@ async def _reconcile_candidates(
                 .limit(1)
             ):
                 counts["awaiting_native_finish"] += 1
+    # A newer terminal Run controls plan reconciliation, but has no authority to
+    # discard an independently addressed event from an earlier settled daily result.
+    if reconcile_earlier_daily_sec:
+        earlier = await _earlier_daily_sec_runs(
+            session,
+            account_id=account_id,
+            instrument_ids=instrument_ids,
+            latest_ids=tuple(candidate.id for candidate in candidates),
+            now=now,
+        )
+        for run in earlier:
+            try:
+                await _reconcile_daily_sec_receipts(
+                    session, account_id=account_id, run=run, now=now, unclaimed_only=True
+                )
+            except ValueError:
+                counts["unverified"] += 1
     return {
         "status": "reconciled",
         **counts,
