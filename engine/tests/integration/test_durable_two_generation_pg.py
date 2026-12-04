@@ -79,6 +79,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "sec_refresh_dispatch_fenced",
         "sec_refresh_crosses_cutoff",
         "daily_handoff",
+        "distinct_first_claim",
     ],
     ids=[
         "two-generations",
@@ -98,6 +99,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "sec-refresh-refuses-prior-dispatch",
         "sec-refresh-rolls-back-marker-at-cutoff",
         "bound-event-daily-handoff",
+        "distinct-first-claim",
     ],
 )
 async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor(
@@ -116,6 +118,8 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
     daily_handoff = budget_pressure == "daily_handoff"
     if host_handoff:
         sessions = (sessions[0].replace(hour=14, minute=24),)
+    if budget_pressure == "distinct_first_claim":
+        sessions = (sessions[0].replace(minute=4, second=50),)
     assert all(t < datetime.now(UTC) and t.weekday() < 5 for t in sessions)
     controller = DisposableClock(migrated_database_url)
     url = controller.uncached_url(migrated_database_url)
@@ -512,6 +516,72 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 )
                 return stored
 
+            async def prepare_rival_batch(scheduled):
+                rival = {
+                    **entry,
+                    "accession_number": "0000123456-26-000098",
+                    "accepted_at": (scheduled - timedelta(seconds=1)).isoformat(),
+                    "primary_document": "rival-event.htm",
+                }
+                repeated = json.loads(raw)
+                for field, key in (
+                    ("accessionNumber", "accession_number"),
+                    ("form", "form"),
+                    ("acceptanceDateTime", "accepted_at"),
+                    ("filingDate", "filed_at"),
+                    ("primaryDocument", "primary_document"),
+                ):
+                    repeated["filings"]["recent"][field].append(
+                        rival[key][:10] if field == "filingDate" else rival[key]
+                    )
+                async with factory.begin() as db:
+                    rival_index = await save_capture(db, json.dumps(repeated).encode())
+                async with factory.begin() as db:
+                    check = await durable.record_discovery(
+                        db,
+                        account_id=pointer.account_id,
+                        rule_id=rule.id,
+                        capture_id=rival_index.id,
+                        scheduled_at=scheduled,
+                    )
+                    assert check.result == "true", check.reason
+                async with factory.begin() as db:
+                    rival_batch = await bridge.prepare_durable_sec_research_batch(
+                        db, account_id=pointer.account_id, rule_id=rule.id
+                    )
+                    assert rival_batch is not None and rival_batch.id != batch.id
+                    rival_event, rival_binding = (
+                        await db.execute(
+                            select(SecDiscoveryEvent, SecEventResearchBinding)
+                            .join(
+                                SecEventResearchBinding,
+                                SecEventResearchBinding.event_id == SecDiscoveryEvent.id,
+                            )
+                            .where(
+                                SecEventResearchBinding.batch_id == rival_batch.id,
+                                SecDiscoveryEvent.event_key
+                                == f"sec:{rule.issuer_cik}:{rival['accession_number']}",
+                            )
+                        )
+                    ).one()
+                    assert rival_event.event_key.endswith(rival["accession_number"])
+                    assert rival_binding.plan_id == plan_ids[-1]
+                monkeypatch.setattr(filing, "AT", controller.now() - timedelta(seconds=8))
+                await run(
+                    settings,
+                    argparse.Namespace(
+                        action="import-content",
+                        index_snapshot_id=rival_index.id,
+                        accession=rival["accession_number"],
+                        archive_dir=filing.archive(tmp_path / "rival-event", rival_event.entry),
+                    ),
+                )
+                materials = await run(
+                    settings, argparse.Namespace(action="prepare-batch", batch_id=rival_batch.id)
+                )
+                assert materials["status"] == "prepared", materials
+                return rival_batch, rival_event, materials
+
             async with factory() as db, db.begin():
                 capture = await save_capture(db, raw)
             async with factory() as db, db.begin():
@@ -520,7 +590,7 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                     account_id=pointer.account_id,
                     rule_id=rule.id,
                     capture_id=capture.id,
-                    scheduled_at=day.replace(minute=day.minute // 5 * 5),
+                    scheduled_at=day.replace(minute=day.minute // 5 * 5, second=0, microsecond=0),
                 )
                 assert check.result == "true", check.reason
                 event = await db.scalar(
@@ -719,6 +789,84 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 settings, argparse.Namespace(action="prepare-batch", batch_id=batch.id)
             )
             assert material["status"] == "prepared", material
+            if budget_pressure == "distinct_first_claim":
+                original_as_of = controller.now()
+                received = received.replace(minute=5, second=0, microsecond=0)
+                monkeypatch.setattr(candidate, "AT", received)
+                captured["clock"][0] = received
+                async with factory.begin() as db:
+                    await controller.set(db, received, running=False, refresh_defaults=True)
+                await append_session_fresh_inputs(
+                    factory, pointer.instrument_id, controller.now(), decision_session=day.date()
+                )
+                rival_batch, _, materials = await prepare_rival_batch(received)
+                assert len(set(rival_batch.trigger_ids)) == 2
+                from nexus.monitoring.durable_sec_refreeze import require_current_batch
+
+                async with factory.begin() as db:
+                    with pytest.raises(ValueError, match="DURABLE_SEC_RESEARCH_BATCH_SUPERSEDED"):
+                        await require_current_batch(db, batch.id)
+                    await require_current_batch(db, rival_batch.id)
+
+                def admission_args(batch_id, snapshot_id):
+                    return argparse.Namespace(
+                        action="admit-batch",
+                        batch_id=batch_id,
+                        materials_snapshot_id=UUID(snapshot_id),
+                        calendar_authority_id=CALENDAR_ID,
+                    )
+
+                before = await row_ids()
+                assert not before["day_claim"] and not calls
+                first_args = admission_args(batch.id, material["snapshot_id"])
+                second_args = admission_args(rival_batch.id, materials["snapshot_id"])
+                superseded, admitted = await asyncio.gather(
+                    run(settings, first_args), run(settings, second_args)
+                )
+                assert superseded["status"] == "blocked", (superseded, admission_errors)
+                assert admitted["status"] == "admitted", (admitted, admission_errors)
+                assert not calls
+                after = await row_ids()
+                assert all(before[key] <= rows for key, rows in after.items())
+                assert {key: len(rows - before[key]) for key, rows in after.items()} == {
+                    "run": 1,
+                    "job": 1,
+                    "budget": 1,
+                    "increment": 1,
+                    "day_claim": 1,
+                    "notice": 0,
+                }
+                winning_id = UUID(admitted["run_id"])
+                assert after["day_claim"] == {winning_id}
+                async with factory() as db:
+                    (owner,) = tuple(await db.scalars(select(SecAutoIncrementDayClaim)))
+                    assert owner.session_date == day.date() and owner.run_id == winning_id
+                from nexus.api.research_disclosure_monitoring import read_disclosure_monitoring_view
+
+                async with factory() as db:
+                    source_run = await db.get(AgentResearchRunRecord, plan.source_run_id)
+                    current_view = await read_disclosure_monitoring_view(
+                        db, source_run, now=controller.now()
+                    )
+                    earlier_view = await read_disclosure_monitoring_view(
+                        db, source_run, now=original_as_of
+                    )
+                actual = (
+                    superseded.get("error_code"),
+                    current_view.trigger_count,
+                    len({trigger.event_key for trigger in current_view.triggers}),
+                    earlier_view.trigger_count,
+                )
+                assert actual == ("DURABLE_SEC_RESEARCH_BATCH_SUPERSEDED", 2, 2, 1), (
+                    actual,
+                    admission_errors,
+                )
+                assert all(
+                    item.batch_id == rival_batch.id and item.run_id == winning_id
+                    for item in current_view.triggers
+                )
+                assert earlier_view.triggers[0].batch_id == batch.id
+                return
             if host_handoff:
                 from helpers.durable_host_open import verify_open_handoff
 
@@ -1471,57 +1619,8 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 await append_session_fresh_inputs(
                     factory, pointer.instrument_id, controller.now(), decision_session=day.date()
                 )
-                rival = {
-                    **entry,
-                    "accession_number": "0000123456-26-000098",
-                    "accepted_at": (received - timedelta(seconds=1)).isoformat(),
-                    "primary_document": "rival-event.htm",
-                }
-                repeated = json.loads(raw)
-                for field, key in (
-                    ("accessionNumber", "accession_number"),
-                    ("form", "form"),
-                    ("acceptanceDateTime", "accepted_at"),
-                    ("filingDate", "filed_at"),
-                    ("primaryDocument", "primary_document"),
-                ):
-                    repeated["filings"]["recent"][field].append(
-                        rival[key][:10] if field == "filingDate" else rival[key]
-                    )
-                async with factory.begin() as db:
-                    rival_index = await save_capture(db, json.dumps(repeated).encode())
-                assert (await check_index(rival_index.id, received))[1] == "true"
-                async with factory.begin() as db:
-                    rival_batch = await bridge.prepare_durable_sec_research_batch(
-                        db, account_id=pointer.account_id, rule_id=rule.id
-                    )
-                    assert rival_batch is not None and rival_batch.id != batch.id
-                    rival_event, rival_binding = (
-                        await db.execute(
-                            select(SecDiscoveryEvent, SecEventResearchBinding)
-                            .join(
-                                SecEventResearchBinding,
-                                SecEventResearchBinding.event_id == SecDiscoveryEvent.id,
-                            )
-                            .where(SecEventResearchBinding.batch_id == rival_batch.id)
-                        )
-                    ).one()
-                    assert rival_event.event_key.endswith(rival["accession_number"])
-                    assert rival_binding.plan_id == plan_ids[-1]
-                monkeypatch.setattr(filing, "AT", controller.now() - timedelta(seconds=8))
-                await run(
-                    settings,
-                    argparse.Namespace(
-                        action="import-content",
-                        index_snapshot_id=rival_index.id,
-                        accession=rival["accession_number"],
-                        archive_dir=filing.archive(tmp_path / "rival-event", rival_event.entry),
-                    ),
-                )
-                materials = await run(
-                    settings, argparse.Namespace(action="prepare-batch", batch_id=rival_batch.id)
-                )
-                assert materials["status"] == "prepared", materials
+                rival_batch, rival_event, materials = await prepare_rival_batch(received)
+                assert len(rival_batch.trigger_ids) == 1
                 before = await row_ids()
                 assert len(before["notice"] - stable) == 1
                 calls_before = list(calls)
