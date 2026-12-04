@@ -72,6 +72,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "sec_expired_before_material",
         "sec_conflicting_before_material",
         "sec_expired",
+        "refrozen_increment_failed",
         "sec_refresh_on_dispatch",
         "sec_refresh_unavailable",
         "sec_refresh_slot_guard",
@@ -90,6 +91,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "sec-expires-before-material",
         "sec-conflicting-before-material",
         "sec-expires-in-queue",
+        "refrozen-increment-failure-readback",
         "sec-refresh-before-first-claim",
         "sec-refresh-unavailable-no-claim",
         "sec-refresh-respects-slot",
@@ -539,6 +541,66 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                     )
                 )
                 assert binding.event_id == event.id and binding.plan_id == plan_ids[-1]
+            if budget_pressure == "refrozen_increment_failed":
+                from nexus.monitoring.durable_sec_refreeze import require_current_batch
+                from nexus.persistence.models.sec_refreeze import SecResearchBatchSupersession
+
+                original_batch = batch.id
+                received = (received + timedelta(minutes=5)).replace(second=0, microsecond=0)
+                next_entry = dict(
+                    entry,
+                    accession_number="0000123456-26-000099",
+                    accepted_at=received.isoformat(),
+                    primary_document="second-event.htm",
+                )
+                recent = document["filings"]["recent"]
+                recent["accessionNumber"].append(next_entry["accession_number"])
+                recent["form"].append(next_entry["form"])
+                recent["acceptanceDateTime"].append(next_entry["accepted_at"])
+                recent["filingDate"].append(next_entry["filed_at"][:10])
+                recent["primaryDocument"].append(next_entry["primary_document"])
+                async with factory.begin() as db:
+                    await controller.set(db, received, running=False, refresh_defaults=True)
+                    capture = await save_capture(db, json.dumps(document).encode())
+                await append_session_fresh_inputs(
+                    factory, pointer.instrument_id, received, decision_session=day.date()
+                )
+                async with factory.begin() as db:
+                    checked = await durable.record_discovery(
+                        db,
+                        account_id=pointer.account_id,
+                        rule_id=rule.id,
+                        capture_id=capture.id,
+                        scheduled_at=received.replace(minute=received.minute // 5 * 5),
+                    )
+                    assert checked.result == "true", checked.reason
+                    batch = await bridge.prepare_durable_sec_research_batch(
+                        db, account_id=pointer.account_id, rule_id=rule.id
+                    )
+                    assert batch is not None and batch.id != original_batch
+                    transition_at = await db.scalar(
+                        select(SecResearchBatchSupersession.created_at).where(
+                            SecResearchBatchSupersession.old_batch_id == original_batch,
+                            SecResearchBatchSupersession.new_batch_id == batch.id,
+                        )
+                    )
+                    assert transition_at is not None
+                    with pytest.raises(ValueError, match="DURABLE_SEC_RESEARCH_BATCH_SUPERSEDED"):
+                        await require_current_batch(db, original_batch)
+                    assert (
+                        await db.scalar(select(func.count()).select_from(OutboxEvent))
+                        == notices + 1
+                    )
+                monkeypatch.setattr(filing, "AT", controller.now() - timedelta(seconds=8))
+                await run(
+                    settings,
+                    argparse.Namespace(
+                        action="import-content",
+                        index_snapshot_id=capture.id,
+                        accession=next_entry["accession_number"],
+                        archive_dir=filing.archive(tmp_path / "second-event", next_entry),
+                    ),
+                )
             monkeypatch.setattr(filing, "AT", controller.now() - timedelta(seconds=8))
             await run(
                 settings,
@@ -837,6 +899,7 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 return
             if budget_pressure in {
                 "sec_expired",
+                "refrozen_increment_failed",
                 "sec_refresh_on_dispatch",
                 "sec_refresh_unavailable",
                 "sec_refresh_slot_guard",
@@ -859,7 +922,7 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 async with factory.begin() as db:
                     await controller.set(db, expired_at, running=False, refresh_defaults=True)
 
-                if budget_pressure != "sec_expired":
+                if budget_pressure not in {"sec_expired", "refrozen_increment_failed"}:
                     from helpers.durable_host_open import install_durable_refresh_mock
                     from nexus.agents.research_stages.proof import read_terminal_proof
                     from nexus.ops.agent_paper_loop import (
@@ -1035,6 +1098,62 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                         )
                     )
                     assert hold.state == "reserved" and hold.settled_usd is None
+                    if budget_pressure == "refrozen_increment_failed":
+                        from nexus.api import durable_sec as api
+
+                        parent = await db.get(AgentResearchRunRecord, binding.source_run_id)
+                        assert parent is not None
+                        view = await api.read_durable_sec_view(
+                            db,
+                            parent,
+                            now=controller.now(),
+                            include_research=True,
+                            include_notice=True,
+                        )
+                        assert view is not None
+                        status = {item.event_key: item.research_status for item in view.events}
+                        assert status[event.event_key] == "increment_failed"
+                        assert (
+                            status[f"sec:{rule.issuer_cik}:{next_entry['accession_number']}"]
+                            == "increment_failed"
+                        )
+                        assert (
+                            await api.read_event_research_status(
+                                db, event, transition_at - timedelta(microseconds=1)
+                            )
+                            == "bound"
+                        )
+                        audit = api._audited
+
+                        async def missing_supersession_proof(db, row, now):
+                            if isinstance(row, SecResearchBatchSupersession):
+                                return False
+                            return await audit(db, row, now)
+
+                        with monkeypatch.context() as readback:
+                            readback.setattr(api, "_audited", missing_supersession_proof)
+                            assert (
+                                await api.read_event_research_status(db, event, controller.now())
+                                == "unverified"
+                            )
+                        assert (
+                            await db.scalar(select(func.count()).select_from(MonitorIncrement)) == 1
+                        )
+                        assert (
+                            await db.scalar(
+                                select(func.count()).select_from(SecAutoIncrementDayClaim)
+                            )
+                            == 1
+                        )
+                        assert (
+                            await db.scalar(select(func.count()).select_from(OutboxEvent))
+                            == notices + 1
+                        )
+                if budget_pressure == "refrozen_increment_failed":
+                    assert not await synchronized_worker(
+                        settings, job_ids=(job_id,), formal_stage_capacity=True
+                    )
+                    return
                 assert not await synchronized_worker(
                     settings, job_ids=(job_id,), formal_stage_capacity=True
                 )
