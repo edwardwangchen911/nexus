@@ -62,6 +62,23 @@ _READINESS_DETAIL_CODES = _READINESS_CODES | {
     "RECOVERY_DEPENDENCY_TIMEOUT",
     "RECOVERY_QUERY_CANCELLED",
 }
+_HEARTBEAT_STATUS_CODES = {
+    "missing": "HEARTBEAT_MISSING",
+    "stale": "HEARTBEAT_STALE",
+    "incompatible": "HEARTBEAT_INCOMPATIBLE",
+    "unavailable": "HEARTBEAT_UNAVAILABLE",
+}
+_HEALTH_DIAGNOSTIC_CODES = frozenset(_HEARTBEAT_STATUS_CODES.values()) | {
+    "HEALTH_REPLY_INVALID",
+    "HEALTH_CHECK_TIMEOUT",
+    "HEALTH_CHECK_UNAVAILABLE",
+    "HEARTBEAT_RELEASE_MISMATCH",
+    "HEARTBEAT_SCHEMA_UNCONFIRMED",
+    "HEALTH_PREFLIGHT_BLOCKED",
+    "HEALTH_RUNTIME_MODE_MISMATCH",
+    "HEALTH_RESEARCH_BINDING_UNCONFIRMED",
+    "HEALTH_MONITOR_BINDING_UNCONFIRMED",
+}
 
 
 class StartDependencyBlocked(ValueError):
@@ -299,9 +316,23 @@ def _ready_for_start(check, *, research_only):
     )
 
 
-def healthy(service, root, env_file):
+def inspect_health(service, root, env_file):
     value = engine_check(service, root, env_file, "--service-status")
     heartbeat = value.get("heartbeat", {})
+    preflight = value.get("preflight", {})
+    if not isinstance(heartbeat, dict) or not isinstance(preflight, dict):
+        return None, "HEALTH_REPLY_INVALID"
+    status = heartbeat.get("status")
+    if status != "fresh":
+        return None, (
+            _HEARTBEAT_STATUS_CODES.get(status, "HEALTH_REPLY_INVALID")
+            if isinstance(status, str)
+            else "HEALTH_REPLY_INVALID"
+        )
+    if heartbeat.get("release_revision") != service._checkout_revision(root):
+        return None, "HEARTBEAT_RELEASE_MISMATCH"
+    if not isinstance(heartbeat.get("migration_head"), str):
+        return None, "HEARTBEAT_SCHEMA_UNCONFIRMED"
     denied_but_live = (
         value.get("runtime_ready") is True
         and heartbeat.get("intake_hold_current") is True
@@ -309,13 +340,14 @@ def healthy(service, root, env_file):
         and heartbeat.get("dispatch_reason")
         in {"READ_PROBE_DEADLINE", "READ_PROBE_PAUSE_UNCONFIRMED", "RESEARCH_SETTLEMENT_HOLD"}
     )
-    verified = (
-        heartbeat.get("status") == "fresh"
-        and heartbeat.get("release_revision") == service._checkout_revision(root)
-        and isinstance(heartbeat.get("migration_head"), str)
-        and (value.get("preflight", {}).get("status") == "ready" or denied_but_live)
-    )
-    return heartbeat if verified else None
+    if preflight.get("status") != "ready" and not denied_but_live:
+        return None, "HEALTH_PREFLIGHT_BLOCKED"
+    return heartbeat, None
+
+
+def healthy(service, root, env_file):
+    heartbeat, _ = inspect_health(service, root, env_file)
+    return heartbeat
 
 
 def install(service, root, env_file, project):
@@ -816,10 +848,29 @@ def summary(root):
     state = read(root)
     if state is None:
         return {"desired": "disabled", "reason": "NOT_CONFIGURED"}
-    return {
+    result = {
         key: state.get(key)
         for key in ("desired", "reason", "checked_at", "next_start_at", "attempt")
     }
+    diagnostic = state.get("last_health_diagnostic")
+    if isinstance(diagnostic, dict):
+        code = diagnostic.get("code")
+        observed_at = diagnostic.get("observed_at")
+        elapsed_ms = diagnostic.get("elapsed_ms")
+        if (
+            isinstance(code, str)
+            and code in _HEALTH_DIAGNOSTIC_CODES
+            and type(observed_at) in {int, float}
+            and 0 <= observed_at <= state["checked_at"]
+            and type(elapsed_ms) is int
+            and 0 <= elapsed_ms <= 2**53 - 1
+        ):
+            result["last_health_diagnostic"] = {
+                "code": code,
+                "observed_at": observed_at,
+                "elapsed_ms": elapsed_ms,
+            }
+    return result
 
 
 def _receipt_file_identity(info):
@@ -981,8 +1032,14 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
     current_boot = boot_id()
     status, last_exit = service._launchctl_inspection("launchctl", root, env_file, project)
 
-    def finish(reason):
+    def finish(reason, *, health_code=None, health_started=None):
         state.update(reason=reason, checked_at=now)
+        if health_code is not None and health_started is not None:
+            state["last_health_diagnostic"] = {
+                "code": health_code,
+                "observed_at": now,
+                "elapsed_ms": (time.monotonic_ns() - health_started) // 1_000_000,
+            }
         write(root, state)
         if report:
             service._emit({"status": "observed", "reason": reason, "label": LABEL})
@@ -1000,34 +1057,44 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
                 or owner == state["attempt"].get("old_instance")
             ):
                 return finish("START_RESULT_UNKNOWN")
+        health_started = time.monotonic_ns()
+
+        def unverified(reason, code):
+            return finish(reason, health_code=code, health_started=health_started)
+
         try:
-            verified = healthy(service, root, env_file)
-        except (OSError, ValueError, subprocess.SubprocessError):
+            verified, health_code = inspect_health(service, root, env_file)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
             state["healthy_since"] = None
-            return finish("HEALTH_UNVERIFIED")
+            return unverified(
+                "HEALTH_UNVERIFIED",
+                "HEALTH_CHECK_TIMEOUT"
+                if isinstance(error, subprocess.TimeoutExpired)
+                else "HEALTH_CHECK_UNAVAILABLE",
+            )
         if not verified:
             state["healthy_since"] = None
-            return finish("RUNNING_UNVERIFIED")
+            return unverified("RUNNING_UNVERIFIED", health_code)
         current_attempt = state.get("attempt") or state.get("active_attempt") or {}
         if (current_attempt.get("runtime_mode") == "research_only") != bool(
             verified.get("research_only_attempt_id")
         ):
-            return finish("RUNNING_UNVERIFIED")
+            return unverified("RUNNING_UNVERIFIED", "HEALTH_RUNTIME_MODE_MISMATCH")
         if current_attempt.get("runtime_mode") == "research_only" and (
             verified.get("research_only_attempt_id") != current_attempt.get("id")
             or verified.get("notifications_allowed") is not False
             or verified.get("migration_head") != state.get("schema")
         ):
-            return finish("RUNNING_UNVERIFIED")
+            return unverified("RUNNING_UNVERIFIED", "HEALTH_RESEARCH_BINDING_UNCONFIRMED")
         if (current_attempt.get("runtime_mode") == "monitor_only") != (
             verified.get("dispatch_reason") == "RESEARCH_SETTLEMENT_HOLD"
         ):
-            return finish("RUNNING_UNVERIFIED")
+            return unverified("RUNNING_UNVERIFIED", "HEALTH_RUNTIME_MODE_MISMATCH")
         if current_attempt.get("runtime_mode") == "monitor_only" and (
             verified.get("intake_hold_attempt_id") != current_attempt.get("id")
             or verified.get("migration_head") != state.get("schema")
         ):
-            return finish("RUNNING_UNVERIFIED")
+            return unverified("RUNNING_UNVERIFIED", "HEALTH_MONITOR_BINDING_UNCONFIRMED")
         if state.get("attempt") is not None and state.get("exit_reconciliation") is not None:
             service._reconciliation_module().archive_consumed(
                 root,
