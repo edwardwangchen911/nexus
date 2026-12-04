@@ -90,11 +90,35 @@ async def _base_identity(
         .correlate(InstrumentAlias)
         .exists()
     )
-    # Resolve the original and current ticker checks against the same master-data snapshot.
+    identifier = aliased(InstrumentAlias)
+    identifiers = (
+        select(func.jsonb_agg(func.jsonb_build_array(identifier.alias_type, identifier.symbol)))
+        .where(
+            identifier.instrument_id == InstrumentAlias.instrument_id,
+            identifier.alias_type.in_(("cik", "isin", "cusip")),
+        )
+        .correlate(InstrumentAlias)
+        .scalar_subquery()
+    )
+    previous_proofs = (
+        select(func.jsonb_agg(func.jsonb_build_array(DataSnapshot.source, DataSnapshot.payload)))
+        .where(
+            DataSnapshot.source.in_((IDENTITY_SOURCE, SOURCE)),
+            DataSnapshot.provider_object_id == f"identity:{identity.symbol}",
+        )
+        .correlate(None)
+        .scalar_subquery()
+    )
+    # Check ticker, identifiers and prior proofs against one statement snapshot.
     bindings = (
         await session.execute(
             select(
-                InstrumentAlias, Instrument, expected_instrument_exists, conflicting_current_ticker
+                InstrumentAlias,
+                Instrument,
+                expected_instrument_exists,
+                conflicting_current_ticker,
+                identifiers,
+                previous_proofs,
             )
             .outerjoin(Instrument, Instrument.id == InstrumentAlias.instrument_id)
             .where(
@@ -113,7 +137,9 @@ async def _base_identity(
     ]
     if len(current) != 1:
         raise ValueError("CURRENT_LISTING_MASTER_CONFLICT")
-    alias, instrument, expected_exists, conflicting_ticker = current[0]
+    alias, instrument, expected_exists, conflicting_ticker, registered_ids, earlier_proofs = (
+        current[0]
+    )
     if (
         conflicting_ticker
         or instrument is None
@@ -121,7 +147,7 @@ async def _base_identity(
         or alias.created_at > cutoff
         or any(
             prior.symbol != member.symbol or prior.instrument_id != alias.instrument_id
-            for prior, _, _, _ in bindings
+            for prior, *_ in bindings
         )
         or (expected_exists and member.instrument_id != alias.instrument_id)
         or instrument.exchange not in US_EQUITY_EXCHANGES
@@ -133,27 +159,15 @@ async def _base_identity(
     listing = {"XNYS": {"XNYS", "NYSE"}, "XNAS": {"XNAS", "NASDAQ"}}
     if instrument.exchange in listing[identity.exchange]:
         raise ValueError("CURRENT_LISTING_REVISION_NOT_REQUIRED")
-    identifiers = await session.scalars(
-        select(InstrumentAlias).where(
-            InstrumentAlias.instrument_id == instrument.id,
-            InstrumentAlias.alias_type.in_(("cik", "isin", "cusip")),
-        )
-    )
-    for known in identifiers:
-        value = getattr(identity, known.alias_type)
-        if (known.alias_type == "cik" and cik(known.symbol) != value) or (
-            known.alias_type != "cik" and value is not None and known.symbol != value
+    for alias_type, symbol in registered_ids or ():
+        value = getattr(identity, alias_type)
+        if (alias_type == "cik" and cik(symbol) != value) or (
+            alias_type != "cik" and value is not None and symbol != value
         ):
             raise ValueError("CURRENT_LISTING_SOURCE_CONFLICT")
-    previous = await session.scalars(
-        select(DataSnapshot).where(
-            DataSnapshot.source.in_((IDENTITY_SOURCE, SOURCE)),
-            DataSnapshot.provider_object_id == f"identity:{identity.symbol}",
-        )
-    )
-    for snapshot in previous:
-        model = CurrentListingRevision if snapshot.source == SOURCE else CurrentIdentityProof
-        proof = model.model_validate(snapshot.payload)
+    for source, payload in earlier_proofs or ():
+        model = CurrentListingRevision if source == SOURCE else CurrentIdentityProof
+        proof = model.model_validate(payload)
         if (
             proof.instrument_id != instrument.id
             or proof.identity.cik != identity.cik

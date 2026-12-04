@@ -110,7 +110,7 @@ async def test_listing_revision_only_changes_explicit_current_consumer(
                 proof = await module.read_listing_revision(s, store, snapshot_id=first.snapshot_id)
             finally:
                 event.remove(connection, "before_cursor_execute", track_binding)
-            assert len(binding_queries) == 2
+            assert len(binding_queries) == 1
             assert proof.original_exchange == original_exchange
             assert proof.identity.exchange == "XNYS" and proof.instrument_id == identifier
             assert (await s.get(Instrument, identifier)).exchange == original_exchange
@@ -157,7 +157,9 @@ async def test_listing_revision_only_changes_explicit_current_consumer(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["currency", "type", "cik", "raw", "fingerprint", "alias"])
+@pytest.mark.parametrize(
+    "case", ["currency", "type", "cik", "raw", "fingerprint", "alias", "prior_authority"]
+)
 async def test_listing_revision_rejects_non_listing_conflicts(
     migrated_database_url, tmp_path, case
 ):
@@ -183,7 +185,7 @@ async def test_listing_revision_rejects_non_listing_conflicts(
                         valid_to=None,
                     )
                 )
-        if case not in {"raw", "fingerprint", "alias"}:
+        if case not in {"raw", "fingerprint", "alias", "prior_authority"}:
             with pytest.raises(ValueError):
                 await revise(
                     config(migrated_database_url),
@@ -226,7 +228,10 @@ async def test_listing_revision_rejects_non_listing_conflicts(
                 async with factory() as s, s.begin():
                     original = await s.get(DataSnapshot, imported.snapshot_id)
                     payload = dict(original.payload)
-                    payload["instrument_fingerprint"] = "0" * 64
+                    if case == "prior_authority":
+                        payload["instrument_id"] = str(uuid4())
+                    else:
+                        payload["instrument_fingerprint"] = "0" * 64
                     bad = DataSnapshot(
                         source=original.source,
                         schema_version=original.schema_version,
@@ -239,7 +244,8 @@ async def test_listing_revision_rejects_non_listing_conflicts(
                     )
                     s.add(bad)
                     await s.flush()
-                    target_id = bad.id
+                    if case != "prior_authority":
+                        target_id = bad.id
             module = importlib.import_module("nexus.market.current_listing_revision")
             async with factory() as s:
                 with pytest.raises(ValueError):
