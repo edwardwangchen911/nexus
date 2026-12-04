@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from nexus.api.schemas.research_monitoring import MonitoringViewModel
+from nexus.api.schemas.research_monitoring import MonitoringViewModel, NoticeCloseoutReason
 from nexus.outbox.failure import FailureReason
 from pydantic import ConfigDict, Field
 
@@ -53,6 +53,9 @@ class DurableSecNoticeView(MonitoringViewModel):
     attempted_at: datetime | None = None
     finished_at: datetime | None = None
     failure_reason: FailureReason | None = None
+    closeout_reason: NoticeCloseoutReason | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     server_result: Literal["accepted", "http_error", "unconfirmed"] = "unconfirmed"
     device_result: Literal["unknown"] = "unknown"
 

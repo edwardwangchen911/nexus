@@ -345,6 +345,13 @@ async def _read_notice(
         attempted_at=attempt.started_at,
         finished_at=finished,
         failure_reason=reason,
+        closeout_reason=(
+            "lease_expired"
+            if attempt.outcome == "lost"
+            and attempt.error_code == "LEASE_EXPIRED"
+            and outbox.published_at is None
+            else None
+        ),
         server_result="http_error" if reason is FailureReason.HTTP_REJECTED else "unconfirmed",
     )
 
