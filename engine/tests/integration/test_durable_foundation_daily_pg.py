@@ -127,6 +127,7 @@ async def accept_fixture_notices(database_url, day, event_ids):
         "collected",
         "newer_failed_run",
         "newer_failed_run_after_claim",
+        "current_daily_run_after_claim",
         "missing_index",
         "late_content",
     ),
@@ -135,9 +136,12 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
     migrated_database_url, monkeypatch, tmp_path, resolution
 ):
     adopted_graphic = resolution == "adopted_graphic"
-    earlier_event_claimed = resolution == "newer_failed_run_after_claim"
-    newer_failed_run = resolution == "newer_failed_run" or earlier_event_claimed
-    collected = resolution == "collected" or newer_failed_run
+    competing_event_claim = resolution in {
+        "newer_failed_run_after_claim",
+        "current_daily_run_after_claim",
+    }
+    newer_failed_run = resolution in {"newer_failed_run", "newer_failed_run_after_claim"}
+    collected = resolution == "collected" or competing_event_claim or newer_failed_run
     missing_index = resolution == "missing_index"
     late_content = resolution == "late_content"
     if adopted_graphic or collected:
@@ -643,9 +647,13 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                                 {
                                     "event_id": str(second_event.id),
                                     "status": "addressed"
-                                    if earlier_event_claimed
+                                    if competing_event_claim
                                     else "unresolved",
-                                    "rationale": "The second filing's impact is unresolved.",
+                                    "rationale": (
+                                        "The second filing was incorporated into the assessment."
+                                        if competing_event_claim
+                                        else "The second filing's impact is unresolved."
+                                    ),
                                     "citations": [reference],
                                 }
                             )
@@ -770,10 +778,10 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 )
 
         async def reconcile():
-            if not earlier_event_claimed:
+            if not competing_event_claim:
                 return await run(settings, argparse.Namespace(action="reconcile"))
             # Simulate an ownership check that sees a competing binding after the
-            # earlier proposal was selected. The sibling receipt still writes to PG.
+            # proposal was selected. The sibling receipt still writes to PG.
             current_scalar = AsyncSession.scalar
 
             async def with_competing_binding(db, statement, *args, **kwargs):
@@ -792,8 +800,8 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 return await run(settings, argparse.Namespace(action="reconcile"))
 
         await reconcile()
-        addressed_event = second_event if earlier_event_claimed else event
-        pending_event = event if earlier_event_claimed else second_event
+        addressed_event = second_event if competing_event_claim else event
+        pending_event = event if competing_event_claim else second_event
         async with factory() as db:
             from nexus.api.durable_sec import _read_notice, read_event_research_status
 

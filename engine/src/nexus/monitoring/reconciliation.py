@@ -472,7 +472,7 @@ async def _reconcile_candidates(
         ):
             try:
                 await _reconcile_daily_sec_receipts(
-                    session, account_id=account_id, run=run, now=now
+                    session, account_id=account_id, run=run, now=now, unclaimed_only=True
                 )
             except ValueError:
                 counts["unverified"] += 1
