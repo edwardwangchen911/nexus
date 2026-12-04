@@ -934,3 +934,103 @@ async def test_legacy_completed_receipts_keep_exact_historical_bindings(
             await s.rollback()
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_binding", [None, "other_slot", "missing_cycle"])
+async def test_pending_probe_reads_scheduled_receipt_facts_together(
+    migrated_database_url, monkeypatch, bad_binding
+):
+    from uuid import uuid4
+
+    from nexus.ops import manual_paper_host
+    from nexus.paper import agent_cycle
+    from nexus.paper.preparation_unknown_ack import BLOCKED
+    from nexus.persistence.models.paper import AgentPaperCycleRecord
+    from sqlalchemy import event
+
+    engine, sessions, authority, manifest = await seed_normal_path(
+        migrated_database_url, monkeypatch, decision_time=AT, candidate_instruments=INSTRUMENTS
+    )
+    try:
+        async with sessions.begin() as session:
+            instruments = tuple(row.instrument_id for row in manifest)
+            batch = await create_agent_paper_candidate_batch(
+                session,
+                account_id=authority.account_id,
+                universe_snapshot_id=authority.universe_snapshot_id,
+                instrument_ids=instruments,
+                idempotency_key="scheduled-receipt-test",
+                created_at=AT,
+            )
+            result = await agent_cycle.start_schwab_agent_paper_cycle(
+                session,
+                authority=authority,
+                decision_slot_at=AT,
+                idempotency_key="scheduled-receipt-cycle",
+                requested_instrument_ids=instruments,
+                candidate_batch_id=batch.batch_id,
+            )
+            original = await session.get(AgentPaperCycleRecord, result.cycle_id)
+            second_slot = AT + timedelta(minutes=5)
+            values = {
+                column.key: getattr(original, column.key)
+                for column in original.__mapper__.column_attrs
+                if column.key not in {"id", "decision_slot_at"}
+            }
+            second = AgentPaperCycleRecord(**values, decision_slot_at=second_slot)
+            session.add(second)
+            await session.flush()
+            await agent_cycle._append_event(session, second, None, "prepared", "CYCLE_PREPARED", {})
+            second_id = second.id
+            if bad_binding == "missing_cycle":
+                second_id = uuid4()
+            elif bad_binding == "other_slot":
+                second_id = original.id
+            for slot, cycle_id in ((AT, original.id), (second_slot, second_id)):
+                session.add(
+                    IdempotencyRecord(
+                        actor_id=f"local-agent-paper-schwab:{authority.account_id}",
+                        route="agent-paper-schwab-trigger-v2",
+                        schema_version="agent_paper_schwab_trigger_v2",
+                        idempotency_key=slot.isoformat(),
+                        request_hash="a" * 64,
+                        response_payload={
+                            "outcome": "completed",
+                            "result": {**result.model_dump(mode="json"), "cycle_id": str(cycle_id)},
+                        },
+                    )
+                )
+
+        lookups = []
+
+        def record_lookup(_connection, _cursor, statement, _params, _context, _many):
+            if (
+                "FROM agent_paper_cycles" in statement
+                or "FROM agent_paper_cycle_events" in statement
+            ):
+                lookups.append(statement)
+
+        settings = EngineSettings(database_url=migrated_database_url).model_copy(
+            update={
+                "agent_paper_manual_enabled": True,
+                "agent_paper_account_id": authority.account_id,
+            }
+        )
+        monkeypatch.setattr(manual_paper_host, "session_factory", lambda _: sessions)
+        event.listen(engine.sync_engine, "before_cursor_execute", record_lookup)
+        try:
+            if bad_binding:
+                with pytest.raises(ValueError, match=BLOCKED):
+                    await manual_paper_host.manual_work_pending(
+                        settings, account_id=authority.account_id
+                    )
+            else:
+                assert not await manual_paper_host.manual_work_pending(
+                    settings, account_id=authority.account_id
+                )
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", record_lookup)
+        assert len(lookups) == 1
+    finally:
+        await engine.dispose()

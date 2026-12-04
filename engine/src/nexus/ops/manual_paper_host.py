@@ -284,7 +284,7 @@ async def inspect_manual_queue(
     try:
         async with factory.begin() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
-            view = await peek_manual_request(session, account_id=account_id)
+            view = await peek_manual_request(session, account_id=account_id, read_only=True)
             if view is not None:
                 return bind_manual_queue(snapshot, view)
             from nexus.paper.formal_intraday_intent import due_intent
@@ -339,7 +339,7 @@ async def inspect_manual_close(
 
 
 async def peek_manual_request(
-    session: AsyncSession, *, account_id: UUID
+    session: AsyncSession, *, account_id: UUID, read_only: bool = False
 ) -> ManualRequestView | None:
     latest_status = (
         select(ManualPaperRequestEvent.status)
@@ -385,6 +385,7 @@ async def peek_manual_request(
         excluding_request_id=pending[0].request_id
         if len(pending) == 1 and pending[0].status == "preparing"
         else None,
+        read_only=read_only,
     )
     if len(pending) > 1:
         raise ValueError("MANUAL_RESULT_UNKNOWN")
@@ -480,7 +481,10 @@ async def manual_work_pending(settings: EngineSettings, *, account_id: UUID) -> 
                 ):
                     phase = "manual_requests"
                     probe_stage("manual_requests")
-                    pending = await peek_manual_request(session, account_id=account_id) is not None
+                    pending = (
+                        await peek_manual_request(session, account_id=account_id, read_only=True)
+                        is not None
+                    )
                     phase = "intraday_intents"
                     intent = await due_intent(session, account_id)
                     pending = pending or intent is not None
