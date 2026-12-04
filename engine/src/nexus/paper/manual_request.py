@@ -1,5 +1,6 @@
 """Normal manual request admission. No provider/model calls or execution in GET/POST."""
 
+from collections import defaultdict
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
@@ -502,35 +503,41 @@ async def require_settled_account_cycle_history(
             AgentPaperCycleRecord.account_id == account_id
         )
     )
-    for cycle_id, status in cycles:
-        if status not in {"completed", "unavailable", "failed"}:
-            # Scheduled execution has no manual finalization event. Preserve
-            # its existing deterministic completion projection without writing
-            # history or treating an unfinished manual request as completed.
-            if (
-                not allow_scheduled_completion
-                or status != "awaiting_market"
-                or await manual_request_for_cycle(session, cycle_id=cycle_id) is not None
-            ):
-                raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
-            from nexus.paper.read_service import PaperReadService
+    terminal_statuses = {"completed", "unavailable", "failed"}
+    for page in cycles.partitions(64):
+        terminal_facts: dict[UUID, list[dict[str, object]]] = defaultdict(list)
+        if read_only and not (session.new or session.dirty or session.deleted):
+            closed = [cycle_id for cycle_id, status in page if status in terminal_statuses]
+            if closed:
+                # The cycle-event triggers forbid mutations and appends after
+                # a terminal state. Other evidence is still read per cycle.
+                facts = await session.execute(
+                    select(
+                        AgentPaperCycleEventRecord.cycle_id, AgentPaperCycleEventRecord.fact_ids
+                    ).where(AgentPaperCycleEventRecord.cycle_id.in_(closed))
+                )
+                for cycle_id, fact_ids in facts:
+                    terminal_facts[cycle_id].append(fact_ids)
+        for cycle_id, status in page:
+            if status not in terminal_statuses:
+                # Scheduled execution has no manual finalization event. Preserve
+                # its existing deterministic completion projection without writing
+                # history or treating an unfinished manual request as completed.
+                if (
+                    not allow_scheduled_completion
+                    or status != "awaiting_market"
+                    or await manual_request_for_cycle(session, cycle_id=cycle_id) is not None
+                ):
+                    raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+                from nexus.paper.read_service import PaperReadService
 
-            detail = await PaperReadService(session, now).agent_cycle_detail(cycle_id)
-            if (
-                detail is None
-                or detail.cycle.status != "completed"
-                or detail.cycle.result_code != "PAPER_CYCLE_COMPLETED"
-            ):
-                raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
-        if _terminal_holds is None:
-            await _require_cycle_jobs_settled(
-                session,
-                cycle_id=cycle_id,
-                now=now,
-                allow_accepted_synthesis=True,
-                read_only=read_only,
-            )
-        else:
+                detail = await PaperReadService(session, now).agent_cycle_detail(cycle_id)
+                if (
+                    detail is None
+                    or detail.cycle.status != "completed"
+                    or detail.cycle.result_code != "PAPER_CYCLE_COMPLETED"
+                ):
+                    raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
             await _require_cycle_jobs_settled(
                 session,
                 cycle_id=cycle_id,
@@ -538,6 +545,7 @@ async def require_settled_account_cycle_history(
                 allow_accepted_synthesis=True,
                 read_only=read_only,
                 terminal_holds=_terminal_holds,
+                _terminal_event_facts=terminal_facts.get(cycle_id),
             )
 
 
@@ -804,19 +812,21 @@ async def _legacy_require_cycle_jobs_settled(
     allow_accepted_synthesis: bool = False,
     read_only: bool = False,
     terminal_holds: list[UUID] | None = None,
+    _terminal_event_facts: list[dict[str, object]] | None = None,
 ) -> set[UUID]:
     """A terminal cycle cannot hide a queued job, lease, or unknown model usage."""
-    events = (
-        await session.scalars(
+    facts = _terminal_event_facts
+    if facts is None:
+        events = await session.scalars(
             select(AgentPaperCycleEventRecord).where(
                 AgentPaperCycleEventRecord.cycle_id == cycle_id
             )
         )
-    ).all()
+        facts = [event.fact_ids for event in events]
     run_ids: set[UUID] = set()
     try:
-        for event in events:
-            raw = event.fact_ids.get("research_run_ids", [])
+        for fact_ids in facts:
+            raw = fact_ids.get("research_run_ids", [])
             if not isinstance(raw, list):
                 raise ValueError
             run_ids.update(UUID(str(value)) for value in raw)
@@ -1294,6 +1304,7 @@ async def _require_cycle_jobs_settled(
     allow_accepted_synthesis: bool = False,
     read_only: bool = False,
     terminal_holds: list[UUID] | None = None,
+    _terminal_event_facts: list[dict[str, object]] | None = None,
 ) -> None:
     from nexus.agents.research_stages.public import _cycle_settled
 
@@ -1304,5 +1315,6 @@ async def _require_cycle_jobs_settled(
         require_no_live_lease=require_no_live_lease,
         allow_accepted_synthesis=allow_accepted_synthesis,
         read_only=read_only,
+        _terminal_event_facts=_terminal_event_facts,
         **({"terminal_holds": terminal_holds} if terminal_holds is not None else {}),
     )
