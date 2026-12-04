@@ -5,15 +5,19 @@ from uuid import UUID
 import pytest
 from nexus.notifications.durable_sec_gate import DurableSecPublisher, notice_claim_condition
 from nexus.outbox.models import OutboxMessage
+from nexus.paper.host_probe_state import HostSendBlocked
 from nexus.persistence.models.runtime import OutboxEvent
 from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 
 
 class Session:
-    def __init__(self, row):
+    def __init__(self, row, *, send_lock=True, hold=False):
         self.scalars = AsyncMock(side_effect=[[], [], []])
-        self.scalar = AsyncMock(side_effect=["read committed", row])
+        # Publisher isolation, send-guard isolation, send lock, persisted hold, outbox read.
+        self.scalar = AsyncMock(
+            side_effect=["read committed", "read committed", send_lock, hold, row]
+        )
 
     @asynccontextmanager
     async def begin(self):
@@ -42,6 +46,18 @@ async def test_send_recheck_rejection_does_not_call_transport():
     wrapper = DurableSecPublisher(lambda: Session(None), publish)
     with pytest.raises(ValueError, match="DURABLE_SEC_NOTICE_NOT_ACTIVE"):
         await wrapper(message())
+    publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("send_lock", "hold"), [(False, False), (True, True)])
+async def test_unavailable_send_lock_or_persisted_hold_blocks_before_outbox_read(send_lock, hold):
+    publish = AsyncMock()
+    session = Session(None, send_lock=send_lock, hold=hold)
+    with pytest.raises(HostSendBlocked, match="MANUAL_HOST_NOT_READY"):
+        await DurableSecPublisher(lambda: session, publish)(message())
+    assert session.scalar.await_count == (4 if send_lock else 3)
+    session.scalars.assert_not_awaited()
     publish.assert_not_awaited()
 
 
