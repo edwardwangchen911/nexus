@@ -13,6 +13,7 @@ from uuid import UUID
 
 from pydantic import ValidationError
 from sqlalchemy import func, or_, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -102,6 +103,7 @@ from nexus.providers.sec import (
     normalize_company_facts,
 )
 from nexus.providers.settings import ProviderRuntimeMode
+from nexus.research.sec_fact_projection import missing_fact_projections, sec_fact_values_fit_storage
 
 _FOSUN_DAILY_HANDLER_INTERNAL_TIMEOUT_SECONDS = 44.0
 _FOSUN_DAILY_OUTER_MARGIN_SECONDS = 1.0
@@ -1610,24 +1612,44 @@ async def _collect_sec(
 async def collect_sec_filings(
     session: AsyncSession,
     *,
-    client: SecCompanyFactsClient,
+    client: SecCompanyFactsClient | None,
     store: RawEvidenceStore,
     instruments: Sequence[SecInstrumentIdentity],
     latest_only: bool = False,
+    captured: tuple[SecRawDocument, SecRawDocument] | None = None,
+    exact_accession: str | None = None,
+    saved_filed_at: datetime | None = None,
 ) -> tuple[int, int]:
+    if captured is not None:
+        if (
+            client is not None
+            or not latest_only
+            or exact_accession is None
+            or saved_filed_at is None
+            or len(instruments) != 1
+        ):
+            raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
+    elif client is None or exact_accession is not None or saved_filed_at is not None:
+        raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
     collected = 0
     replayed = 0
     for instrument in instruments:
         submissions: tuple[SecRawDocument, ...]
-        if latest_only:
-            company_facts, current = await client.fetch_company_facts_and_submissions(
-                instrument.cik
-            )
+        if captured is not None:
+            company_facts, current = captured
             submissions = (current,)
         else:
-            company_facts, submissions = await client.fetch_company_facts_and_submission_history(
-                instrument.cik
-            )
+            assert client is not None
+            if latest_only:
+                company_facts, current = await client.fetch_company_facts_and_submissions(
+                    instrument.cik
+                )
+                submissions = (current,)
+            else:
+                (
+                    company_facts,
+                    submissions,
+                ) = await client.fetch_company_facts_and_submission_history(instrument.cik)
         submission_payloads = tuple(document.raw_payload for document in submissions)
         accession_metadata = _submission_metadata(submission_payloads)
         if latest_only:
@@ -1650,6 +1672,11 @@ async def collect_sec_filings(
             accession_metadata = {
                 accession: candidates[accession] for accession in latest_by_form.values()
             }
+        if exact_accession is not None:
+            metadata = accession_metadata.get(exact_accession)
+            if metadata is None:
+                raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
+            accession_metadata = {exact_accession: metadata}
         evidence_payloads = {
             accession: _sec_accession_content(
                 company_facts.raw_payload,
@@ -1658,21 +1685,22 @@ async def collect_sec_filings(
             )
             for accession in accession_metadata
         }
-        await _archive_raw(
-            store,
-            source="sec",
-            label=f"companyfacts-{instrument.cik}",
-            received_at=company_facts.received_at,
-            payload=company_facts.raw_payload,
-        )
-        for index, document in enumerate(submissions):
+        if captured is None:
             await _archive_raw(
                 store,
                 source="sec",
-                label=f"submissions-{instrument.cik}-{index}",
-                received_at=document.received_at,
-                payload=document.raw_payload,
+                label=f"companyfacts-{instrument.cik}",
+                received_at=company_facts.received_at,
+                payload=company_facts.raw_payload,
             )
+            for index, document in enumerate(submissions):
+                await _archive_raw(
+                    store,
+                    source="sec",
+                    label=f"submissions-{instrument.cik}-{index}",
+                    received_at=document.received_at,
+                    payload=document.raw_payload,
+                )
         evidence_by_accession: dict[str, EvidenceRef] = {}
         for accession, (accepted_at, _form) in accession_metadata.items():
             content = evidence_payloads[accession]
@@ -1684,7 +1712,11 @@ async def collect_sec_filings(
             evidence_by_accession[accession] = EvidenceRef(
                 source="sec",
                 object_id=accession,
-                available_at=accepted_at,
+                available_at=(
+                    max(accepted_at, company_facts.received_at, submissions[0].received_at)
+                    if captured is not None
+                    else accepted_at
+                ),
                 location=location,
                 content_hash=digest,
             )
@@ -1699,32 +1731,89 @@ async def collect_sec_filings(
         for accession in accessions:
             accession_facts = tuple(fact for fact in facts if fact.accession_number == accession)
             first = accession_facts[0]
-            existing = await session.scalar(
-                select(ResearchEvidenceRef).where(
-                    ResearchEvidenceRef.source == "sec",
-                    ResearchEvidenceRef.provider_object_id == accession,
-                    ResearchEvidenceRef.revision == first.revision,
-                )
+            if saved_filed_at is not None and any(
+                fact.filed_at != saved_filed_at for fact in accession_facts
+            ):
+                raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
+            if captured is not None and not sec_fact_values_fit_storage(
+                fact.value for fact in accession_facts
+            ):
+                raise ValueError("SEC_SAVED_FILING_PRECISION_INVALID")
+            owner = select(ResearchEvidenceRef).where(
+                ResearchEvidenceRef.source == "sec",
+                ResearchEvidenceRef.provider_object_id == accession,
+                ResearchEvidenceRef.revision == first.revision,
             )
-            if existing is not None:
-                if existing.content_hash != first.evidence_ref.content_hash:
-                    raise RuntimeError("SEC_EVIDENCE_CONFLICT")
-                replayed += 1
-                continue
-            evidence = ResearchEvidenceRef(
+            available_at = first.evidence_ref.available_at
+            created = {}
+            if captured is not None:
+                validated_at = await session.scalar(select(func.clock_timestamp()))
+                if not isinstance(validated_at, datetime) or validated_at < available_at:
+                    raise ValueError("SEC_SAVED_FILING_CLOCK_INVALID")
+                available_at = validated_at
+                created = {"created_at": available_at}
+            values = dict(
                 source="sec",
                 provider_object_id=accession,
                 revision=first.revision,
-                available_at=first.accepted_at,
+                available_at=available_at,
                 location=first.evidence_ref.location,
                 content_hash=first.evidence_ref.content_hash,
                 byte_length=len(evidence_payloads[accession]),
+                **created,
             )
-            session.add(evidence)
-            await session.flush()
+            evidence_id = None
+            existing = await session.scalar(owner)
+            if captured is not None and existing is None:
+                # A normal collector or another recovery may have inserted the
+                # same accession since the read. Reclassify the committed owner.
+                evidence_id = await session.scalar(
+                    pg_insert(ResearchEvidenceRef)
+                    .values(**values)
+                    .on_conflict_do_nothing(
+                        index_elements=["source", "provider_object_id", "revision"]
+                    )
+                    .returning(ResearchEvidenceRef.id)
+                )
+                if evidence_id is None:
+                    existing = (await session.scalars(owner)).one()
+            if existing is not None:
+                if existing.content_hash != first.evidence_ref.content_hash:
+                    raise RuntimeError("SEC_EVIDENCE_CONFLICT")
+                if captured is not None:
+                    owned = await session.scalar(
+                        select(Filing).where(
+                            Filing.evidence_ref_id == existing.id,
+                            Filing.instrument_id == instrument.instrument_id,
+                            Filing.accession_number == accession,
+                            Filing.source == "sec",
+                            Filing.form == first.form,
+                            Filing.accepted_at == first.accepted_at,
+                            Filing.filed_at == first.filed_at,
+                        )
+                    )
+                    if owned is None:
+                        raise ValueError("SEC_SAVED_FILING_OWNER_INVALID")
+                    saved_facts = (
+                        await session.scalars(
+                            select(FinancialFactRecord).where(
+                                FinancialFactRecord.filing_id == owned.id,
+                                FinancialFactRecord.evidence_ref_id == existing.id,
+                            )
+                        )
+                    ).all()
+                    if missing_fact_projections(accession_facts, saved_facts):
+                        raise ValueError("SEC_SAVED_FILING_OWNER_INVALID")
+                replayed += 1
+                continue
+            if evidence_id is None:
+                evidence = ResearchEvidenceRef(**values)
+                session.add(evidence)
+                await session.flush()
+                evidence_id = evidence.id
             filing = Filing(
                 instrument_id=instrument.instrument_id,
-                evidence_ref_id=evidence.id,
+                evidence_ref_id=evidence_id,
                 source="sec",
                 provider_object_id=accession,
                 accession_number=accession,
@@ -1732,13 +1821,14 @@ async def collect_sec_filings(
                 filed_at=first.filed_at,
                 accepted_at=first.accepted_at,
                 revision=first.revision,
+                **created,
             )
             session.add(filing)
             await session.flush()
             session.add_all(
                 FinancialFactRecord(
                     filing_id=filing.id,
-                    evidence_ref_id=evidence.id,
+                    evidence_ref_id=evidence_id,
                     instrument_id=fact.instrument_id,
                     canonical_fact=fact.canonical_fact,
                     raw_taxonomy=fact.raw_taxonomy,
@@ -1756,6 +1846,7 @@ async def collect_sec_filings(
                     accession_number=fact.accession_number,
                     frame=fact.frame,
                     revision=fact.revision,
+                    **created,
                 )
                 for fact in accession_facts
             )

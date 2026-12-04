@@ -1,7 +1,8 @@
 """Append-only planning for newly recognized facts in existing SEC evidence."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import Protocol
 from uuid import UUID
 
@@ -9,6 +10,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.domain.evidence import EvidenceRef
+from nexus.persistence.base import DECIMAL_NUMERIC
 from nexus.persistence.models.market import Instrument
 from nexus.persistence.models.research import Filing, FinancialFactRecord, ResearchEvidenceRef
 from nexus.providers.sec import is_canonical_sec_accession_number, normalize_saved_accession_facts
@@ -24,6 +26,19 @@ _KEY_FIELDS = (
     "accession_number",
     "revision",
 )
+
+
+def sec_fact_values_fit_storage(values: Iterable[Decimal]) -> bool:
+    """Check exact storage without rounding away digits from archived evidence."""
+    precision, scale = DECIMAL_NUMERIC.precision, DECIMAL_NUMERIC.scale
+    assert precision is not None and scale is not None
+    try:
+        with localcontext() as context:
+            context.prec = precision
+            quantum = Decimal(1).scaleb(-scale)
+            return all(value.quantize(quantum) == value for value in values)
+    except InvalidOperation:
+        return False
 
 
 def missing_fact_projections(
@@ -132,6 +147,8 @@ async def append_saved_sec_facts(
     ):
         raise ValueError("SEC_FACT_PROJECTION_OWNER_INVALID")
     pending = missing_fact_projections(facts, existing)
+    if pending and not sec_fact_values_fit_storage(fact.value for fact in facts):
+        raise ValueError("SEC_FACT_PROJECTION_PRECISION_INVALID")
     session.add_all(
         FinancialFactRecord(
             **data,
