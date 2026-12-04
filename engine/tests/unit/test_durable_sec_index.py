@@ -75,6 +75,46 @@ def test_local_bad_row_and_history_dates_preserve_independent_entry():
     assert result.raw_content_hash == sha256(raw).hexdigest()
 
 
+def test_row_reuse_preserves_each_receipt_and_capture_binding(monkeypatch):
+    from nexus.research import durable_sec_index as module
+
+    raw, receipt = originals()
+    now = datetime(2026, 1, 1, 15, 2, tzinfo=UTC)
+    parse = module._object
+    parsed = []
+
+    def count_parse(content):
+        parsed.append(content)
+        return parse(content)
+
+    monkeypatch.setattr(module, "_object", count_parse)
+    with module.durable_sec_row_parse_scope():
+        first = build_durable_index(raw, receipt, **arguments(), now=now)
+        rebound = build_durable_index(
+            raw, receipt, **(arguments() | {"identity_snapshot_id": UUID(int=3)}), now=now
+        )
+        assert parsed == [raw]
+        assert rebound.index.identity_snapshot_id == UUID(int=3)
+        assert rebound.index.entries == first.index.entries
+        assert rebound.issues == first.issues
+        assert not rebound.index.history_complete
+        with pytest.raises(ValueError, match="SEC_INDEX_ARCHIVE_INVALID"):
+            build_durable_index(
+                raw, receipt, **arguments(), now=datetime(2026, 1, 1, 15, tzinfo=UTC)
+            )
+        with pytest.raises(ValueError, match="SEC_INDEX_ARCHIVE_INVALID"):
+            build_durable_index(raw + b" ", receipt, **arguments(), now=now)
+        earlier_receipt = json.loads(receipt) | {"received_at": "2026-01-01T14:59:00Z"}
+        earlier = build_durable_index(
+            raw, json.dumps(earlier_receipt).encode(), **arguments(), now=now
+        )
+        assert not earlier.index.entries and len(earlier.issues) == 2
+        assert parsed == [raw, raw]
+
+    assert build_durable_index(raw, receipt, **arguments(), now=now) == first
+    assert parsed == [raw, raw, raw]
+
+
 @pytest.mark.parametrize("damage", ["hash", "issuer"])
 def test_shared_identity_or_hash_damage_rejects_entire_source(damage):
     raw, receipt = originals()
