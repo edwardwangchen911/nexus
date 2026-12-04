@@ -41,7 +41,7 @@ const serverResults = {
   http_error: "收到非成功 HTTP 响应",
   unconfirmed: "待核验",
 } satisfies Record<Notice["server_result"], string>;
-const failureReasons = {
+export const noticeFailureLabels = {
   UNKNOWN: "原始失败原因待核验",
   PAYLOAD_INVALID: "通知内容校验未通过",
   EVENT_UNSUPPORTED: "通知类型校验未通过",
@@ -64,7 +64,7 @@ function NoticeReceipt({ notice }: { notice: Notice }): React.ReactElement {
       <div><dt>通知服务结果</dt><dd>{serverResults[notice.server_result]}</dd></div>
       <div><dt>手机实收</dt><dd>待核验</dd></div>
     </dl>
-    {notice.failure_reason ? <p>{failureReasons[notice.failure_reason]}</p> : null}
+    {notice.failure_reason ? <p>{noticeFailureLabels[notice.failure_reason]}</p> : null}
     <details>
       <summary>通知编号与时间</summary>
       <dl className="decision-card__versions">

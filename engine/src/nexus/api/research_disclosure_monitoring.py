@@ -24,6 +24,7 @@ from nexus.monitoring.disclosure_contracts import DisclosureMonitoringProposal
 from nexus.monitoring.mixed_context import MixedMonitorContext
 from nexus.monitoring.mixed_contracts import canonical_hash, compile_mixed_proposal
 from nexus.monitoring.source_qualification import QualifiedSource, load_qualified_source
+from nexus.outbox.failure import FailureReason, read_delivery_failure
 from nexus.persistence.models.agents import AgentResearchOutputRecord, AgentResearchRunRecord
 from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.monitoring import (
@@ -37,9 +38,39 @@ from nexus.persistence.models.monitoring import (
     MonitorTrigger,
 )
 from nexus.persistence.models.paper import AgentPaperCycleRecord
-from nexus.persistence.models.runtime import Job, OutboxEvent
+from nexus.persistence.models.runtime import Job, OutboxDeliveryAttempt, OutboxEvent
 
 type EventReview = Literal["addressed", "unresolved", "unverified", "not_performed"]
+
+
+async def _legacy_notice_failure(
+    session: AsyncSession, notification: OutboxEvent, now: datetime
+) -> FailureReason | None:
+    finished = notification.dead_lettered_at
+    if finished is None or finished > now or notification.last_error_code != "PUBLISHER_FAILED":
+        return None
+    attempt_id = await session.scalar(
+        select(OutboxDeliveryAttempt.id).where(
+            OutboxDeliveryAttempt.outbox_event_id == notification.id,
+            OutboxDeliveryAttempt.attempt_no == notification.attempt_count,
+            OutboxDeliveryAttempt.outcome == "failed",
+            OutboxDeliveryAttempt.error_code == notification.last_error_code,
+            OutboxDeliveryAttempt.started_at >= notification.created_at,
+            OutboxDeliveryAttempt.started_at <= finished,
+            OutboxDeliveryAttempt.finished_at == finished,
+            OutboxDeliveryAttempt.created_at <= now,
+        )
+    )
+    if attempt_id is None:
+        return None
+    detail = await read_delivery_failure(
+        session,
+        event_id=notification.id,
+        attempt_no=notification.attempt_count,
+        as_of=now,
+        finished_at=finished,
+    )
+    return None if detail is None else FailureReason(detail["reason"])
 
 
 async def _usage(
@@ -452,6 +483,7 @@ async def read_disclosure_monitoring_view(
     )
     triggers = []
     cache: dict[tuple[UUID, UUID], QualifiedSource] = {}
+    legacy_notice_failures: dict[UUID, FailureReason | None] = {}
     for trigger, checked in rows:
         child = (
             None
@@ -464,12 +496,14 @@ async def read_disclosure_monitoring_view(
         if hidden_child:
             child = None
         notification_status = "unknown"
+        notification_failure_reason = None
         if trigger.durable_binding_id is not None:
             from nexus.api.durable_sec import read_bound_notice
 
             notice = await read_bound_notice(session, trigger, checked, now)
             if notice is not None:
                 notification_status = notice.status
+                notification_failure_reason = notice.failure_reason
         elif trigger.outbox_id is not None:
             notification = await session.get(OutboxEvent, trigger.outbox_id)
             if (
@@ -479,6 +513,14 @@ async def read_disclosure_monitoring_view(
                 and (notification.dead_lettered_at is None or notification.dead_lettered_at <= now)
             ):
                 notification_status = notification.status
+                if notification_status == "dead_letter" and notification.aggregate_id == (
+                    trigger.batch_id or trigger.id
+                ):
+                    if notification.id not in legacy_notice_failures:
+                        legacy_notice_failures[notification.id] = await _legacy_notice_failure(
+                            session, notification, now
+                        )
+                    notification_failure_reason = legacy_notice_failures[notification.id]
         batch = (
             None
             if trigger.batch_id is None
@@ -575,6 +617,7 @@ async def read_disclosure_monitoring_view(
                     else trigger.research_run_id,
                     "usage_status": usage,
                     "notification_status": notification_status,
+                    "notification_failure_reason": notification_failure_reason,
                     "event_review": review,
                 }
             )

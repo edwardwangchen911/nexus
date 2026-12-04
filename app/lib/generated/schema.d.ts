@@ -6663,6 +6663,7 @@ export interface components {
              * @enum {string}
              */
             event_review: "addressed" | "unresolved" | "unverified" | "not_performed";
+            notification_failure_reason?: components["schemas"]["FailureReason"] | null;
             /**
              * Notification Status
              * @enum {string}

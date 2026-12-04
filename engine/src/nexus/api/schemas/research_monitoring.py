@@ -5,6 +5,7 @@ from typing import Literal
 from uuid import UUID
 
 from nexus.monitoring.contracts import DisclosureReviewCondition, PriceReviewCondition
+from nexus.outbox.failure import FailureReason
 from pydantic import BaseModel, ConfigDict, Field
 
 type MonitoringState = Literal[
@@ -100,6 +101,9 @@ class ResearchDisclosureMonitorCheck(MonitoringViewModel):
 
 
 class ResearchDisclosureMonitorTrigger(MonitoringViewModel):
+    # Older API processes can omit the optional failure reason.
+    model_config = ConfigDict(json_schema_serialization_defaults_required=False)
+
     trigger_id: UUID
     batch_id: UUID | None
     event_key: str
@@ -109,6 +113,7 @@ class ResearchDisclosureMonitorTrigger(MonitoringViewModel):
     run_id: UUID | None
     usage_status: UsageStatus
     notification_status: Literal["queued", "delivering", "published", "dead_letter", "unknown"]
+    notification_failure_reason: FailureReason | None = None
     event_review: Literal["addressed", "unresolved", "unverified", "not_performed"]
 
 

@@ -12949,6 +12949,16 @@ export const runtimeContractSchemas = {
         "title": "Event Review",
         "type": "string"
       },
+      "notification_failure_reason": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/FailureReason"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "notification_status": {
         "enum": [
           "queued",
