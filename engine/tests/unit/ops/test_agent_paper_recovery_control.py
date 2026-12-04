@@ -1169,6 +1169,13 @@ def test_prior_boot_reenable_upgrade_and_reentry_keep_original_authority(tmp_pat
         target.write_text(json.dumps(after))
     else:
         assert after["reason"] == "BUSINESS_OR_DEPENDENCY_BLOCKED"
+        diagnostic = after["last_start_diagnostic"]
+        assert diagnostic == {
+            "check": "engine_readiness",
+            "blocking_codes": [],
+            "mode": "automatic",
+            "observed_at": after["checked_at"],
+        }
         engine.write_text(saved_engine)
         options(root)
     second = _invoke(root, env, "enable-recovery")
@@ -1178,6 +1185,9 @@ def test_prior_boot_reenable_upgrade_and_reentry_keep_original_authority(tmp_pat
     assert final["active_attempt"] == state["active_attempt"]
     assert final["exit_reconciliation_history"] == state["exit_reconciliation_history"]
     assert receipt.read_bytes() == original_receipt
+    if pause == "business":
+        visible = json.loads(_invoke(root, env, "status").stdout)["recovery"]
+        assert visible["last_start_diagnostic"] == diagnostic
 
 
 @pytest.mark.parametrize("boundary", ["admission", "install"])
@@ -1233,6 +1243,7 @@ def test_prior_boot_reenable_rechecks_evidence_after_external_boundaries(tmp_pat
         "research_other_boot",
         "research_missing_seal",
         "research_dependency_timeout",
+        "research_second_check_timeout",
         "research_unpublished",
         "research_commit_unknown",
         "research_config_changed_after_check",
@@ -1274,6 +1285,7 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         "explicit_research",
         "research_missing_seal",
         "research_dependency_timeout",
+        "research_second_check_timeout",
         "research_unpublished",
         "research_commit_unknown",
         "research_config_changed_after_check",
@@ -1304,6 +1316,7 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
             [old, state["stop_proof"], evidence, stat_binding, target_boot], sort_keys=True
         ).encode()
     ).hexdigest()
+    timeout = case in {"research_dependency_timeout", "research_second_check_timeout"}
     options(
         root,
         recovery_status="blocked"
@@ -1319,6 +1332,7 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         clean_monitor_seal={
             "verified_seal": "d" * 64,
             "explicit_research": "d" * 64,
+            "research_second_check_timeout": "d" * 64,
             "research_other_boot": "d" * 64,
             "research_unpublished": "d" * 64,
             "research_commit_unknown": "d" * 64,
@@ -1327,15 +1341,24 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
             "bad_seal": "wrong",
         }.get(case),
         recovery_mutate_env=case == "research_config_changed_after_check",
-        failed_stage="account_occupancy" if case == "research_dependency_timeout" else None,
-        safe_code="RECOVERY_CHECK_DEADLINE_EXCEEDED"
-        if case == "research_dependency_timeout"
-        else None,
+        failed_stage="account_occupancy" if timeout else None,
+        safe_code="RECOVERY_CHECK_DEADLINE_EXCEEDED" if timeout else None,
         blocking_codes=["AGENT_PAPER_RECOVERY_UNAVAILABLE", "synthetic private fixture detail"]
-        if case == "research_dependency_timeout"
+        if timeout
         else [],
-        stage_elapsed_ms=9_017 if case == "research_dependency_timeout" else None,
+        stage_elapsed_ms=9_017 if timeout else None,
     )
+    if case == "research_second_check_timeout":
+        engine = root / ".venv/bin/nexus-engine-agent-paper-loop"
+        engine.write_text(
+            engine.read_text().replace(
+                RECOVERY_CHECK_BRANCH,
+                RECOVERY_CHECK_BRANCH
+                + "    marker = control.with_name('initial-readiness-completed')\n"
+                "    if marker.exists(): options['recovery_status'] = 'blocked'\n"
+                "    else: marker.touch()\n",
+            )
+        )
     if case == "research_first_nasdaq_port":
         with Path(state["env_file"]).open("ab") as stream:
             stream.write(b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n")
@@ -1345,20 +1368,35 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
     assert receipt.read_bytes() == before_receipt
     assert after["stop_proof"] == state["stop_proof"]
     assert after["active_attempt"] == old
-    if case == "research_dependency_timeout":
+    if timeout:
         assert result.returncode == 1
+        diagnostic = {
+            "check": "engine_readiness",
+            "blocking_codes": ["AGENT_PAPER_RECOVERY_UNAVAILABLE"],
+            "failed_stage": "account_occupancy",
+            "safe_code": "RECOVERY_CHECK_DEADLINE_EXCEEDED",
+            "stage_elapsed_ms": 9_017,
+        }
         assert json.loads(result.stdout) == {
             "error_code": "AGENT_PAPER_RECOVERY_DEPENDENCY_BLOCKED",
-            "diagnostic": {
-                "check": "engine_readiness",
-                "blocking_codes": ["AGENT_PAPER_RECOVERY_UNAVAILABLE"],
-                "failed_stage": "account_occupancy",
-                "safe_code": "RECOVERY_CHECK_DEADLINE_EXCEEDED",
-                "stage_elapsed_ms": 9_017,
-            },
+            "diagnostic": diagnostic,
         }
-        assert after == state
         assert starts(root) == []
+        if case == "research_dependency_timeout":
+            assert after == state
+        else:
+            assert after["attempts"] == state["attempts"]
+            assert after["attempt"] is None
+            assert after["desired"] == "enabled"
+            assert after["reason"] == "BUSINESS_OR_DEPENDENCY_BLOCKED"
+            visible = json.loads(
+                _invoke(root, env, "status", "--project-name", "nexus-fosun-live").stdout
+            )
+            assert visible["recovery"]["last_start_diagnostic"] == {
+                **diagnostic,
+                "mode": "research_only",
+                "observed_at": after["checked_at"],
+            }
         return
     if case in {"research_unpublished", "research_commit_unknown"}:
         assert len(starts(root)) == 1, result.stdout + result.stderr
@@ -1408,7 +1446,11 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
             assert final["reason"] == "START_RESULT_UNKNOWN"
             assert final["attempt"] == failed
     elif case in {
-        "valid", "reused_pid", "verified_seal", "explicit_research", "research_first_nasdaq_port"
+        "valid",
+        "reused_pid",
+        "verified_seal",
+        "explicit_research",
+        "research_first_nasdaq_port",
     }:
         assert len(starts(root)) == 1, result.stdout + result.stderr
         assert after["attempt"]["runtime_mode"] == ("research_only" if research else "monitor_only")
