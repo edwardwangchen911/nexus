@@ -4654,6 +4654,16 @@
             ],
             "title": "Attempted At"
           },
+          "closeout_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NoticeCloseoutReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "device_result": {
             "const": "unknown",
             "default": "unknown",
@@ -8176,6 +8186,10 @@
         ],
         "title": "NexusErrorResponse",
         "type": "object"
+      },
+      "NoticeCloseoutReason": {
+        "const": "lease_expired",
+        "type": "string"
       },
       "OpenOrderResponse": {
         "additionalProperties": false,
@@ -14251,6 +14265,16 @@
             ],
             "title": "Event Review",
             "type": "string"
+          },
+          "notification_closeout_reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NoticeCloseoutReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "notification_failure_reason": {
             "anyOf": [
@@ -22248,6 +22272,22 @@
           },
           {
             "in": "header",
+            "name": "X-Nexus-SEC-Notice-Closeout-View",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Nexus-Sec-Notice-Closeout-View"
+            }
+          },
+          {
+            "in": "header",
             "name": "X-Nexus-SEC-Research-View",
             "required": false,
             "schema": {
@@ -25781,6 +25821,22 @@
                 }
               ],
               "title": "X-Nexus-Sec-Notice-View"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Nexus-SEC-Notice-Closeout-View",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Nexus-Sec-Notice-Closeout-View"
             }
           },
           {

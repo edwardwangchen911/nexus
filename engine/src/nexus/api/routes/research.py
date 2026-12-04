@@ -175,6 +175,7 @@ def _research_wire(
     status: int = 200,
     headers: dict[str, str] | None = None,
     include_sec_notices: bool = False,
+    include_sec_notice_closeout: bool = False,
     include_sec_research: bool = False,
     include_sec_event_ids: bool = False,
     include_sec_collection: bool = False,
@@ -191,6 +192,10 @@ def _research_wire(
     content = payload.model_dump(mode="json", exclude=exclude)
     if not include_daily_monitoring_gap:
         content["data"].pop("daily_monitoring_gap", None)
+    legacy_disclosure = content["data"].get("disclosure_monitoring")
+    if legacy_disclosure is not None and not include_sec_notice_closeout:
+        for trigger in legacy_disclosure["triggers"]:
+            trigger.pop("notification_closeout_reason", None)
     discovery = content["data"].get("durable_disclosure")
     if discovery is not None:
         if not include_sec_collection:
@@ -198,6 +203,8 @@ def _research_wire(
         for event in discovery["events"]:
             if not include_sec_notices:
                 event.pop("notice", None)
+            elif event.get("notice") is not None and not include_sec_notice_closeout:
+                event["notice"].pop("closeout_reason", None)
             if not include_sec_research:
                 event.pop("research_status", None)
             if not include_sec_preparation or not include_sec_research:
@@ -294,6 +301,9 @@ async def get_research_run(
     run_id: UUID,
     monitor_view: Annotated[str | None, Header(alias="X-Nexus-Monitor-View")] = None,
     sec_notice_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Notice-View")] = None,
+    sec_notice_closeout_view: Annotated[
+        str | None, Header(alias="X-Nexus-SEC-Notice-Closeout-View")
+    ] = None,
     sec_research_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Research-View")] = None,
     sec_event_id_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Event-Id-View")] = None,
     sec_collection_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Collection-View")] = None,
@@ -328,6 +338,7 @@ async def get_research_run(
         ),
         monitor_view,
         include_sec_notices=sec_notice_view == "1",
+        include_sec_notice_closeout=sec_notice_closeout_view == "1",
         include_sec_research=sec_research_view == "1",
         include_sec_event_ids=sec_event_id_view == "1",
         include_sec_collection=sec_collection_view == "1",
@@ -351,6 +362,9 @@ async def get_instrument_research(
     as_of: Annotated[datetime, Query()],
     monitor_view: Annotated[str | None, Header(alias="X-Nexus-Monitor-View")] = None,
     sec_notice_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Notice-View")] = None,
+    sec_notice_closeout_view: Annotated[
+        str | None, Header(alias="X-Nexus-SEC-Notice-Closeout-View")
+    ] = None,
     sec_research_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Research-View")] = None,
     sec_event_id_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Event-Id-View")] = None,
     sec_collection_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Collection-View")] = None,
@@ -408,6 +422,7 @@ async def get_instrument_research(
         ),
         monitor_view,
         include_sec_notices=sec_notice_view == "1",
+        include_sec_notice_closeout=sec_notice_closeout_view == "1",
         include_sec_research=sec_research_view == "1",
         include_sec_event_ids=sec_event_id_view == "1",
         include_sec_collection=sec_collection_view == "1",

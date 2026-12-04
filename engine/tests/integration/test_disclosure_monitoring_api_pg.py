@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failed_notice", [False, True])
+@pytest.mark.parametrize("failed_notice", [False, "read_timeout", "lease_expired"])
 async def test_normal_two_sec_events_are_separate_from_price_and_time_filtered(
     migrated_database_url, monkeypatch, tmp_path, failed_notice
 ):
@@ -41,19 +41,33 @@ async def test_normal_two_sec_events_are_separate_from_price_and_time_filtered(
 
         async def read_timeout(message: OutboxMessage) -> None:
             assert outbox is not None and message.event_id == outbox.id
-            raise PublisherFailure("sensitive raw response", reason=FailureReason.READ_TIMEOUT)
+            if failed_notice == "read_timeout":
+                raise PublisherFailure("sensitive raw response", reason=FailureReason.READ_TIMEOUT)
+
+        async def lose_completion(message: OutboxMessage) -> None:
+            assert message.event_id == outbox.id
+            raise RuntimeError("fixture: completion interrupted")
 
         now = max(scan_at, outbox.available_at) + timedelta(seconds=2)
         await _set_test_insert_clock(factory, now)
-        assert await dispatch_outbox_once(
-            factory,
-            registry=PublisherRegistry(
+        dispatch_options = {
+            "registry": PublisherRegistry(
                 [PublisherSpec(outbox.event_type, outbox.schema_version, True, read_timeout)]
             ),
-            worker_id="bark-notifications-fixture",
-            clock=lambda: now,
-            claim_condition=OutboxEvent.id == outbox.id,
-        )
+            "worker_id": "bark-notifications-fixture",
+            "clock": lambda: now,
+            "claim_condition": OutboxEvent.id == outbox.id,
+        }
+        if failed_notice == "lease_expired":
+            with pytest.raises(RuntimeError, match="completion interrupted"):
+                await dispatch_outbox_once(
+                    factory, **dispatch_options, after_publish=lose_completion
+                )
+            now += timedelta(seconds=61)
+            await _set_test_insert_clock(factory, now)
+            assert not await dispatch_outbox_once(factory, **dispatch_options)
+        else:
+            assert await dispatch_outbox_once(factory, **dispatch_options)
     before_facts = await business_facts(factory)
     monkeypatch.setattr("nexus.api.routes.research.utc_now", lambda: now)
     application = app(migrated_database_url, now=now)
@@ -62,7 +76,16 @@ async def test_normal_two_sec_events_are_separate_from_price_and_time_filtered(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=application), base_url="http://test"
         ) as client:
-            response = await client.get(path, headers=headers("GET", path))
+            request_headers = headers("GET", path)
+            response = await client.get(path, headers=request_headers)
+            assert response.status_code == 200, response.text
+            assert all(
+                "notification_closeout_reason" not in trigger
+                for trigger in response.json()["data"]["disclosure_monitoring"]["triggers"]
+            )
+            response = await client.get(
+                path, headers={**headers("GET", path), "X-Nexus-SEC-Notice-Closeout-View": "1"}
+            )
         assert response.status_code == 200, response.text
         body = response.json()["data"]
         view = body["disclosure_monitoring"]
@@ -72,7 +95,10 @@ async def test_normal_two_sec_events_are_separate_from_price_and_time_filtered(
         assert {t["batch_id"] for t in view["triggers"]} == {str(batch_id)}
         assert all(t["event_key"].startswith("sec:") for t in view["triggers"])
         assert {t["notification_failure_reason"] for t in view["triggers"]} == (
-            {"READ_TIMEOUT"} if failed_notice else {None}
+            {"READ_TIMEOUT"} if failed_notice == "read_timeout" else {None}
+        )
+        assert {t.get("notification_closeout_reason") for t in view["triggers"]} == (
+            {"lease_expired"} if failed_notice == "lease_expired" else {None}
         )
         if failed_notice:
             assert {t["notification_status"] for t in view["triggers"]} == {"dead_letter"}
@@ -95,6 +121,10 @@ async def test_normal_two_sec_events_are_separate_from_price_and_time_filtered(
                 )
                 assert len(historical.triggers) == 2
                 assert all(t.notification_failure_reason is None for t in historical.triggers)
+                assert all(
+                    "notification_closeout_reason" not in t.model_dump()
+                    for t in historical.triggers
+                )
         assert await business_facts(factory) == before_facts
     finally:
         await application.state.session_factory.kw["bind"].dispose()

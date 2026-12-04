@@ -172,4 +172,14 @@ describe("durable SEC discovery facts", () => {
     expect(screen.getByText("手机实收")).toBeVisible();
     expect(screen.getByText("待核验")).toBeVisible();
   });
+  it("explains an expired attempt while keeping server and device results unconfirmed", () => {
+    render(<DurableSecDiscovery discovery={{ ...view, events: [{ ...view.events[0], notice: {
+      outbox_id: "00000000-0000-4000-8000-000000000099", status: "dead_letter", attempt_count: 1,
+      attempted_at: at, finished_at: at, server_result: "unconfirmed", device_result: "unknown",
+      failure_reason: null, closeout_reason: "lease_expired",
+    } }] }} />);
+    expect(screen.getByText("发送尝试已过期，结果尚未确认。")).toBeVisible();
+    expect(screen.getAllByText("待核验")).toHaveLength(2);
+    expect(screen.queryByText("Bark 已接受")).not.toBeInTheDocument();
+  });
 });

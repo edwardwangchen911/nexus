@@ -56,6 +56,7 @@ export const noticeFailureLabels = {
   RESPONSE_DECODE: "无法核验 Bark 响应",
   PROVIDER_REJECTED: "Bark 的响应未能确认接受",
 } satisfies Record<components["schemas"]["FailureReason"], string>;
+export const noticeLeaseExpiryLabel = "发送尝试已过期，结果尚未确认。";
 
 function NoticeReceipt({ notice }: { notice: Notice }): React.ReactElement {
   return <>
@@ -65,6 +66,7 @@ function NoticeReceipt({ notice }: { notice: Notice }): React.ReactElement {
       <div><dt>手机实收</dt><dd>待核验</dd></div>
     </dl>
     {notice.failure_reason ? <p>{noticeFailureLabels[notice.failure_reason]}</p> : null}
+    {notice.closeout_reason === "lease_expired" ? <p>{noticeLeaseExpiryLabel}</p> : null}
     <details>
       <summary>通知编号与时间</summary>
       <dl className="decision-card__versions">

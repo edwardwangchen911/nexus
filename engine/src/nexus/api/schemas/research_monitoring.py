@@ -100,6 +100,9 @@ class ResearchDisclosureMonitorCheck(MonitoringViewModel):
     prior_history_unknown: Literal[True] | None = None
 
 
+type NoticeCloseoutReason = Literal["lease_expired"]
+
+
 class ResearchDisclosureMonitorTrigger(MonitoringViewModel):
     # Older API processes can omit the optional failure reason.
     model_config = ConfigDict(json_schema_serialization_defaults_required=False)
@@ -114,6 +117,9 @@ class ResearchDisclosureMonitorTrigger(MonitoringViewModel):
     usage_status: UsageStatus
     notification_status: Literal["queued", "delivering", "published", "dead_letter", "unknown"]
     notification_failure_reason: FailureReason | None = None
+    notification_closeout_reason: NoticeCloseoutReason | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     event_review: Literal["addressed", "unresolved", "unverified", "not_performed"]
 
 

@@ -2936,6 +2936,7 @@ export interface components {
             attempt_count: 0 | 1;
             /** Attempted At */
             attempted_at: string | null;
+            closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | null;
             /**
              * Device Result
              * @default unknown
@@ -4344,6 +4345,8 @@ export interface components {
              */
             request_id: string;
         };
+        /** @constant */
+        NoticeCloseoutReason: "lease_expired";
         /** OpenOrderResponse */
         OpenOrderResponse: {
             /**
@@ -6663,6 +6666,7 @@ export interface components {
              * @enum {string}
              */
             event_review: "addressed" | "unresolved" | "unverified" | "not_performed";
+            notification_closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | null;
             notification_failure_reason?: components["schemas"]["FailureReason"] | null;
             /**
              * Notification Status
@@ -9911,6 +9915,7 @@ export interface operations {
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;
+                "X-Nexus-SEC-Notice-Closeout-View"?: string | null;
                 "X-Nexus-SEC-Notice-View"?: string | null;
                 "X-Nexus-SEC-Preparation-View"?: string | null;
                 "X-Nexus-SEC-Research-View"?: string | null;
@@ -12405,6 +12410,7 @@ export interface operations {
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;
+                "X-Nexus-SEC-Notice-Closeout-View"?: string | null;
                 "X-Nexus-SEC-Notice-View"?: string | null;
                 "X-Nexus-SEC-Preparation-View"?: string | null;
                 "X-Nexus-SEC-Research-View"?: string | null;

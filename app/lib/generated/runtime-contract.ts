@@ -4317,6 +4317,16 @@ export const runtimeContractSchemas = {
         ],
         "title": "Attempted At"
       },
+      "closeout_reason": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/NoticeCloseoutReason"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "device_result": {
         "const": "unknown",
         "default": "unknown",
@@ -7438,6 +7448,10 @@ export const runtimeContractSchemas = {
     ],
     "title": "NewsResponse",
     "type": "object"
+  },
+  "NoticeCloseoutReason": {
+    "const": "lease_expired",
+    "type": "string"
   },
   "OpenOrderResponse": {
     "additionalProperties": false,
@@ -12948,6 +12962,16 @@ export const runtimeContractSchemas = {
         ],
         "title": "Event Review",
         "type": "string"
+      },
+      "notification_closeout_reason": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/NoticeCloseoutReason"
+          },
+          {
+            "type": "null"
+          }
+        ]
       },
       "notification_failure_reason": {
         "anyOf": [

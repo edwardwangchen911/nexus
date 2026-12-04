@@ -17,6 +17,7 @@ from nexus.audit.service import append_audit_event
 from nexus.monitoring import durable_sec_host as host
 from nexus.monitoring import durable_sec_storage as durable
 from nexus.monitoring.batches import scan_stock_batch
+from nexus.notifications import worker as bark_worker
 from nexus.notifications.worker import load_bark_worker_settings, run_bark_worker
 from nexus.ops.durable_sec_index_local import import_durable_index
 from nexus.ops.monitor_disclosure_refresh import CLAIM, FEED, RESULT, SCHEMA
@@ -57,7 +58,9 @@ async def _collection_claim(session, rule, identity_id, now):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("server_response", ["accepted", "read_timeout", "ambiguous", "http_error"])
+@pytest.mark.parametrize(
+    "server_response", ["accepted", "read_timeout", "ambiguous", "http_error", "lease_expired"]
+)
 async def test_durable_sec_api_projection_outlives_anchor_without_research_authority(
     migrated_database_url, monkeypatch, tmp_path, server_response
 ):
@@ -258,13 +261,41 @@ async def test_durable_sec_api_projection_outlives_anchor_without_research_autho
                 "NEXUS_BARK_ACTIVATED_AT": rule.effective_at.isoformat(),
             }
         )
+        closeout_at = None
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
-            assert await run_bark_worker(bark, run_forever=False, client=transport) == 1
-            assert await run_bark_worker(bark, run_forever=False, client=transport) == 0
+            if server_response == "lease_expired":
+                dispatch = bark_worker.dispatch_outbox_once
+
+                async def lose_completion(message):
+                    assert message.event_id == queued.outbox_id and sent == ["/push"]
+                    raise RuntimeError("fixture: completion interrupted after Bark accepted")
+
+                async def interrupt_dispatch(*args, **kwargs):
+                    return await dispatch(*args, **kwargs, after_publish=lose_completion)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(bark_worker, "dispatch_outbox_once", interrupt_dispatch)
+                    with pytest.raises(RuntimeError, match="completion interrupted"):
+                        await run_bark_worker(bark, run_forever=False, client=transport)
+                async with factory() as session:
+                    outbox = await session.get(OutboxEvent, queued.outbox_id)
+                    assert outbox.status == "delivering" and outbox.attempt_count == 1
+                    closeout_at = outbox.available_at + timedelta(seconds=1)
+                for _ in range(2):
+                    assert (
+                        await run_bark_worker(
+                            bark, run_forever=False, client=transport, clock=lambda: closeout_at
+                        )
+                        == 0
+                    )
+            else:
+                assert await run_bark_worker(bark, run_forever=False, client=transport) == 1
+                assert await run_bark_worker(bark, run_forever=False, client=transport) == 0
         assert sent == ["/push"]
         async with factory() as session, session.begin():
             run = await session.get(AgentResearchRunRecord, pointer.source_run_id)
             now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+            now = closeout_at or now
             view = await read_durable_sec_view(
                 session, run, now=now, include_notice=True, include_research=True
             )
@@ -272,8 +303,14 @@ async def test_durable_sec_api_projection_outlives_anchor_without_research_autho
             assert notice is not None and notice.outbox_id == queued.outbox_id
             assert notice.attempt_count == 1 and notice.device_result == "unknown"
             assert before_attempt <= notice.attempted_at <= notice.finished_at <= now
+            assert notice.model_dump().get("closeout_reason") == (
+                "lease_expired" if server_response == "lease_expired" else None
+            )
             if server_response == "accepted":
                 assert notice.status == "published" and notice.server_result == "accepted"
+                assert notice.failure_reason is None
+            elif server_response == "lease_expired":
+                assert notice.status == "dead_letter" and notice.server_result == "unconfirmed"
                 assert notice.failure_reason is None
             else:
                 assert notice.status == "dead_letter"
@@ -309,13 +346,25 @@ async def test_durable_sec_api_projection_outlives_anchor_without_research_autho
             assert inflight.events[0].notice.status == "delivering"
             assert inflight.events[0].notice.finished_at is None
             assert inflight.events[0].notice.server_result == "unconfirmed"
+            assert "closeout_reason" not in inflight.events[0].notice.model_dump()
 
             envelope = ResearchRunEnvelope.model_construct(
                 data=ResearchRunResponse.model_construct(durable_disclosure=view),
                 meta=SuccessMetaResponse(request_id=UUID(int=1), as_of=now),
             )
             baseline_wire = json.loads(_research_wire(envelope, "1").body)
-            opted_in_wire = json.loads(_research_wire(envelope, "1", include_sec_notices=True).body)
+            old_notice_wire = json.loads(
+                _research_wire(envelope, "1", include_sec_notices=True).body
+            )
+            assert (
+                "closeout_reason"
+                not in old_notice_wire["data"]["durable_disclosure"]["events"][0]["notice"]
+            )
+            opted_in_wire = json.loads(
+                _research_wire(
+                    envelope, "1", include_sec_notices=True, include_sec_notice_closeout=True
+                ).body
+            )
             research_wire = json.loads(
                 _research_wire(envelope, "1", include_sec_research=True).body
             )["data"]["durable_disclosure"]["events"][0]
