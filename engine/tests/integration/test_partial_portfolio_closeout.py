@@ -7,6 +7,7 @@ This is regression evidence, not acceptance of a private historical observation.
 import os
 from datetime import timedelta
 from decimal import Decimal
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -106,18 +107,33 @@ async def test_partial_all_defer_finishes_without_target_activation(migrated_dat
             attempt = await session.scalar(select(JobAttempt).where(JobAttempt.job_id == job_id))
             assert job.status == attempt.outcome == "succeeded"
             assert attempt.finished_at is not None
-            from nexus.paper.manual_request import require_settled_account_cycle_history
+            from nexus.jobs.repository import job_lease_consumed
+            from nexus.paper.manual_request import require_manual_account_available
             from nexus.persistence.models.runtime import JobLease
 
-            # Closing a non-executing result does not free a retained lease.
+            lease = await session.scalar(select(JobLease).where(JobLease.job_id == job_id))
+            assert lease is not None and lease.expires_at > now
+            assert await job_lease_consumed(session, job=job, lease=lease, now=now)
+            await require_manual_account_available(session, account_id=cycle.account_id, now=now)
+
+            # A new fence without its matching attempt still occupies the account.
             with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
-                await require_settled_account_cycle_history(
-                    session, account_id=cycle.account_id, now=now
-                )
-            expiry = await session.scalar(select(func.max(JobLease.expires_at)))
-            assert expiry > now
-            await require_settled_account_cycle_history(
-                session, account_id=cycle.account_id, now=expiry
+                async with session.begin_nested():
+                    lease.fence_token += 1
+                    lease.lease_token = uuid4()
+                    lease.acquired_at = now
+                    lease.heartbeat_at = now
+                    await session.flush()
+                    assert lease.expires_at > now
+                    assert not await job_lease_consumed(session, job=job, lease=lease, now=now)
+                    await require_manual_account_available(
+                        session, account_id=cycle.account_id, now=now
+                    )
+
+        async with sessions.begin() as session:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            await require_manual_account_available(
+                session, account_id=cycle.account_id, now=now, read_only=True
             )
 
         # The persisted terminal must also reject a late execution writer.
