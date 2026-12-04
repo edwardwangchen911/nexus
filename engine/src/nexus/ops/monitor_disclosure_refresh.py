@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.audit.service import append_audit_event
 from nexus.domain.time import require_utc
+from nexus.market.object_store import ProviderObjectIOUnavailable
 from nexus.monitoring.batches import disclosure_source_current
 from nexus.monitoring.disclosure_observations import (
     _bound_proposal,
@@ -356,7 +357,11 @@ def _report_refresh_failure(scheduled_at: datetime, point: _RefreshPoint, error:
             "event": "research.monitor.disclosure_refresh_failed",
             "scheduled_at": scheduled_at.isoformat(),
             "failure_point": point,
-            "failure_code": exception_code(error),
+            "failure_code": (
+                error.error_code
+                if isinstance(error, ProviderObjectIOUnavailable)
+                else exception_code(error)
+            ),
         }
         if isinstance(error, IdentityCollectionFailure):
             payload["sec_failure_code"] = error.failure_code
