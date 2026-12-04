@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
+from nexus.market.object_store import ProviderObjectIOUnavailable
 from nexus.monitoring import durable_sec_host as host
 from nexus.monitoring import durable_sec_research as bridge
 from nexus.ops import monitor_disclosure_refresh as refresh
@@ -108,15 +109,48 @@ async def test_expired_plan_blocks_bridge_only(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_commit_failure_is_never_expected_material_gap(monkeypatch):
+@pytest.mark.parametrize("code", ["OBJECT_IO_SATURATED", "OBJECT_IO_DEADLINE_EXCEEDED"])
+async def test_bridge_storage_read_failure_is_isolated_to_one_instrument(monkeypatch, code):
+    settings, _, _, producer = setup(monkeypatch)
+    other_instrument, other_rule = UUID(int=10), UUID(int=11)
+    monkeypatch.setattr(
+        refresh, "_scope", AsyncMock(return_value=(NOW, (INSTRUMENT, other_instrument)))
+    )
+    monkeypatch.setattr(
+        host,
+        "registered_rule",
+        AsyncMock(side_effect=[SimpleNamespace(id=RULE), SimpleNamespace(id=other_rule)]),
+    )
+    producer.side_effect = [ProviderObjectIOUnavailable(code), SimpleNamespace(id=BATCH)]
+
+    result = await invoke(settings)
+
+    assert result["status"] == "partial"
+    assert result["items"] == [
+        {"instrument_id": str(INSTRUMENT), "status": "unavailable", "reason": code},
+        {"rule_id": str(other_rule), "status": "sealed", "batch_id": str(BATCH)},
+    ]
+    assert result["model_requests"] == result["provider_requests"] == 0
+    assert result["job_created"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("MONITOR_AWAITING_RECONCILIATION"),
+        ProviderObjectIOUnavailable("OBJECT_IO_SATURATED"),
+    ],
+)
+async def test_commit_failure_is_never_expected_material_gap(monkeypatch, error):
     settings, session, factory, producer = setup(monkeypatch)
 
     async def committed(*args, **kwargs):
-        session.commit_failure = ValueError("MONITOR_AWAITING_RECONCILIATION")
+        session.commit_failure = error
         return SimpleNamespace(id=BATCH)
 
     producer.side_effect = committed
-    with pytest.raises(ValueError, match="MONITOR_AWAITING_RECONCILIATION"):
+    with pytest.raises(type(error), match=str(error)):
         await invoke(settings)
     factory.kw["bind"].dispose.assert_awaited_once()
 
@@ -138,7 +172,9 @@ async def test_no_rule_preserves_legacy_path(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [None, "reconciliation", "research_bridge", "price"])
+@pytest.mark.parametrize(
+    "failure", [None, "reconciliation", "research_bridge", "bridge_storage", "price"]
+)
 async def test_normal_host_preparation_bridges_after_sec_before_price(
     monkeypatch, tmp_path, failure
 ):
@@ -177,6 +213,11 @@ async def test_normal_host_preparation_bridges_after_sec_before_price(
         calls.append("bridge")
         if failure == "research_bridge":
             raise OSError("private bridge details")
+        if failure == "bridge_storage":
+            return {
+                "status": "partial",
+                "items": [{"status": "unavailable", "reason": "OBJECT_IO_SATURATED"}],
+            }
         return {"items": [{"status": "blocked", "reason": "MONITOR_AWAITING_RECONCILIATION"}]}
 
     async def price(*args, **kwargs):
@@ -220,7 +261,10 @@ async def test_normal_host_preparation_bridges_after_sec_before_price(
     if failure == "research_bridge":
         assert bridge["status"] == "unknown"
         assert "private bridge details" not in repr(result)
+    elif failure == "bridge_storage":
+        assert bridge["items"][0]["status"] == "unavailable"
     else:
         assert bridge["items"][0]["status"] == "blocked"
     assert result["provider_requests"] == (None if failure == "price" else 2)
-    assert result["incomplete_sources"] == ((failure,) if failure else ())
+    reason = "research_bridge" if failure == "bridge_storage" else failure
+    assert result["incomplete_sources"] == ((reason,) if reason else ())
