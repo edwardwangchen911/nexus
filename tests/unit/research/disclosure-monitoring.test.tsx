@@ -66,17 +66,20 @@ describe("SEC saved monitoring readback", () => {
     expect(screen.getByText(/本区只列披露成员/)).toBeVisible();
     expect(screen.queryByText("0000320193-26-000000")).not.toBeInTheDocument();
   });
-  it("shows the original timeout only for the disclosure with that saved failure", () => {
+  it("shows only the matching original failure or closeout for each disclosure", () => {
     render(panel({ triggers: [
       disclosureTrigger({ notification_status: "dead_letter", notification_failure_reason: "READ_TIMEOUT" }),
       disclosureTrigger({ trigger_id: "previous-failure", event_key: "sec:0000320193:0000320193-26-000002",
-        notification_status: "dead_letter", notification_failure_reason: null }),
+        notification_status: "dead_letter", notification_failure_reason: null,
+        notification_closeout_reason: "lease_expired" }),
     ] }));
     openEvents();
     const first = screen.getByText("0000320193-26-000001").closest("li")!;
     const second = screen.getByText("0000320193-26-000002").closest("li")!;
     expect(within(first).getByText("等待 Bark 响应超时")).toBeVisible();
     expect(within(second).getByText("通知处理失败")).toBeVisible();
+    expect(within(second).getByText("发送尝试已过期，结果尚未确认。")).toBeVisible();
+    expect(within(first).queryByText("发送尝试已过期，结果尚未确认。")).not.toBeInTheDocument();
     expect(within(second).queryByText("等待 Bark 响应超时")).not.toBeInTheDocument();
     expect(within(first).getByText(/设备送达状态未知/)).toBeVisible();
   });

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexus.api.research_failure import read_failed_increment_terminal
 from nexus.api.research_monitoring import _REASONS, state_without_source_plan
 from nexus.api.schemas.research_monitoring import (
+    NoticeCloseoutReason,
     ResearchDisclosureMonitorCheck,
     ResearchDisclosureMonitoringView,
     ResearchDisclosureMonitorTrigger,
@@ -43,26 +44,35 @@ from nexus.persistence.models.runtime import Job, OutboxDeliveryAttempt, OutboxE
 type EventReview = Literal["addressed", "unresolved", "unverified", "not_performed"]
 
 
-async def _legacy_notice_failure(
+async def _legacy_notice_diagnostics(
     session: AsyncSession, notification: OutboxEvent, now: datetime
-) -> FailureReason | None:
+) -> tuple[FailureReason | None, NoticeCloseoutReason | None]:
     finished = notification.dead_lettered_at
-    if finished is None or finished > now or notification.last_error_code != "PUBLISHER_FAILED":
-        return None
-    attempt_id = await session.scalar(
-        select(OutboxDeliveryAttempt.id).where(
+    code = notification.last_error_code
+    if finished is None or finished > now or code not in {"PUBLISHER_FAILED", "LEASE_EXPIRED"}:
+        return None, None
+    attempt = await session.scalar(
+        select(OutboxDeliveryAttempt).where(
             OutboxDeliveryAttempt.outbox_event_id == notification.id,
             OutboxDeliveryAttempt.attempt_no == notification.attempt_count,
-            OutboxDeliveryAttempt.outcome == "failed",
-            OutboxDeliveryAttempt.error_code == notification.last_error_code,
+            OutboxDeliveryAttempt.outcome == ("lost" if code == "LEASE_EXPIRED" else "failed"),
+            OutboxDeliveryAttempt.error_code == code,
             OutboxDeliveryAttempt.started_at >= notification.created_at,
             OutboxDeliveryAttempt.started_at <= finished,
             OutboxDeliveryAttempt.finished_at == finished,
             OutboxDeliveryAttempt.created_at <= now,
         )
     )
-    if attempt_id is None:
-        return None
+    if attempt is None:
+        return None, None
+    if code == "LEASE_EXPIRED":
+        if (
+            notification.published_at is None
+            and notification.attempt_count == notification.max_attempts
+            and attempt.worker_id.startswith("bark-notifications-")
+        ):
+            return None, "lease_expired"
+        return None, None
     detail = await read_delivery_failure(
         session,
         event_id=notification.id,
@@ -70,7 +80,7 @@ async def _legacy_notice_failure(
         as_of=now,
         finished_at=finished,
     )
-    return None if detail is None else FailureReason(detail["reason"])
+    return (None if detail is None else FailureReason(detail["reason"])), None
 
 
 async def _usage(
@@ -483,7 +493,9 @@ async def read_disclosure_monitoring_view(
     )
     triggers = []
     cache: dict[tuple[UUID, UUID], QualifiedSource] = {}
-    legacy_notice_failures: dict[UUID, FailureReason | None] = {}
+    legacy_notice_diagnostics: dict[
+        UUID, tuple[FailureReason | None, NoticeCloseoutReason | None]
+    ] = {}
     for trigger, checked in rows:
         child = (
             None
@@ -497,6 +509,7 @@ async def read_disclosure_monitoring_view(
             child = None
         notification_status = "unknown"
         notification_failure_reason = None
+        notification_closeout_reason = None
         if trigger.durable_binding_id is not None:
             from nexus.api.durable_sec import read_bound_notice
 
@@ -504,6 +517,7 @@ async def read_disclosure_monitoring_view(
             if notice is not None:
                 notification_status = notice.status
                 notification_failure_reason = notice.failure_reason
+                notification_closeout_reason = notice.closeout_reason
         elif trigger.outbox_id is not None:
             notification = await session.get(OutboxEvent, trigger.outbox_id)
             if (
@@ -516,11 +530,13 @@ async def read_disclosure_monitoring_view(
                 if notification_status == "dead_letter" and notification.aggregate_id == (
                     trigger.batch_id or trigger.id
                 ):
-                    if notification.id not in legacy_notice_failures:
-                        legacy_notice_failures[notification.id] = await _legacy_notice_failure(
-                            session, notification, now
-                        )
-                    notification_failure_reason = legacy_notice_failures[notification.id]
+                    if notification.id not in legacy_notice_diagnostics:
+                        legacy_notice_diagnostics[
+                            notification.id
+                        ] = await _legacy_notice_diagnostics(session, notification, now)
+                    notification_failure_reason, notification_closeout_reason = (
+                        legacy_notice_diagnostics[notification.id]
+                    )
         batch = (
             None
             if trigger.batch_id is None
@@ -618,6 +634,7 @@ async def read_disclosure_monitoring_view(
                     "usage_status": usage,
                     "notification_status": notification_status,
                     "notification_failure_reason": notification_failure_reason,
+                    "notification_closeout_reason": notification_closeout_reason,
                     "event_review": review,
                 }
             )
