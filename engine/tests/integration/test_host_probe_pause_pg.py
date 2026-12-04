@@ -221,7 +221,7 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
     from nexus.notifications.durable_sec_gate import DurableSecPublisher, notice_claim_guard
     from nexus.ops import agent_paper_monitor_only, agent_paper_research_only, research_monitor
     from nexus.ops.agent_paper_loop import AgentPaperLoopAction, agent_paper_host_identity
-    from nexus.paper import history_seal, manual_request
+    from nexus.paper import history_seal, host_probe_state, manual_request
     from nexus.paper.host_probe_state import (
         BARK_HOLD_ROUTE,
         MONITOR_SCHEMA,
@@ -397,6 +397,64 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
             await require_host_send(session, account, native_research=True)
             with pytest.raises(HostSendBlocked):
                 await require_bark_send(session)
+
+        if monitor_commit == "confirmed":
+            # Cancel after the ordinary writer has prepared its update, but
+            # before commit. The real transaction must unwind before readback.
+            for deny_available in (False, True):
+                overall = asyncio.timeout(None)
+                writes = []
+
+                def write_deadline(seconds):
+                    assert 0 < seconds < 15
+                    deadline = asyncio.timeout(None)
+                    writes.append(deadline)
+                    return deadline
+
+                async def pause_times_out(session, **kwargs):
+                    await publish_probe_state(session, **kwargs)
+                    target = writes[0] if writes else overall
+                    target.reschedule(asyncio.get_running_loop().time())
+                    await asyncio.Event().wait()
+
+                with monkeypatch.context() as fault:
+                    fault.setattr(
+                        host_probe_state,
+                        "asyncio",
+                        SimpleNamespace(timeout=write_deadline),
+                        raising=False,
+                    )
+                    fault.setattr(host_probe_state, "publish_probe_state", pause_times_out)
+                    if not deny_available:
+                        fault.setattr(
+                            host_probe_state,
+                            "publish_probe_denial",
+                            AsyncMock(side_effect=OSError("deny unavailable")),
+                        )
+                    async with overall:
+                        pending = host_probe_state.publish_and_confirm_probe_state(
+                            factory,
+                            **identity,
+                            allow_denial=True,
+                            deadline=ReadProbeDeadline("independent_proof", 10029, 15626),
+                        )
+                        if deny_available:
+                            denial = await pending
+                        else:
+                            with pytest.raises(OSError, match="deny unavailable"):
+                                await pending
+                async with factory.begin() as session:
+                    persisted = await latest_probe_state(session, account)
+                    if deny_available:
+                        assert isinstance(denial, ResearchOnlyState) and persisted == denial
+                        assert denial.pause_outcome == "commit_unknown"
+                        assert denial.operation_id == str(attempt)
+                        with pytest.raises(HostSendBlocked):
+                            await require_host_send(session, account, native_research=True)
+                    else:
+                        assert persisted == resumed
+                    with pytest.raises(HostSendBlocked):
+                        await require_bark_send(session)
 
         async with factory.begin() as session:
             exited_at = await session.scalar(select(func.clock_timestamp()))
