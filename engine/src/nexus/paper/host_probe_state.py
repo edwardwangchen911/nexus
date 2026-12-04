@@ -1,5 +1,6 @@
 """Host intake state, ordered with admissions by the existing account transaction lock."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Literal, NamedTuple
 from uuid import UUID, uuid4
@@ -26,6 +27,7 @@ MONITOR_REASON: Literal["RESEARCH_SETTLEMENT_HOLD"] = "RESEARCH_SETTLEMENT_HOLD"
 DENY_REASON: Literal["READ_PROBE_PAUSE_UNCONFIRMED"] = "READ_PROBE_PAUSE_UNCONFIRMED"
 INVALID = "HOST_READ_PROBE_STATE_INVALID"
 PAUSED = "MANUAL_HOST_NOT_READY"
+_PAUSE_PRIMARY_WRITE_SECONDS = 5
 
 
 class HostSendBlocked(ValueError):
@@ -740,8 +742,11 @@ async def publish_and_confirm_probe_state(
     expected = None
     previous = None
     previous_read = False
+    # Leave time inside the foreground loop's deadline for transaction unwind,
+    # exact readback and the existing independent denial, if it can be proven.
+    write_timeout = _PAUSE_PRIMARY_WRITE_SECONDS if deadline is not None and allow_denial else None
     try:
-        async with factory.begin() as session:
+        async with asyncio.timeout(write_timeout), factory.begin() as session:
             if deadline is not None and allow_denial:
                 await lock_portfolio_account(session, account_id)
                 previous = await latest_probe_state(session, account_id)
