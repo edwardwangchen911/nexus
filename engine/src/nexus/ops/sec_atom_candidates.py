@@ -236,6 +236,7 @@ async def refresh_candidates(
             stage = "request_setup"
             started = monotonic()
             fence = None
+            publication_phase, publication_started = "not_applicable", started
             try:
                 url = source_url(rule.issuer_cik)
                 parts = urlsplit(url)
@@ -293,16 +294,20 @@ async def refresh_candidates(
                 stage = "parse"
                 observation = parse_atom(raw, issuer_cik=rule.issuer_cik, received_at=received)
                 stage = "publication"
+                publication_phase, publication_started = "account_turn", monotonic()
                 async with (
                     account_transaction_turn(settings),
                     factory() as session,
                     session.begin(),
                 ):
+                    publication_phase, publication_started = "scope", monotonic()
                     now, instruments = await _scope(
                         session, settings, account_id, calendar_authority_id, scheduled_at
                     )
                     await require_host_admitting(session, account_id)
+                    publication_phase, publication_started = "rule_lock", monotonic()
                     await _lock(session, rule)
+                    publication_phase, publication_started = "rule_identity", monotonic()
                     if (
                         rule.instrument_id not in instruments
                         or await rule_state(session, rule) != "active"
@@ -311,14 +316,16 @@ async def refresh_candidates(
                         raise ValueError("SEC_ATOM_SCOPE_CHANGED")
                     store = configured_exhibit_store(session)
                     originals = []
-                    for data, mime, schema, suffix in (
-                        (raw, "application/atom+xml", "sec_atom_raw_v1", "xml"),
-                        (receipt, "application/json", "sec_atom_receipt_v1", "json"),
+                    for kind, data, mime, schema, suffix in (
+                        ("raw", raw, "application/atom+xml", "sec_atom_raw_v1", "xml"),
+                        ("receipt", receipt, "application/json", "sec_atom_receipt_v1", "json"),
                     ):
                         digest = sha256(data).hexdigest()
+                        publication_phase, publication_started = f"store_{kind}", monotonic()
                         uri = await store.put_if_absent(
                             key=f"raw/sec/atom-candidates/{digest}.{suffix}", content=data
                         )
+                        publication_phase, publication_started = f"register_{kind}", monotonic()
                         await session.execute(
                             insert(DataArtifact)
                             .values(
@@ -353,6 +360,7 @@ async def refresh_candidates(
                                 "byte_size": len(data),
                             }
                         )
+                    publication_phase, publication_started = "record_snapshot", monotonic()
                     published_at = await session.scalar(select(func.clock_timestamp()))
                     if (
                         not isinstance(published_at, datetime)
@@ -414,6 +422,7 @@ async def refresh_candidates(
                         "negative_conclusion_authorized": False,
                         "primary_confirmation_required": True,
                     }
+                    publication_phase, publication_started = "commit_or_close", monotonic()
                 # Report hints only after the snapshot and receipt transaction commits.
                 items.append(completed)
             except BaseException as error:
@@ -431,15 +440,20 @@ async def refresh_candidates(
                 if stage == "public_http" and fence is not None:
                     http_phase = fence.http_phase
                     http_phase_ms = int((failed_at - fence.http_phase_started_at) * 1000)
+                publication_phase_ms = (
+                    int((failed_at - publication_started) * 1000) if stage == "publication" else 0
+                )
                 log.warning(
                     "sec_atom_candidate_unverified stage=%s elapsed_ms=%d code=%s operation_id=%s "
-                    "http_phase=%s http_phase_ms=%d",
+                    "http_phase=%s http_phase_ms=%d publication_phase=%s publication_phase_ms=%d",
                     stage,
                     int((failed_at - started) * 1000),
                     code,
                     claim["operation_id"],
                     http_phase,
                     http_phase_ms,
+                    publication_phase,
+                    publication_phase_ms,
                 )
                 if not isinstance(error, Exception):
                     raise
