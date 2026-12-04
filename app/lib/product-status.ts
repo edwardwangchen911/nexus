@@ -118,6 +118,9 @@ export function executionPresentation(cycle: Cycle, orders: Order[]): Actionable
 export function loopPresentation(loop: Loop, session: Session): ProductPresentation<LoopKey> {
   const sessionLabel = sessionStatusLabel(session.status);
   if (loop.status === "degraded") {
+    if (loop.reason_code === "RESEARCH_SETTLEMENT_HOLD") {
+      return presentation("degraded", "只读 SEC 监控", "宿主在线，按有效时段检查 SEC。付费研究和通知当前关闭。", "warning", loop.reason_code);
+    }
     return presentation("degraded", "存活，暂停接单", "宿主仍在发送心跳，完整核验待处理请求后恢复接单。", "warning", loop.reason_code);
   }
   if (loop.status === "online") {

@@ -177,7 +177,9 @@ describe("decision-first trading workbench", () => {
     )));
     render(<WorkspacePage />);
 
-    expect(await screen.findByText("宿主在线，仅采集 SEC 原件。历史用量仍待结算，付费研究和通知已禁止。")).toBeVisible();
+    expect(await screen.findByText("只读 SEC 监控")).toBeVisible();
+    expect(screen.getByText("宿主在线，按有效时段检查 SEC。付费研究和通知当前关闭。")).toBeVisible();
+    expect(screen.queryByText(/完整核验待处理请求后恢复接单|历史用量仍待结算/)).not.toBeInTheDocument();
     expect(screen.getByText("实盘锁定")).toBeVisible();
   });
 
