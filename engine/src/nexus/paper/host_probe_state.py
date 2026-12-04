@@ -481,14 +481,12 @@ async def publish_monitor_only_start(
 ) -> MonitorOnlyState:
     """Record the capability ceiling in the same transaction as the first heartbeat."""
     from nexus.agents.research_usage import require_research_accounting_clear
-    from nexus.backtest.universe import universe_definition_parse_scope
-    from nexus.market.current_identity import identity_parse_scope
     from nexus.ops.monitor_probe_idle import require_held_disclosure_closed
     from nexus.paper.history_seal import read_aapl_monitor_seal, terminal_proof_read_scope
-    from nexus.paper.manual_request import inspect_recovery_terminal_holds
-    from nexus.research.artifact_read_scope import artifact_read_scope
-    from nexus.research.identity_sources import identity_source_parse_scope
-    from nexus.workbench.evidence_read_scope import evidence_read_scope
+    from nexus.paper.manual_request import (
+        account_history_evidence_scope,
+        inspect_recovery_terminal_holds,
+    )
 
     await lock_portfolio_account(session, account_id)
     now = await _verified_host(session, worker=worker, started=started, version=version)
@@ -515,14 +513,7 @@ async def publish_monitor_only_start(
         or (prior.consecutive and not isinstance(prior, MonitorOnlyState | ResearchOnlyState))
     ):
         raise ValueError(INVALID)
-    with (
-        terminal_proof_read_scope(session),
-        identity_parse_scope(),
-        identity_source_parse_scope(),
-        artifact_read_scope(session),
-        evidence_read_scope(session),
-        universe_definition_parse_scope(),
-    ):
+    with terminal_proof_read_scope(session), account_history_evidence_scope(session):
         holds = await inspect_recovery_terminal_holds(
             session, account_id=account_id, now=now, read_only=False
         )
@@ -564,14 +555,12 @@ async def publish_research_only_start(
 ) -> ResearchOnlyState:
     from nexus.agents.research_usage import require_research_accounting_clear
     from nexus.agents.sol_price_authority import require_sol_paid_price
-    from nexus.backtest.universe import universe_definition_parse_scope
-    from nexus.market.current_identity import identity_parse_scope
     from nexus.ops.monitor_probe_idle import require_held_disclosure_closed
     from nexus.paper.history_seal import read_aapl_monitor_seal, terminal_proof_read_scope
-    from nexus.paper.manual_request import inspect_recovery_terminal_holds
-    from nexus.research.artifact_read_scope import artifact_read_scope
-    from nexus.research.identity_sources import identity_source_parse_scope
-    from nexus.workbench.evidence_read_scope import evidence_read_scope
+    from nexus.paper.manual_request import (
+        account_history_evidence_scope,
+        inspect_recovery_terminal_holds,
+    )
 
     await lock_portfolio_account(session, account_id)
     now = await _verified_host(session, worker=worker, started=started, version=version)
@@ -598,14 +587,7 @@ async def publish_research_only_start(
         != source.digest
     ):
         raise ValueError(INVALID)
-    with (
-        terminal_proof_read_scope(session),
-        identity_parse_scope(),
-        identity_source_parse_scope(),
-        artifact_read_scope(session),
-        evidence_read_scope(session),
-        universe_definition_parse_scope(),
-    ):
+    with terminal_proof_read_scope(session), account_history_evidence_scope(session):
         seal = await read_aapl_monitor_seal(
             session, account_id=account_id, now=now, read_only=False
         )
