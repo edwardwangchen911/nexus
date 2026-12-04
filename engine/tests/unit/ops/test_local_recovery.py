@@ -104,6 +104,31 @@ def test_private_output_cannot_overwrite_or_follow_a_symlink(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["backup", "recovery"])
+async def test_owned_backup_database_has_a_memory_limit(tmp_path, monkeypatch, tool):
+    from nexus.ops.local_backup import LocalBackup
+
+    recovery = (LocalBackup if tool == "backup" else LocalRecovery)(tmp_path, tmp_path)
+    monkeypatch.setenv("DOCKER_HOST", "unix:///synthetic/docker.sock")
+    created = []
+
+    async def command(*args, **kwargs):
+        if args[0] == "create":
+            created.append(args)
+        if args[0] == "port":
+            return b"127.0.0.1:55999"
+        return b""
+
+    monkeypatch.setattr(recovery, "command", command)
+    await recovery.start()
+    (create,) = created
+    assert "--memory=1280m" in create
+    assert "--memory-swap=1280m" in create
+    assert "/var/lib/postgresql/data:rw,noexec,nosuid,size=1g" in create
+    assert "127.0.0.1::5432" in create
+
+
+@pytest.mark.asyncio
 async def test_cleanup_refuses_foreign_container_even_with_same_name(tmp_path, monkeypatch):
     recovery = LocalRecovery(tmp_path, tmp_path)
     recovery.owns_target = True

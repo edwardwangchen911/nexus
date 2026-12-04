@@ -4,6 +4,8 @@
 
 `python -m nexus.ops.local_backup` 在一个**尚不存在**的受保护目录中创建数据库及其已引用对象备份。它只读现有本机 PostgreSQL/MinIO，不暂停业务服务，不覆盖旧备份；需要已缓存的固定 PostgreSQL 17 镜像。Mac 上容器内的只读 `pg_dump` 经 `host.docker.internal` 连接已配置的回环源数据库。
 
+备份和恢复使用的临时 PostgreSQL 容器各有 1280 MiB 内存上限，内存与交换空间的合计上限同为 1280 MiB。其中最多 1 GiB 用于临时数据目录，其余留给 PostgreSQL 及客户端进程。
+
 ```bash
 PYTHONPATH=engine/src .venv/bin/python -m nexus.ops.local_backup \
   --repo-root /Users/wangchen/Documents/ChatGPT/投资 \

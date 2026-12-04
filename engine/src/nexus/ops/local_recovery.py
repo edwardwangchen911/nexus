@@ -348,6 +348,10 @@ class LocalRecovery:
             "--label",
             f"{_LABEL}={self.run_id}",
             "--log-driver=none",
+            # tmpfs counts against this limit. Leave room above its 1 GiB limit
+            # for PostgreSQL and its client processes.
+            "--memory=1280m",
+            "--memory-swap=1280m",
             "-e",
             "POSTGRES_USER=nexus_recovery",
             "-e",
