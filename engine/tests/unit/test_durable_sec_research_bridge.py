@@ -154,6 +154,7 @@ async def test_queued_binding_revision_blocks_new_eligibility_but_keeps_history(
         id=UUID(int=6),
         instrument_id=plan.instrument_id,
         rule_id=UUID(int=7),
+        observation_receipt_id=None,
         metadata_hash="c" * 64,
         event_key="sec:0000000001:0000000001-26-000001",
         entry=entry.model_dump(mode="json"),

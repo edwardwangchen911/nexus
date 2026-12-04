@@ -357,7 +357,7 @@ async def refresh_configured_observations(
         if isinstance(item, dict) and item.get("instrument_id") and item.get("candidate_hints"):
             candidate_hints[UUID(str(item["instrument_id"]))] = tuple(item["candidate_hints"])
     results: dict[str, dict[str, object]] = {}
-    bridge_unconfirmed = False
+    bridge_incomplete = False
     # SEC first; the final L1 capture keeps quotes fresh for the independent scan.
     for source, refresh in (
         ("disclosure", refresh_disclosure_observations),
@@ -384,16 +384,18 @@ async def refresh_configured_observations(
             try:
                 from nexus.monitoring.durable_sec_host import prepare_registered_research
 
-                results[source]["research_bridge"] = await prepare_registered_research(
+                bridge = await prepare_registered_research(
                     settings,
                     account_id=settings.agent_paper_account_id,
                     calendar_authority_id=calendar_authority_id,
                     scheduled_at=bucket,
                 )
+                results[source]["research_bridge"] = bridge
+                bridge_incomplete = bridge.get("status") == "partial"
             except Exception:
                 # The refresh already finished. An unconfirmed preparation
                 # must still block readiness without replacing the source result.
-                bridge_unconfirmed = True
+                bridge_incomplete = True
                 results[source]["research_bridge"] = {
                     "status": "unknown",
                     "reason": "SEC_RESEARCH_BRIDGE_UNCONFIRMED",
@@ -413,7 +415,7 @@ async def refresh_configured_observations(
     incomplete_sources = tuple(
         source for source, value in results.items() if value.get("status") not in ready_statuses
     )
-    if bridge_unconfirmed:
+    if bridge_incomplete:
         incomplete_sources += ("research_bridge",)
     return {
         **fixed,
