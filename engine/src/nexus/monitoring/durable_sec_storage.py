@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.domain.ids import new_uuid7
 from nexus.domain.time import require_utc
+from nexus.market.object_store import ProviderObjectIOUnavailable
 from nexus.monitoring.disclosure_observations import _bound_proposal, _capture
 from nexus.monitoring.durable_sec_claims import audit_fact, claim_notice
 from nexus.monitoring.durable_sec_contracts import (
@@ -339,6 +340,10 @@ async def _record_discovery_facts(
                 )
             else:
                 raise ValueError("DURABLE_SEC_SOURCE_INVALID")
+    except ProviderObjectIOUnavailable:
+        if receipt is not None:
+            raise
+        index = None
     except (OSError, ValueError):
         index = None
     if index is None or capture is None:

@@ -12,6 +12,7 @@ from nexus.audit.service import append_audit_event
 from nexus.market.current_identity import SOURCE as IDENTITY_SOURCE
 from nexus.market.current_identity import identity_parse_scope
 from nexus.market.current_listing_revision import SOURCE as LISTING_SOURCE
+from nexus.market.object_store import ProviderObjectIOUnavailable
 from nexus.monitoring.durable_sec_storage import (
     _lock,
     _record_discovery_facts,
@@ -142,6 +143,7 @@ async def claim_refresh(
         REUSE_MAX_AGE_SECONDS,
         SCHEMA,
         _bucket,
+        _report_refresh_failure,
     )
     from nexus.research.durable_sec_index_storage import read_durable_index_capture
 
@@ -150,31 +152,40 @@ async def claim_refresh(
         return {"status": "paused", "reason": "SEC_DURABLE_RULE_INACTIVE"}
     if now < rule.effective_at or now < rule.created_at:
         return {"status": "unknown", "reason": "SEC_DURABLE_SCOPE_NOT_EFFECTIVE"}
-    identity_id = await current_identity(session, rule, now)
-    latest = await latest_capture(session, rule, now) if restricted_scope is None else None
-    if latest is not None:
-        try:
-            _, capture = await read_durable_index_capture(
-                session, configured_exhibit_store(session), snapshot_id=latest.id, as_of=now
-            )
-            index = capture.index
-            if (
-                (index.instrument_id, index.issuer_cik, index.identity_snapshot_id)
-                == (
-                    rule.instrument_id,
-                    rule.issuer_cik,
-                    identity_id,
+    try:
+        identity_id = await current_identity(session, rule, now)
+        latest = await latest_capture(session, rule, now) if restricted_scope is None else None
+        if latest is not None:
+            try:
+                _, capture = await read_durable_index_capture(
+                    session, configured_exhibit_store(session), snapshot_id=latest.id, as_of=now
                 )
-                and timedelta(0)
-                <= now - index.received_at
-                <= timedelta(seconds=REUSE_MAX_AGE_SECONDS)
-                and not set(candidate_keys).difference(e.accession_number for e in index.entries)
-            ):
-                return None
-        except (ValueError, OSError):
-            # A bad latest source is never replaced by an older cached source.
-            # A new bucket may collect new originals through the normal once gate.
-            pass
+                index = capture.index
+                if (
+                    (index.instrument_id, index.issuer_cik, index.identity_snapshot_id)
+                    == (
+                        rule.instrument_id,
+                        rule.issuer_cik,
+                        identity_id,
+                    )
+                    and timedelta(0)
+                    <= now - index.received_at
+                    <= timedelta(seconds=REUSE_MAX_AGE_SECONDS)
+                    and not set(candidate_keys).difference(
+                        e.accession_number for e in index.entries
+                    )
+                ):
+                    return None
+            except (ValueError, OSError):
+                # A bad latest source is never replaced by an older cached source.
+                # A new bucket may collect new originals through the normal once gate.
+                pass
+    except ProviderObjectIOUnavailable as error:
+        if restricted_scope is not None:
+            raise
+        # The issuer's read failed before this transaction could claim a collect.
+        _report_refresh_failure(scheduled, "claim", error)
+        return {"status": "unknown", "reason": "SEC_BASELINE_SCOPE_UNAVAILABLE"}
     previous = await session.scalar(
         select(AuditEvent.id)
         .where(
@@ -342,7 +353,7 @@ async def scan_registered(
         try:
             await current_identity(session, rule, now)
             capture = await latest_capture(session, rule, now)
-        except (ValueError, OSError):
+        except (ValueError, OSError, ProviderObjectIOUnavailable):
             capture = None
         checked = await record_discovery(
             session,
