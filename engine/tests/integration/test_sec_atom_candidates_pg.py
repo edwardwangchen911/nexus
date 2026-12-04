@@ -24,7 +24,7 @@ from nexus.persistence.models.paper import AgentPaperCycleRecord
 from nexus.persistence.models.runtime import AuditEvent
 from nexus.settings import EngineSettings
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction
 
 
 @pytest.mark.asyncio
@@ -39,6 +39,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
         (False, "parse_invalid"),
         (False, "wire_headers_timeout"),
         (False, "host_window_timeout"),
+        (False, "publication_account_turn"),
+        (False, "publication_store_receipt"),
+        (False, "publication_commit_ack"),
         (False, "host_latency"),
         (False, "tail_timeout"),
     ],
@@ -134,7 +137,12 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
         )
         calls = []
         host_window: asyncio.Timeout | None = None
-        if cross_bucket == "host_window_timeout":
+        publication_timeout = cross_bucket in {
+            "publication_account_turn",
+            "publication_store_receipt",
+            "publication_commit_ack",
+        }
+        if cross_bucket == "host_window_timeout" or publication_timeout:
             refresh_candidates = atom.refresh_candidates
 
             async def capture_candidate_window(*args, **kwargs):
@@ -143,6 +151,50 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
                 return await refresh_candidates(*args, **kwargs)
 
             monkeypatch.setattr(atom, "refresh_candidates", capture_candidate_window)
+
+        async def expire_host_window():
+            assert isinstance(host_window, asyncio.Timeout)
+            host_window.reschedule(asyncio.get_running_loop().time())
+            await asyncio.Future()
+
+        if cross_bucket == "publication_account_turn":
+            normal_turn = atom.account_transaction_turn
+
+            @asynccontextmanager
+            async def wait_for_turn(*args, **kwargs):
+                if calls and host_window is not None and not host_window.expired():
+                    await expire_host_window()
+                async with normal_turn(*args, **kwargs):
+                    yield
+
+            monkeypatch.setattr(atom, "account_transaction_turn", wait_for_turn)
+        elif cross_bucket == "publication_store_receipt":
+            normal_put = store.put_if_absent
+
+            async def wait_for_receipt(*, key, content):
+                if key.startswith("raw/sec/atom-candidates/") and key.endswith(".json"):
+                    await expire_host_window()
+                return await normal_put(key=key, content=content)
+
+            monkeypatch.setattr(store, "put_if_absent", wait_for_receipt)
+        elif cross_bucket == "publication_commit_ack":
+            normal_append = atom.append_audit_event
+            normal_exit = AsyncSessionTransaction.__aexit__
+
+            async def mark_publication(session, **kwargs):
+                result = await normal_append(session, **kwargs)
+                if kwargs["action"] == "research.monitor.sec_atom_candidates_received":
+                    session.info["is_atom_publication"] = True
+                return result
+
+            async def lose_commit_ack(transaction, *exc):
+                result = await normal_exit(transaction, *exc)
+                if transaction.session.info.pop("is_atom_publication", False):
+                    await expire_host_window()
+                return result
+
+            monkeypatch.setattr(atom, "append_audit_event", mark_publication)
+            monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", lose_commit_ack)
 
         async def request(req):
             if cross_bucket == "host_latency":
@@ -156,9 +208,7 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
                 await trace("http11.send_request_headers.started", {})
                 await trace("http11.receive_response_headers.started", {"untrusted": "do-not-log"})
                 if cross_bucket == "host_window_timeout":
-                    assert isinstance(host_window, asyncio.Timeout)
-                    host_window.reschedule(asyncio.get_running_loop().time())
-                    await asyncio.Future()
+                    await expire_host_window()
                 raise asyncio.CancelledError
             if pause_during_read:
                 async with factory() as s, s.begin():
@@ -234,7 +284,7 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
 
         monkeypatch.setattr(atom.log, "warning", capture_warning)
 
-        if cross_bucket == "host_window_timeout":
+        if cross_bucket == "host_window_timeout" or publication_timeout:
             captured["clock"][0] += timedelta(seconds=60)
             async with factory() as db, db.begin():
                 await controller.set(db, captured["clock"][0], running=False)
@@ -247,16 +297,46 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
                 repo_root=tmp_path,
             )
             assert observed["official_candidates"]["status"] == "unknown"
+            assert observed["official_candidates"]["items"] == []
+            assert observed["official_candidates"]["negative_conclusion_authorized"] is False
             async with factory() as db:
                 operation_id = await db.scalar(
                     select(AuditEvent.payload["operation_id"].astext).where(
                         AuditEvent.action == atom.CLAIM
                     )
                 )
+                snapshot_count = await db.scalar(
+                    text("SELECT count(*) FROM data_snapshots WHERE source=:source"),
+                    {"source": atom.SOURCE},
+                )
+                assert snapshot_count == (1 if cross_bucket == "publication_commit_ack" else 0)
+                assert [
+                    await db.scalar(text(f"SELECT count(*) FROM {t}"))
+                    for t in (
+                        "agent_research_runs",
+                        "jobs",
+                        "outbox_events",
+                        "agent_daily_budget_reservations",
+                        "sec_discovery_events",
+                    )
+                ] == counts
             assert len(warnings) == 1
             assert f"operation_id={operation_id} " in warnings[0]
             assert "code=candidate_window_expired " in warnings[0]
-            assert "http_phase=response_headers " in warnings[0]
+            if publication_timeout:
+                phase = {
+                    "publication_account_turn": "account_turn",
+                    "publication_store_receipt": "store_receipt",
+                    "publication_commit_ack": "commit_or_close",
+                }[cross_bucket]
+                assert "stage=publication " in warnings[0]
+                assert f"publication_phase={phase} " in warnings[0]
+                archive = (
+                    tmp_path / ".secrets/research-monitor-collections" / f"atom-{operation_id}"
+                )
+                assert (archive / "feed.xml").is_file() and (archive / "receipt.json").is_file()
+            else:
+                assert "http_phase=response_headers " in warnings[0]
             assert "do-not-log" not in warnings[0]
             assert len(calls) == 1 and len(source_calls) > primary_requests_before
             repeated = await research_monitor.run(settings, args)
