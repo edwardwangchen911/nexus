@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.research_only import is_research_only, require_research_only_snapshot
@@ -21,6 +21,8 @@ from nexus.api.schemas.durable_sec import (
 )
 from nexus.domain.time import require_utc
 from nexus.monitoring.durable_sec_contracts import ACCEPTED_CUTOFF_EVALUATION, DurableSecPolicy
+from nexus.monitoring.durable_sec_refreeze import ACTION as REFREEZE_ACTION
+from nexus.monitoring.durable_sec_refreeze import SCHEMA as REFREEZE_SCHEMA
 from nexus.notifications.durable_sec import DURABLE_SEC_EVENT, DurableSecNotification
 from nexus.outbox.failure import FailureReason, read_delivery_failure
 from nexus.paper.research_request import read_research_manifest
@@ -58,6 +60,7 @@ type ViewFact = (
     | SecEventResearchBinding
     | SecEventConsumptionReceipt
     | SecDurableDailyEventReceipt
+    | SecResearchBatchSupersession
 )
 
 _DISCOVERY_AUDIT = ("research.monitor.durable_fact", "durable_sec_v1")
@@ -72,6 +75,7 @@ _VIEW_AUDITS = {
     SecEventResearchBinding: _RESEARCH_AUDIT,
     SecEventConsumptionReceipt: _RESEARCH_AUDIT,
     SecDurableDailyEventReceipt: _DAILY_AUDIT,
+    SecResearchBatchSupersession: (REFREEZE_ACTION, REFREEZE_SCHEMA),
 }
 
 
@@ -99,7 +103,9 @@ async def _audited(session: AsyncSession, row: ViewFact, now: datetime) -> bool:
             {
                 "id": row.id,
                 "row_id": str(row.id),
-                "audit_table": None if audit == _DAILY_AUDIT else table,
+                "audit_table": None
+                if isinstance(row, SecDurableDailyEventReceipt | SecResearchBatchSupersession)
+                else table,
                 "action": action,
                 "schema": schema,
                 "now": now,
@@ -518,35 +524,57 @@ async def _read_event_research(
             "addressed_daily" if receipt.daily_receipt_id is not None else "addressed_increment"
         ), None
 
+    # A supersession retains the original binding. Read current candidates first
+    # so earlier custody cannot hide the verified terminal of the current batch.
     bindings = (
-        await session.scalars(
-            select(SecEventResearchBinding)
+        await session.execute(
+            select(SecEventResearchBinding, SecResearchBatchSupersession)
+            .outerjoin(
+                SecResearchBatchSupersession,
+                and_(
+                    SecResearchBatchSupersession.old_batch_id == SecEventResearchBinding.batch_id,
+                    SecResearchBatchSupersession.created_at <= now,
+                ),
+            )
             .where(
                 SecEventResearchBinding.event_id == event.id,
                 SecEventResearchBinding.created_at <= now,
+            )
+            .order_by(
+                SecResearchBatchSupersession.id.is_(None).desc(),
+                SecEventResearchBinding.bound_at.desc(),
+                SecEventResearchBinding.id.desc(),
             )
             .limit(2)
         )
     ).all()
     if not bindings:
         return "no_receipt", None
-    for binding in bindings:
+    current: SecEventResearchBinding | None = None
+    for binding, supersession in bindings:
         if not await _verified_research_binding(session, binding, event, now):
             return "unverified", None
-    if len(bindings) == 1:
+        if supersession is not None:
+            if not await _audited(session, supersession, now):
+                return "unverified", None
+        elif current is not None:
+            return "unverified", None
+        else:
+            current = binding
+    if current is not None:
         linked = (
             await session.execute(
                 select(MonitorIncrement, AgentResearchRunRecord, Job)
                 .join(AgentResearchRunRecord, AgentResearchRunRecord.id == MonitorIncrement.run_id)
                 .join(Job, Job.id == MonitorIncrement.job_id)
                 .where(
-                    MonitorIncrement.batch_id == bindings[0].batch_id,
+                    MonitorIncrement.batch_id == current.batch_id,
                     MonitorIncrement.created_at <= now,
                 )
             )
         ).one_or_none()
         if linked is None and include_preparation:
-            return "bound", await _read_preparation_rejection(session, bindings[0], now)
+            return "bound", await _read_preparation_rejection(session, current, now)
         if linked is not None:
             increment, run, job = linked
             if (
@@ -558,7 +586,7 @@ async def _read_event_research(
             ):
                 return "unverified", None
             if await read_failed_increment_terminal(
-                session, run=run, job=job, bound_at=bindings[0].bound_at, now=now
+                session, run=run, job=job, bound_at=current.bound_at, now=now
             ):
                 return "increment_failed", None
     return "bound", None
