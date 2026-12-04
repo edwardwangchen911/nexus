@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from nexus.market.object_store import ProviderObjectIOUnavailable
 from nexus.ops import monitor_disclosure_refresh as refresh
 from nexus.ops.monitor_disclosure_refresh import refresh_disclosure_observations
 from nexus.settings import EngineSettings
@@ -108,7 +109,14 @@ def test_reuse_budget_covers_default_host_preparation_and_scan():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure_point,failure_code",
-    [("scope", "TIMEOUT"), ("claim", "VALIDATION_REJECTED"), ("cleanup", "OS_ERROR")],
+    [
+        ("scope", "TIMEOUT"),
+        ("claim", "VALIDATION_REJECTED"),
+        ("receipt", "OBJECT_IO_SATURATED"),
+        ("receipt", "OBJECT_IO_DEADLINE_EXCEEDED"),
+        ("receipt", "UNEXPECTED_EXCEPTION"),
+        ("cleanup", "OS_ERROR"),
+    ],
 )
 async def test_refresh_reports_the_fixed_failure_point(
     tmp_path, monkeypatch, capsys, failure_point, failure_code
@@ -154,9 +162,17 @@ async def test_refresh_reports_the_fixed_failure_point(
         }
 
     async def collect(*_args, **_kwargs):
+        if failure_point == "receipt":
+            archive = tmp_path / "archive"
+            archive.mkdir()
+            (archive / "result.json").write_text(json.dumps({"requests": 2}))
         return {"snapshot_id": str(capture), "provider_requests": 2}
 
     async def read_capture(*_args, **_kwargs):
+        if failure_point == "receipt":
+            if failure_code == "UNEXPECTED_EXCEPTION":
+                raise RuntimeError(secret)
+            raise ProviderObjectIOUnavailable(failure_code)
         return (
             SimpleNamespace(id=capture, revision="test-hash"),
             SimpleNamespace(
@@ -192,8 +208,14 @@ async def test_refresh_reports_the_fixed_failure_point(
         assert receipts == [(refresh.RESULT, "refreshed", 2)]
     else:
         result = await action
-        assert result["status"] == "unknown"
-        assert result["provider_requests"] == (None if failure_point == "scope" else 0)
+        if failure_point == "receipt":
+            assert result["status"] == "blocked"
+            assert result["provider_requests"] == 2
+            assert result["items"][0]["reason"] == "SEC_INDEX_REFRESH_FAILED"
+            assert receipts == [(refresh.RESULT, "failed", 2)]
+        else:
+            assert result["status"] == "unknown"
+            assert result["provider_requests"] == (None if failure_point == "scope" else 0)
         assert result["model_requests"] == 0 and result["job_created"] is False
         assert result["execution_locked"] is True
     observed = capsys.readouterr()
