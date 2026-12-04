@@ -7,7 +7,6 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, time, timedelta
-from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
 from typing import Protocol, TypeVar, cast
 from uuid import UUID
@@ -104,6 +103,7 @@ from nexus.providers.sec import (
     normalize_company_facts,
 )
 from nexus.providers.settings import ProviderRuntimeMode
+from nexus.research.sec_fact_projection import missing_fact_projections, sec_fact_values_fit_storage
 
 _FOSUN_DAILY_HANDLER_INTERNAL_TIMEOUT_SECONDS = 44.0
 _FOSUN_DAILY_OUTER_MARGIN_SECONDS = 1.0
@@ -1735,19 +1735,10 @@ async def collect_sec_filings(
                 fact.filed_at != saved_filed_at for fact in accession_facts
             ):
                 raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
-            if captured is not None:
-                # FinancialFactRecord.value persists at Numeric(38, 12).
-                # A projection that would round cannot pass exact replay verification.
-                try:
-                    with localcontext() as context:
-                        context.prec = 38
-                        if any(
-                            fact.value.quantize(Decimal("0.000000000001")) != fact.value
-                            for fact in accession_facts
-                        ):
-                            raise ValueError("SEC_SAVED_FILING_PRECISION_INVALID")
-                except InvalidOperation:
-                    raise ValueError("SEC_SAVED_FILING_PRECISION_INVALID") from None
+            if captured is not None and not sec_fact_values_fit_storage(
+                fact.value for fact in accession_facts
+            ):
+                raise ValueError("SEC_SAVED_FILING_PRECISION_INVALID")
             owner = select(ResearchEvidenceRef).where(
                 ResearchEvidenceRef.source == "sec",
                 ResearchEvidenceRef.provider_object_id == accession,
@@ -1790,8 +1781,6 @@ async def collect_sec_filings(
                 if existing.content_hash != first.evidence_ref.content_hash:
                     raise RuntimeError("SEC_EVIDENCE_CONFLICT")
                 if captured is not None:
-                    from nexus.research.sec_fact_projection import missing_fact_projections
-
                     owned = await session.scalar(
                         select(Filing).where(
                             Filing.evidence_ref_id == existing.id,
