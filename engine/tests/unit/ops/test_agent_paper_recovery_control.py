@@ -74,7 +74,9 @@ def recovery_root(tmp_path, *, schema=CURRENT_MIGRATION_HEAD):
             "'rev-parse','HEAD'],text=True).strip()\n"
             "    heartbeat = {'status':'fresh','release_revision':"
             f"options.get('health_revision',revision),'migration_head':{schema!r}}}\n"
-            "    print(json.dumps({'heartbeat': heartbeat, 'preflight':{'status':'ready'}})); "
+            "    heartbeat.update(options.get('heartbeat_override',{}))\n"
+            "    preflight={'status':options.get('health_preflight','ready')}\n"
+            "    print(json.dumps({'heartbeat':heartbeat,'preflight':preflight})); "
             "sys.exit(0)\n"
             + RECOVERY_CHECK_BRANCH
             + "    env_file = Path(sys.argv[sys.argv.index('--env-file')+1])\n"
@@ -120,6 +122,45 @@ def test_enable_observes_healthy_host_without_restarting_it(tmp_path):
     assert starts(root) == []
     state = json.loads((root / ".secrets/nexus-agent-paper/recovery.json").read_text())
     assert state["desired"] == "enabled" and state["attempts"] == []
+
+
+@pytest.mark.parametrize(
+    "override,expected",
+    [
+        (dict(heartbeat_override=dict(status="stale")), "HEARTBEAT_STALE"),
+        (dict(heartbeat_override=dict(status="missing")), "HEARTBEAT_MISSING"),
+        (dict(heartbeat_override=dict(status="incompatible")), "HEARTBEAT_INCOMPATIBLE"),
+        (dict(heartbeat_override=dict(status="unavailable")), "HEARTBEAT_UNAVAILABLE"),
+        (dict(heartbeat_override=dict(status="untrusted child detail")), "HEALTH_REPLY_INVALID"),
+        (dict(health_revision="b" * 40), "HEARTBEAT_RELEASE_MISMATCH"),
+        (dict(health_preflight="blocked"), "HEALTH_PREFLIGHT_BLOCKED"),
+        (
+            dict(heartbeat_override=dict(research_only_attempt_id="untrusted child detail")),
+            "HEALTH_RUNTIME_MODE_MISMATCH",
+        ),
+    ],
+)
+def test_running_health_check_retains_safe_failure_through_recovery(tmp_path, override, expected):
+    root, env = recovery_root(tmp_path)
+    register_pid(root, os.getpid())
+    assert _invoke(root, env, "enable-recovery").returncode == 0
+
+    options(root, **override)
+    assert _invoke(root, env, "recover").returncode == 0
+    result = json.loads(_invoke(root, env, "status").stdout)["recovery"]
+    assert result["reason"] == "RUNNING_UNVERIFIED"
+    diagnostic = result["last_health_diagnostic"]
+    assert set(diagnostic) == {"code", "observed_at", "elapsed_ms"}
+    assert diagnostic["code"] == expected
+    assert diagnostic["observed_at"] == result["checked_at"]
+    assert type(diagnostic["elapsed_ms"]) is int and diagnostic["elapsed_ms"] >= 0
+
+    options(root)
+    assert _invoke(root, env, "recover").returncode == 0
+    resolved = json.loads(_invoke(root, env, "status").stdout)["recovery"]
+    assert resolved["reason"] == "HEALTHY"
+    assert resolved["last_health_diagnostic"] == diagnostic
+    assert starts(root) == []
 
 
 def test_manual_stop_disables_recovery_before_failed_stop(tmp_path):
