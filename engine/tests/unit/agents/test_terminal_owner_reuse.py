@@ -20,6 +20,62 @@ class ReachedAccounting(Exception):
 
 
 @pytest.mark.asyncio
+async def test_history_route_read_reuses_catalog_but_rechecks_native_binding():
+    from nexus.agents.research_stages.catalog import stage_catalog_scope
+
+    job_id = uuid4()
+    route = {
+        "job_id": job_id,
+        "run_id": uuid4(),
+        "scope_id": uuid4(),
+        "kind": "formal",
+        "version": routes.VERSION,
+        "platform_binding": {"version": 1},
+    }
+    transaction = SimpleNamespace(is_active=True)
+    observed = [dict(route, binding_valid=True), dict(route, binding_valid=False)]
+    session = SimpleNamespace(
+        sync_session=SimpleNamespace(get_transaction=lambda: transaction),
+        in_nested_transaction=lambda: False,
+        is_active=True,
+        scalar=AsyncMock(return_value=True),
+        execute=AsyncMock(side_effect=[Rows(row) for row in observed]),
+    )
+
+    with stage_catalog_scope(session):
+        assert await routes._selected_route_row(session, job_id) == route
+        with pytest.raises(ProtocolRejected, match="PLATFORM_NATIVE_ROUTE_INVALID"):
+            await routes._selected_route_row(session, job_id)
+
+    assert session.scalar.await_count == 1
+    assert session.execute.await_count == 2
+    for call in session.execute.await_args_list:
+        assert "nexus_sol_native_route_valid" in str(call.args[0])
+
+
+@pytest.mark.asyncio
+async def test_history_catalog_does_not_reuse_schema_across_transactions():
+    from nexus.agents.research_stages.catalog import stage_catalog_scope, uses_current_stage_schema
+
+    transaction = SimpleNamespace(is_active=True)
+    session = SimpleNamespace(
+        sync_session=SimpleNamespace(get_transaction=lambda: transaction),
+        in_nested_transaction=lambda: False,
+        is_active=True,
+        scalar=AsyncMock(side_effect=[True, False]),
+    )
+
+    with stage_catalog_scope(session):
+        assert await uses_current_stage_schema(session)
+        assert await uses_current_stage_schema(session)
+        transaction = SimpleNamespace(is_active=True)
+        assert not await uses_current_stage_schema(session)
+
+    assert not await uses_current_stage_schema(session)
+    assert session.scalar.await_count == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("read_only", [True, False])
 @pytest.mark.parametrize("scope_owner", [None, "current", "different"])
 async def test_history_seal_uses_current_terminal_proof_for_its_audit(
