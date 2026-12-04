@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.codex_formal_stage import _formal_stage_job_hash
 from nexus.agents.execution import _hash, usage_cost
+from nexus.agents.research_stages.catalog import uses_current_stage_schema
 from nexus.agents.research_stages.protocol import (
     ProtocolRejected,
     evidence_digest,
@@ -67,7 +68,11 @@ async def read_terminal_proof(
     """
     probe_terminal_proof_step("terminal_record")
     invalid = "STAGED_TERMINAL_PROOF_INVALID"
-    if await session.scalar(text("SELECT to_regclass('research_stage_member')")) is None:
+    current = await uses_current_stage_schema(session)
+    if (
+        not current
+        and await session.scalar(text("SELECT to_regclass('research_stage_member')")) is None
+    ):
         return None
     member = (
         (
@@ -83,7 +88,10 @@ async def read_terminal_proof(
         .one_or_none()
     )
     if member is None:
-        if await session.scalar(text("SELECT to_regclass('research_stage_route')")) is not None:
+        if (
+            current
+            or await session.scalar(text("SELECT to_regclass('research_stage_route')")) is not None
+        ):
             if await session.scalar(
                 text("SELECT 1 FROM research_stage_route WHERE run_id=:run"), {"run": run_id}
             ):

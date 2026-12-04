@@ -28,17 +28,35 @@ async def test_formal_stage_schema_roundtrip_without_runtime_ddl(migrated_databa
             )
         from uuid import uuid4
 
+        from nexus.agents.research_stages.catalog import (
+            stage_catalog_scope,
+            uses_current_stage_schema,
+        )
         from nexus.agents.research_stages.protocol import ProtocolRejected, ensure_schema
         from nexus.agents.research_stages.routes import selected_route
 
         await asyncio.to_thread(migrate, "0098_independent_monitor", downgrade=True)
         async with factory() as session:
-            assert await selected_route(session, uuid4()) is None
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            with stage_catalog_scope(session):
+                assert not await uses_current_stage_schema(session)
+                assert await selected_route(session, uuid4()) is None
             with pytest.raises(ProtocolRejected, match="RESEARCH_STAGE_SCHEMA_REQUIRED"):
                 await ensure_schema(session)
             assert await session.scalar(text("SELECT to_regclass('research_stage_scope')")) is None
+        await asyncio.to_thread(migrate, "0099_research_stages")
+        async with factory() as session:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            with stage_catalog_scope(session):
+                assert not await uses_current_stage_schema(session)
+                assert await selected_route(session, uuid4()) is None
+            await ensure_schema(session)
         await asyncio.to_thread(migrate, "head")
         async with factory() as session:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            with stage_catalog_scope(session):
+                assert await uses_current_stage_schema(session)
+                assert await selected_route(session, uuid4()) is None
             await ensure_schema(session)
             assert await session.scalar(text("SELECT count(*) FROM research_stage_route")) == 0
     finally:
