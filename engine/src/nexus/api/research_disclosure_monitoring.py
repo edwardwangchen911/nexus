@@ -40,6 +40,8 @@ from nexus.persistence.models.monitoring import (
 )
 from nexus.persistence.models.paper import AgentPaperCycleRecord
 from nexus.persistence.models.runtime import Job, OutboxDeliveryAttempt, OutboxEvent
+from nexus.persistence.models.sec_refreeze import SecResearchBatchSupersession
+from nexus.persistence.models.sec_research import SecEventResearchBinding
 
 type EventReview = Literal["addressed", "unresolved", "unverified", "not_performed"]
 
@@ -466,6 +468,30 @@ async def read_disclosure_monitoring_view(
         .order_by(MonitorCheck.checked_at.desc(), MonitorCheck.id.desc())
         .limit(1)
     )
+    # A refreeze can carry an event to a new batch of the same plan. Keep the
+    # predecessor visible before the replacement, or in its own historical plan.
+    original_event = (
+        select(SecEventResearchBinding.event_id)
+        .where(SecEventResearchBinding.id == MonitorTrigger.durable_binding_id)
+        .correlate(MonitorTrigger)
+        .scalar_subquery()
+    )
+    replaced_in_plan = (
+        select(SecResearchBatchSupersession.id)
+        .join(
+            SecEventResearchBinding,
+            SecEventResearchBinding.batch_id == SecResearchBatchSupersession.new_batch_id,
+        )
+        .where(
+            SecResearchBatchSupersession.old_batch_id == MonitorTrigger.batch_id,
+            SecResearchBatchSupersession.created_at <= now,
+            SecEventResearchBinding.event_id == original_event,
+            SecEventResearchBinding.plan_id == original.id,
+            SecEventResearchBinding.bound_at <= now,
+        )
+        .correlate(MonitorTrigger)
+        .exists()
+    )
     trigger_scope = (
         *check_scope,
         MonitorTrigger.kind == "disclosure",
@@ -473,6 +499,7 @@ async def read_disclosure_monitoring_view(
         MonitorTrigger.instrument_id == run.instrument_id,
         MonitorTrigger.event_key == MonitorCheck.event_key,
         MonitorTrigger.created_at <= now,
+        ~replaced_in_plan,
     )
     rows = tuple(
         (
