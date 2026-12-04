@@ -7,7 +7,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.codex_formal_stage import require_formal_stage_model_profile
@@ -15,6 +15,7 @@ from nexus.audit.canonical import AuditChainInput, audit_event_hash, canonical_a
 from nexus.audit.service import append_audit_event
 from nexus.jobs.models import job_input_hash
 from nexus.paper import manual_preparation_close as stopped
+from nexus.paper.agent_cycle_models import AgentPaperCycleResult
 from nexus.paper.history_seal import _row_hash
 from nexus.paper.target_service import lock_portfolio_account
 from nexus.persistence.models.manual_paper import ManualPaperRequest, ManualPaperRequestEvent
@@ -28,6 +29,8 @@ ACTOR = "local-user:preparation-unknown-maintenance"
 BLOCKED = "MANUAL_PREPARATION_ACK_BLOCKED"
 # The approved exception covers dispositions already recorded before the policy change.
 _FORMAL_SUCCESSOR_POLICY_AT = datetime(2026, 11, 2, 17, 25, tzinfo=UTC)
+_SCHEDULED_TRIGGER_ROUTE = "agent-paper-schwab-trigger-v2"
+type _ScheduledReceiptFacts = dict[UUID, tuple[datetime, dict[str, object]]]
 
 
 class UnknownPreparationReceipt(BaseModel):
@@ -225,13 +228,16 @@ async def acknowledged_request(
 
 
 async def _terminal_claim(
-    session: AsyncSession, claim: IdempotencyRecord, *, account_id: UUID
+    session: AsyncSession,
+    claim: IdempotencyRecord,
+    *,
+    account_id: UUID,
+    scheduled_facts: _ScheduledReceiptFacts | None = None,
 ) -> bool:
     from nexus.paper.agent_cycle import _TRIGGER_FAILURE_CODES
-    from nexus.paper.agent_cycle_models import AgentPaperCycleResult
 
     schemas = {
-        "agent-paper-schwab-trigger-v2": "agent_paper_schwab_trigger_v2",
+        _SCHEDULED_TRIGGER_ROUTE: "agent_paper_schwab_trigger_v2",
         "agent-paper-explicit-manual-v1": "agent_paper_explicit_manual_v1",
         "agent-paper-manual-trigger-v1": "agent_paper_manual_trigger_v1",
         "agent-paper-synthesis-recovery-v1": "agent_paper_synth_recovery_v1",
@@ -239,7 +245,7 @@ async def _terminal_claim(
     if schemas.get(claim.route) != claim.schema_version:
         return False
     try:
-        if claim.route == "agent-paper-schwab-trigger-v2":
+        if claim.route == _SCHEDULED_TRIGGER_ROUTE:
             slot = datetime.fromisoformat(claim.idempotency_key)
             if slot.utcoffset() != timedelta(0) or slot.isoformat() != claim.idempotency_key:
                 return False
@@ -273,6 +279,13 @@ async def _terminal_claim(
         result = AgentPaperCycleResult.model_validate(payload["result"])
     except ValueError:
         return False
+    if claim.route == _SCHEDULED_TRIGGER_ROUTE and scheduled_facts is not None:
+        saved = scheduled_facts.get(result.cycle_id)
+        return (
+            saved is not None
+            and saved[1].get("manual_request_id") is None
+            and claim.idempotency_key == saved[0].isoformat()
+        )
     cycle = await session.get(AgentPaperCycleRecord, result.cycle_id)
     if cycle is None or cycle.account_id != account_id:
         return False
@@ -297,7 +310,7 @@ async def _terminal_claim(
         return True
     if first.fact_ids.get("manual_request_id") is not None:
         return False
-    if claim.route == "agent-paper-schwab-trigger-v2":
+    if claim.route == _SCHEDULED_TRIGGER_ROUTE:
         return claim.idempotency_key == cycle.decision_slot_at.isoformat()
     # Historical prefixes bind old receipts without imposing creation-time
     # cardinality on all future cycles. These timestamps do not prove execution.
@@ -371,6 +384,48 @@ async def _terminal_claim(
     )
 
 
+async def _read_scheduled_receipt_facts(
+    session: AsyncSession, claims: tuple[IdempotencyRecord, ...], *, account_id: UUID
+) -> _ScheduledReceiptFacts:
+    if await session.scalar(text("SHOW transaction_read_only")) != "on":
+        raise ValueError(BLOCKED)
+    cycle_ids: set[UUID] = set()
+    for claim in claims:
+        payload = claim.response_payload
+        if (
+            claim.route != _SCHEDULED_TRIGGER_ROUTE
+            or not isinstance(payload, dict)
+            or payload.get("outcome") != "completed"
+        ):
+            continue
+        try:
+            cycle_ids.add(AgentPaperCycleResult.model_validate(payload.get("result")).cycle_id)
+        except ValueError:
+            continue  # The receipt validator rejects the malformed result below.
+
+    facts: _ScheduledReceiptFacts = {}
+    ids = list(cycle_ids)
+    for offset in range(0, len(ids), 128):
+        rows = await session.execute(
+            select(
+                AgentPaperCycleRecord.id,
+                AgentPaperCycleRecord.decision_slot_at,
+                AgentPaperCycleEventRecord.fact_ids,
+            )
+            .join(
+                AgentPaperCycleEventRecord,
+                AgentPaperCycleEventRecord.cycle_id == AgentPaperCycleRecord.id,
+            )
+            .where(
+                AgentPaperCycleRecord.account_id == account_id,
+                AgentPaperCycleRecord.id.in_(ids[offset : offset + 128]),
+                AgentPaperCycleEventRecord.sequence == 1,
+            )
+        )
+        facts.update({cycle_id: (slot, first_event) for cycle_id, slot, first_event in rows})
+    return facts
+
+
 async def require_acknowledged_native_claims(
     session: AsyncSession,
     *,
@@ -379,6 +434,7 @@ async def require_acknowledged_native_claims(
     excluding_request_id: UUID | None = None,
     current_trigger_key: str | None = None,
     successor_slot: datetime | None = None,
+    read_only: bool = False,
 ) -> None:
     audits = await _audits(session, account_id)
     from nexus.paper.current_preparation_acceptance import accepted_claim_ids
@@ -433,6 +489,11 @@ async def require_acknowledged_native_claims(
             )
         )
     )
+    scheduled_facts = (
+        await _read_scheduled_receipt_facts(session, claims, account_id=account_id)
+        if read_only
+        else None
+    )
     for claim in claims:
         if claim.id in allowed:
             continue
@@ -443,7 +504,9 @@ async def require_acknowledged_native_claims(
             and claim.schema_version == current_schema
         ):
             continue
-        if not await _terminal_claim(session, claim, account_id=account_id):
+        if not await _terminal_claim(
+            session, claim, account_id=account_id, scheduled_facts=scheduled_facts
+        ):
             raise ValueError(BLOCKED)
 
 
@@ -513,8 +576,6 @@ async def _require_operation_scope(
         return
     if not formal or not sol_business_model_matches(model):
         raise ValueError(BLOCKED)
-
-    from sqlalchemy import text
 
     from nexus.paper.portfolio_policy import PORTFOLIO_ALLOCATION_V1 as policy
 
