@@ -1224,12 +1224,17 @@ async def test_normal_sol_formal_research_reconciles_monitor_plans_once(
     after_admission=None,
     all_approved=False,
 ):
+    from unittest.mock import AsyncMock
+
     from integration.test_sol_native_preparation_pg import (
         test_formal_root_preserves_cycle_owner_and_freezes_native_sol_routes as prepare,
     )
+    from nexus.agents.research_stages import proof
+    from nexus.monitoring.source_qualification import load_qualified_source
     from nexus.ops import agent_paper_loop as loop
     from nexus.ops import research_monitor
     from nexus.ops.platform_credentials import PLATFORM_KEY_PATH
+    from nexus.persistence.models.agents import AgentResearchOutputRecord
     from nexus.persistence.models.monitoring import MonitorCoverageReceipt, MonitorPlan
     from nexus.persistence.models.paper import AgentPaperCycleRecord
     from sqlalchemy import func
@@ -1338,6 +1343,28 @@ async def test_normal_sol_formal_research_reconciles_monitor_plans_once(
                 run = await session.get(AgentResearchRunRecord, run_id)
                 assert run.status == "completed" and run.settled_cost_usd == Decimal("0.0897")
         assert requests == ["research", "critique", "synthesis"] * 3
+        async with factory() as session:
+            output = await session.scalar(
+                select(AgentResearchOutputRecord).where(
+                    AgentResearchOutputRecord.run_id == routes[0].run_id,
+                    AgentResearchOutputRecord.status == "completed",
+                    AgentResearchOutputRecord.role.is_(None),
+                )
+            )
+            checked_at = await session.scalar(select(func.clock_timestamp()))
+            terminal = AsyncMock(wraps=proof.read_terminal_proof)
+            with monkeypatch.context() as observe:
+                observe.setattr(proof, "read_terminal_proof", terminal)
+                qualified = await load_qualified_source(
+                    session, account_id=cycle.account_id, output_id=output.id, now=checked_at
+                )
+            assert qualified.run.id == routes[0].run_id
+            read_times = [
+                call.kwargs["now"]
+                for call in terminal.await_args_list
+                if call.kwargs["run_id"] == qualified.run.id
+            ]
+            assert read_times == [checked_at]
         args = research_monitor.parser().parse_args(["reconcile"])
         result = await research_monitor.run(host, args)
         async with factory() as session:

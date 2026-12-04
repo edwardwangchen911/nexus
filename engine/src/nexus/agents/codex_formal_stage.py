@@ -218,9 +218,17 @@ async def require_formal_preparation_model_profile(
 
 
 async def formal_stage_output_qualified(
-    session: AsyncSession, run_id: UUID, *, decision_time: datetime
+    session: AsyncSession,
+    run_id: UUID,
+    *,
+    decision_time: datetime,
+    terminal_proof_at_decision: bool = False,
 ) -> bool:
-    """Read-only proof for completed frozen formal research, independent of content acceptance."""
+    """Qualify frozen formal research independently of content acceptance.
+
+    Historical monitoring sources also require the terminal and cleanup receipts
+    to be visible at the decision cutoff.
+    """
     if not isinstance(decision_time, datetime) or decision_time.tzinfo != UTC:
         return False
     run = await session.get(AgentResearchRunRecord, run_id, populate_existing=True)
@@ -271,7 +279,11 @@ async def formal_stage_output_qualified(
         from nexus.agents.research_stages.proof import read_terminal_proof
 
         try:
-            proof = await read_terminal_proof(session, run_id=run.id, now=checked_at)
+            proof = await read_terminal_proof(
+                session,
+                run_id=run.id,
+                now=decision_time if terminal_proof_at_decision else checked_at,
+            )
         except ValueError:
             return False
         if proof is None or not proof.known or not proof.cleanup_confirmed:
