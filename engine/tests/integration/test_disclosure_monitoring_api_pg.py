@@ -7,20 +7,54 @@ import pytest
 from helpers.monitor_materials import prepared_materials
 from helpers.paper_api import app, headers
 from nexus.api.research_disclosure_monitoring import read_disclosure_monitoring_view
+from nexus.outbox.dispatcher import dispatch_outbox_once
+from nexus.outbox.failure import FailureReason, PublisherFailure
+from nexus.outbox.models import OutboxMessage, PublisherSpec
+from nexus.outbox.registry import PublisherRegistry
 from nexus.persistence.models.agents import AgentResearchRunRecord
+from nexus.persistence.models.monitoring import MonitorObservationBatch
+from nexus.persistence.models.runtime import OutboxEvent
+from sqlalchemy import select
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failed_notice", [False, True])
 async def test_normal_two_sec_events_are_separate_from_price_and_time_filtered(
-    migrated_database_url, monkeypatch, tmp_path
+    migrated_database_url, monkeypatch, tmp_path, failed_notice
 ):
     factory, settings, store, captured, pointer, batch_id, _ = await prepared_materials(
         migrated_database_url, monkeypatch, tmp_path
     )
+    from integration.test_candidate_multistock_path import _set_test_insert_clock
     from integration.test_monitor_view_pg import business_facts
 
+    scan_at = captured["clock"][0]
+    now = scan_at
+    if failed_notice:
+        async with factory() as session:
+            outbox = await session.scalar(
+                select(OutboxEvent)
+                .join(MonitorObservationBatch, MonitorObservationBatch.outbox_id == OutboxEvent.id)
+                .where(MonitorObservationBatch.id == batch_id)
+            )
+            assert outbox is not None and outbox.max_attempts == 1
+
+        async def read_timeout(message: OutboxMessage) -> None:
+            assert outbox is not None and message.event_id == outbox.id
+            raise PublisherFailure("sensitive raw response", reason=FailureReason.READ_TIMEOUT)
+
+        now = max(scan_at, outbox.available_at) + timedelta(seconds=2)
+        await _set_test_insert_clock(factory, now)
+        assert await dispatch_outbox_once(
+            factory,
+            registry=PublisherRegistry(
+                [PublisherSpec(outbox.event_type, outbox.schema_version, True, read_timeout)]
+            ),
+            worker_id="bark-notifications-fixture",
+            clock=lambda: now,
+            claim_condition=OutboxEvent.id == outbox.id,
+        )
     before_facts = await business_facts(factory)
-    now = captured["clock"][0]
     monkeypatch.setattr("nexus.api.routes.research.utc_now", lambda: now)
     application = app(migrated_database_url, now=now)
     path = f"/internal/v1/research-runs/{pointer.source_run_id}"
@@ -37,6 +71,12 @@ async def test_normal_two_sec_events_are_separate_from_price_and_time_filtered(
         assert view["trigger_count"] == 2 and len(view["triggers"]) == 2
         assert {t["batch_id"] for t in view["triggers"]} == {str(batch_id)}
         assert all(t["event_key"].startswith("sec:") for t in view["triggers"])
+        assert {t["notification_failure_reason"] for t in view["triggers"]} == (
+            {"READ_TIMEOUT"} if failed_notice else {None}
+        )
+        if failed_notice:
+            assert {t["notification_status"] for t in view["triggers"]} == {"dead_letter"}
+        assert "sensitive raw response" not in response.text
         assert all(
             t["event_review"] == "not_performed" and t["usage_status"] == "not_started"
             for t in view["triggers"]
@@ -46,9 +86,15 @@ async def test_normal_two_sec_events_are_separate_from_price_and_time_filtered(
         async with factory() as session:
             source = await session.get(AgentResearchRunRecord, pointer.source_run_id)
             before = await read_disclosure_monitoring_view(
-                session, source, now=now - timedelta(seconds=3)
+                session, source, now=scan_at - timedelta(seconds=3)
             )
-        assert before.trigger_count == 0 and before.latest_check is None
+            assert before.trigger_count == 0 and before.latest_check is None
+            if failed_notice:
+                historical = await read_disclosure_monitoring_view(
+                    session, source, now=now - timedelta(microseconds=1)
+                )
+                assert len(historical.triggers) == 2
+                assert all(t.notification_failure_reason is None for t in historical.triggers)
         assert await business_facts(factory) == before_facts
     finally:
         await application.state.session_factory.kw["bind"].dispose()
