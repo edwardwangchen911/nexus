@@ -6,9 +6,107 @@ from uuid import uuid4
 
 import pytest
 from nexus.market.object_store import ProviderObjectIOUnavailable
+from nexus.monitoring import durable_sec_host
 from nexus.ops import monitor_disclosure_refresh as refresh
 from nexus.ops.monitor_disclosure_refresh import refresh_disclosure_observations
 from nexus.settings import EngineSettings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["OBJECT_IO_SATURATED", "OBJECT_IO_DEADLINE_EXCEEDED"])
+async def test_unavailable_issuer_identity_does_not_skip_next_issuer(tmp_path, monkeypatch, code):
+    account, unavailable, next_issuer, identity, capture_id = (uuid4() for _ in range(5))
+    bucket = datetime(2026, 10, 9, 14, tzinfo=UTC)
+    rule = SimpleNamespace(instrument_id=unavailable, effective_at=bucket, created_at=bucket)
+    settings = EngineSettings(
+        agent_paper_cycle_enabled=True,
+        agent_paper_account_id=account,
+        agent_paper_formal_model_config_id=uuid4(),
+        database_url="postgresql+asyncpg://localhost/nexus_test_monitor",
+        object_store_endpoint="http://127.0.0.1:9000",
+    )
+    collected = []
+    receipts = []
+
+    async def noop(*args, **kwargs):
+        return None
+
+    async def clock(_statement):
+        return bucket
+
+    async def active(*_args):
+        return "active"
+
+    async def unavailable_identity(*_args):
+        raise ProviderObjectIOUnavailable(code)
+
+    class Factory:
+        kw = {"bind": SimpleNamespace(dispose=noop)}
+
+        def __call__(self):
+            return nullcontext(SimpleNamespace(begin=nullcontext, scalar=clock))
+
+    async def scope(*_args, **_kwargs):
+        return bucket, (unavailable, next_issuer)
+
+    async def claim(session, instrument_id, **_kwargs):
+        if instrument_id == unavailable:
+            return await durable_sec_host.claim_refresh(
+                session,
+                rule=rule,
+                now=bucket,
+                scheduled=bucket,
+                repo_root=tmp_path,
+                contact="example@example.invalid",
+            )
+        return {
+            "archive_dir": str(tmp_path / "next"),
+            "identity_snapshot_id": str(identity),
+            "issuer_cik": "0001730168",
+        }
+
+    async def collect(_settings, **kwargs):
+        collected.append(kwargs["archive_dir"])
+        return {"snapshot_id": str(capture_id), "provider_requests": 1}
+
+    async def read_capture(*_args, **_kwargs):
+        return (
+            SimpleNamespace(id=capture_id, revision="hash"),
+            SimpleNamespace(
+                instrument_id=next_issuer,
+                issuer_cik="0001730168",
+                identity_snapshot_id=identity,
+                received_at=bucket,
+            ),
+        )
+
+    async def receipt(_session, *, action, payload, **_kwargs):
+        receipts.append((action, payload["issuer_cik"]))
+
+    monkeypatch.setattr(durable_sec_host, "_lock", noop)
+    monkeypatch.setattr(durable_sec_host, "rule_state", active)
+    monkeypatch.setattr(durable_sec_host, "current_identity", unavailable_identity)
+    monkeypatch.setattr(refresh, "session_factory", lambda _: Factory())
+    monkeypatch.setattr(refresh, "account_transaction_turn", lambda _: nullcontext())
+    monkeypatch.setattr(refresh, "_scope", scope)
+    monkeypatch.setattr(refresh, "_claim", claim)
+    monkeypatch.setattr(refresh, "collect_index", collect)
+    monkeypatch.setattr(refresh, "_capture", read_capture)
+    monkeypatch.setattr(refresh, "configured_exhibit_store", lambda _: None)
+    monkeypatch.setattr(refresh, "append_audit_event", receipt)
+
+    result = await refresh_disclosure_observations(
+        settings,
+        account_id=account,
+        calendar_authority_id=uuid4(),
+        scheduled_at=bucket,
+        repo_root=tmp_path,
+        environment={},
+    )
+    assert [item["status"] for item in result["items"]] == ["unknown", "refreshed"]
+    assert result["provider_requests"] == 1 and result["model_requests"] == 0
+    assert collected == [tmp_path / "next"]
+    assert receipts == [(refresh.RESULT, "0001730168")]
 
 
 @pytest.mark.asyncio
