@@ -545,10 +545,10 @@ def _parse_frozen_snapshot_context(
     return context
 
 
-async def read_frozen_daily_event_gap(
+async def read_frozen_daily_monitoring_context(
     session: AsyncSession, run: AgentResearchRunRecord
-) -> DailyEventGap | None:
-    """Read an original decision-time gap without re-evaluating today's queue."""
+) -> AgentPaperResearchContext | None:
+    """Read decision-time monitoring exclusions without re-evaluating today's queue."""
     bindings = [
         item
         for item in run.evidence_manifest
@@ -560,7 +560,14 @@ async def read_frozen_daily_event_gap(
     if snapshot is None or not isinstance(snapshot.payload, dict):
         return None
     raw = snapshot.payload.get("agent_paper_context")
-    if not isinstance(raw, dict) or raw.get("pending_monitoring_v2_gap") is None:
+    if not isinstance(raw, dict):
+        return None
+    pending_sec = raw.get("pending_durable_sec")
+    if (
+        raw.get("pending_monitoring_v2_gap") is None
+        and raw.get("pending_durable_sec_gap") is None
+        and not (isinstance(pending_sec, dict) and pending_sec.get("issues"))
+    ):
         return None
     context = _parse_frozen_snapshot_context(
         snapshot, instrument_id=run.instrument_id, as_of=run.decision_time
@@ -577,7 +584,7 @@ async def read_frozen_daily_event_gap(
         or binding.get("location") != f"memory://sha256/{digest}"
     ):
         return None
-    return context.pending_monitoring_v2_gap
+    return context
 
 
 async def _read_agent_paper_research_context(

@@ -19,6 +19,7 @@ from nexus.domain.decimal import DecimalString
 from nexus.domain.evidence import EvidenceRef
 from nexus.domain.time import require_utc
 from nexus.monitoring.daily_v2_context import DailyEventGap
+from nexus.monitoring.durable_sec_daily import SecGapReason
 from nexus.providers.news import NewsArticle
 from nexus.research.liquidity_observation import LiquidityObservation
 from nexus.research.sec_exhibit_quarter_metrics import ExhibitQuarterMetrics
@@ -101,6 +102,18 @@ class ResearchStageTrace(_StrictAgentSchema):
     stages: tuple[ResearchStageSummary, ...] = Field(max_length=3)
 
 
+class DailySecInputIssue(_StrictAgentSchema):
+    event_key: str
+    reason: Literal["DURABLE_SEC_EVENT_CONFLICT", "DURABLE_SEC_EVENT_EVIDENCE_UNAVAILABLE"]
+
+
+class DailySecInputGap(_StrictAgentSchema):
+    observed_at: AwareDatetime
+    pending_count: int = Field(ge=1)
+    reason: SecGapReason | None
+    issues: tuple[DailySecInputIssue, ...] = Field(max_length=32)
+
+
 class ResearchRunResponse(_StrictAgentSchema):
     run_id: UUID
     instrument_id: UUID
@@ -129,6 +142,7 @@ class ResearchRunResponse(_StrictAgentSchema):
     disclosure_monitoring: ResearchDisclosureMonitoringView | None = None
     durable_disclosure: DurableSecView | None = None
     daily_monitoring_gap: DailyEventGap | None = None
+    daily_sec_input_gap: DailySecInputGap | None = None
     inputs: "ResearchInputsSummary | None" = None
 
 
