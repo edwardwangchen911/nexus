@@ -66,6 +66,11 @@ SPY 可使用收盘后、摘要冻结前已持久化的合格当日日线。两�
 
 ## 3. 准备本地配置
 
+**受管研究宿主处于 `monitor_only` 或 `research_only` 且数据库保留 Bark 禁发时，只做只读核查。**
+直接修改 `infra/.env.local` 中的开关或启动发送器，无法解除数据库保护，还可能使研究宿主无法恢复接单。
+这种情况下跳过下文的配置变更、注册和启动步骤。已有 Bark Server 可用第 5 节的 `/ping` 检查，
+原通知按各自编号读回。保持发送器停止，等待独立的正式通知恢复入口可用并获得启用授权。
+
 用本机受保护编辑器修改 Git 忽略的 `infra/.env.local`。不要把真实值粘贴到聊天或命令参数。
 注册前先保持通知 worker 关闭，选择一段 16 位 ASCII 共享密钥；device key 和启用时间暂时留空：
 
@@ -119,7 +124,8 @@ docker compose -p nexus-fosun-live --env-file infra/.env.local -f infra/compose.
   --profile notifications exec bark-server wget -qO- http://127.0.0.1:8080/ping
 ```
 
-预期为 `pong`。随后启动专用 worker：
+预期为 `pong`，只表示 Bark Server 可以响应。仅在第 3 节的受管宿主禁发限制不适用，
+且当前环境已获准发送时，启动专用 worker：
 
 ```bash
 docker compose -p nexus-fosun-live --env-file infra/.env.local -f infra/compose.yaml \
@@ -141,7 +147,8 @@ outbox event 为 published、delivery attempt 为 published、iPhone 实际显�
 
 ## 6. 关闭与回滚
 
-先在 `infra/.env.local` 设置 `NEXUS_BARK_ENABLED=false`，再只停止本切片服务：
+以下是已获准独立运行的 Bark 环境的关闭步骤。若受管宿主已保留数据库禁发且发送器已停止，
+保持现状即可。先在 `infra/.env.local` 设置 `NEXUS_BARK_ENABLED=false`，再只停止本切片服务：
 
 ```bash
 docker compose -p nexus-fosun-live --env-file infra/.env.local -f infra/compose.yaml \
@@ -154,7 +161,8 @@ docker compose -p nexus-fosun-live --env-file infra/.env.local -f infra/compose.
 
 ## 明确测试通知
 
-独立通信测试只在用户明确授权后执行。先保存一个新的测试UUID，随后通过正常入口提交一次：
+独立通信测试需用户明确授权且当前环境允许 Bark 发送。数据库仍禁发时只读回原测试记录。
+先保存一个新的测试 UUID，随后通过正常入口提交一次：
 
 ```bash
 .venv/bin/python -m nexus.ops.notification_test --repo-root "$PWD" \
