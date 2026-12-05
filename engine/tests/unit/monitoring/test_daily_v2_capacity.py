@@ -112,7 +112,9 @@ def setup_preview(monkeypatch, profile="bounded"):
         AsyncMock(
             return_value=(
                 SimpleNamespace(
-                    pending_monitoring_v2=SimpleNamespace(trigger_checks=(1, 2, 3)),
+                    pending_monitoring_v2=SimpleNamespace(
+                        trigger_checks=(1, 2, 3), pending_count=3
+                    ),
                     pending_monitoring_v2_gap=None,
                 ),
                 object(),
