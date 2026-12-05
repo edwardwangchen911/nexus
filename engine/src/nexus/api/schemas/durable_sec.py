@@ -58,7 +58,7 @@ class DurableSecNoticeView(MonitoringViewModel):
     attempted_at: datetime | None = None
     finished_at: datetime | None = None
     failure_reason: FailureReason | None = None
-    closeout_reason: NoticeCloseoutReason | None = Field(
+    closeout_reason: NoticeCloseoutReason | Literal["permit_expired"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     server_result: Literal["accepted", "http_error", "unconfirmed"] = "unconfirmed"
