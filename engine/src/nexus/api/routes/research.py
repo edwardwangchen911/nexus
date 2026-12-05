@@ -46,6 +46,7 @@ from nexus.api.research_monitoring import read_monitoring_view
 from nexus.api.research_stages import read_stage_trace
 from nexus.api.schemas.agents import (
     AgentRunStatus,
+    DailyMonitoringPartitionView,
     DailySecInputGap,
     DailySecInputIssue,
     ResearchAdmissionEnvelope,
@@ -187,6 +188,7 @@ def _research_wire(
     include_sec_collection: bool = False,
     include_sec_preparation: bool = False,
     include_daily_monitoring_gap: bool = False,
+    include_daily_monitoring_partition: bool = False,
     include_daily_sec_input_gap: bool = False,
 ) -> JSONResponse:
     # A previous BFF rejects unknown keys. Negotiate the additive fields so
@@ -199,6 +201,8 @@ def _research_wire(
     content = payload.model_dump(mode="json", exclude=exclude)
     if not include_daily_monitoring_gap:
         content["data"].pop("daily_monitoring_gap", None)
+    if not include_daily_monitoring_partition:
+        content["data"].pop("daily_monitoring_partition", None)
     if not include_daily_sec_input_gap:
         content["data"].pop("daily_sec_input_gap", None)
     legacy_disclosure = content["data"].get("disclosure_monitoring")
@@ -326,6 +330,9 @@ async def get_research_run(
     daily_monitoring_view: Annotated[
         str | None, Header(alias="X-Nexus-Daily-Monitoring-View")
     ] = None,
+    daily_monitoring_partition_view: Annotated[
+        str | None, Header(alias="X-Nexus-Daily-Monitoring-Partition-View")
+    ] = None,
     daily_sec_input_view: Annotated[
         str | None, Header(alias="X-Nexus-Daily-SEC-Input-View")
     ] = None,
@@ -350,6 +357,7 @@ async def get_research_run(
                 include_sec_collection=sec_collection_view == "1",
                 include_sec_preparation=sec_preparation_view == "1",
                 include_daily_monitoring_gap=daily_monitoring_view == "1",
+                include_daily_monitoring_partition=daily_monitoring_partition_view == "1",
                 include_daily_sec_input_gap=daily_sec_input_view == "1",
             ),
             meta=SuccessMetaResponse(request_id=actor.request_id, as_of=run.decision_time),
@@ -363,6 +371,7 @@ async def get_research_run(
         include_sec_collection=sec_collection_view == "1",
         include_sec_preparation=sec_preparation_view == "1",
         include_daily_monitoring_gap=daily_monitoring_view == "1",
+        include_daily_monitoring_partition=daily_monitoring_partition_view == "1",
         include_daily_sec_input_gap=daily_sec_input_view == "1",
     )
 
@@ -394,6 +403,9 @@ async def get_instrument_research(
     ] = None,
     daily_monitoring_view: Annotated[
         str | None, Header(alias="X-Nexus-Daily-Monitoring-View")
+    ] = None,
+    daily_monitoring_partition_view: Annotated[
+        str | None, Header(alias="X-Nexus-Daily-Monitoring-Partition-View")
     ] = None,
     daily_sec_input_view: Annotated[
         str | None, Header(alias="X-Nexus-Daily-SEC-Input-View")
@@ -442,6 +454,7 @@ async def get_instrument_research(
                 include_sec_collection=sec_collection_view == "1",
                 include_sec_preparation=sec_preparation_view == "1",
                 include_daily_monitoring_gap=daily_monitoring_view == "1",
+                include_daily_monitoring_partition=daily_monitoring_partition_view == "1",
                 include_daily_sec_input_gap=daily_sec_input_view == "1",
             ),
             meta=SuccessMetaResponse(request_id=actor.request_id, as_of=bounded_as_of),
@@ -455,6 +468,7 @@ async def get_instrument_research(
         include_sec_collection=sec_collection_view == "1",
         include_sec_preparation=sec_preparation_view == "1",
         include_daily_monitoring_gap=daily_monitoring_view == "1",
+        include_daily_monitoring_partition=daily_monitoring_partition_view == "1",
         include_daily_sec_input_gap=daily_sec_input_view == "1",
     )
 
@@ -492,6 +506,7 @@ async def _hydrate_response(
     include_sec_collection: bool = False,
     include_sec_preparation: bool = False,
     include_daily_monitoring_gap: bool = False,
+    include_daily_monitoring_partition: bool = False,
     include_daily_sec_input_gap: bool = False,
 ) -> ResearchRunResponse:
     with (
@@ -586,9 +601,33 @@ async def _hydrate_response(
         )
         daily_context = (
             await read_frozen_daily_monitoring_context(session, run)
-            if include_daily_monitoring_gap or include_daily_sec_input_gap
+            if include_daily_monitoring_gap
+            or include_daily_monitoring_partition
+            or include_daily_sec_input_gap
             else None
         )
+        partition_view = None
+        if include_daily_monitoring_partition and daily_context is not None:
+            typed_context = daily_context.pending_monitoring_v2
+            if typed_context is not None and typed_context.partition is not None:
+                from nexus.persistence.models.monitoring import MonitorDailyEventReceipt
+
+                included = tuple(item.trigger_id for item in typed_context.trigger_checks)
+                consumed = set(
+                    await session.scalars(
+                        select(MonitorDailyEventReceipt.trigger_id).where(
+                            MonitorDailyEventReceipt.run_id == run.id,
+                            MonitorDailyEventReceipt.context_hash == typed_context.content_hash,
+                            MonitorDailyEventReceipt.trigger_id.in_(included),
+                        )
+                    )
+                )
+                partition_view = DailyMonitoringPartitionView(
+                    observed_at=typed_context.decision_time,
+                    included_trigger_ids=included,
+                    consumed_trigger_ids=tuple(item for item in included if item in consumed),
+                    deferred=typed_context.partition.deferred,
+                )
         return response.model_copy(
             update={
                 "monitoring": monitoring,
@@ -618,6 +657,7 @@ async def _hydrate_response(
                     if daily_context is not None and include_daily_monitoring_gap
                     else None
                 ),
+                "daily_monitoring_partition": partition_view,
                 "daily_sec_input_gap": (
                     _daily_sec_input_gap(daily_context)
                     if daily_context is not None and include_daily_sec_input_gap

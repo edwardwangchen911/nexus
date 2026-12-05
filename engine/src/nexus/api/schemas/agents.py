@@ -18,7 +18,7 @@ from nexus.api.schemas.research_monitoring import (
 from nexus.domain.decimal import DecimalString
 from nexus.domain.evidence import EvidenceRef
 from nexus.domain.time import require_utc
-from nexus.monitoring.daily_v2_context import DailyEventGap
+from nexus.monitoring.daily_v2_context import DailyDeferredBatch, DailyEventGap
 from nexus.monitoring.durable_sec_daily import SecGapReason
 from nexus.providers.news import NewsArticle
 from nexus.research.liquidity_observation import LiquidityObservation
@@ -114,6 +114,13 @@ class DailySecInputGap(_StrictAgentSchema):
     issues: tuple[DailySecInputIssue, ...] = Field(max_length=32)
 
 
+class DailyMonitoringPartitionView(_StrictAgentSchema):
+    observed_at: datetime
+    included_trigger_ids: tuple[UUID, ...] = Field(min_length=1, max_length=32)
+    consumed_trigger_ids: tuple[UUID, ...] = Field(max_length=32)
+    deferred: tuple[DailyDeferredBatch, ...] = Field(min_length=1, max_length=31)
+
+
 class ResearchRunResponse(_StrictAgentSchema):
     run_id: UUID
     instrument_id: UUID
@@ -142,6 +149,7 @@ class ResearchRunResponse(_StrictAgentSchema):
     disclosure_monitoring: ResearchDisclosureMonitoringView | None = None
     durable_disclosure: DurableSecView | None = None
     daily_monitoring_gap: DailyEventGap | None = None
+    daily_monitoring_partition: DailyMonitoringPartitionView | None = None
     daily_sec_input_gap: DailySecInputGap | None = None
     inputs: "ResearchInputsSummary | None" = None
 

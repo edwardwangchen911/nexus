@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.domain.time import require_utc
@@ -67,6 +67,19 @@ class DailyEventPredecessor(BaseModel):
         return self
 
 
+class DailyDeferredBatch(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    batch_id: UUID
+    trigger_ids: tuple[UUID, ...] = Field(min_length=1, max_length=32)
+    reason: Literal["MONITOR_CONTENT_MISSING", "MONITOR_ORIGINAL_REVIEW_UNAVAILABLE"]
+
+
+class DailyBatchPartition(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    version: Literal["daily_batch_partition_v1"] = "daily_batch_partition_v1"
+    deferred: tuple[DailyDeferredBatch, ...] = Field(min_length=1, max_length=31)
+
+
 class DailyEventContext(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     purpose: Literal["daily_monitor_context_v2"] = "daily_monitor_context_v2"
@@ -78,6 +91,9 @@ class DailyEventContext(BaseModel):
     materials: tuple[DailyEventMaterial, ...] = Field(min_length=1, max_length=32)
     legacy: DailyMonitorContext | None = None
     predecessors: dict[Literal["price", "disclosure"], DailyEventPredecessor]
+    partition: DailyBatchPartition | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("decision_time")
     @classmethod
@@ -90,7 +106,26 @@ class DailyEventContext(BaseModel):
             {row.trigger_id for row in self.trigger_checks}
         ) != len(self.trigger_checks):
             raise ValueError("DAILY_EVENT_CONTEXT_INVALID")
+        if self.partition is not None:
+            deferred = self.partition.deferred
+            deferred_ids = [item for batch in deferred for item in batch.trigger_ids]
+            included = {item.trigger_id for item in self.trigger_checks}
+            if (
+                len(deferred_ids) != len(set(deferred_ids))
+                or included.intersection(deferred_ids)
+                or len(deferred_ids) + len(included) > 32
+                or len({batch.batch_id for batch in deferred}) != len(deferred)
+                or {batch.batch_id for batch in deferred}.intersection(
+                    item.batch_id for item in self.trigger_checks
+                )
+            ):
+                raise ValueError("DAILY_EVENT_CONTEXT_INVALID")
         return self
+
+    @property
+    def pending_count(self) -> int:
+        deferred = () if self.partition is None else self.partition.deferred
+        return len(self.trigger_checks) + sum(len(batch.trigger_ids) for batch in deferred)
 
     @property
     def content_hash(self) -> str:
@@ -305,15 +340,44 @@ async def freeze_daily_events(
     if count > 32:
         return gap("MONITOR_PENDING_OVERFLOW")
     checks, materials = [], {}
+    deferred: dict[UUID, DailyDeferredBatch] = {}
+    pending_batches: dict[UUID, list[UUID]] = {}
+    for trigger, _, _ in rows:
+        if trigger.batch_id is not None:
+            pending_batches.setdefault(trigger.batch_id, []).append(trigger.id)
     qualified_sources: dict[tuple[UUID, UUID, datetime], QualifiedSource] = {}
     try:
         legacy = await freeze_daily_pending(
             session, cycle_id=cycle_id, instrument_id=instrument_id, as_of=as_of
         )
         for trigger, check, _ in rows:
+            if trigger.batch_id in deferred:
+                continue
             output_id, material_id = None, None
             if trigger.batch_id is not None:
                 if trigger.research_run_id is not None:
+                    from nexus.monitoring.original_occupancy import accepted
+
+                    if await accepted(
+                        session,
+                        run_id=trigger.research_run_id,
+                        account_id=cycle.account_id,
+                        now=as_of,
+                    ):
+                        closed = await session.scalar(
+                            text(
+                                "SELECT public.nexus_daily_partition_closed_batch(:batch,:cutoff)"
+                            ),
+                            {"batch": trigger.batch_id, "cutoff": as_of},
+                        )
+                        if closed is not True:
+                            return gap("MONITOR_ORIGINAL_REVIEW_UNAVAILABLE")
+                        deferred[trigger.batch_id] = DailyDeferredBatch(
+                            batch_id=trigger.batch_id,
+                            trigger_ids=tuple(pending_batches[trigger.batch_id]),
+                            reason="MONITOR_ORIGINAL_REVIEW_UNAVAILABLE",
+                        )
+                        continue
                     output_id, material_id = await _original_unresolved(
                         session, trigger, as_of, qualified_sources=qualified_sources
                     )
@@ -334,7 +398,22 @@ async def freeze_daily_events(
                         .limit(1)
                     )
                     if material_id is None:
-                        return gap("MONITOR_CONTENT_MISSING")
+                        # Distinguish absent batch material from unverified, in-flight
+                        # or otherwise ambiguous originals before withholding anything.
+                        missing = await session.scalar(
+                            text(
+                                "SELECT public.nexus_daily_partition_missing_batch(:batch,:cutoff)"
+                            ),
+                            {"batch": trigger.batch_id, "cutoff": as_of},
+                        )
+                        if missing is not True:
+                            return gap("MONITOR_CONTENT_MISSING")
+                        deferred[trigger.batch_id] = DailyDeferredBatch(
+                            batch_id=trigger.batch_id,
+                            trigger_ids=tuple(pending_batches[trigger.batch_id]),
+                            reason="MONITOR_CONTENT_MISSING",
+                        )
+                        continue
                 materials[material_id] = await _material(session, material_id, as_of)
             checks.append(
                 DailyEventCheck(
@@ -352,6 +431,8 @@ async def freeze_daily_events(
                     materials_snapshot_id=material_id,
                 )
             )
+        if not materials:
+            return gap(next(iter(deferred.values())).reason)
         context = DailyEventContext(
             cycle_id=cycle.id,
             account_id=cycle.account_id,
@@ -361,6 +442,7 @@ async def freeze_daily_events(
             materials=tuple(materials[key] for key in sorted(materials, key=str)),
             legacy=legacy,
             predecessors=await _predecessors(session, cycle.account_id, instrument_id, as_of),
+            partition=DailyBatchPartition(deferred=tuple(deferred.values())) if deferred else None,
         )
         if len(context.canonical()) > 256 * 1024:
             return gap("MONITOR_CONTENT_CAPACITY")

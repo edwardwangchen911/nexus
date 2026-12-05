@@ -86,7 +86,13 @@ def test_foundation_daily_stays_eligible_with_a_legacy_batch_gap() -> None:
 def test_durable_sec_natural_chain_cases_are_merge_required() -> None:
     test_file = "engine/tests/integration/test_durable_two_generation_pg.py"
     case = "test_two_ordinary_ny_sessions_complete_native_settlement_and_successor"
-    for scenario in ("two-generations", "natural-budget-protection", "bound-event-daily-handoff"):
+    for scenario in (
+        "two-generations",
+        "natural-budget-protection",
+        "bound-event-daily-handoff",
+        "bound-event-with-legacy-gap",
+        "partition-capacity-fallback",
+    ):
         selector = f"{test_file}::{case}[{scenario}]"
         assert MERGE_SELECTORS.count(selector) == 1
         assert selector in selectors_for("pg-b")
