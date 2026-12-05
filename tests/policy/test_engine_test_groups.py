@@ -74,6 +74,15 @@ def test_handset_receipt_integration_is_merge_required() -> None:
     assert path in selectors_for("pg-d")
 
 
+def test_foundation_daily_stays_eligible_with_a_legacy_batch_gap() -> None:
+    selector = (
+        "engine/tests/integration/test_durable_foundation_daily_pg.py"
+        "::test_unbound_foundation_normal_sol_daily_addressed_receipt[legacy_batch_gap]"
+    )
+    assert MERGE_SELECTORS.count(selector) == 1
+    assert selector in selectors_for("pg-b")
+
+
 def test_durable_sec_natural_chain_cases_are_merge_required() -> None:
     test_file = "engine/tests/integration/test_durable_two_generation_pg.py"
     case = "test_two_ordinary_ny_sessions_complete_native_settlement_and_successor"

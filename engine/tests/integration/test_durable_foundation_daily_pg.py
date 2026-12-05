@@ -34,8 +34,10 @@ from nexus.persistence.models.agents import (
 from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
 from nexus.persistence.models.monitoring import (
     MonitorCoverageReceipt,
+    MonitorDailyEventReceipt,
     MonitorIncrement,
     MonitorPlan,
+    MonitorTrigger,
 )
 from nexus.persistence.models.runtime import Job, OutboxEvent
 from nexus.persistence.models.sec_monitor import SecDiscoveryEvent, SecNotificationClaim
@@ -130,6 +132,7 @@ async def accept_fixture_notices(database_url, day, event_ids):
         "current_daily_run_after_claim",
         "missing_index",
         "late_content",
+        "legacy_batch_gap",
     ),
 )
 async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
@@ -144,7 +147,8 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
     collected = resolution == "collected" or competing_event_claim or newer_failed_run
     missing_index = resolution == "missing_index"
     late_content = resolution == "late_content"
-    if adopted_graphic or collected:
+    legacy_batch_gap = resolution == "legacy_batch_gap"
+    if adopted_graphic or collected or legacy_batch_gap:
         resolution = "addressed"
     from helpers import disclosure_observations as reader
 
@@ -223,6 +227,7 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
         url,
         monkeypatch,
         tmp_path,
+        added=1 if legacy_batch_gap else 2,
         kinds=("disclosure",),
         independent=True,
     )
@@ -251,6 +256,27 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
 
     try:
         monkeypatch.setattr(host, "configured_exhibit_store", lambda _: store)
+        legacy_trigger_id = None
+        if legacy_batch_gap:
+            # The old typed batch has a genuine trigger, but never acquired material or a Run.
+            # Create it through the earlier scan before installing the independent foundation.
+            async with factory.begin() as db:
+                scanned = await batches.scan_stock_batch(
+                    db,
+                    account_id=pointer.account_id,
+                    instrument_id=pointer.instrument_id,
+                    now=captured["clock"][0],
+                )
+                assert scanned["new_triggers"] == 1
+                legacy_trigger = (
+                    await db.scalars(
+                        select(MonitorTrigger).where(
+                            MonitorTrigger.batch_id == UUID(scanned["batch_id"])
+                        )
+                    )
+                ).one()
+                assert legacy_trigger.status == "pending" and legacy_trigger.research_run_id is None
+                legacy_trigger_id = legacy_trigger.id
         async with factory.begin() as db:
             plan = await db.scalar(select(MonitorPlan).where(MonitorPlan.kind == "disclosure"))
             rule = await durable.enable_rule(db, account_id=pointer.account_id, plan_id=plan.id)
@@ -542,6 +568,9 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
             )
             paper = snapshot.payload["agent_paper_context"]
             assert paper.get("pending_monitoring_v2") is None
+            if legacy_batch_gap:
+                assert paper["pending_monitoring_v2_gap"]["reason"] == "MONITOR_CONTENT_MISSING"
+                assert paper["pending_monitoring_v2_gap"]["pending_count"] == 1
             if missing_index or late_content:
                 from nexus.api.auth import VerifiedServiceActor
                 from nexus.api.routes.research import get_research_run
@@ -828,6 +857,17 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
 
             read_at = await db.scalar(select(func.clock_timestamp()))
             rows = tuple(await db.scalars(select(SecDurableDailyEventReceipt)))
+            if legacy_trigger_id is not None:
+                original = await db.get(MonitorTrigger, legacy_trigger_id)
+                assert original.status == "pending" and original.research_run_id is None
+                assert (
+                    await db.scalar(
+                        select(MonitorDailyEventReceipt.id).where(
+                            MonitorDailyEventReceipt.trigger_id == legacy_trigger_id
+                        )
+                    )
+                    is None
+                )
             if resolution in {"addressed", "issue"}:
                 assert addressed_event is not None
                 assert (
@@ -839,6 +879,26 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                     await read_event_research_status(db, addressed_event, read_at)
                     == "addressed_daily"
                 )
+                if legacy_batch_gap:
+                    from nexus.api.auth import VerifiedServiceActor
+                    from nexus.api.routes.research import get_research_run
+
+                    response = await get_research_run(
+                        child.id,
+                        sec_research_view="1",
+                        sec_event_id_view="1",
+                        daily_monitoring_view="1",
+                        actor=VerifiedServiceActor(
+                            actor_id="fixture", request_id=uuid4(), key_id="fixture"
+                        ),
+                        session=db,
+                    )
+                    payload = json.loads(bytes(response.body))["data"]
+                    assert payload["daily_monitoring_gap"] == paper["pending_monitoring_v2_gap"]
+                    events = payload["durable_disclosure"]["events"]
+                    assert [(item["event_id"], item["research_status"]) for item in events] == [
+                        (str(event.id), "addressed_daily")
+                    ]
                 if newer_failed_run:
                     assert not await db.scalar(
                         select(MonitorCoverageReceipt.id).where(
