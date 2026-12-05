@@ -2734,6 +2734,30 @@ export interface components {
              */
             reason: "DURABLE_SEC_EVENT_CONFLICT" | "DURABLE_SEC_EVENT_EVIDENCE_UNAVAILABLE";
         };
+        /** DailySecReviewItem */
+        DailySecReviewItem: {
+            /**
+             * Event Id
+             * Format: uuid
+             */
+            event_id: string;
+            /** Event Key */
+            event_key: string;
+            /**
+             * Judgment
+             * @enum {string}
+             */
+            judgment: "addressed" | "unresolved";
+            /** Rationale */
+            rationale: string;
+            /** Receipt At */
+            receipt_at: string | null;
+            /**
+             * Receipt Status
+             * @enum {string}
+             */
+            receipt_status: "recorded" | "not_recorded" | "unverified";
+        };
         /** @enum {string} */
         DecisionReadiness: "DECISION_READY" | "NOT_READY" | "RECONCILIATION_PENDING" | "DATA_STALE" | "RECONCILIATION_REQUIRED";
         /** DiagnosticItemResponse */
@@ -7955,6 +7979,8 @@ export interface components {
             daily_monitoring_gap?: components["schemas"]["DailyEventGap"] | null;
             daily_monitoring_partition?: components["schemas"]["DailyMonitoringPartitionView"] | null;
             daily_sec_input_gap?: components["schemas"]["DailySecInputGap"] | null;
+            /** Daily Sec Reviews */
+            daily_sec_reviews?: components["schemas"]["DailySecReviewItem"][] | null;
             /**
              * Data Snapshot Id
              * Format: uuid
@@ -9981,6 +10007,7 @@ export interface operations {
                 "X-Nexus-Daily-Monitoring-Partition-View"?: string | null;
                 "X-Nexus-Daily-Monitoring-View"?: string | null;
                 "X-Nexus-Daily-SEC-Input-View"?: string | null;
+                "X-Nexus-Daily-SEC-Review-View"?: string | null;
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;
@@ -12479,6 +12506,7 @@ export interface operations {
                 "X-Nexus-Daily-Monitoring-Partition-View"?: string | null;
                 "X-Nexus-Daily-Monitoring-View"?: string | null;
                 "X-Nexus-Daily-SEC-Input-View"?: string | null;
+                "X-Nexus-Daily-SEC-Review-View"?: string | null;
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;

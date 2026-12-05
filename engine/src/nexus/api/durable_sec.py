@@ -10,6 +10,7 @@ from nexus.agents.research_only import is_research_only, require_research_only_s
 from nexus.api.durable_sec_collection import read_latest_sec_collection
 from nexus.api.research_disclosure_monitoring import _account as _monitor_account
 from nexus.api.research_failure import read_failed_increment_terminal
+from nexus.api.schemas.agents import DailySecReviewItem
 from nexus.api.schemas.durable_sec import (
     DurableSecCheckView,
     DurableSecCollectionView,
@@ -20,8 +21,14 @@ from nexus.api.schemas.durable_sec import (
     DurableSecResearchStatus,
     DurableSecView,
 )
+from nexus.domain.evidence import EvidenceRef
 from nexus.domain.time import require_utc
 from nexus.monitoring.durable_sec_contracts import ACCEPTED_CUTOFF_EVALUATION, DurableSecPolicy
+from nexus.monitoring.durable_sec_daily import DurableSecPendingContext
+from nexus.monitoring.durable_sec_daily_contracts import (
+    DurableSecPendingProposal,
+    validate_durable_sec_pending_proposal,
+)
 from nexus.monitoring.durable_sec_refreeze import ACTION as REFREEZE_ACTION
 from nexus.monitoring.durable_sec_refreeze import SCHEMA as REFREEZE_SCHEMA
 from nexus.notifications.durable_sec import DURABLE_SEC_EVENT, DurableSecNotification
@@ -114,6 +121,71 @@ async def _audited(session: AsyncSession, row: ViewFact, now: datetime) -> bool:
             },
         )
     )
+
+
+async def read_daily_sec_reviews(
+    session: AsyncSession,
+    run: AgentResearchRunRecord,
+    *,
+    output_id: UUID,
+    context: DurableSecPendingContext,
+    proposal: DurableSecPendingProposal,
+    evidence: tuple[EvidenceRef, ...],
+    now: datetime,
+) -> tuple[DailySecReviewItem, ...] | None:
+    if (context.instrument_id, context.decision_time) != (run.instrument_id, run.decision_time):
+        return None
+    events = {event.event_id: event for event in context.events}
+    context_hash = context.content_hash
+    try:
+        validate_durable_sec_pending_proposal(
+            proposal, context_hash=context_hash, event_ids=tuple(events), evidence_refs=evidence
+        )
+    except ValueError:
+        return None
+
+    receipts = {
+        row.event_id: row
+        for row in await session.scalars(
+            select(SecDurableDailyEventReceipt).where(
+                SecDurableDailyEventReceipt.run_id == run.id,
+                SecDurableDailyEventReceipt.event_id.in_(events),
+                SecDurableDailyEventReceipt.created_at <= now,
+            )
+        )
+    }
+    proposal_hash = proposal.content_hash
+    result = []
+    for item in proposal.items:
+        event = events[item.event_id]
+        receipt = receipts.get(item.event_id)
+        verified = (
+            receipt is not None
+            and item.status == "addressed"
+            and (receipt.cycle_id, receipt.output_id, receipt.snapshot_id)
+            == (context.cycle_id, output_id, run.data_snapshot_id)
+            and (receipt.context_hash, receipt.proposal_hash) == (context_hash, proposal_hash)
+            and event.first_seen_at
+            <= context.decision_time
+            <= receipt.observed_at
+            == receipt.created_at
+            and await _audited(session, receipt, now)
+        )
+        result.append(
+            DailySecReviewItem(
+                event_id=item.event_id,
+                event_key=event.event_key,
+                judgment="addressed" if item.status == "addressed" else "unresolved",
+                rationale=item.rationale,
+                receipt_status="recorded"
+                if verified
+                else "not_recorded"
+                if receipt is None
+                else "unverified",
+                receipt_at=receipt.created_at if receipt is not None and verified else None,
+            )
+        )
+    return tuple(result)
 
 
 def project_check(

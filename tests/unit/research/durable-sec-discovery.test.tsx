@@ -122,6 +122,30 @@ describe("durable SEC discovery facts", () => {
     expect(within(card).getByText("已关联增量材料，暂无逐事件处理回执。")).toBeVisible();
     expect(screen.getAllByText(rationale)).toHaveLength(1);
   });
+  it("shows all decisions of the selected daily run after its filings leave the recent list", () => {
+    const olderEvent = "sec:0000123456:0000123456-26-000091";
+    const secondOlderEvent = "sec:0000123456:0000123456-26-000092";
+    const recent = Array.from({ length: 5 }, (_, index) => ({
+      ...view.events[0], event_key: `sec:0000123456:0000123456-26-00010${index}`,
+    }));
+    const research = {
+      ...researchData({ durable_disclosure: { ...view, event_count: 7, events: recent } }),
+      daily_sec_reviews: [
+        { event_id: "00000000-0000-4000-8000-000000000091", event_key: olderEvent, judgment: "addressed" as const, rationale: "影响已经核定。", receipt_status: "recorded" as const, receipt_at: at },
+        { event_id: "00000000-0000-4000-8000-000000000092", event_key: secondOlderEvent, judgment: "unresolved" as const, rationale: "仍缺后续依据。", receipt_status: "not_recorded" as const, receipt_at: null },
+      ],
+    };
+    render(<ResearchPanel state="ready" admission={null} submitting={false} notice={null} replay={true} onRefresh={vi.fn()} onRun={vi.fn()} research={research} />);
+    const review = within(screen.getByRole("region", { name: "本次日研 SEC 逐事件复核" }));
+    const first = within(review.getByRole("heading", { name: "0000123456-26-000091" }).closest("article")!);
+    const second = within(review.getByRole("heading", { name: "0000123456-26-000092" }).closest("article")!);
+    expect(first.getByText("本次日研判断 · 已回答")).toBeVisible();
+    expect(first.getByText(/^本次日研已保存处理回执。/)).toBeVisible();
+    expect(first.getByText(/北京时间/)).toHaveAttribute("datetime", at);
+    expect(second.getByText("本次日研判断 · 未决")).toBeVisible();
+    expect(second.getByText("本次日研暂无处理回执。")).toBeVisible();
+    expect(within(screen.getByRole("region", { name: "长期 SEC 公告发现" })).getAllByRole("article")).toHaveLength(5);
+  });
   it.each([
     ["increment_failed", "原增量研究失败，暂无逐事件处理回执。"],
     ["addressed_daily", "已保存日研的逐事件处理回执。"],
