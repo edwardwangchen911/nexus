@@ -5249,6 +5249,7 @@ def test_current_trends_preparation_collects_imports_and_reads_back_once(
     instrument_id = UUID(int=20)
     start_session = date(2025, 9, 12)
     prior_session = date(2026, 9, 11)
+    expected_vintage = date(2026, 9, 13)
     scopes = iter(
         (
             SimpleNamespace(
@@ -5257,6 +5258,7 @@ def test_current_trends_preparation_collects_imports_and_reads_back_once(
                 prior_session=prior_session,
                 evidence_ready=False,
                 snapshot_ready=False,
+                macro_vintage=expected_vintage,
             ),
             SimpleNamespace(
                 instrument_id=instrument_id,
@@ -5264,6 +5266,7 @@ def test_current_trends_preparation_collects_imports_and_reads_back_once(
                 prior_session=prior_session,
                 evidence_ready=True,
                 snapshot_ready=True,
+                macro_vintage=expected_vintage,
             ),
         )
     )
@@ -5291,7 +5294,8 @@ def test_current_trends_preparation_collects_imports_and_reads_back_once(
             "last_observed_on": prior_session.isoformat(),
         }
 
-    async def prepare_snapshot(_settings, *, instrument_id, now):
+    async def prepare_snapshot(_settings, *, instrument_id, now, macro_vintage):
+        assert macro_vintage == expected_vintage
         calls.append(("snapshot", instrument_id, now))
 
     monkeypatch.setattr(loop, "_inspect_current_trends_scope", inspect, raising=False)
@@ -5379,6 +5383,7 @@ def test_current_trends_preparation_builds_missing_snapshot_without_provider_cal
 ) -> None:
     instrument_id = UUID(int=20)
     prior_session = date(2026, 9, 11)
+    expected_vintage = date(2026, 9, 13)
     scopes = iter(
         (
             SimpleNamespace(
@@ -5387,6 +5392,7 @@ def test_current_trends_preparation_builds_missing_snapshot_without_provider_cal
                 prior_session=prior_session,
                 evidence_ready=True,
                 snapshot_ready=False,
+                macro_vintage=expected_vintage,
             ),
             SimpleNamespace(
                 instrument_id=instrument_id,
@@ -5394,6 +5400,7 @@ def test_current_trends_preparation_builds_missing_snapshot_without_provider_cal
                 prior_session=prior_session,
                 evidence_ready=True,
                 snapshot_ready=True,
+                macro_vintage=expected_vintage,
             ),
         )
     )
@@ -5406,7 +5413,8 @@ def test_current_trends_preparation_builds_missing_snapshot_without_provider_cal
         calls.append(("inspect", account_id, now))
         return next(scopes)
 
-    async def prepare_snapshot(_settings, *, instrument_id, now):
+    async def prepare_snapshot(_settings, *, instrument_id, now, macro_vintage):
+        assert macro_vintage == expected_vintage
         calls.append(("snapshot", instrument_id, now))
 
     async def unexpected(*_args, **_kwargs):

@@ -342,6 +342,7 @@ class CurrentTrendsScope:
     prior_session: date
     evidence_ready: bool
     snapshot_ready: bool
+    macro_vintage: date
 
 
 def _next_evaluation_performance(
@@ -1429,6 +1430,11 @@ async def _inspect_current_trends_scope(
                 now=database_now,
                 expected_calendar_authority_id=expected_calendar_authority_id,
             )
+            macro_vintage = await latest_visible_macro_vintage(
+                session,
+                now=database_now,
+                expected_calendar_authority_id=expected_calendar_authority_id,
+            )
             documents = await read_current_price_trends(
                 session,
                 instrument_id=prior.instrument_id,
@@ -1450,17 +1456,42 @@ async def _inspect_current_trends_scope(
                     instrument_id=prior.instrument_id,
                     as_of=database_now,
                 )
-                snapshot_ready = snapshot is not None and bool(
-                    await session.scalar(
-                        select(AgentDataSnapshotEvidenceRecord.evidence_ref_id).where(
-                            AgentDataSnapshotEvidenceRecord.data_snapshot_id == snapshot.id,
-                            AgentDataSnapshotEvidenceRecord.instrument_id == prior.instrument_id,
-                            AgentDataSnapshotEvidenceRecord.authority_kind == "research",
-                            AgentDataSnapshotEvidenceRecord.source == CURRENT_TRENDS_SOURCE,
-                            AgentDataSnapshotEvidenceRecord.evidence_ref_id == evidence_ref_id,
+                if snapshot is not None:
+                    bound_sources = dict(
+                        (
+                            await session.execute(
+                                select(
+                                    AgentDataSnapshotEvidenceRecord.evidence_ref_id,
+                                    AgentDataSnapshotEvidenceRecord.source,
+                                ).where(
+                                    AgentDataSnapshotEvidenceRecord.data_snapshot_id == snapshot.id,
+                                    AgentDataSnapshotEvidenceRecord.instrument_id
+                                    == prior.instrument_id,
+                                    AgentDataSnapshotEvidenceRecord.authority_kind == "research",
+                                )
+                            )
                         )
+                        .tuples()
+                        .all()
                     )
-                )
+                    if bound_sources.get(evidence_ref_id) == CURRENT_TRENDS_SOURCE:
+                        bound_macro = tuple(
+                            await session.scalars(
+                                select(MacroObservation).where(
+                                    MacroObservation.source == "fred",
+                                    MacroObservation.evidence_ref_id.in_(bound_sources),
+                                )
+                            )
+                        )
+                        snapshot_ready = not bound_macro or (
+                            {row.series for row in bound_macro} == _PAPER_MACRO_SERIES
+                            and all(
+                                row.real_time_start == row.real_time_end == macro_vintage
+                                and row.calendar_evidence_ref_id in bound_sources
+                                and max(row.created_at, row.available_at) <= database_now
+                                for row in bound_macro
+                            )
+                        )
             start_session = None
             if not evidence_ready:
                 required_start = prior.prior_session - timedelta(days=366)
@@ -1492,6 +1523,7 @@ async def _inspect_current_trends_scope(
                 prior_session=prior.prior_session,
                 evidence_ready=evidence_ready,
                 snapshot_ready=snapshot_ready,
+                macro_vintage=macro_vintage,
             )
     finally:
         await engine.dispose()
@@ -1528,59 +1560,13 @@ async def _prepare_current_trends_research_snapshot(
             # cutoff when the database leads the host. Original receipt and
             # availability timestamps remain unchanged.
             now = min(require_utc(now), require_utc(database_now))
-            if macro_vintage is None:
-                previous = await select_authoritative_snapshot(
-                    session, instrument_id=instrument_id, as_of=now
-                )
-                if previous is not None:
-                    bound_ids = set(
-                        await session.scalars(
-                            select(AgentDataSnapshotEvidenceRecord.evidence_ref_id).where(
-                                AgentDataSnapshotEvidenceRecord.data_snapshot_id == previous.id,
-                                AgentDataSnapshotEvidenceRecord.instrument_id == instrument_id,
-                                AgentDataSnapshotEvidenceRecord.authority_kind == "research",
-                            )
-                        )
-                    )
-                    macro_rows = (
-                        await session.scalars(
-                            select(MacroObservation).where(
-                                MacroObservation.source == "fred",
-                                MacroObservation.evidence_ref_id.in_(bound_ids),
-                                MacroObservation.available_at <= now,
-                                MacroObservation.created_at <= now,
-                            )
-                        )
-                    ).all()
-                    prior_complete = all(
-                        any(
-                            row.series == series
-                            and row.calendar_evidence_ref_id in bound_ids
-                            and row.real_time_start == row.real_time_end
-                            for row in macro_rows
-                        )
-                        for series in _PAPER_MACRO_SERIES
-                    )
-                    vintages = {row.real_time_start for row in macro_rows}
-                    if prior_complete:
-                        if len(vintages) != 1:
-                            raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-                        candidate_vintage = vintages.pop()
-                        current = await read_fred_observations(
-                            session,
-                            as_of=now,
-                            series=_PAPER_MACRO_SERIES,
-                            vintage=candidate_vintage,
-                        )
-                        if {row.series for row in current.values()} != _PAPER_MACRO_SERIES:
-                            raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-                        macro_vintage = candidate_vintage
             snapshot = await prepare_research_snapshot(
                 session,
                 instrument_id,
                 as_of=now,
                 macro_series=(_PAPER_MACRO_SERIES if macro_vintage is not None else frozenset()),
                 macro_vintage=macro_vintage,
+                require_all_macro_series=True,
             )
             if snapshot is None:
                 raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
@@ -1620,6 +1606,7 @@ async def prepare_current_trends_once(
                 settings,
                 instrument_id=scope.instrument_id,
                 now=datetime.now(UTC),
+                macro_vintage=scope.macro_vintage,
             ),
         )
         verified = await preparation_call(
@@ -1638,6 +1625,7 @@ async def prepare_current_trends_once(
             or not verified.snapshot_ready
             or verified.instrument_id != scope.instrument_id
             or verified.prior_session != scope.prior_session
+            or verified.macro_vintage != scope.macro_vintage
         ):
             raise preparation_unknown("current_trends", "readback", "READBACK_MISMATCH")
         return "prepared"
@@ -1702,6 +1690,7 @@ async def prepare_current_trends_once(
             settings,
             instrument_id=scope.instrument_id,
             now=datetime.now(UTC),
+            macro_vintage=scope.macro_vintage,
         ),
     )
     verified = await preparation_call(
@@ -1720,6 +1709,7 @@ async def prepare_current_trends_once(
         or not verified.snapshot_ready
         or verified.instrument_id != scope.instrument_id
         or verified.prior_session != scope.prior_session
+        or verified.macro_vintage != scope.macro_vintage
     ):
         raise preparation_unknown("current_trends", "readback", "READBACK_MISMATCH")
     return "prepared"

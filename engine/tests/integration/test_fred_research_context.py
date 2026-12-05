@@ -406,6 +406,7 @@ async def test_agent_paper_binds_complete_macro_evidence_before_continuing(
         settings,
         instrument_id=INSTRUMENT,
         now=trend_prepared_at,
+        macro_vintage=vintage,
     )
     scope_after_trends = await loop._inspect_macro_scope(
         settings,
@@ -469,8 +470,29 @@ async def test_agent_paper_binds_complete_macro_evidence_before_continuing(
 
 @pytest.mark.asyncio
 async def test_current_trends_snapshot_does_not_bind_partial_macro_vintage(
-    migrated_database_url, monkeypatch: pytest.MonkeyPatch
+    migrated_database_url,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
 ):
+    from integration import test_current_price_trends as trend_fixture
+    from nexus.research.current_price_trends_storage import (
+        persist_current_price_trends,
+        read_current_price_trends,
+    )
+
+    monkeypatch.setattr(trend_fixture, "INSTRUMENT", INSTRUMENT)
+    _, trend_factory, trend_store, _, trend_archive = await trend_fixture.setup_trends(
+        migrated_database_url, tmp_path / "trends", monkeypatch
+    )
+    async with trend_factory.begin() as trend_db:
+        trend_ref = await persist_current_price_trends(trend_db, trend_archive, store=trend_store)
+        trend_ref_id = trend_ref.id
+    async with trend_factory() as trend_db:
+        trend_docs = await read_current_price_trends(
+            trend_db, instrument_id=INSTRUMENT, as_of=datetime.now(UTC)
+        )
+        prior_session = trend_docs[trend_ref_id].last_observed_on
+    await trend_factory.kw["bind"].dispose()
     settings = DailyOnceSettings.model_validate(
         {
             "DATABASE_URL": migrated_database_url,
@@ -484,26 +506,19 @@ async def test_current_trends_snapshot_does_not_bind_partial_macro_vintage(
     )
     await prepare_database(settings)
     factory = session_factory(settings)
-    fixed_now = datetime(2026, 9, 16, 15, tzinfo=UTC)
-
-    class FixedDateTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return fixed_now.replace(tzinfo=None) if tz is None else fixed_now.astimezone(tz)
-
-    monkeypatch.setattr(snapshot_module, "datetime", FixedDateTime)
     store = S3ProviderEvidenceStore(settings, client=FakeS3Client())
-    old_vintage = date(2026, 9, 14)
-    new_vintage = date(2026, 9, 15)
+    local_today = datetime.now(UTC).date()
+    old_vintage = local_today - timedelta(days=10)
+    new_vintage = local_today - timedelta(days=7)
     async with factory() as session, session.begin():
-        await seed_filing(session)
+        await seed_filing(session, seed_instrument=False)
         for series in loop._PAPER_MACRO_SERIES:
             await import_fred_vintage(
                 session,
                 collection=_macro_collection(
                     series,
                     vintage=old_vintage,
-                    received_at=datetime(2026, 9, 14, 14, tzinfo=UTC),
+                    received_at=datetime.combine(old_vintage, datetime.min.time(), tzinfo=UTC),
                 ),
                 store=store,
             )
@@ -512,24 +527,74 @@ async def test_current_trends_snapshot_does_not_bind_partial_macro_vintage(
             collection=_macro_collection(
                 "DFF",
                 vintage=new_vintage,
-                received_at=datetime(2026, 9, 15, 14, tzinfo=UTC),
+                received_at=datetime.combine(new_vintage, datetime.min.time(), tzinfo=UTC),
             ),
             store=store,
         )
+    async with factory() as session, session.begin():
+        as_of = await session.scalar(select(func.clock_timestamp()))
+        older = await prepare_research_snapshot(
+            session,
+            INSTRUMENT,
+            as_of=as_of,
+            macro_series=loop._PAPER_MACRO_SERIES,
+            macro_vintage=old_vintage,
+        )
+        assert older is not None
+        old_payload = dict(older.payload)
+        assert str(trend_ref_id) in old_payload["evidence_ids"]
+        older_id = older.id
+        actual_current = await read_fred_observations(session, as_of=as_of, vintage=new_vintage)
+        assert {row.series for row in actual_current.values()} == {"DFF"}
 
-    await loop._prepare_current_trends_research_snapshot(
-        settings,
-        instrument_id=INSTRUMENT,
-        now=fixed_now,
+    async def prior_scope(*_args, **_kwargs):
+        return loop.PriorDailyScope(INSTRUMENT, prior_session, True)
+
+    async def calendar_scope(*_args, **_kwargs):
+        return None
+
+    async def expected_vintage(*_args, **_kwargs):
+        return new_vintage
+
+    async def provider_not_needed(*_args, **_kwargs):
+        raise AssertionError("verified trends need no fresh provider request")
+
+    monkeypatch.setattr(loop, "_inspect_prior_daily_scope", prior_scope)
+    monkeypatch.setattr(loop, "load_agent_paper_service_calendar_authority", calendar_scope)
+    monkeypatch.setattr(loop, "latest_visible_macro_vintage", expected_vintage)
+    monkeypatch.setattr(loop, "collect_prices", provider_not_needed)
+    context = {
+        "account_id": UUID(int=1),
+        "repo_root": tmp_path,
+        "expected_calendar_authority_id": UUID(int=2),
+        "candidate": CandidateInstrumentIdentity(
+            instrument_id=INSTRUMENT,
+            symbol="AAPL",
+            asset_type="common_stock",
+            exchange="XNYS",
+            currency="USD",
+        ),
+    }
+    assert (
+        await loop.prepare_current_trends_once(settings, now=datetime.now(UTC), **context)
+        == "prepared"
+    )
+    assert (
+        await loop.prepare_current_trends_once(settings, now=datetime.now(UTC), **context)
+        == "ready"
     )
 
     async with factory() as session:
+        fixed_now = await session.scalar(select(func.clock_timestamp()))
         snapshot = await select_authoritative_snapshot(
             session,
             instrument_id=INSTRUMENT,
             as_of=fixed_now,
         )
-        assert snapshot is not None
+        assert snapshot is not None and snapshot.id != older_id
+        assert str(trend_ref_id) in snapshot.payload["evidence_ids"]
+        old = await session.get(DataSnapshot, older_id)
+        assert old is not None and old.payload == old_payload
         admitted = await admit_research_run(
             session,
             actor_id="test",
