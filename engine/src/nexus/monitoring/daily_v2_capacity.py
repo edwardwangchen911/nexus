@@ -157,7 +157,7 @@ async def preview_daily_event_capacity(session: AsyncSession, run: AgentResearch
         except ValueError as error:
             if str(error) == "PLATFORM_INPUT_TOO_LARGE" and context is not None:
                 raise DailyEventCapacityExceeded(
-                    run.instrument_id, len(context.trigger_checks)
+                    run.instrument_id, context.pending_count
                 ) from error
             raise
         scope.check_deadline()
@@ -222,5 +222,5 @@ async def preview_daily_event_capacity(session: AsyncSession, run: AgentResearch
             reason = "CODEX_CAPACITY_POOL_INPUT_EXCEEDED"
     if reason is not None:
         if context is not None:
-            raise DailyEventCapacityExceeded(run.instrument_id, len(context.trigger_checks))
+            raise DailyEventCapacityExceeded(run.instrument_id, context.pending_count)
         raise ValueError(reason)

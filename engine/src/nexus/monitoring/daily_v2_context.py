@@ -123,6 +123,11 @@ class DailyEventContext(BaseModel):
         return self
 
     @property
+    def pending_count(self) -> int:
+        deferred = () if self.partition is None else self.partition.deferred
+        return len(self.trigger_checks) + sum(len(batch.trigger_ids) for batch in deferred)
+
+    @property
     def content_hash(self) -> str:
         return sha256(self.canonical()).hexdigest()
 
