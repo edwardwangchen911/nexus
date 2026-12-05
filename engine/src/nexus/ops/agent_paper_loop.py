@@ -82,7 +82,7 @@ from nexus.ops.local_stack import LocalStackConfigurationError, _validate_local_
 from nexus.ops.openai_local import local_settings
 from nexus.ops.paper_once import PaperAdvanceRequest, read_agent_window_advance_result
 from nexus.ops.paper_once import run_once as run_paper_once
-from nexus.ops.pending_probe import ReadProbeDeadline, bounded_probe
+from nexus.ops.pending_probe import ReadProbeDeadline, ReadProbeSaturation, bounded_probe
 from nexus.ops.preparation_diagnostics import (
     PHASES,
     exception_code,
@@ -900,6 +900,7 @@ async def heartbeat_agent_paper_loop(
             if expected_hold is not None:
                 from nexus.paper.host_probe_state import (
                     MonitorOnlyState,
+                    SaturatedResearchOnlyState,
                     latest_probe_state,
                     require_monitor_only_capture,
                 )
@@ -917,6 +918,10 @@ async def heartbeat_agent_paper_loop(
                     raise ValueError("HOST_READ_PROBE_STATE_INVALID")
                 if isinstance(expected_hold, MonitorOnlyState):
                     await require_monitor_only_capture(session, account_id, worker_id)
+                elif isinstance(expected_hold, SaturatedResearchOnlyState):
+                    await require_monitor_only_capture(
+                        session, account_id, worker_id, expected_probe=expected_hold
+                    )
             await upsert_worker_heartbeat(
                 session,
                 queue=QueueName.AGENT_PAPER,
@@ -2233,6 +2238,7 @@ class _PendingProbeStep(StrEnum):
     PAUSE_MONITOR_CONFIRMATION = "pause_monitor_confirmation"
     PAUSE_HEARTBEAT = "pause_heartbeat"
     PAUSE_RECORD = "pause_record"
+    SATURATION_HOLD_RECORD = "saturation_hold_record"
     RESUME_MONITOR_CONFIRMATION = "resume_monitor_confirmation"
     RESUME_HEARTBEAT = "resume_heartbeat"
     RESUME_RECORD = "resume_record"
@@ -2305,7 +2311,11 @@ def _emit_agent_paper_unknown_failure(
                 payload["pending_read_deadline"] = deadline_detail
             if (
                 pending_probe_step
-                in {_PendingProbeStep.PAUSE_RECORD, _PendingProbeStep.RESUME_RECORD}
+                in {
+                    _PendingProbeStep.PAUSE_RECORD,
+                    _PendingProbeStep.RESUME_RECORD,
+                    _PendingProbeStep.SATURATION_HOLD_RECORD,
+                }
                 and isinstance(error, ValueError)
                 and error.args == ("HOST_READ_PROBE_STATE_INVALID",)
             ):
@@ -2416,6 +2426,7 @@ async def run_foreground_loop(
     kick_monitor: Callable[[datetime], None] = lambda _: None,
     kick_restricted_monitor: Callable[[datetime], None] = lambda _: None,
     record_probe: Callable[[ReadProbeDeadline | None], Awaitable[bool | None]] | None = None,
+    record_saturation_hold: Callable[[ReadProbeSaturation], Awaitable[None]] | None = None,
     read_initial_pause: Callable[[], Awaitable[bool]] | None = None,
     monitor_confirmed: Callable[[], bool] = lambda: True,
     deferred_lease_remaining: Callable[[FormalStageGrantBusy], Awaitable[float]] | None = None,
@@ -2474,7 +2485,7 @@ async def run_foreground_loop(
 
     recovery_inspect = False
     paused = False
-    confirmed_after_write_error = False
+    restricted_hold_confirmed = False
 
     async def wait_before_reinspection(
         *,
@@ -2483,7 +2494,7 @@ async def run_foreground_loop(
         elapsed_by_monotonic: bool,
     ) -> AgentPaperLoopAction | None:
         """Wait until due, but break early when wall time jumps across the target."""
-        nonlocal paused, recovery_inspect, confirmed_after_write_error
+        nonlocal paused, recovery_inspect, restricted_hold_confirmed
         must_probe = paused
         remaining = max(0.0, (wait_until - snapshot_now).total_seconds())
         deadline = monotonic() + remaining
@@ -2497,8 +2508,8 @@ async def run_foreground_loop(
                 seen_at = await persist_heartbeat()
             except Exception as error:
                 return stop_unknown("heartbeat", error=error)
-            if confirmed_after_write_error:
-                # Never resume ordinary dispatch after an uncertain pause write.
+            if restricted_hold_confirmed:
+                # A confirmed denial or saturation hold cannot resume ordinary dispatch.
                 kick_restricted_monitor(seen_at)
                 continue
             if wake_for_pending_work is not None:
@@ -2513,6 +2524,17 @@ async def run_foreground_loop(
                     result = await bounded_probe(
                         wake_for_pending_work, asyncio.timeout(interval_seconds)
                     )
+                    if isinstance(result, ReadProbeSaturation):
+                        probe_step = _PendingProbeStep.SATURATION_HOLD_RECORD
+                        if record_saturation_hold is None or not monitor_confirmed():
+                            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                        await persist_heartbeat()
+                        async with asyncio.timeout(interval_seconds):
+                            await record_saturation_hold(result)
+                        restricted_hold_confirmed = True
+                        paused = must_probe = True
+                        await persist_heartbeat()
+                        continue
                     if isinstance(result, ReadProbeDeadline):
                         read_deadline = result
                         paused = True
@@ -2527,7 +2549,7 @@ async def run_foreground_loop(
                         await persist_heartbeat()
                         probe_step = _PendingProbeStep.PAUSE_RECORD
                         async with asyncio.timeout(interval_seconds):
-                            confirmed_after_write_error = await record_probe(result) is True
+                            restricted_hold_confirmed = await record_probe(result) is True
                         probe_step = _PendingProbeStep.PAUSE_HEARTBEAT
                         await persist_heartbeat()
                         paused = must_probe = True
@@ -2984,6 +3006,7 @@ async def confirm_agent_paper_shutdown(
 async def read_initial_probe_pause(settings: EngineSettings, account_id: UUID | None) -> bool:
     from nexus.paper.host_probe_state import (
         ResearchOnlyState,
+        SaturatedResearchOnlyState,
         latest_probe_state,
         verify_research_only_binding,
     )
@@ -2998,6 +3021,8 @@ async def read_initial_probe_pause(settings: EngineSettings, account_id: UUID | 
         async with factory.begin() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
             state = await latest_probe_state(session, account_id)
+            if isinstance(state, SaturatedResearchOnlyState):
+                raise ValueError("HOST_READ_PROBE_STATE_INVALID")
             if isinstance(state, ResearchOnlyState):
                 await verify_research_only_binding(session, state)
             if state and state.consecutive and not settings.agent_paper_manual_enabled:
@@ -3113,6 +3138,7 @@ async def run_local_agent_paper_loop(
                 )
 
             verify_research_activation = None
+            research_operation_id: UUID | None = None
             if runtime_mode == "research_only":
                 from nexus.ops.agent_paper_research_only import start_research_only
 
@@ -3128,13 +3154,14 @@ async def run_local_agent_paper_loop(
                 ):
                     raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
                 worker_id = f"agent-paper-loop-{attempt}"
+                research_operation_id = UUID(attempt)
                 await start_research_only(
                     settings,
                     account_id=account_id,
                     worker_id=worker_id,
                     started_at=started_at,
                     seen_at=clock(),
-                    attempt=UUID(attempt),
+                    attempt=research_operation_id,
                     source=source,
                     verify_activation=verify_research_activation,
                 )
@@ -3360,6 +3387,7 @@ async def run_local_agent_paper_loop(
             from nexus.paper.host_probe_state import (
                 ResearchOnlyState,
                 publish_and_confirm_probe_state,
+                publish_and_confirm_saturation_hold,
             )
             from nexus.paper.manual_entry import manual_host_scope
             from nexus.persistence.session import session_factory
@@ -3470,6 +3498,28 @@ async def run_local_agent_paper_loop(
                 finally:
                     await factory.kw["bind"].dispose()
 
+            async def record_saturation_hold(proof: ReadProbeSaturation) -> None:
+                nonlocal confirmed_hold, first_restricted_bucket
+                if account_id is None or research_operation_id is None:
+                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                worker, version = agent_paper_host_identity(
+                    settings, worker_id=worker_id, account_id=account_id
+                )
+                factory = session_factory(settings)
+                try:
+                    confirmed_hold = await publish_and_confirm_saturation_hold(
+                        factory,
+                        account_id=account_id,
+                        worker=worker,
+                        started=started_at,
+                        version=version,
+                        operation_id=research_operation_id,
+                        proof=proof,
+                    )
+                finally:
+                    await factory.kw["bind"].dispose()
+                first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
+
             async def confirm_shutdown(
                 action: AgentPaperLoopAction,
                 before_snapshot: AgentPaperLoopSnapshot,
@@ -3491,6 +3541,7 @@ async def run_local_agent_paper_loop(
                     kick_monitor=kick_monitor,
                     kick_restricted_monitor=kick_restricted_monitor,
                     record_probe=record_probe,
+                    record_saturation_hold=record_saturation_hold,
                     read_initial_pause=lambda: read_initial_probe_pause(settings, account_id),
                     monitor_confirmed=lambda: not monitor.busy and monitor.last_diagnostic is None,
                     execute=execute,

@@ -6374,6 +6374,71 @@ def test_pending_work_failure_has_safe_inspection_site(capsys, failure):
     assert "private-wake" not in str(data)
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_object_saturation_hold_cannot_resume_normal_dispatch(monkeypatch, confirmed):
+    from uuid import uuid4
+
+    from nexus.ops.pending_probe import ReadProbeSaturation
+
+    current = NOW
+    evidence = ReadProbeSaturation(uuid4(), 10, 15)
+    reads = []
+    holds = []
+    heartbeats = []
+    normal = []
+    restricted = []
+
+    async def sleep(seconds):
+        nonlocal current
+        current += timedelta(seconds=seconds)
+
+    async def heartbeat(seen):
+        heartbeats.append(seen)
+
+    async def read(*_):
+        reads.append(current)
+        return evidence
+
+    async def persist(proof):
+        holds.append(proof)
+        if not confirmed:
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+
+    async def inspect():
+        return loop.AgentPaperLoopSnapshot(now=current, enabled=True)
+
+    async def execute(*_):
+        pytest.fail("the restricted loop attempted normal dispatch")
+
+    async def record_pause(*_):
+        pytest.fail("object saturation must not publish or resume a deadline pause")
+
+    monkeypatch.setattr(loop, "bounded_probe", read)
+    monkeypatch.setattr(loop, "choose_loop_action", lambda _: A.WAIT_FOR_SLOT)
+    assert asyncio.run(
+        loop.run_foreground_loop(
+            inspect=inspect,
+            execute=execute,
+            sleep=sleep,
+            heartbeat=heartbeat,
+            clock=lambda: current,
+            monotonic=lambda: (current - NOW).total_seconds(),
+            wake_for_pending_work=lambda: asyncio.sleep(0),
+            record_probe=record_pause,
+            record_saturation_hold=persist,
+            kick_monitor=normal.append,
+            kick_restricted_monitor=restricted.append,
+            shutdown_requested=lambda: len(restricted) == 2,
+        )
+    ) == (A.STOP_REQUESTED if confirmed else A.STOP_RESULT_UNKNOWN)
+    assert len(reads) == 1
+    assert holds == [evidence]
+    assert normal == [NOW]
+    assert len(restricted) == (2 if confirmed else 0)
+    if confirmed:
+        assert heartbeats[-2:] == restricted
+
+
 @pytest.mark.parametrize("durable", [True, False])
 def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatch, durable):
     from nexus.ops.pending_probe import ReadProbeDeadline

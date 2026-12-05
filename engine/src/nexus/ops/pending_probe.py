@@ -1,12 +1,13 @@
-"""Identify an expired host-owned timer after the exact read has been released."""
+"""Identify pending-read failures after the exact operation has been released."""
 
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from time import monotonic
+from uuid import UUID
 
-from nexus.market.object_store import track_object_readers
+from nexus.market.object_store import ObjectIOSlotUnavailable, track_object_readers
 
 STAGES = frozenset(
     {
@@ -60,12 +61,22 @@ class ReadProbeDeadline:
     terminal_proof_step: str | None = None
 
 
+@dataclass(frozen=True)
+class ReadProbeSaturation:
+    probe_id: UUID
+    stage_ms: int
+    elapsed_ms: int
+
+
 @dataclass
 class ProbeTrace:
     stage: str = "manual_requests"
     since: float = field(default_factory=monotonic)
     closed_cancel: asyncio.CancelledError | None = None
     interrupted: ReadProbeDeadline | None = None
+    refused_baseline_read: ObjectIOSlotUnavailable | None = None
+    closed_saturation: ReadProbeSaturation | None = None
+    owner: asyncio.Task[object] | None = None
     started: float = field(default_factory=monotonic)
     independent_proof_step: str | None = None
     terminal_proof_step: str | None = None
@@ -96,16 +107,39 @@ def probe_terminal_proof_step(step: str) -> None:
         current.terminal_proof_step = step
 
 
+def record_baseline_slot_refusal(error: ObjectIOSlotUnavailable) -> bool:
+    current = trace.get()
+    if (
+        current is None
+        or current.owner is None
+        or current.owner is not asyncio.current_task()
+        or current.stage != "independent_proof"
+        or current.independent_proof_step != "terminal_proof"
+    ):
+        return False
+    current.refused_baseline_read = error
+    return True
+
+
 async def bounded_probe(
     read: Callable[[], Awaitable[bool]], timer: asyncio.Timeout
-) -> bool | ReadProbeDeadline:
-    current = ProbeTrace()
+) -> bool | ReadProbeDeadline | ReadProbeSaturation:
+    current = ProbeTrace(owner=asyncio.current_task())
     token = trace.set(current)
     try:
         with track_object_readers() as readers:
             try:
                 async with timer:
                     result = await read()
+            except ObjectIOSlotUnavailable as error:
+                if (
+                    not timer.expired()
+                    and current.refused_baseline_read is error
+                    and current.closed_saturation is not None
+                    and not any(thread.is_alive() for thread in readers)
+                ):
+                    return current.closed_saturation
+                raise
             except TimeoutError as error:
                 if (
                     timer.expired()

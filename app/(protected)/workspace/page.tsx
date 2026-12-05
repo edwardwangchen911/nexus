@@ -148,7 +148,7 @@ function deriveState(workbench: WorkbenchPayload["data"]): WorkbenchPageState {
 function isWorkbenchPayload(value: unknown): value is WorkbenchPayload {
   if (!isPlain(value) || !isPlain(value.data) || !isPlain(value.meta)) return false;
   const data = value.data;
-  const degradedReasons = ["READ_PROBE_DEADLINE", "READ_PROBE_PAUSE_UNCONFIRMED", "RESEARCH_SETTLEMENT_HOLD"];
+  const degradedReasons = ["READ_PROBE_DEADLINE", "READ_PROBE_PAUSE_UNCONFIRMED", "READ_PROBE_OBJECT_SATURATED", "RESEARCH_SETTLEMENT_HOLD"];
   const loopReasons = [null, "HEARTBEAT_MISSING", "HEARTBEAT_STALE", "HEARTBEAT_INCOMPATIBLE", "HEARTBEAT_INVALID", ...degradedReasons];
   if (data.mode !== "internal_paper" || data.execution_locked !== true
     || !isPlain(data.loop) || !["online", "offline", "unknown", "degraded"].includes(String(data.loop.status))

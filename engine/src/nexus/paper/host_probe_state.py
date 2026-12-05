@@ -11,8 +11,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.selectable import Exists
 
+from nexus.audit.service import append_audit_event
 from nexus.jobs.models import job_input_hash
-from nexus.ops.pending_probe import STAGES, ReadProbeDeadline
+from nexus.ops.pending_probe import STAGES, ReadProbeDeadline, ReadProbeSaturation
 from nexus.paper.manual_host_exit import valid_host_exit
 from nexus.paper.target_service import lock_portfolio_account
 from nexus.persistence.models.runtime import IdempotencyRecord, WorkerHeartbeat
@@ -25,6 +26,8 @@ RESEARCH_SCHEMA = "host_research_only_v1"
 BARK_HOLD_ROUTE = "agent-paper-bark-hold-v1"
 MONITOR_REASON: Literal["RESEARCH_SETTLEMENT_HOLD"] = "RESEARCH_SETTLEMENT_HOLD"
 DENY_REASON: Literal["READ_PROBE_PAUSE_UNCONFIRMED"] = "READ_PROBE_PAUSE_UNCONFIRMED"
+SATURATION_REASON = "READ_PROBE_OBJECT_SATURATED"
+_SATURATION_AUDIT = "research.monitor.pending_read_saturated"
 INVALID = "HOST_READ_PROBE_STATE_INVALID"
 PAUSED = "MANUAL_HOST_NOT_READY"
 _PAUSE_PRIMARY_WRITE_SECONDS = 5
@@ -87,6 +90,12 @@ class ResearchOnlyState(ProbeState):
     pause_outcome: Literal["rejected", "commit_unknown"] | None = None
 
 
+class SaturatedResearchOnlyState(ResearchOnlyState):
+    reason: Literal["READ_PROBE_OBJECT_SATURATED"]
+    stage: Literal["independent_proof"]
+    saturation_probe_id: str
+
+
 class MonitorReplacement(NamedTuple):
     attempt: UUID
     worker: str
@@ -135,7 +144,16 @@ def _validated(record: IdempotencyRecord) -> ProbeState:
             ):
                 raise ValueError(INVALID)
         elif record.schema_version == RESEARCH_SCHEMA:
-            state = ResearchOnlyState.model_validate(record.response_payload)
+            if record.response_payload.get("reason") == SATURATION_REASON:
+                state = SaturatedResearchOnlyState.model_validate(record.response_payload)
+                if (
+                    state.consecutive != 1
+                    or state.pause_outcome is not None
+                    or str(UUID(state.saturation_probe_id)) != state.saturation_probe_id
+                ):
+                    raise ValueError(INVALID)
+            else:
+                state = ResearchOnlyState.model_validate(record.response_payload)
             if (
                 str(UUID(state.operation_id)) != state.operation_id
                 or not state.worker.startswith(f"agent-paper-loop-{state.operation_id}:manual:")
@@ -150,6 +168,7 @@ def _validated(record: IdempotencyRecord) -> ProbeState:
                     state.pause_outcome is None
                     and state.stage in STAGES
                     and state.reason != "READ_PROBE_DEADLINE"
+                    and not isinstance(state, SaturatedResearchOnlyState)
                 )
                 or (
                     state.pause_outcome is not None
@@ -455,6 +474,25 @@ async def verify_research_only_binding(session: AsyncSession, state: ResearchOnl
         raise ValueError(INVALID)
 
 
+async def require_saturation_audit(
+    session: AsyncSession, account_id: UUID, state: SaturatedResearchOnlyState
+) -> None:
+    from nexus.persistence.models.runtime import AuditEvent
+
+    count = await session.scalar(
+        select(func.count())
+        .select_from(AuditEvent)
+        .where(
+            AuditEvent.actor_id == _actor(account_id),
+            AuditEvent.action == _SATURATION_AUDIT,
+            AuditEvent.schema_version == RESEARCH_SCHEMA,
+            AuditEvent.payload == {"state": state.model_dump(mode="json")},
+        )
+    )
+    if count != 1:
+        raise ValueError(INVALID)
+
+
 async def publish_probe_state(
     session: AsyncSession,
     *,
@@ -470,7 +508,7 @@ async def publish_probe_state(
     await require_monitor_probe_idle(session, account_id)
     await _verified_host(session, worker=worker, started=started, version=version)
     old = await latest_probe_state(session, account_id)
-    if isinstance(old, DeniedProbeState | MonitorOnlyState):
+    if isinstance(old, DeniedProbeState | MonitorOnlyState | SaturatedResearchOnlyState):
         # A real pause or resume cannot overwrite a deny-only witness.
         raise ValueError(INVALID)
     identity = _identity(worker, started, version)
@@ -722,6 +760,8 @@ async def require_monitor_only_capture(
         ):
             raise ValueError(PAUSED)
         await verify_research_only_binding(session, state)
+        if isinstance(state, SaturatedResearchOnlyState):
+            await require_saturation_audit(session, account_id, state)
         if (
             await session.scalar(
                 select(WorkerHeartbeat.migration_head).where(
@@ -822,6 +862,71 @@ async def publish_and_confirm_probe_state(
     return None
 
 
+async def publish_and_confirm_saturation_hold(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    account_id: UUID,
+    worker: str,
+    started: datetime,
+    version: str,
+    operation_id: UUID,
+    proof: ReadProbeSaturation,
+) -> SaturatedResearchOnlyState:
+    from nexus.ops.monitor_probe_idle import require_monitor_probe_idle
+
+    expected = None
+    try:
+        async with asyncio.timeout(_PAUSE_PRIMARY_WRITE_SECONDS), factory.begin() as session:
+            await lock_portfolio_account(session, account_id)
+            old = await latest_probe_state(session, account_id)
+            identity = _identity(worker, started, version)
+            if (
+                not isinstance(old, ResearchOnlyState)
+                or old.consecutive
+                or old.operation_id != str(operation_id)
+                or old.model_dump(include=set(identity)) != identity
+            ):
+                raise ValueError(INVALID)
+            await require_monitor_probe_idle(session, account_id)
+            await verify_research_only_binding(session, old)
+            now = await _verified_host(session, worker=worker, started=started, version=version)
+            expected = SaturatedResearchOnlyState.model_validate(
+                {
+                    **old.model_dump(),
+                    "reason": SATURATION_REASON,
+                    "stage": "independent_proof",
+                    "stage_ms": proof.stage_ms,
+                    "elapsed_ms": proof.elapsed_ms,
+                    "total": old.total + 1,
+                    "consecutive": 1,
+                    "recorded_at": now.astimezone(UTC).isoformat(),
+                    "saturation_probe_id": str(proof.probe_id),
+                }
+            )
+            await _store_state(
+                session, account_id, expected, RESEARCH_SCHEMA, same=True, expected=old
+            )
+            await _verified_host(session, worker=worker, started=started, version=version)
+            await append_audit_event(
+                session,
+                actor_id=_actor(account_id),
+                action=_SATURATION_AUDIT,
+                schema_version=RESEARCH_SCHEMA,
+                occurred_at=now,
+                payload={"state": expected.model_dump(mode="json")},
+            )
+    except (SQLAlchemyError, OSError, TimeoutError, RuntimeError, ValueError):
+        if expected is None:
+            raise
+    async with factory.begin() as reader:
+        await reader.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        if await latest_probe_state(reader, account_id) != expected:
+            raise ValueError(INVALID)
+        await verify_research_only_binding(reader, expected)
+        await require_saturation_audit(reader, account_id, expected)
+    return expected
+
+
 async def _store_state(
     session: AsyncSession,
     account_id: UUID,
@@ -883,7 +988,7 @@ async def publish_probe_denial(
     old = await latest_probe_state(session, account_id)
     if (
         old != previous
-        or isinstance(old, DeniedProbeState)
+        or isinstance(old, DeniedProbeState | SaturatedResearchOnlyState)
         or (isinstance(old, ResearchOnlyState) and old.pause_outcome is not None)
     ):
         raise ValueError(INVALID)
