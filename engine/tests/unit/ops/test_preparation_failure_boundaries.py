@@ -153,6 +153,7 @@ def test_trends_exception_reaches_host_with_safe_exact_step(
                 start_session=NOW.date(),
                 evidence_ready=False,
                 snapshot_ready=False,
+                macro_vintage=NOW.date(),
             ),
         )
 

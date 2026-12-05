@@ -40,6 +40,7 @@ async def prepare_research_snapshot(
     news_evidence_id: UUID | None = None,
     macro_series: frozenset[str] | None = None,
     macro_vintage: date | None = None,
+    require_all_macro_series: bool = False,
     research_only: bool = False,
 ) -> DataSnapshot | None:
     """Bind real filing references; the caller owns the transaction.
@@ -169,15 +170,20 @@ async def prepare_research_snapshot(
         sec_refs = [item for item in evidence if item.source == "sec"]
         keep = MAX_FROZEN_EVIDENCE - 2 - len(profile_refs) - len(retained)
         evidence = sec_refs[:keep] + retained + profile_refs
-    macro_ids = _macro_context_ids(
-        await read_fred_observations(
-            session,
-            as_of=as_of,
-            series=macro_series,
-            vintage=macro_vintage,
-            latest_per_series=True,
-        )
+    macro_observations = await read_fred_observations(
+        session,
+        as_of=as_of,
+        series=macro_series,
+        vintage=macro_vintage,
+        latest_per_series=True,
     )
+    macro_ids = _macro_context_ids(macro_observations)
+    if (
+        require_all_macro_series
+        and {row.series for row in macro_observations.values() if row.evidence_ref_id in macro_ids}
+        != macro_series
+    ):
+        macro_ids.clear()
     if macro_ids:
         macro_refs = list(
             await session.scalars(
