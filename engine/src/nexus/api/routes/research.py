@@ -180,6 +180,7 @@ def _research_wire(
     status: int = 200,
     headers: dict[str, str] | None = None,
     include_sec_notices: bool = False,
+    include_sec_handset: bool = False,
     include_sec_notice_closeout: bool = False,
     include_sec_research: bool = False,
     include_sec_event_ids: bool = False,
@@ -211,8 +212,11 @@ def _research_wire(
         for event in discovery["events"]:
             if not include_sec_notices:
                 event.pop("notice", None)
-            elif event.get("notice") is not None and not include_sec_notice_closeout:
-                event["notice"].pop("closeout_reason", None)
+            elif event.get("notice") is not None:
+                if not include_sec_notice_closeout:
+                    event["notice"].pop("closeout_reason", None)
+                if not include_sec_handset:
+                    event["notice"].pop("handset_receipt", None)
             if not include_sec_research:
                 event.pop("research_status", None)
             if not include_sec_preparation or not include_sec_research:
@@ -312,6 +316,7 @@ async def get_research_run(
     sec_notice_closeout_view: Annotated[
         str | None, Header(alias="X-Nexus-SEC-Notice-Closeout-View")
     ] = None,
+    sec_handset_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Handset-View")] = None,
     sec_research_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Research-View")] = None,
     sec_event_id_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Event-Id-View")] = None,
     sec_collection_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Collection-View")] = None,
@@ -340,6 +345,7 @@ async def get_research_run(
                 output,
                 window_summary=monitor_view == "1",
                 include_sec_notices=sec_notice_view == "1",
+                include_sec_handset=sec_handset_view == "1",
                 include_sec_research=sec_research_view == "1",
                 include_sec_collection=sec_collection_view == "1",
                 include_sec_preparation=sec_preparation_view == "1",
@@ -350,6 +356,7 @@ async def get_research_run(
         ),
         monitor_view,
         include_sec_notices=sec_notice_view == "1",
+        include_sec_handset=sec_handset_view == "1",
         include_sec_notice_closeout=sec_notice_closeout_view == "1",
         include_sec_research=sec_research_view == "1",
         include_sec_event_ids=sec_event_id_view == "1",
@@ -378,6 +385,7 @@ async def get_instrument_research(
     sec_notice_closeout_view: Annotated[
         str | None, Header(alias="X-Nexus-SEC-Notice-Closeout-View")
     ] = None,
+    sec_handset_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Handset-View")] = None,
     sec_research_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Research-View")] = None,
     sec_event_id_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Event-Id-View")] = None,
     sec_collection_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Collection-View")] = None,
@@ -429,6 +437,7 @@ async def get_instrument_research(
                 output,
                 window_summary=monitor_view == "1",
                 include_sec_notices=sec_notice_view == "1",
+                include_sec_handset=sec_handset_view == "1",
                 include_sec_research=sec_research_view == "1",
                 include_sec_collection=sec_collection_view == "1",
                 include_sec_preparation=sec_preparation_view == "1",
@@ -439,6 +448,7 @@ async def get_instrument_research(
         ),
         monitor_view,
         include_sec_notices=sec_notice_view == "1",
+        include_sec_handset=sec_handset_view == "1",
         include_sec_notice_closeout=sec_notice_closeout_view == "1",
         include_sec_research=sec_research_view == "1",
         include_sec_event_ids=sec_event_id_view == "1",
@@ -477,6 +487,7 @@ async def _hydrate_response(
     observation_reader: ObservationReadback | None = None,
     window_summary: bool = False,
     include_sec_notices: bool = False,
+    include_sec_handset: bool = False,
     include_sec_research: bool = False,
     include_sec_collection: bool = False,
     include_sec_preparation: bool = False,
@@ -596,6 +607,7 @@ async def _hydrate_response(
                     run,
                     now=reader.read_at,
                     include_notice=include_sec_notices,
+                    include_handset=include_sec_handset,
                     include_research=include_sec_research,
                     include_collection=include_sec_collection,
                     include_preparation=include_sec_preparation,

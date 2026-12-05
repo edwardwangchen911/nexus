@@ -15,17 +15,28 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.api.durable_sec import _audited, _read_notice
 from nexus.domain.time import require_utc
 from nexus.notifications.bark_sec_permits import issue_permit, read_active_permit, revoke_permit
+from nexus.notifications.handset_receipts import (
+    CONFLICT,
+    NOT_ELIGIBLE,
+    UNVERIFIED,
+    HandsetApproval,
+    append_handset_confirmation,
+    eligible_attempt,
+    read_registered_operation,
+)
 from nexus.notifications.worker import (
     BarkSecWorkerSettings,
     BarkWorkerConfigurationError,
     run_bark_sec_worker,
 )
-from nexus.persistence.models.runtime import AuditEvent
+from nexus.persistence.models.runtime import AuditEvent, OutboxDeliveryAttempt, OutboxEvent
 from nexus.persistence.models.sec_monitor import (
     BarkSecNoticePermit,
     BarkSecNoticeRevocation,
+    SecDiscoveryEvent,
     SecMonitorRule,
 )
 from nexus.persistence.session import session_factory
@@ -33,6 +44,7 @@ from nexus.settings import EngineSettings
 
 CONFIG_INVALID = "BARK_SEC_CONFIG_INVALID"
 RESULT_UNKNOWN = "BARK_SEC_OPERATION_RESULT_UNKNOWN"
+RECEIPT_NOT_AUTHORIZED = "BARK_SEC_RECEIPT_NOT_AUTHORIZED"
 
 
 class OperatorSettings(BaseModel):
@@ -43,6 +55,15 @@ class OperatorSettings(BaseModel):
     rule_ids: frozenset[UUID] = Field(min_length=1)
     recipient_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     consumer_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class ReceiptOperatorSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    database_url: SecretStr = Field(validation_alias="DATABASE_URL", repr=False)
+    account_id: UUID
+    rule_ids: frozenset[UUID] = Field(min_length=1)
+    approval: HandsetApproval
 
 
 class ProtectedWorkerSettings(BarkSecWorkerSettings):
@@ -70,9 +91,13 @@ def load_config(path: Path, role: Literal["worker"]) -> BarkSecWorkerSettings: .
 def load_config(path: Path, role: Literal["operator"]) -> OperatorSettings: ...
 
 
+@overload
+def load_config(path: Path, role: Literal["receipt_operator"]) -> ReceiptOperatorSettings: ...
+
+
 def load_config(
-    path: Path, role: Literal["worker", "operator"]
-) -> BarkSecWorkerSettings | OperatorSettings:
+    path: Path, role: Literal["worker", "operator", "receipt_operator"]
+) -> BarkSecWorkerSettings | OperatorSettings | ReceiptOperatorSettings:
     try:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         with os.fdopen(os.open(path, flags), "r", encoding="utf-8") as stream:
@@ -88,11 +113,11 @@ def load_config(
             raw = json.load(stream, object_pairs_hook=_unique_settings)
         if not isinstance(raw, dict) or raw.pop("role", None) != role:
             raise ValueError(CONFIG_INVALID)
-        return (
-            ProtectedWorkerSettings.model_validate(raw)
-            if role == "worker"
-            else OperatorSettings.model_validate(raw)
-        )
+        if role == "worker":
+            return ProtectedWorkerSettings.model_validate(raw)
+        if role == "receipt_operator":
+            return ReceiptOperatorSettings.model_validate(raw)
+        return OperatorSettings.model_validate(raw)
     except (OSError, ValueError) as error:
         raise ValueError(CONFIG_INVALID) from error
 
@@ -114,6 +139,10 @@ def _parser() -> argparse.ArgumentParser:
     revoke.add_argument("--permit-id", type=UUID, required=True)
     status = commands.add_parser("status", help="read the original permit and revocation")
     status.add_argument("--permit-id", type=UUID, required=True)
+    receipt = commands.add_parser("record-receipt", help="append one approved user receipt")
+    receipt.add_argument("--operation-id", type=UUID, required=True)
+    receipt_status = commands.add_parser("receipt-status", help="read back the original receipt")
+    receipt_status.add_argument("--operation-id", type=UUID, required=True)
     return parser
 
 
@@ -213,6 +242,80 @@ async def _manage(settings: OperatorSettings, args: argparse.Namespace) -> dict[
         await factory.kw["bind"].dispose()
 
 
+async def _receipt_original(
+    session: AsyncSession,
+    settings: ReceiptOperatorSettings,
+    as_of: datetime,
+) -> tuple[SecDiscoveryEvent, OutboxEvent, OutboxDeliveryAttempt]:
+    approval = settings.approval
+    event = await session.get(SecDiscoveryEvent, approval.event_id)
+    if (
+        event is None
+        or event.account_id != settings.account_id
+        or event.rule_id != approval.rule_id
+        or event.observation_receipt_id is not None
+        or not await _audited(session, event, as_of)
+    ):
+        raise ValueError(NOT_ELIGIBLE)
+    notice = await _read_notice(session, event, as_of)
+    outbox = await session.get(OutboxEvent, approval.outbox_id)
+    attempt = await session.get(OutboxDeliveryAttempt, approval.attempt_id)
+    if (
+        notice is None
+        or notice.outbox_id != approval.outbox_id
+        or not eligible_attempt(notice.server_result, notice.failure_reason)
+        or outbox is None
+        or outbox.aggregate_id != event.id
+        or attempt is None
+        or attempt.outbox_event_id != outbox.id
+        or attempt.attempt_no != 1
+    ):
+        raise ValueError(NOT_ELIGIBLE)
+    return event, outbox, attempt
+
+
+async def _manage_receipt(
+    settings: ReceiptOperatorSettings,
+    args: argparse.Namespace,
+) -> dict[str, object]:
+    approval = settings.approval
+    if args.operation_id != approval.operation_id or approval.rule_id not in settings.rule_ids:
+        raise ValueError(RECEIPT_NOT_AUTHORIZED)
+    factory = session_factory(EngineSettings(database_url=settings.database_url.get_secret_value()))
+    try:
+        if args.command == "record-receipt":
+            accepted = True
+            try:
+                async with asyncio.timeout(8), factory.begin() as session:
+                    await session.execute(text("SET LOCAL statement_timeout='4s'"))
+                    now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+                    assert isinstance(now, datetime)
+                    original = await _receipt_original(session, settings, now)
+                    accepted = await append_handset_confirmation(session, *original, approval, now)
+            except (SQLAlchemyError, TimeoutError):
+                # Read the same operation even when the commit acknowledgement was lost.
+                pass
+            if not accepted:
+                raise ValueError(CONFLICT)
+        async with asyncio.timeout(8), factory.begin() as session:
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            await session.execute(text("SET LOCAL statement_timeout='4s'"))
+            now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+            assert isinstance(now, datetime)
+            original = await _receipt_original(session, settings, now)
+            confirmed_at = await read_registered_operation(session, *original, approval, now)
+            if confirmed_at is None:
+                raise ValueError(RESULT_UNKNOWN)
+            return {
+                "operation_id": str(approval.operation_id),
+                "outbox_id": str(approval.outbox_id),
+                "status": "confirmed",
+                "confirmed_at": confirmed_at.isoformat(),
+            }
+    finally:
+        await factory.kw["bind"].dispose()
+
+
 def main() -> None:
     parser = _parser()
     args = parser.parse_args()
@@ -239,6 +342,12 @@ def main() -> None:
                     settings, run_forever=not args.once, verify_config=verify_config
                 )
             )
+        elif args.command in {"record-receipt", "receipt-status"}:
+            print(
+                json.dumps(
+                    asyncio.run(_manage_receipt(load_config(args.config, "receipt_operator"), args))
+                )
+            )
         else:
             print(json.dumps(asyncio.run(_manage(load_config(args.config, "operator"), args))))
     except (SQLAlchemyError, TimeoutError):
@@ -249,6 +358,10 @@ def main() -> None:
         known_errors = {
             CONFIG_INVALID,
             RESULT_UNKNOWN,
+            CONFLICT,
+            NOT_ELIGIBLE,
+            RECEIPT_NOT_AUTHORIZED,
+            UNVERIFIED,
             "BARK_SEC_PERMIT_SCOPE_INVALID",
             "BARK_SEC_SEND_FENCE_BUSY",
             "BARK_SEC_PERMIT_NOT_FOUND",

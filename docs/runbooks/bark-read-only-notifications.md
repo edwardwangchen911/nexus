@@ -234,3 +234,20 @@ claim 提交但外发前退出可能零次发送，这是保守终态；不为�
 原件受理、首次发现和原队列必须落在同一许可期内。从停用状态恢复时使用新的许可编号，原队列、
 原投递回执和每公告最多一次的保护照旧。受限观察、状态不明、过期许可及真正暂停状态继续拒发。
 先撤销并读回确认，再停专用消费者。0145 有许可记录时保留数据库及原审计，使用已验证的兼容版本回退。
+
+### 人工实收确认
+
+只在用户明确要求登记某条通知的实收时办理。操作员先在原来源核对询问、明确答复及登记授权，
+并确认三者指向同一公告、outbox 和唯一尝试。来源无法核对时保留「待核验」。
+
+- 使用单独的 `0600` 私有配置，`role` 为 `receipt_operator`。配置含本机数据库连接、
+  `account_id`、`rule_ids` 和一项 `approval`。该项包含 `operation_id`、`rule_id`、`event_id`、
+  `outbox_id`、`attempt_id`、`source_thread_id`、`source_question_id`、`source_answer_id`、
+  `source_authorization_id` 及带 UTC 时区的 `confirmed_at`。答复同时明确要求登记时，答复与授权
+  可引用同一条用户消息。照录原平台消息编号，包括 Codex 的 `msg_` 前缀。配置中只保留可复核的
+  引用和时间，不保存消息正文、设备标识或 Bark 凭据。
+- `nexus-engine-bark-sec --config <receipt-operator.json> record-receipt --operation-id <ID>`
+  只追加独立审计记录。结果未知时用同一配置和编号执行 `receipt-status --operation-id <ID>`，
+  继续沿原编号读回。操作员文件不进入消费者容器。
+- 工作台分别显示原 Bark 结果和「用户确认收到」。确认时间表示用户作出确认的时刻。
+  0146 仅为追加事实增加索引。回退时保留事实和原发送记录，旧工作台继续显示原服务状态。

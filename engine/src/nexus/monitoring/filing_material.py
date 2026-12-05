@@ -26,6 +26,8 @@ REVIEW_MATERIAL_SCHEMA_REVISIONS = frozenset(
         "0142_off_session_single_sol",
         "0143_frozen_sol_reserve",
         "0144_sec_probe_hold",
+        "0145_bark_sec_permits",
+        "0146_sec_handset_receipt",
     }
 )
 

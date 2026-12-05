@@ -46,6 +46,11 @@ class DurableSecCheckView(MonitoringViewModel):
     coverage_details: DurableSecCoverageDetails | None
 
 
+class DurableSecHandsetReceiptView(MonitoringViewModel):
+    status: Literal["confirmed", "unverified"]
+    confirmed_at: datetime | None
+
+
 class DurableSecNoticeView(MonitoringViewModel):
     outbox_id: UUID
     status: Literal["queued", "delivering", "published", "dead_letter"]
@@ -58,6 +63,9 @@ class DurableSecNoticeView(MonitoringViewModel):
     )
     server_result: Literal["accepted", "http_error", "unconfirmed"] = "unconfirmed"
     device_result: Literal["unknown"] = "unknown"
+    handset_receipt: DurableSecHandsetReceiptView | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 DurableSecResearchStatus = Literal[

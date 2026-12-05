@@ -4695,6 +4695,37 @@
         "title": "DurableSecEventView",
         "type": "object"
       },
+      "DurableSecHandsetReceiptView": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmed At"
+          },
+          "status": {
+            "enum": [
+              "confirmed",
+              "unverified"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "confirmed_at"
+        ],
+        "title": "DurableSecHandsetReceiptView",
+        "type": "object"
+      },
       "DurableSecNoticeView": {
         "additionalProperties": false,
         "properties": {
@@ -4755,6 +4786,16 @@
               }
             ],
             "title": "Finished At"
+          },
+          "handset_receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DurableSecHandsetReceiptView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "outbox_id": {
             "format": "uuid",
@@ -22370,6 +22411,22 @@
           },
           {
             "in": "header",
+            "name": "X-Nexus-SEC-Handset-View",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Nexus-Sec-Handset-View"
+            }
+          },
+          {
+            "in": "header",
             "name": "X-Nexus-SEC-Research-View",
             "required": false,
             "schema": {
@@ -25935,6 +25992,22 @@
                 }
               ],
               "title": "X-Nexus-Sec-Notice-Closeout-View"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Nexus-SEC-Handset-View",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Nexus-Sec-Handset-View"
             }
           },
           {

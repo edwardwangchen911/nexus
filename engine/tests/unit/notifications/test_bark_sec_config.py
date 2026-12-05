@@ -1,4 +1,5 @@
 import json
+from uuid import uuid4
 
 import pytest
 
@@ -28,3 +29,35 @@ def test_bark_sec_config_requires_role_and_private_file(tmp_path):
     path.write_text(json.dumps(payload | {"NEXUS_BARK_ENABLED": True}))
     with pytest.raises(ValueError, match="BARK_SEC_CONFIG_INVALID"):
         load_config(path, "worker")
+
+
+def test_handset_approval_keeps_original_codex_message_references():
+    from nexus.notifications.handset_receipts import HandsetApproval
+
+    answer = uuid4()
+    question = "msg_" + "a" * 50
+    payload = {
+        field: str(uuid4())
+        for field in (
+            "operation_id",
+            "rule_id",
+            "event_id",
+            "outbox_id",
+            "attempt_id",
+            "source_thread_id",
+        )
+    }
+    payload.update(
+        confirmed_at="2026-11-23T14:39:42Z",
+        source_question_id=question,
+        source_answer_id=f"msg_{answer}",
+        source_authorization_id=str(answer),
+    )
+    approval = HandsetApproval.model_validate(payload).model_dump(mode="json")
+    assert approval["source_question_id"] == question
+    assert approval["source_answer_id"] == f"msg_{answer}"
+    assert approval["source_authorization_id"] == str(answer)
+    with pytest.raises(ValueError):
+        HandsetApproval.model_validate(payload | {"source_question_id": str(answer)})
+    with pytest.raises(ValueError):
+        HandsetApproval.model_validate(payload | {"source_question_id": "msg_" + "a" * 49})

@@ -2950,6 +2950,16 @@ export interface components {
             /** Research Status */
             research_status?: ("observation_only" | "no_receipt" | "bound" | "increment_failed" | "addressed_increment" | "addressed_daily" | "unverified") | null;
         };
+        /** DurableSecHandsetReceiptView */
+        DurableSecHandsetReceiptView: {
+            /** Confirmed At */
+            confirmed_at: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "confirmed" | "unverified";
+        };
         /** DurableSecNoticeView */
         DurableSecNoticeView: {
             /**
@@ -2969,6 +2979,7 @@ export interface components {
             failure_reason: components["schemas"]["FailureReason"] | null;
             /** Finished At */
             finished_at: string | null;
+            handset_receipt?: components["schemas"]["DurableSecHandsetReceiptView"] | null;
             /**
              * Outbox Id
              * Format: uuid
@@ -9942,6 +9953,7 @@ export interface operations {
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;
+                "X-Nexus-SEC-Handset-View"?: string | null;
                 "X-Nexus-SEC-Notice-Closeout-View"?: string | null;
                 "X-Nexus-SEC-Notice-View"?: string | null;
                 "X-Nexus-SEC-Preparation-View"?: string | null;
@@ -12438,6 +12450,7 @@ export interface operations {
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;
+                "X-Nexus-SEC-Handset-View"?: string | null;
                 "X-Nexus-SEC-Notice-Closeout-View"?: string | null;
                 "X-Nexus-SEC-Notice-View"?: string | null;
                 "X-Nexus-SEC-Preparation-View"?: string | null;
