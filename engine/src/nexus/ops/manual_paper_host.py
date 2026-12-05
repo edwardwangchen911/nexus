@@ -7,14 +7,14 @@ from datetime import datetime
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.market.current_identity import identity_parse_scope
-from nexus.ops.pending_probe import ReadProbeDeadline, probe_stage, trace
+from nexus.ops.pending_probe import ReadProbeDeadline, ReadProbeSaturation, probe_stage, trace
 from nexus.paper.agent_cycle_authority import select_agent_paper_service_calendar_authority
 from nexus.paper.current_preparation_recovery import (
     begin_preparation_effects,
@@ -466,6 +466,8 @@ async def manual_work_pending(settings: EngineSettings, *, account_id: UUID) -> 
     phase = "session_open"
     current = trace.get()
     cancelled = closed = None
+    refused = None
+    closed_saturation = False
     try:
         async with factory.begin() as session:
             try:
@@ -503,6 +505,12 @@ async def manual_work_pending(settings: EngineSettings, *, account_id: UUID) -> 
                         independent_proof_step=current.independent_proof_step,
                         terminal_proof_step=current.terminal_proof_step,
                     )
+                elif (
+                    current is not None
+                    and error is current.refused_baseline_read
+                    and phase == "manual_requests"
+                ):
+                    refused = error
                 _mark_pending_failure(error, phase)
                 raise
             finally:
@@ -511,6 +519,8 @@ async def manual_work_pending(settings: EngineSettings, *, account_id: UUID) -> 
     except (Exception, asyncio.CancelledError) as error:
         if error is cancelled:
             closed = cancelled
+        elif error is refused:
+            closed_saturation = True
         _mark_pending_failure(error, phase)
         raise
     finally:
@@ -518,6 +528,13 @@ async def manual_work_pending(settings: EngineSettings, *, account_id: UUID) -> 
             await factory.kw["bind"].dispose()
             if current is not None:
                 current.closed_cancel = closed
+                if closed_saturation:
+                    end = monotonic()
+                    current.closed_saturation = ReadProbeSaturation(
+                        uuid4(),
+                        int((end - current.since) * 1000),
+                        int((end - current.started) * 1000),
+                    )
         except (Exception, asyncio.CancelledError) as error:
             _mark_pending_failure(error, "engine_dispose")
             raise
