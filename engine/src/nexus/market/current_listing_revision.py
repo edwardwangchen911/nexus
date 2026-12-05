@@ -1,15 +1,17 @@
 """Append-only current listing correction; legacy identity readers remain unchanged."""
 
 import json
-from datetime import datetime
+from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 from pydantic import AwareDatetime
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import Select, bindparam, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql.elements import BindParameter
 
 from nexus.domain.time import require_utc
 from nexus.market.current_identity import (
@@ -66,14 +68,13 @@ def _revision(inputs: IdentityInputs, instrument: Instrument, alias: InstrumentA
     ).hexdigest()
 
 
-async def _base_identity(
-    session: AsyncSession, identity: CurrentCommonStockIdentity, cutoff: datetime
-) -> tuple[Instrument, InstrumentAlias]:
-    member = member_for(identity.symbol)
-    day = cutoff.date()
+def _base_identity_statement() -> Select[tuple[InstrumentAlias, Instrument, bool, bool, Any, Any]]:
+    expected: BindParameter[UUID] = bindparam("expected_instrument_id")
+    symbol: BindParameter[str] = bindparam("ticker")
+    day: BindParameter[date] = bindparam("listing_day")
     other_ticker = aliased(InstrumentAlias)
     expected_instrument_exists = (
-        select(Instrument.id).where(Instrument.id == member.instrument_id).correlate(None).exists()
+        select(Instrument.id).where(Instrument.id == expected).correlate(None).exists()
     )
     conflicting_current_ticker = (
         select(other_ticker.id)
@@ -81,7 +82,7 @@ async def _base_identity(
             other_ticker.id != InstrumentAlias.id,
             other_ticker.alias_type == "ticker",
             or_(
-                other_ticker.symbol == member.symbol,
+                other_ticker.symbol == symbol,
                 other_ticker.instrument_id == InstrumentAlias.instrument_id,
             ),
             other_ticker.valid_from <= day,
@@ -104,30 +105,47 @@ async def _base_identity(
         select(func.jsonb_agg(func.jsonb_build_array(DataSnapshot.source, DataSnapshot.payload)))
         .where(
             DataSnapshot.source.in_((IDENTITY_SOURCE, SOURCE)),
-            DataSnapshot.provider_object_id == f"identity:{identity.symbol}",
+            DataSnapshot.provider_object_id == bindparam("identity_object_id"),
         )
         .correlate(None)
         .scalar_subquery()
     )
-    # Check ticker, identifiers and prior proofs against one statement snapshot.
+    return (
+        select(
+            InstrumentAlias,
+            Instrument,
+            expected_instrument_exists,
+            conflicting_current_ticker,
+            identifiers,
+            previous_proofs,
+        )
+        .outerjoin(Instrument, Instrument.id == InstrumentAlias.instrument_id)
+        .where(
+            InstrumentAlias.alias_type == "ticker",
+            or_(InstrumentAlias.symbol == symbol, InstrumentAlias.instrument_id == expected),
+        )
+    )
+
+
+_BASE_IDENTITY_ROWS = _base_identity_statement()
+
+
+async def _base_identity(
+    session: AsyncSession, identity: CurrentCommonStockIdentity, cutoff: datetime
+) -> tuple[Instrument, InstrumentAlias]:
+    member = member_for(identity.symbol)
+    day = cutoff.date()
+    # Reuse the statement, not the data: each caller reads current identifiers,
+    # ticker conflicts and prior proofs together at its own database snapshot.
     bindings = (
         await session.execute(
-            select(
-                InstrumentAlias,
-                Instrument,
-                expected_instrument_exists,
-                conflicting_current_ticker,
-                identifiers,
-                previous_proofs,
-            )
-            .outerjoin(Instrument, Instrument.id == InstrumentAlias.instrument_id)
-            .where(
-                InstrumentAlias.alias_type == "ticker",
-                or_(
-                    InstrumentAlias.symbol == member.symbol,
-                    InstrumentAlias.instrument_id == member.instrument_id,
-                ),
-            )
+            _BASE_IDENTITY_ROWS,
+            {
+                "expected_instrument_id": member.instrument_id,
+                "ticker": member.symbol,
+                "listing_day": day,
+                "identity_object_id": f"identity:{identity.symbol}",
+            },
         )
     ).all()
     current = [
