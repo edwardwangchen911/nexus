@@ -3,13 +3,14 @@
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import column, select, table, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from nexus.agents.research_stages.catalog import uses_current_stage_schema
 from nexus.agents.research_stages.proof import read_terminal_proof
 from nexus.agents.research_stages.protocol import ProtocolRejected
 from nexus.agents.research_stages.routes import owner, selected_route
+from nexus.jobs.models import JobStatus
 from nexus.monitoring import admission
 from nexus.ops.pending_probe import probe_terminal_proof_step
 from nexus.paper import (
@@ -22,6 +23,8 @@ from nexus.paper import (
 )
 from nexus.persistence.models.monitoring import MonitorTrigger
 from nexus.persistence.models.runtime import Job
+
+_STAGE_ROUTE = table("research_stage_route", column("job_id"), schema="public")
 
 
 async def _zero_call_increment(session: Any, *, run_id: Any, now: Any) -> bool:
@@ -366,28 +369,43 @@ async def _selected_member_settled(
 
 async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
     run_ids = await manual_request._legacy_require_cycle_jobs_settled(session, **kwargs)
-    if not run_ids or (
-        not await uses_current_stage_schema(session)
+    if not run_ids:
+        return
+    current = await uses_current_stage_schema(session)
+    if (
+        not current
         and await session.scalar(text("SELECT to_regclass('research_stage_route')")) is None
     ):
         return
     from types import SimpleNamespace
 
-    jobs = await session.scalars(
-        select(Job).where(Job.payload["run_id"].astext.in_([str(run_id) for run_id in run_ids]))
-    )
-    by_run: dict[str, list[Job]] = {}
-    for job in jobs:
-        by_run.setdefault(str(job.payload["run_id"]), []).append(job)
+    query = select(Job).where(Job.payload["run_id"].astext.in_([str(run_id) for run_id in run_ids]))
+    if current:
+        # A route can only be inserted for a newly prepared, queued job. Read
+        # this negative fact together with terminal Job identity. Every selected
+        # or nonterminal job still enters the normal route and closeout reader.
+        has_route = select(_STAGE_ROUTE.c.job_id).where(_STAGE_ROUTE.c.job_id == Job.id).exists()
+        unselected_terminal = ~has_route & Job.status.in_(
+            (JobStatus.SUCCEEDED, JobStatus.SKIPPED, JobStatus.FAILED, JobStatus.DEAD_LETTER)
+        )
+        rows = await session.execute(query.add_columns(unselected_terminal))
+    else:
+        rows = [(job, False) for job in await session.scalars(query)]
+    by_run: dict[str, list[tuple[Job, bool]]] = {}
+    for job, closed_without_route in rows:
+        by_run.setdefault(str(job.payload["run_id"]), []).append((job, closed_without_route))
     for run_id in run_ids:
         matched = by_run.get(str(run_id), [])
         if len(matched) != 1:
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+        job, closed_without_route = matched[0]
+        if closed_without_route:
+            continue
         await _selected_member_settled(
             session,
             owner_id=kwargs["cycle_id"],
             kind="formal",
-            member=SimpleNamespace(run_id=run_id, job_id=matched[0].id),
+            member=SimpleNamespace(run_id=run_id, job_id=job.id),
             now=kwargs["now"],
             allow_unknown_usage=True,
         )

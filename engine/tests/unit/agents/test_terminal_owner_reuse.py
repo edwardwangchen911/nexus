@@ -335,6 +335,38 @@ async def test_unstaged_public_member_keeps_full_owner_and_unused_guard(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("current_schema", [True, False])
+async def test_cycle_reuses_only_absence_for_already_terminal_jobs(monkeypatch, current_schema):
+    from nexus.agents.research_stages import public
+
+    run_ids = [uuid4(), uuid4()]
+    jobs = [SimpleNamespace(id=uuid4(), payload={"run_id": str(run_id)}) for run_id in run_ids]
+    now = datetime(2026, 11, 16, tzinfo=UTC)
+    cycle_id = uuid4()
+    session = SimpleNamespace(
+        scalar=AsyncMock(return_value="research_stage_route"),
+        scalars=AsyncMock(return_value=jobs),
+        execute=AsyncMock(return_value=[(jobs[0], True), (jobs[1], False)]),
+    )
+    original = AsyncMock(return_value=set(run_ids))
+    selected = AsyncMock()
+    monkeypatch.setattr(public.manual_request, "_legacy_require_cycle_jobs_settled", original)
+    monkeypatch.setattr(public, "uses_current_stage_schema", AsyncMock(return_value=current_schema))
+    monkeypatch.setattr(public, "_selected_member_settled", selected)
+
+    await public._cycle_settled(session, cycle_id=cycle_id, now=now)
+
+    original.assert_awaited_once_with(session, cycle_id=cycle_id, now=now)
+    checked_jobs = {call.kwargs["member"].job_id for call in selected.await_args_list}
+    assert checked_jobs == ({jobs[1].id} if current_schema else {job.id for job in jobs})
+    assert all(call.kwargs["owner_id"] == cycle_id for call in selected.await_args_list)
+    if current_schema:
+        statement = str(session.execute.await_args.args[0])
+        assert "jobs.status IN" in statement and "EXISTS" in statement
+        assert "public.research_stage_route.job_id = jobs.id" in statement
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("companion_selected", [False, True])
 async def test_zero_stage_requires_the_original_route_for_all_three_members(
     monkeypatch, companion_selected
