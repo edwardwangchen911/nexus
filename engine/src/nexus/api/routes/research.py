@@ -36,7 +36,7 @@ from nexus.agents.persistence import (
 from nexus.agents.portfolio_context import PortfolioResearchContext, read_portfolio_context
 from nexus.api.auth import VerifiedServiceActor
 from nexus.api.dependencies import get_settings, require_service_actor, transactional_session
-from nexus.api.durable_sec import read_durable_sec_view
+from nexus.api.durable_sec import read_daily_sec_reviews, read_durable_sec_view
 from nexus.api.errors import ErrorCode, NexusError
 from nexus.api.monitoring_applicability import read_applicability
 from nexus.api.price_check_windows import read_run_price_windows
@@ -190,6 +190,7 @@ def _research_wire(
     include_daily_monitoring_gap: bool = False,
     include_daily_monitoring_partition: bool = False,
     include_daily_sec_input_gap: bool = False,
+    include_daily_sec_reviews: bool = False,
 ) -> JSONResponse:
     # A previous BFF rejects unknown keys. Negotiate the additive fields so
     # either service can roll back independently, including the create receipt.
@@ -205,6 +206,8 @@ def _research_wire(
         content["data"].pop("daily_monitoring_partition", None)
     if not include_daily_sec_input_gap:
         content["data"].pop("daily_sec_input_gap", None)
+    if not include_daily_sec_reviews:
+        content["data"].pop("daily_sec_reviews", None)
     legacy_disclosure = content["data"].get("disclosure_monitoring")
     if legacy_disclosure is not None and not include_sec_notice_closeout:
         for trigger in legacy_disclosure["triggers"]:
@@ -336,6 +339,9 @@ async def get_research_run(
     daily_sec_input_view: Annotated[
         str | None, Header(alias="X-Nexus-Daily-SEC-Input-View")
     ] = None,
+    daily_sec_review_view: Annotated[
+        str | None, Header(alias="X-Nexus-Daily-SEC-Review-View")
+    ] = None,
     actor: VerifiedServiceActor = Depends(require_service_actor),
     session: AsyncSession = Depends(transactional_session),
 ) -> JSONResponse:
@@ -359,6 +365,7 @@ async def get_research_run(
                 include_daily_monitoring_gap=daily_monitoring_view == "1",
                 include_daily_monitoring_partition=daily_monitoring_partition_view == "1",
                 include_daily_sec_input_gap=daily_sec_input_view == "1",
+                include_daily_sec_reviews=daily_sec_review_view == "1",
             ),
             meta=SuccessMetaResponse(request_id=actor.request_id, as_of=run.decision_time),
         ),
@@ -373,6 +380,7 @@ async def get_research_run(
         include_daily_monitoring_gap=daily_monitoring_view == "1",
         include_daily_monitoring_partition=daily_monitoring_partition_view == "1",
         include_daily_sec_input_gap=daily_sec_input_view == "1",
+        include_daily_sec_reviews=daily_sec_review_view == "1",
     )
 
 
@@ -409,6 +417,9 @@ async def get_instrument_research(
     ] = None,
     daily_sec_input_view: Annotated[
         str | None, Header(alias="X-Nexus-Daily-SEC-Input-View")
+    ] = None,
+    daily_sec_review_view: Annotated[
+        str | None, Header(alias="X-Nexus-Daily-SEC-Review-View")
     ] = None,
     actor: VerifiedServiceActor = Depends(require_service_actor),
     session: AsyncSession = Depends(transactional_session),
@@ -456,6 +467,7 @@ async def get_instrument_research(
                 include_daily_monitoring_gap=daily_monitoring_view == "1",
                 include_daily_monitoring_partition=daily_monitoring_partition_view == "1",
                 include_daily_sec_input_gap=daily_sec_input_view == "1",
+                include_daily_sec_reviews=daily_sec_review_view == "1",
             ),
             meta=SuccessMetaResponse(request_id=actor.request_id, as_of=bounded_as_of),
         ),
@@ -470,6 +482,7 @@ async def get_instrument_research(
         include_daily_monitoring_gap=daily_monitoring_view == "1",
         include_daily_monitoring_partition=daily_monitoring_partition_view == "1",
         include_daily_sec_input_gap=daily_sec_input_view == "1",
+        include_daily_sec_reviews=daily_sec_review_view == "1",
     )
 
 
@@ -508,6 +521,7 @@ async def _hydrate_response(
     include_daily_monitoring_gap: bool = False,
     include_daily_monitoring_partition: bool = False,
     include_daily_sec_input_gap: bool = False,
+    include_daily_sec_reviews: bool = False,
 ) -> ResearchRunResponse:
     with (
         identity_parse_scope(),
@@ -599,13 +613,37 @@ async def _hydrate_response(
             if _declares_monitoring(run)
             else None
         )
+        sec_proposal = (
+            response.intent.durable_sec_pending_proposal
+            if include_daily_sec_reviews and response.intent is not None
+            else None
+        )
         daily_context = (
-            await read_frozen_daily_monitoring_context(session, run)
+            await read_frozen_daily_monitoring_context(
+                session, run, include_sec_reviews=sec_proposal is not None
+            )
             if include_daily_monitoring_gap
             or include_daily_monitoring_partition
             or include_daily_sec_input_gap
+            or sec_proposal is not None
             else None
         )
+        daily_sec_reviews = None
+        if (
+            daily_context is not None
+            and daily_context.pending_durable_sec is not None
+            and sec_proposal is not None
+            and output is not None
+        ):
+            daily_sec_reviews = await read_daily_sec_reviews(
+                session,
+                run,
+                output_id=output.id,
+                context=daily_context.pending_durable_sec,
+                proposal=sec_proposal,
+                evidence=response.evidence,
+                now=reader.read_at,
+            )
         partition_view = None
         if include_daily_monitoring_partition and daily_context is not None:
             typed_context = daily_context.pending_monitoring_v2
@@ -663,6 +701,7 @@ async def _hydrate_response(
                     if daily_context is not None and include_daily_sec_input_gap
                     else None
                 ),
+                "daily_sec_reviews": daily_sec_reviews,
                 "inputs": await read_research_inputs(
                     session,
                     snapshot_id=run.data_snapshot_id,

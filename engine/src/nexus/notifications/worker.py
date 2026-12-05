@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.domain.ids import new_uuid7
 from nexus.jobs.models import job_input_hash
@@ -30,6 +31,7 @@ from nexus.notifications.durable_sec_gate import (
 from nexus.outbox.dispatcher import dispatch_outbox_once
 from nexus.outbox.models import Publisher, PublisherSpec
 from nexus.outbox.registry import PublisherRegistry
+from nexus.persistence.models.runtime import OutboxEvent
 from nexus.persistence.session import session_factory
 from nexus.settings import EngineSettings
 
@@ -256,7 +258,7 @@ async def _run_bark_worker(
         )
         condition = notice_claim_condition(consumer=consumer)
 
-        async def guard(session, event):
+        async def guard(session: AsyncSession, event: OutboxEvent) -> bool:
             return await notice_claim_guard(session, event, consumer=consumer)
 
         while True:

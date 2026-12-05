@@ -101,6 +101,25 @@ from nexus.strategy.intents import (
     SynthesisClaimReview,
 )
 
+DURABLE_SEC_DAILY_INSTRUCTIONS = (
+    " Foundation SEC events are a separate frozen pending_durable_sec bundle. "
+    "Event event_id is never a trigger_id. Review every event and its complet"
+    "e declared filing text. "
+    "Only orchestrator proposes durable_sec_pending_proposal, exactly one ite"
+    "m per event_id; "
+    "unsupported effects remain unresolved. Bear and evidence_audit independe"
+    "ntly accept the "
+    "exact proposal hash; portfolio returns durable_sec_pending_adoption_hash"
+    " only after both "
+    "accept and audit supports. Preserve the existing daily_pending trigger r"
+    "eview separately. "
+    "Missing/gap bundle means all three durable_sec_pending fields null; a co"
+    "mpleted daily study "
+    "or newer plan never consumes events. Budget, output/profile and executio"
+    "n limits remain unchanged."
+)
+
+
 STAGES: tuple[tuple[Literal["research", "critique", "synthesis"], tuple[AgentRole, ...]], ...] = (
     ("research", ROLE_ORDER[:5]),
     ("critique", ROLE_ORDER[5:7]),
@@ -1109,22 +1128,8 @@ class StagedCodexCommittee(CodexCommittee):
                     if (row := self._outputs.get(role)) is not None
                     and row.durable_sec_pending_review is not None
                 }
-            payload["instructions"] = cast(str, payload["instructions"]) + (
-                " Foundation SEC events are a separate frozen pending_durable_sec bundle. "
-                "Event event_id is never a trigger_id. Review every event and its complet"
-                "e declared filing text. "
-                "Only orchestrator proposes durable_sec_pending_proposal, exactly one ite"
-                "m per event_id; "
-                "unsupported effects remain unresolved. Bear and evidence_audit independe"
-                "ntly accept the "
-                "exact proposal hash; portfolio returns durable_sec_pending_adoption_hash"
-                " only after both "
-                "accept and audit supports. Preserve the existing daily_pending trigger r"
-                "eview separately. "
-                "Missing/gap bundle means all three durable_sec_pending fields null; a co"
-                "mpleted daily study "
-                "or newer plan never consumes events. Budget, output/profile and executio"
-                "n limits remain unchanged."
+            payload["instructions"] = (
+                cast(str, payload["instructions"]) + DURABLE_SEC_DAILY_INSTRUCTIONS
             )
         if mixed:
             context_refs = tuple(

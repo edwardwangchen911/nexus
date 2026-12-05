@@ -114,6 +114,15 @@ class DailySecInputGap(_StrictAgentSchema):
     issues: tuple[DailySecInputIssue, ...] = Field(max_length=32)
 
 
+class DailySecReviewItem(_StrictAgentSchema):
+    event_id: UUID
+    event_key: str
+    judgment: Literal["addressed", "unresolved"]
+    rationale: str
+    receipt_status: Literal["recorded", "not_recorded", "unverified"]
+    receipt_at: AwareDatetime | None
+
+
 class DailyMonitoringPartitionView(_StrictAgentSchema):
     observed_at: datetime
     included_trigger_ids: tuple[UUID, ...] = Field(min_length=1, max_length=32)
@@ -151,6 +160,7 @@ class ResearchRunResponse(_StrictAgentSchema):
     daily_monitoring_gap: DailyEventGap | None = None
     daily_monitoring_partition: DailyMonitoringPartitionView | None = None
     daily_sec_input_gap: DailySecInputGap | None = None
+    daily_sec_reviews: tuple[DailySecReviewItem, ...] | None = Field(default=None, max_length=32)
     inputs: "ResearchInputsSummary | None" = None
 
 
