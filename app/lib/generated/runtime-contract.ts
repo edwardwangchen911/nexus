@@ -4556,9 +4556,14 @@ export const runtimeContractSchemas = {
             "$ref": "#/components/schemas/NoticeCloseoutReason"
           },
           {
+            "const": "permit_expired",
+            "type": "string"
+          },
+          {
             "type": "null"
           }
-        ]
+        ],
+        "title": "Closeout Reason"
       },
       "device_result": {
         "const": "unknown",

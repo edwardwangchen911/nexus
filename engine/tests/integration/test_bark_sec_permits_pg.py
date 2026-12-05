@@ -170,12 +170,15 @@ async def test_sec_permit_visibility_identity_revocation_and_new_hold(
         "savepoint",
         "nested_discovery",
         "revoke_after_claim",
+        "expired_before_claim",
         "config_drift",
     ],
 )
 async def test_normal_discovery_binds_only_new_accepted_filing(
     migrated_database_url, monkeypatch, tmp_path, case
 ):
+    from helpers.durable_test_clock import DisposableClock
+    from nexus.api.durable_sec import _read_notice
     from nexus.notifications import bark_sec_permits
     from nexus.notifications.bark_sec_permits import (
         issue_permit,
@@ -204,6 +207,11 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
         SecNotificationClaim,
     )
 
+    expiry_clock = (
+        DisposableClock(migrated_database_url) if case == "expired_before_claim" else None
+    )
+    if expiry_clock is not None:
+        migrated_database_url = expiry_clock.uncached_url(migrated_database_url)
     factory, store, captured, pointer, _, client, _ = await setup(
         migrated_database_url, monkeypatch, tmp_path
     )
@@ -436,6 +444,27 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
                 assert row.started_at == started and row.seen_at == beat
             return httpx.Response(200, json={"code": 200})
 
+        if expiry_clock is not None:
+            async with factory.begin() as session:
+                before_expiry = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+                before = await _read_notice(session, event, before_expiry)
+                assert before is not None
+                assert before.status == "queued" and before.closeout_reason is None
+                assert permit is not None
+                at_expiry = await expiry_clock.set(session, permit.expires_at, running=False)
+                captured["clock"][0] = at_expiry
+                await upsert_worker_heartbeat(
+                    session,
+                    queue=QueueName.AGENT_PAPER,
+                    worker_id=host_id,
+                    started_at=started,
+                    process_version=version,
+                    migration_head=CURRENT_MIGRATION_HEAD,
+                    seen_at=at_expiry,
+                )
+                await require_host_admitting(session, pointer.account_id)
+
+        expiry_worker_clock = {"clock": expiry_clock.now} if expiry_clock is not None else {}
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
             assert await run_bark_worker(legacy, run_forever=False, client=transport) == 0
             wrong = BarkSecWorkerSettings.model_validate(
@@ -443,11 +472,22 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
             )
             assert await run_bark_sec_worker(wrong, run_forever=False, client=transport) == 0
             total = await run_bark_sec_worker(
-                worker, run_forever=False, client=transport, verify_config=config_guard
+                worker,
+                run_forever=False,
+                client=transport,
+                verify_config=config_guard,
+                **expiry_worker_clock,
             )
-            assert total == int(should_bind)
+            assert total == int(should_bind and expiry_clock is None)
             assert await run_bark_sec_worker(worker, run_forever=False, client=transport) == 0
         assert posts == (["/push"] if case == "current" else [])
+        if expiry_clock is not None:
+            async with factory() as session:
+                final = await session.get(OutboxEvent, claim.outbox_id)
+                attempt = await session.scalar(select(OutboxDeliveryAttempt))
+                assert final.status == "queued" and final.attempt_count == 0 and attempt is None
+                notice = await _read_notice(session, event, expiry_clock.now())
+                assert notice is not None and notice.closeout_reason == "permit_expired"
         if case in {"revoke_after_claim", "config_drift"}:
             assert claimed == ([claim.outbox_id] if case == "revoke_after_claim" else [])
             async with factory() as session:
