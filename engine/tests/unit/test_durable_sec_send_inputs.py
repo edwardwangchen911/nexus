@@ -32,6 +32,7 @@ async def test_current_html_metadata_matches_across_versioned_reader_models(
         plan_id=None,
         event_key=f"sec:0000123456:{entry.accession_number}",
         entry=entry.model_dump(mode="json"),
+        observation_only=False,
     )
     index = SimpleNamespace(
         instrument_id=instrument,
@@ -61,3 +62,15 @@ async def test_current_html_metadata_matches_across_versioned_reader_models(
     else:
         with pytest.raises(ValueError, match="SEC_RESEARCH_PERMISSION_INVALID"):
             await inputs.verify_send_inputs(session, UUID(int=4))
+
+
+@pytest.mark.asyncio
+async def test_observation_only_scope_is_rejected_before_current_originals_are_read():
+    rows = SimpleNamespace(mappings=lambda: [{"observation_only": True}])
+    session = SimpleNamespace(execute=AsyncMock(return_value=rows), scalar=AsyncMock())
+
+    with pytest.raises(ValueError, match="SEC_RESEARCH_PERMISSION_INVALID"):
+        await inputs.verify_send_inputs(session, UUID(int=4))
+
+    session.execute.assert_awaited_once()
+    session.scalar.assert_not_awaited()

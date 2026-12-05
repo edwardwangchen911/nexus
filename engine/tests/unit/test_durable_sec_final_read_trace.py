@@ -3,10 +3,12 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import httpx
 import pytest
+from nexus.agents.research_stages import routes
 from nexus.monitoring import durable_sec_permission as permission
 from nexus.monitoring import durable_sec_send_inputs as inputs
 from nexus.persistence.models.data import DataSnapshot
@@ -48,6 +50,7 @@ async def test_final_source_read_wait_cannot_send_expired_headers(monkeypatch, e
         plan_id=plan_id,
         event_key="sec:0000123456:0000123456-26-000001",
         entry=entry.model_dump(mode="json"),
+        observation_only=False,
     )
     sessions, source_reads, received, handlers = [], [], [], []
 
@@ -115,6 +118,7 @@ async def test_final_source_read_wait_cannot_send_expired_headers(monkeypatch, e
                 clock[0] += timedelta(seconds=2)
         return True
 
+    monkeypatch.setattr(routes, "stage_send_account", AsyncMock(return_value=None))
     monkeypatch.setattr(inputs, "configured_exhibit_store", lambda session: object())
     monkeypatch.setattr(inputs, "read_durable_index_capture", strong_reader)
     monkeypatch.setattr(inputs, "disclosure_source_current", current_source)
