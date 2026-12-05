@@ -2,10 +2,12 @@
 
 import argparse
 import json
+import os
 import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
@@ -138,6 +140,9 @@ async def accept_fixture_notices(database_url, day, event_ids):
 async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
     migrated_database_url, monkeypatch, tmp_path, resolution
 ):
+    browser_root = (
+        os.environ.get("NEXUS_TEST_MONITOR_BROWSER_DIR") if resolution == "collected" else None
+    )
     adopted_graphic = resolution == "adopted_graphic"
     competing_event_claim = resolution in {
         "newer_failed_run_after_claim",
@@ -1009,6 +1014,36 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                     await db.scalar(select(func.count()).select_from(SecNotificationClaim))
                     == claims
                 )
+        if browser_root:
+            from helpers.monitoring_readview_browser import verify_monitoring_browser
+            from helpers.paper_api import app
+
+            assert addressed_event is not None and pending_event is not None
+            destination = Path(browser_root).resolve() / "sec-daily-receipts"
+            destination.mkdir(parents=True, exist_ok=False)
+            (destination / "ready.json").write_text(
+                json.dumps(
+                    {
+                        "run_id": str(target.id),
+                        "instrument_id": str(pointer.instrument_id),
+                        "reviews": list(reviewed.values()),
+                        "recorded_event_key": addressed_event.event_key,
+                        "unresolved_event_key": pending_event.event_key,
+                    }
+                )
+            )
+            application = app(url, now=read_at)
+            try:
+                with monkeypatch.context() as browser:
+                    browser.setattr("nexus.api.routes.research.utc_now", lambda: read_at)
+                    await verify_monitoring_browser(
+                        application,
+                        directory=destination,
+                        spec_path="tests/e2e/sec-daily-receipts-live.spec.ts",
+                    )
+            finally:
+                await application.state.session_factory.kw["bind"].dispose()
+
         stages = ["research", "critique", "synthesis"]
         assert calls == stages * 3
         assert seen == ([] if missing_index or late_content else stages)
