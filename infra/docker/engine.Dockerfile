@@ -1,6 +1,8 @@
 ARG NEXUS_ENGINE_BASE_IMAGE=python:3.12-slim@sha256:2c941e860699f878900b0edc2403613c234d4b32eda3cc9fa7036991a2a63c4a
 FROM ${NEXUS_ENGINE_BASE_IMAGE}
 
+LABEL org.nexus.bark-sec-contract="v1"
+
 WORKDIR /app
 COPY infra/docker/uv-requirements.txt /tmp/uv-requirements.txt
 RUN python -m pip install --no-cache-dir --require-hashes -r /tmp/uv-requirements.txt \

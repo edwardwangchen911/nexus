@@ -12,20 +12,32 @@ from uuid import UUID
 import httpx
 from sqlalchemy import func, or_, select
 from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.snapshots import prepare_research_snapshot
-from nexus.jobs.provider_collection import RawEvidenceStore, collect_sec_filings
+from nexus.jobs.provider_collection import (
+    RawEvidenceStore,
+    _submission_metadata,
+    collect_sec_filings,
+)
 from nexus.market.object_store import S3ProviderEvidenceStore
 from nexus.market.scope import US_EQUITY_EXCHANGES
 from nexus.persistence.models.market import Instrument, InstrumentAlias
 from nexus.persistence.session import session_factory
 from nexus.providers.http import AllowedOrigin, FixedOriginHttpClient, HttpRequestPolicy
-from nexus.providers.sec import SecCompanyFactsClient, SecInstrumentIdentity
+from nexus.providers.sec import (
+    SecCompanyFactsClient,
+    SecInstrumentIdentity,
+    SecRawDocument,
+    is_canonical_sec_accession_number,
+)
 from nexus.providers.sec_http import SecHttpTransport
 from nexus.providers.settings import ProviderWorkerSettings
+from nexus.research.durable_sec_index_storage import read_durable_index_capture
 from nexus.research.sec_amendment_storage import AmendmentStore, persist_amendment
 from nexus.research.sec_amendments import SecAmendmentDisclosure
 from nexus.research.sec_disclosures import SecDisclosure, disclosure_excerpt, persist_disclosure
+from nexus.research.sec_exhibit_storage import _read_identity
 from nexus.research.sec_fact_projection import SavedSecEvidenceReader, append_saved_sec_facts
 from nexus.research.sec_funds import fetch_fund_disclosure, resolve_fund
 from nexus.settings import EngineSettings
@@ -85,21 +97,188 @@ class _IdentityTransport(SecHttpTransport):
                 ),
                 content=payload,
             )
-            doc = json.loads(payload)
-            tickers, exchanges = doc.get("tickers"), doc.get("exchanges")
-            if (
-                str(doc.get("cik")).zfill(10) != self.identity.cik
-                or not isinstance(tickers, list)
-                or not isinstance(exchanges, list)
-                or len(tickers) != len(exchanges)
-                or (self.identity.symbol, self.identity.exchange)
-                not in {
-                    (ticker, _EXCHANGES.get(exchange))
-                    for ticker, exchange in zip(tickers, exchanges, strict=True)
-                }
-            ):
-                raise ValueError("SEC_LOCAL_ISSUER_MISMATCH")
+            _require_submissions_identity(payload, self.identity)
         return payload
+
+
+def _require_submissions_identity(payload: bytes, identity: SecInstrumentIdentity) -> None:
+    doc = json.loads(payload)
+    tickers, exchanges = doc.get("tickers"), doc.get("exchanges")
+    if (
+        str(doc.get("cik")).zfill(10) != identity.cik
+        or not isinstance(tickers, list)
+        or not isinstance(exchanges, list)
+        or len(tickers) != len(exchanges)
+        or (identity.symbol, identity.exchange)
+        not in {
+            (ticker, _EXCHANGES.get(exchange))
+            for ticker, exchange in zip(tickers, exchanges, strict=True)
+        }
+    ):
+        raise ValueError("SEC_LOCAL_ISSUER_MISMATCH")
+
+
+async def import_captured_sec_filing(
+    session: AsyncSession,
+    *,
+    store: RawEvidenceStore,
+    identity: SecInstrumentIdentity,
+    company_facts: SecRawDocument,
+    submissions: SecRawDocument,
+    accession: str,
+    filed_at: datetime,
+) -> tuple[int, int]:
+    """Persist one latest financial filing using the normal immutable fact collector."""
+    if not is_canonical_sec_accession_number(accession):
+        raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
+    _require_submissions_identity(submissions.raw_payload, identity)
+    company = json.loads(company_facts.raw_payload)
+    if not isinstance(company, dict) or str(company.get("cik")).zfill(10) != identity.cik:
+        raise ValueError("SEC_LOCAL_ISSUER_MISMATCH")
+    return await collect_sec_filings(
+        session,
+        client=None,
+        store=store,
+        instruments=(identity,),
+        latest_only=True,
+        captured=(company_facts, submissions),
+        exact_accession=accession,
+        saved_filed_at=filed_at,
+    )
+
+
+async def import_saved_sec_filing(
+    settings: EngineSettings,
+    *,
+    capture_id: UUID,
+    accession: str,
+    company_facts_uri: str,
+    submissions_uri: str,
+) -> dict[str, object]:
+    """Recover a filing from exact local versions written by the SEC collector."""
+    if not settings.database_url or make_url(settings.database_url).host not in _LOOPBACK:
+        raise ValueError("SEC_LOCAL_DATABASE_REQUIRED")
+    if urlsplit(settings.object_store_endpoint or "").hostname not in _LOOPBACK:
+        raise ValueError("SEC_LOCAL_OBJECT_STORE_REQUIRED")
+    store = S3ProviderEvidenceStore(settings, disable_environment_proxies=True)
+    factory = session_factory(settings)
+    try:
+        async with factory.begin() as session:
+            now = await session.scalar(select(func.clock_timestamp()))
+            if not isinstance(now, datetime):
+                raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
+            _, capture = await read_durable_index_capture(
+                session, store, snapshot_id=capture_id, as_of=now
+            )
+            scope = [
+                entry
+                for entry in capture.metadata_entries
+                if entry.accession_number == accession and entry.form in {"10-K", "10-Q"}
+            ]
+            if len(scope) != 1 or any(
+                issue.accession_number == accession for issue in capture.issues
+            ):
+                raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
+            filing = scope[0]
+            if max(
+                (entry.accepted_at, entry.accession_number)
+                for entry in capture.metadata_entries
+                if entry.form == filing.form
+            ) != (filing.accepted_at, filing.accession_number):
+                raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
+            proof = await _read_identity(
+                session, store, snapshot_id=capture.index.identity_snapshot_id, as_of=now
+            )
+            instrument = await session.get(Instrument, capture.index.instrument_id)
+            if (
+                instrument is None
+                or instrument.asset_type not in {"equity", "common_stock", "equity_etf"}
+                or instrument.currency != "USD"
+                or instrument.exchange not in US_EQUITY_EXCHANGES
+            ):
+                raise ValueError("SEC_LOCAL_US_INSTRUMENT_REQUIRED")
+            issuer = capture.index.issuer_cik
+            identity = SecInstrumentIdentity(
+                capture.index.instrument_id,
+                issuer,
+                proof.identity.symbol,
+                proof.identity.exchange,
+                instrument.currency,
+            )
+            facts_key, submissions_key = _saved_financial_archive_keys(
+                company_facts_uri,
+                submissions_uri,
+                prefix=settings.object_store_prefix,
+                issuer=issuer,
+                today=now.date(),
+            )
+            facts_raw = await store.read_raw(facts_key, uri=company_facts_uri)
+            submissions_raw = await store.read_raw(submissions_key, uri=submissions_uri)
+            for key, raw in ((facts_key, facts_raw), (submissions_key, submissions_raw)):
+                if not key.endswith(f"/{sha256(raw).hexdigest()}.json"):
+                    raise ValueError("SEC_SAVED_FILING_HASH_MISMATCH")
+            recent = json.loads(submissions_raw)["filings"]["recent"]
+            filing_dates = [
+                reported
+                for key, reported in zip(
+                    recent["accessionNumber"], recent["filingDate"], strict=True
+                )
+                if key == accession
+            ]
+            if _submission_metadata((submissions_raw,)).get(accession) != (
+                filing.accepted_at,
+                filing.form,
+            ) or filing_dates != [filing.filed_at.date().isoformat()]:
+                raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
+            # now bounds this local archive read. It never replaces the SEC
+            # acceptance timestamp or the database creation time of new facts.
+            created, replayed = await import_captured_sec_filing(
+                session,
+                store=store,
+                identity=identity,
+                company_facts=SecRawDocument(raw_payload=facts_raw, received_at=now),
+                submissions=SecRawDocument(raw_payload=submissions_raw, received_at=now),
+                accession=accession,
+                filed_at=filing.filed_at,
+            )
+        return {
+            "status": "SEC_SAVED_FILING_IMPORTED",
+            "accession": accession,
+            "verified_capture_id": str(capture_id),
+            "company_facts_sha256": sha256(facts_raw).hexdigest(),
+            "submissions_sha256": sha256(submissions_raw).hexdigest(),
+            "filings_created": created,
+            "filings_replayed": replayed,
+            "provider_requests": 0,
+            "model_requests": 0,
+            "execution_locked": True,
+        }
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+def _saved_financial_archive_keys(
+    facts_uri: str,
+    submissions_uri: str,
+    *,
+    prefix: str,
+    issuer: str,
+    today: date,
+) -> tuple[str, str]:
+    def resolve(uri: str, label: str) -> tuple[str, str]:
+        key = urlsplit(uri).path.removeprefix(f"/{prefix}/")
+        match = re.fullmatch(
+            rf"raw/sec/(\d{{4}}/\d{{2}}/\d{{2}})/{label}/[a-f0-9]{{64}}\.json", key
+        )
+        if match is None:
+            raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
+        return key, match[1]
+
+    facts, facts_day = resolve(facts_uri, f"companyfacts-{issuer}")
+    submissions, submissions_day = resolve(submissions_uri, f"submissions-{issuer}-0")
+    if facts_day != submissions_day or date.fromisoformat(facts_day.replace("/", "-")) > today:
+        raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
+    return facts, submissions
 
 
 async def project_saved_sec_facts(

@@ -676,6 +676,7 @@ def main() -> int:
             "refresh-research",
             "refresh-disclosure",
             "refresh-fund",
+            "import-saved-sec-filing",
             "project-sec-facts",
             "import-sec-exhibit",
             "admit-research",
@@ -713,6 +714,9 @@ def main() -> int:
     parser.add_argument("--instrument-id", type=UUID)
     parser.add_argument("--news-evidence-id", type=UUID)
     parser.add_argument("--filing-id", type=UUID)
+    parser.add_argument("--sec-financial-capture", type=UUID)
+    parser.add_argument("--sec-companyfacts-uri")
+    parser.add_argument("--sec-financial-submissions-uri")
     parser.add_argument("--identity-snapshot-id", type=UUID)
     parser.add_argument("--quarter-metrics", action="store_true")
     parser.add_argument("--aggregate-input-tokens", type=int, choices=(64000, 96000), default=64000)
@@ -894,6 +898,21 @@ def main() -> int:
                 raise ValueError("SEC_EXHIBIT_ARGUMENTS_INVALID")
         elif args.quarter_metrics or any(p is not None for p in exhibit_arguments):
             raise ValueError("SEC_EXHIBIT_ARGUMENTS_INVALID")
+        financial_archives = (
+            args.sec_financial_capture,
+            args.sec_companyfacts_uri,
+            args.sec_financial_submissions_uri,
+        )
+        if args.action == "import-saved-sec-filing":
+            if (
+                not all(value is not None for value in financial_archives)
+                or args.accession is None
+                or args.instrument_id is not None
+                or args.as_of is not None
+            ):
+                raise ValueError("SEC_SAVED_FILING_ARGUMENTS_INVALID")
+        elif any(value is not None for value in financial_archives):
+            raise ValueError("SEC_SAVED_FILING_ARGUMENTS_INVALID")
         if args.filing_id is not None and args.action != "project-sec-facts":
             raise ValueError("SEC_FACT_PROJECTION_ARGUMENTS_INVALID")
         if args.action == "project-sec-facts" and (
@@ -953,6 +972,7 @@ def main() -> int:
                 "refresh-research",
                 "refresh-disclosure",
                 "refresh-fund",
+                "import-saved-sec-filing",
                 "project-sec-facts",
                 "import-sec-exhibit",
                 "admit-research",
@@ -1055,6 +1075,18 @@ def main() -> int:
                     fund_accession=args.accession,
                 )
             )
+        elif args.action == "import-saved-sec-filing":
+            from nexus.ops.sec_local import import_saved_sec_filing
+
+            result = asyncio.run(
+                import_saved_sec_filing(
+                    settings,
+                    capture_id=args.sec_financial_capture,
+                    accession=args.accession,
+                    company_facts_uri=args.sec_companyfacts_uri,
+                    submissions_uri=args.sec_financial_submissions_uri,
+                )
+            )
         elif args.action == "project-sec-facts":
             from nexus.ops.sec_local import project_saved_sec_facts
 
@@ -1109,6 +1141,12 @@ def main() -> int:
             and str(error).startswith(("OPENAI_", "SEC_", "CODEX_"))
             else type(error).__name__
         )
+        if (
+            args.action in {"refresh-research", "import-saved-sec-filing"}
+            and isinstance(error, RuntimeError)
+            and error.args == ("SEC_EVIDENCE_CONFLICT",)
+        ):
+            code = "SEC_EVIDENCE_CONFLICT"
         if args.action == "save-key":
             # Even a credential-bearing ValueError with an OPENAI_ prefix must
             # not escape this entry. Only our fixed local refusal codes are safe.

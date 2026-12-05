@@ -3,7 +3,7 @@
 from datetime import date, datetime
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import CheckConstraint, FetchedValue, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -115,6 +115,44 @@ class SecNotificationClaim(ImmutableCreatedAt, Base):
     legacy_trigger_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("research_monitor_triggers.id", deferrable=True, initially="DEFERRED")
     )
+
+
+class BarkSecNoticePermit(ImmutableCreatedAt, Base):
+    __tablename__ = "bark_sec_notice_permits"
+    __table_args__ = (
+        CheckConstraint("created_at < expires_at", name="expiry"),
+        CheckConstraint("recipient_digest ~ '^[0-9a-f]{64}$'", name="recipient_digest"),
+        CheckConstraint("consumer_digest ~ '^[0-9a-f]{64}$'", name="consumer_digest"),
+        CheckConstraint("hold_digest ~ '^[0-9a-f]{64}$'", name="hold_digest"),
+        CheckConstraint("issuing_xid ~ '^[1-9][0-9]{0,19}$'", name="issuing_xid"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    rule_id: Mapped[UUID] = mapped_column(ForeignKey("sec_monitor_rules.id"), index=True)
+    recipient_digest: Mapped[str] = mapped_column(String(64))
+    consumer_digest: Mapped[str] = mapped_column(String(64))
+    hold_digest: Mapped[str] = mapped_column(String(64))
+    issuing_xid: Mapped[str] = mapped_column(String(20), server_default=FetchedValue())
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
+
+    @property
+    def effective_at(self) -> datetime:
+        return self.created_at
+
+
+class BarkSecNoticeRevocation(ImmutableCreatedAt, Base):
+    __tablename__ = "bark_sec_notice_revocations"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    permit_id: Mapped[UUID] = mapped_column(ForeignKey("bark_sec_notice_permits.id"), unique=True)
+
+
+class BarkSecNoticeBinding(ImmutableCreatedAt, Base):
+    __tablename__ = "bark_sec_notice_bindings"
+
+    outbox_id: Mapped[UUID] = mapped_column(ForeignKey("outbox_events.id"), primary_key=True)
+    discovery_id: Mapped[UUID] = mapped_column(ForeignKey("sec_discovery_events.id"), unique=True)
+    permit_id: Mapped[UUID] = mapped_column(ForeignKey("bark_sec_notice_permits.id"), index=True)
 
 
 class SecAutoIncrementDayClaim(ImmutableCreatedAt, Base):

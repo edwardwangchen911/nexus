@@ -8,6 +8,7 @@ import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic_ns
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select, text
@@ -70,31 +71,14 @@ def require_monitor_replacement_process_quiescence() -> None:
 
 
 def require_research_bark_disabled(env_file: Path) -> None:
-    """The old notifier must also stay disabled when started from its saved container."""
+    """Keep the old notifier inert and recognize only the prospective SEC sender."""
     contents = env_file.read_bytes()
     assignments = re.findall(rb"(?m)^[ \t]*(?:export[ \t]+)?NEXUS_BARK_ENABLED[ \t]*=", contents)
     if len(assignments) != 1 or re.search(rb"(?m)^NEXUS_BARK_ENABLED=false\r?$", contents) is None:
         raise ValueError("AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED")
     docker = shutil.which("docker") or "/Applications/Docker.app/Contents/Resources/bin/docker"
-    rows = subprocess.check_output(
-        [
-            docker,
-            "ps",
-            "-aq",
-            "--filter",
-            "label=com.docker.compose.project=nexus-fosun-live",
-            "--filter",
-            "label=com.docker.compose.service=bark-notifications",
-        ],
-        text=True,
-        timeout=5,
-    ).splitlines()
-    for identity in rows:
-        if re.fullmatch(r"[a-f0-9]{6,64}", identity) is None:
-            raise ValueError("AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED")
-        (target,) = json.loads(
-            subprocess.check_output([docker, "inspect", identity], text=True, timeout=5)
-        )
+    for identity in _bark_container_ids(docker, "bark-notifications"):
+        target = _bark_inspect(docker, identity)
         flags = [
             value for value in target["Config"]["Env"] if value.startswith("NEXUS_BARK_ENABLED=")
         ]
@@ -104,6 +88,77 @@ def require_research_bark_disabled(env_file: Path) -> None:
             or target["HostConfig"]["RestartPolicy"]["Name"] not in {"", "no"}
         ):
             raise ValueError("AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED")
+    for identity in _bark_container_ids(docker, "bark-sec-notifications"):
+        target = _bark_inspect(docker, identity)
+        if target["State"]["Running"] is not False or target["HostConfig"]["RestartPolicy"][
+            "Name"
+        ] not in {"", "no"}:
+            _require_independent_bark_container(docker, target)
+
+
+def _bark_container_ids(docker: str, service: str) -> list[str]:
+    rows = subprocess.check_output(
+        [
+            docker,
+            "ps",
+            "-aq",
+            "--filter",
+            "label=com.docker.compose.project=nexus-fosun-live",
+            "--filter",
+            f"label=com.docker.compose.service={service}",
+        ],
+        text=True,
+        timeout=5,
+    ).splitlines()
+    if any(re.fullmatch(r"[a-f0-9]{6,64}", identity) is None for identity in rows):
+        raise ValueError("AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED")
+    return rows
+
+
+def _bark_inspect(docker: str, identity: str) -> dict[str, Any]:
+    (target,) = json.loads(
+        subprocess.check_output([docker, "inspect", identity], text=True, timeout=5)
+    )
+    if not isinstance(target, dict):
+        raise ValueError("AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED")
+    return target
+
+
+def _require_independent_bark_container(docker: str, target: dict[str, Any]) -> None:
+    config = target["Config"]
+    host = target["HostConfig"]
+    labels = config.get("Labels") or {}
+    network = re.fullmatch(r"container:([a-f0-9]{64})", host.get("NetworkMode", ""))
+    mounts = target.get("Mounts", [])
+    if (
+        target["State"]["Running"] is not True
+        or labels.get("com.docker.compose.project") != "nexus-fosun-live"
+        or labels.get("com.docker.compose.service") != "bark-sec-notifications"
+        or labels.get("org.nexus.bark-sec-contract") != "v1"
+        or re.fullmatch(r"sha256:[a-f0-9]{64}", config.get("Image", "")) is None
+        or config.get("Image") != target.get("Image")
+        or config.get("Entrypoint") not in (None, [])
+        or config.get("Cmd")
+        != ["nexus-engine-bark-sec", "--config", "/run/nexus/bark-sec/worker.json", "run"]
+        or re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", config.get("User", "")) is None
+        or any(value.startswith("NEXUS_BARK_") for value in config.get("Env", []))
+        or host.get("ReadonlyRootfs") is not True
+        or host["RestartPolicy"]["Name"] not in {"", "no"}
+        or network is None
+        or len(mounts) != 1
+        or mounts[0].get("Type") != "bind"
+        or mounts[0].get("Destination") != "/run/nexus/bark-sec"
+        or mounts[0].get("RW") is not False
+    ):
+        raise ValueError("AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED")
+    server = _bark_inspect(docker, network[1])
+    server_labels = server["Config"].get("Labels") or {}
+    if (
+        server.get("Id") != network[1]
+        or server_labels.get("com.docker.compose.project") != "nexus-fosun-live"
+        or server_labels.get("com.docker.compose.service") != "bark-server"
+    ):
+        raise ValueError("AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED")
 
 
 async def inspect_monitor_replacement(
