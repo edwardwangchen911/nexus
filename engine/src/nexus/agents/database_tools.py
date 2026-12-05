@@ -8,6 +8,7 @@ from datetime import date, datetime
 from typing import cast
 from uuid import UUID
 
+from pydantic import ValidationError
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -32,6 +33,7 @@ from nexus.market.price_bar_authority import (
     SOURCE_POLICY_V2_ID,
     prepare_price_bar_set,
 )
+from nexus.monitoring.disclosure_context import DISCLOSURE_REVIEW_TARGET, DisclosureReviewTarget
 from nexus.persistence.models.agents import (
     AgentDataSnapshotEvidenceRecord,
     AgentResearchRunRecord,
@@ -393,6 +395,23 @@ class _BoundDatabaseExecutors:
                 for record in self._evidence
             ],
         )
+        if (
+            snapshot is not None
+            and paper_context_value is not None
+            and paper_context_id in self._evidence_ids
+            and paper_context_value.disclosure_monitoring is not None
+            and paper_context_value.disclosure_monitoring.ready
+            and DISCLOSURE_REVIEW_TARGET in snapshot.payload
+        ):
+            try:
+                target = DisclosureReviewTarget.model_validate(
+                    snapshot.payload[DISCLOSURE_REVIEW_TARGET]
+                )
+            except ValidationError:
+                pass
+            else:
+                if target.next_market_open_at > self._decision_time:
+                    result = {**result, DISCLOSURE_REVIEW_TARGET: target.model_dump(mode="json")}
         if monitor_context is not None:
             from nexus.monitoring.mixed_context import MixedMonitorContext, model_view
 

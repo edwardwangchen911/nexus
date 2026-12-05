@@ -3,6 +3,7 @@
 import json
 from datetime import timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import pytest
 from nexus.agents import codex_staged
@@ -85,6 +86,8 @@ async def produce(
     disclosure=False,
     disclosure_rejected=None,
     disclosure_fault=None,
+    next_session_days=None,
+    sec_expiry_offset=None,
 ):
     request, evidence, prompts = _authority()
     prompts = dict(prompts)
@@ -117,6 +120,13 @@ async def produce(
     }
     if disclosure_fault == "missing_baseline":
         disclosure_context.update(baseline=None, gap_reason="SEC_BASELINE_MISSING")
+    next_open = (
+        (request.decision_time + timedelta(days=next_session_days)).replace(
+            hour=14, minute=30, second=0, microsecond=0
+        )
+        if next_session_days is not None
+        else None
+    )
     seen = []
     proposal = None
 
@@ -207,6 +217,10 @@ async def produce(
                             else baseline["snapshot_hash"],
                             "citations": [1],
                         }
+                        if next_open is not None and sec_expiry_offset is not None:
+                            row["disclosure_proposal"]["valid_until"] = (
+                                next_open + sec_expiry_offset
+                            ).isoformat()
             elif stage == "critique":
                 for row in body["roles"]:
                     row["daily_pending_review"] = None
@@ -249,6 +263,14 @@ async def produce(
                 }
             ]
         }
+        if next_open is not None:
+            value["security_snapshot"]["disclosure_review_target"] = {
+                "calendar_authority_id": str(UUID(int=40)),
+                "next_session": next_open.astimezone(ZoneInfo("America/New_York"))
+                .date()
+                .isoformat(),
+                "next_market_open_at": next_open.isoformat(),
+            }
         return value
 
     monkeypatch.setattr(committee, "_inputs", inputs)
@@ -547,6 +569,57 @@ async def test_v10_capacity_reserves_disclosure_proposal_and_both_reviews(monkey
 async def test_v10_global_audit_veto_cannot_be_overridden_by_disclosure_adoption(monkeypatch):
     intent, _, _ = await produce(monkeypatch, disclosure=True, vote="oppose")
     assert intent.disclosure_proposal is None and intent.monitoring_proposal is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "next_session_days,vote,sec_expiry_offset",
+    [
+        (3, "support", None),
+        (3, "support", timedelta(0)),
+        (3, "support", timedelta(minutes=5)),
+        (4, "abstain", timedelta(minutes=5)),
+    ],
+)
+async def test_sec_calendar_target_guides_the_new_proposal_without_overriding_it(
+    monkeypatch, next_session_days, vote, sec_expiry_offset
+):
+    from datetime import datetime
+
+    from nexus.monitoring.reconciliation import can_retain_plan
+
+    captured = {}
+    intent, outputs, seen = await produce(
+        monkeypatch,
+        disclosure=True,
+        next_session_days=next_session_days,
+        vote=vote,
+        sec_expiry_offset=sec_expiry_offset,
+        capture=captured,
+    )
+    assert len(seen) == 3
+    for payload in seen:
+        target = payload["frozen_inputs"]["security_snapshot"]["disclosure_review_target"]
+        assert (target["next_market_open_at"][:10]) == target["next_session"]
+        assert "disclosure_review_target" in payload["instructions"]
+        assert "strictly later than next_market_open_at" in payload["instructions"]
+    original = outputs[2].disclosure_proposal
+    next_open = datetime.fromisoformat(target["next_market_open_at"])
+    expected = (
+        next_open + sec_expiry_offset
+        if sec_expiry_offset is not None
+        else intent.decision_time + timedelta(days=2)
+    )
+    assert original.valid_until == expected
+    assert (intent.disclosure_proposal is not None) == (vote == "support")
+    evidence = captured["evidence"][:1]
+    assert can_retain_plan(
+        prior_evidence=evidence,
+        current_evidence=evidence,
+        valid_until=original.valid_until,
+        now=next_open,
+        vetoed=vote != "support",
+    ) is (vote == "support" and sec_expiry_offset == timedelta(minutes=5))
 
 
 @pytest.mark.asyncio

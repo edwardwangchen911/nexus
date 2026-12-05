@@ -164,6 +164,7 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
 
     at = datetime(2026, 11, 11, 15, tzinfo=UTC)
     sessions = (datetime(2026, 11, 12, 15, tzinfo=UTC), datetime(2026, 11, 13, 15, tzinfo=UTC))
+    following_open = datetime(2026, 11, 16, 14, 30, tzinfo=UTC)
     assert all(t < datetime.now(UTC) and t.weekday() < 5 for t in sessions)
     controller = DisposableClock(migrated_database_url)
     url = controller.uncached_url(migrated_database_url)
@@ -294,7 +295,7 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                         market_open_at=session.replace(hour=14, minute=30),
                         market_close_at=session.replace(hour=21),
                     )
-                    for session in sessions
+                    for session in (*sessions, following_open)
                 )
         day = (sessions[-1] if collected else at) + timedelta(minutes=20)
         captured["clock"][0] = day
@@ -572,6 +573,14 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 target.data_snapshot_id,
             )
             paper = snapshot.payload["agent_paper_context"]
+            if second_event is not None:
+                review_target = snapshot.payload["disclosure_review_target"]
+                assert review_target == {
+                    "calendar_authority_id": str(CALENDAR_ID),
+                    "next_session": following_open.date().isoformat(),
+                    "next_market_open_at": following_open.isoformat().replace("+00:00", "Z"),
+                }
+                assert "disclosure_review_target" not in paper
             assert paper.get("pending_monitoring_v2") is None
             if legacy_batch_gap:
                 assert paper["pending_monitoring_v2_gap"]["reason"] == "MONITOR_CONTENT_MISSING"
@@ -663,6 +672,11 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
             has_event = payload.get("durable_sec_pending_context_hash") is not None
             if has_event:
                 seen.append(payload["stage"])
+                if second_event is not None:
+                    assert (
+                        payload["frozen_inputs"]["security_snapshot"]["disclosure_review_target"]
+                        == review_target
+                    )
             for role in body.get("roles", ()):
                 role["vote"] = "support"
             reference = next(
