@@ -14,6 +14,7 @@ from nexus.api.schemas.durable_sec import (
     DurableSecCheckView,
     DurableSecCollectionView,
     DurableSecEventView,
+    DurableSecHandsetReceiptView,
     DurableSecNoticeView,
     DurableSecPreparationRejection,
     DurableSecResearchStatus,
@@ -24,6 +25,7 @@ from nexus.monitoring.durable_sec_contracts import ACCEPTED_CUTOFF_EVALUATION, D
 from nexus.monitoring.durable_sec_refreeze import ACTION as REFREEZE_ACTION
 from nexus.monitoring.durable_sec_refreeze import SCHEMA as REFREEZE_SCHEMA
 from nexus.notifications.durable_sec import DURABLE_SEC_EVENT, DurableSecNotification
+from nexus.notifications.handset_receipts import eligible_attempt, read_handset_confirmation
 from nexus.outbox.failure import FailureReason, read_delivery_failure
 from nexus.paper.research_request import read_research_manifest
 from nexus.persistence.models.agents import AgentResearchRunRecord
@@ -232,7 +234,7 @@ def project_event(
 
 
 async def _read_notice(
-    session: AsyncSession, event: SecDiscoveryEvent, now: datetime
+    session: AsyncSession, event: SecDiscoveryEvent, now: datetime, *, include_handset: bool = False
 ) -> DurableSecNoticeView | None:
     rows = (
         await session.execute(
@@ -329,6 +331,8 @@ async def _read_notice(
             attempted_at=attempt.started_at,
             finished_at=finished,
             server_result="accepted",
+            handset_receipt=await _handset_view(session, event, outbox, attempt, now)
+            if include_handset else None,
         )
     detail = (
         await read_delivery_failure(
@@ -353,7 +357,22 @@ async def _read_notice(
             else None
         ),
         server_result="http_error" if reason is FailureReason.HTTP_REJECTED else "unconfirmed",
+        handset_receipt=await _handset_view(session, event, outbox, attempt, now)
+        if include_handset and eligible_attempt("unconfirmed", reason) else None,
     )
+
+
+async def _handset_view(
+    session: AsyncSession, event: SecDiscoveryEvent, outbox: OutboxEvent,
+    attempt: OutboxDeliveryAttempt, now: datetime,
+) -> DurableSecHandsetReceiptView | None:
+    try:
+        confirmed = await read_handset_confirmation(session, event, outbox, attempt, now)
+    except ValueError:
+        return DurableSecHandsetReceiptView(status="unverified", confirmed_at=None)
+    if confirmed is None:
+        return None
+    return DurableSecHandsetReceiptView(status="confirmed", confirmed_at=confirmed)
 
 
 async def _verified_research_binding(
@@ -652,6 +671,7 @@ async def read_durable_sec_view(
     *,
     now: datetime,
     include_notice: bool = False,
+    include_handset: bool = False,
     include_research: bool = False,
     include_collection: bool = False,
     include_preparation: bool = False,
@@ -767,7 +787,7 @@ async def read_durable_sec_view(
                         session, row, now, include_preparation=include_preparation
                     )
                 if include_notice:
-                    notice = await _read_notice(session, row, now)
+                    notice = await _read_notice(session, row, now, include_handset=include_handset)
             events.append(
                 project_event(
                     row,

@@ -172,6 +172,19 @@ describe("durable SEC discovery facts", () => {
     expect(screen.getByText("手机实收")).toBeVisible();
     expect(screen.getByText("待核验")).toBeVisible();
   });
+  it("shows the user's independent confirmation without changing the original timeout", () => {
+    const notice = {
+      outbox_id: "00000000-0000-4000-8000-000000000099", status: "dead_letter" as const,
+      attempt_count: 1 as const, attempted_at: at, finished_at: at, server_result: "unconfirmed" as const,
+      device_result: "unknown" as const, failure_reason: "READ_TIMEOUT" as const,
+      handset_receipt: { status: "confirmed" as const, confirmed_at: at },
+    };
+    render(<DurableSecDiscovery discovery={{ ...view, events: [{ ...view.events[0], notice }] }} />);
+    expect(screen.getByText("用户确认收到")).toBeVisible();
+    expect(screen.getByText("用户确认时间")).toBeInTheDocument();
+    expect(screen.getByText("等待 Bark 响应超时")).toBeVisible();
+    expect(screen.queryByText("Bark 已接受")).not.toBeInTheDocument();
+  });
   it("explains an expired attempt while keeping server and device results unconfirmed", () => {
     render(<DurableSecDiscovery discovery={{ ...view, events: [{ ...view.events[0], notice: {
       outbox_id: "00000000-0000-4000-8000-000000000099", status: "dead_letter", attempt_count: 1,

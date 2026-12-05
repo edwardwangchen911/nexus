@@ -96,6 +96,40 @@ test("restricted SEC discovery stays visible through a later failed collection",
   expect(methods).toEqual(["GET", "GET"]);
 });
 
+test("the SEC page reads a separate human confirmation and preserves Bark's timeout", async ({ page }) => {
+  await installShellFixture(page);
+  const requests: string[] = [];
+  await page.route(`**/api/v1/research-runs/${runId}`, (route) => {
+    requests.push(route.request().method());
+    return route.fulfill({ json: researchEnvelope(researchData({
+      durable_disclosure: {
+        observed_at: decisionTime, rule_id: runId, state: "active", effective_at: decisionTime,
+        forms: ["8-K"], execution_locked: true, latest_check: null, event_count: 1, events: [{
+          event_key: "sec:0000123456:0000123456-26-000099", form: "8-K",
+          accepted_at: decisionTime, first_seen_at: decisionTime, metadata_status: "recorded",
+          notice: {
+            outbox_id: runId, attempt_count: 1, status: "dead_letter", server_result: "unconfirmed",
+            failure_reason: "READ_TIMEOUT", attempted_at: decisionTime, finished_at: decisionTime,
+            device_result: "unknown",
+            ...(requests.length === 1 ? {} : { handset_receipt: {
+              status: "confirmed" as const, confirmed_at: decisionTime,
+            } }),
+          },
+        }],
+      },
+    })) });
+  });
+  await page.goto(`/research/${instrumentId}?run_id=${runId}`);
+  const region = page.getByRole("region", { name: "长期 SEC 公告发现" });
+  await expect(region.getByText("用户确认收到")).toHaveCount(0);
+  await expect(region.getByText("等待 Bark 响应超时")).toBeVisible();
+  await page.getByRole("button", { name: "重新读取", exact: true }).click();
+  await expect(region.getByText("用户确认收到")).toBeVisible();
+  await expect(region.getByText("等待 Bark 响应超时")).toBeVisible();
+  await expect(region.getByText("发送尝试已结束 · 1 次尝试")).toBeVisible();
+  expect(requests).toEqual(["GET", "GET"]);
+});
+
 test("saved boolean research conditions remain unverified through page and evidence drawer", async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
   await page.emulateMedia({ reducedMotion: "reduce" });

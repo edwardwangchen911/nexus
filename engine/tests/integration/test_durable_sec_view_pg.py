@@ -1,7 +1,10 @@
 """Synthetic originals through normal import, reader, SQL and discovery transactions."""
 
+import asyncio
 import json
 import shutil
+from argparse import Namespace
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
@@ -19,6 +22,7 @@ from nexus.monitoring import durable_sec_storage as durable
 from nexus.monitoring.batches import scan_stock_batch
 from nexus.notifications import worker as bark_worker
 from nexus.notifications.worker import load_bark_worker_settings, run_bark_worker
+from nexus.ops import bark_sec
 from nexus.ops.durable_sec_index_local import import_durable_index
 from nexus.ops.monitor_disclosure_refresh import CLAIM, FEED, RESULT, SCHEMA
 from nexus.ops.sec_index_local import import_index
@@ -413,6 +417,147 @@ async def test_durable_sec_api_projection_outlives_anchor_without_research_autho
             assert view.latest_check.interval_start == rule.effective_at
             assert view.latest_check.interval_end <= view.latest_check.checked_at
             assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 1
+            attempt_event_id = await session.scalar(select(SecDiscoveryEvent.id))
+        if server_response in {"accepted", "read_timeout", "lease_expired"}:
+            operation_id = uuid4()
+            config_path = tmp_path / "receipt-operator.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "role": "receipt_operator",
+                        "DATABASE_URL": settings.database_url,
+                        "account_id": str(rule.account_id),
+                        "rule_ids": [str(rule.id)],
+                        "approval": {
+                            "operation_id": str(operation_id),
+                            "rule_id": str(rule.id),
+                            "event_id": str(attempt_event_id),
+                            "outbox_id": str(notice.outbox_id),
+                            "attempt_id": str(attempt.id),
+                            "source_thread_id": str(uuid4()),
+                            "source_question_id": str(uuid4()),
+                            "source_answer_id": str(uuid4()),
+                            "source_authorization_id": str(uuid4()),
+                            "confirmed_at": notice.finished_at.isoformat(),
+                        },
+                    }
+                )
+            )
+            config_path.chmod(0o600)
+            config = bark_sec.load_config(config_path, "receipt_operator")
+            args = Namespace(command="record-receipt", operation_id=operation_id)
+            if server_response == "lease_expired":
+                with pytest.raises(ValueError, match="BARK_SEC_RECEIPT_NOT_ELIGIBLE"):
+                    await bark_sec._manage_receipt(config, args)
+            else:
+                for changes in (
+                    {"outbox_id": uuid4()},
+                    {"attempt_id": uuid4()},
+                    {"confirmed_at": attempt.started_at},
+                ):
+                    wrong = config.model_copy(
+                        update={"approval": config.approval.model_copy(update=changes)}
+                    )
+                    with pytest.raises(ValueError, match="BARK_SEC_RECEIPT_NOT_ELIGIBLE"):
+                        await bark_sec._manage_receipt(wrong, args)
+                with pytest.raises(ValueError, match="BARK_SEC_RECEIPT_NOT_AUTHORIZED"):
+                    await bark_sec._manage_receipt(
+                        config, Namespace(command="record-receipt", operation_id=uuid4())
+                    )
+                status = Namespace(command="receipt-status", operation_id=operation_id)
+                with pytest.raises(ValueError, match=bark_sec.RESULT_UNKNOWN):
+                    await bark_sec._manage_receipt(config, status)
+                if server_response == "read_timeout":
+                    write = bark_sec.append_handset_confirmation
+
+                    async def uncommitted(*args):
+                        await write(*args)
+                        raise TimeoutError("fixture: operation rolled back")
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(bark_sec, "append_handset_confirmation", uncommitted)
+                        with pytest.raises(ValueError, match=bark_sec.RESULT_UNKNOWN):
+                            await bark_sec._manage_receipt(config, args)
+
+                    original_session_factory = bark_sec.session_factory
+
+                    class LostCommitAcknowledgement:
+                        def __init__(self, settings):
+                            self.factory = original_session_factory(settings)
+                            self.kw = self.factory.kw
+                            self.first = True
+
+                        @asynccontextmanager
+                        async def begin(self):
+                            first, self.first = self.first, False
+                            async with self.factory.begin() as session:
+                                yield session
+                            if first:
+                                raise TimeoutError("fixture: commit acknowledgement lost")
+
+                    with monkeypatch.context() as patch:
+                        patch.setattr(bark_sec, "session_factory", LostCommitAcknowledgement)
+                        first = await bark_sec._manage_receipt(config, args)
+                else:
+                    first, repeated = await asyncio.gather(
+                        bark_sec._manage_receipt(config, args),
+                        bark_sec._manage_receipt(config, args),
+                    )
+                    assert first == repeated
+                assert first == await bark_sec._manage_receipt(config, status)
+                conflict = config.model_copy(
+                    update={
+                        "approval": config.approval.model_copy(update={"source_answer_id": uuid4()})
+                    }
+                )
+                with pytest.raises(ValueError, match="BARK_SEC_RECEIPT_CONFLICT"):
+                    await bark_sec._manage_receipt(conflict, args)
+                async with factory() as session:
+                    now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+                    run = await session.get(AgentResearchRunRecord, pointer.source_run_id)
+                    readback = await read_durable_sec_view(
+                        session, run, now=now, include_notice=True, include_handset=True
+                    )
+                    updated = readback.events[0].notice
+                    assert updated.handset_receipt.confirmed_at == notice.finished_at
+                    assert (
+                        updated.status == notice.status
+                        and updated.server_result == notice.server_result
+                    )
+                    assert updated.device_result == "unknown"
+                    assert (
+                        await session.scalar(
+                            text(
+                                "SELECT count(*) FROM audit_events "
+                                "WHERE action='notification.sec_handset_confirmation'"
+                            )
+                        )
+                        == 1
+                    )
+                    envelope = ResearchRunEnvelope.model_construct(
+                        data=ResearchRunResponse.model_construct(durable_disclosure=readback),
+                        meta=SuccessMetaResponse(request_id=uuid4(), as_of=now),
+                    )
+                    legacy = _research_wire(envelope, "1", include_sec_notices=True)
+                    opted_in = _research_wire(
+                        envelope, "1", include_sec_notices=True, include_sec_handset=True
+                    )
+
+                    def notice_wire(response):
+                        return json.loads(response.body)["data"]["durable_disclosure"]["events"][0][
+                            "notice"
+                        ]
+
+                    assert "handset_receipt" not in notice_wire(legacy)
+                    assert notice_wire(opted_in)["handset_receipt"]["status"] == "confirmed"
+                    assert (
+                        await session.scalar(
+                            select(func.count()).select_from(OutboxDeliveryAttempt)
+                        )
+                        == 1
+                    )
+                    assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 1
+                assert sent == ["/push"]
         # Shared source corruption fails the normal importer, without creating another event.
         path.write_bytes(path.read_bytes() + b" ")
         with pytest.raises(ValueError):

@@ -4358,6 +4358,37 @@ export const runtimeContractSchemas = {
     "title": "DurableSecEventView",
     "type": "object"
   },
+  "DurableSecHandsetReceiptView": {
+    "additionalProperties": false,
+    "properties": {
+      "confirmed_at": {
+        "anyOf": [
+          {
+            "format": "date-time",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Confirmed At"
+      },
+      "status": {
+        "enum": [
+          "confirmed",
+          "unverified"
+        ],
+        "title": "Status",
+        "type": "string"
+      }
+    },
+    "required": [
+      "status",
+      "confirmed_at"
+    ],
+    "title": "DurableSecHandsetReceiptView",
+    "type": "object"
+  },
   "DurableSecNoticeView": {
     "additionalProperties": false,
     "properties": {
@@ -4418,6 +4449,16 @@ export const runtimeContractSchemas = {
           }
         ],
         "title": "Finished At"
+      },
+      "handset_receipt": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/DurableSecHandsetReceiptView"
+          },
+          {
+            "type": "null"
+          }
+        ]
       },
       "outbox_id": {
         "format": "uuid",
