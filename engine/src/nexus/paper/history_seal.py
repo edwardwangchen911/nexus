@@ -279,6 +279,7 @@ def _verify_aperitif_process(
     *,
     release_independent: bool = False,
     pinned_identity: tuple[str, str] | None = None,
+    parallel_signatures: bool = False,
 ) -> _ProcessMapping:
     command = ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), "-d", "txt,cwd", "-F0pfDin"]
     mapping = _aperitif_process_mapping(output(command), pid, executable)
@@ -291,8 +292,18 @@ def _verify_aperitif_process(
     )
     if not release_independent:
         requirement += f' and cdhash H"{cdhash}"'
-    for subject in (str(pid), executable):
-        output(["/usr/bin/codesign", "--verify", "--strict", requirement, subject])
+    signatures = [
+        ["/usr/bin/codesign", "--verify", "--strict", requirement, subject]
+        for subject in (str(pid), executable)
+    ]
+    if parallel_signatures:
+        # These are independent proofs. Both must finish before re-reading
+        # the mapping, and each command retains its own deadline.
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            tuple(workers.map(output, signatures))
+    else:
+        for signature in signatures:
+            output(signature)
     if _aperitif_process_mapping(output(command), pid, executable) != mapping:
         raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
     return mapping
@@ -384,6 +395,7 @@ def _require_research_processes_quiescent(
                     executable,
                     pinned_identity=identity,
                     release_independent=native_research_intake,
+                    parallel_signatures=native_research_intake,
                 ),
             )
 
