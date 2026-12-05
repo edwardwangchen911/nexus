@@ -79,6 +79,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "sec_refresh_dispatch_fenced",
         "sec_refresh_crosses_cutoff",
         "daily_handoff",
+        "daily_handoff_blocked",
         "distinct_first_claim",
     ],
     ids=[
@@ -99,6 +100,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "sec-refresh-refuses-prior-dispatch",
         "sec-refresh-rolls-back-marker-at-cutoff",
         "bound-event-daily-handoff",
+        "bound-event-with-legacy-gap",
         "distinct-first-claim",
     ],
 )
@@ -115,7 +117,8 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
     at = datetime(2026, 11, 11, 15, tzinfo=UTC)
     sessions = (datetime(2026, 11, 12, 15, tzinfo=UTC), datetime(2026, 11, 13, 15, tzinfo=UTC))
     host_handoff = budget_pressure == "host_handoff"
-    daily_handoff = budget_pressure == "daily_handoff"
+    blocked_handoff = budget_pressure == "daily_handoff_blocked"
+    daily_handoff = budget_pressure == "daily_handoff" or blocked_handoff
     if host_handoff:
         sessions = (sessions[0].replace(hour=14, minute=24),)
     if budget_pressure == "distinct_first_claim":
@@ -190,6 +193,7 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
         url,
         monkeypatch,
         tmp_path,
+        added=1 if blocked_handoff else 2,
         kinds=("disclosure",),
         independent=True,
     )
@@ -221,6 +225,16 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 account_id=pointer.account_id,
                 candidate_batch_id=settings.agent_paper_candidate_batch_id,
             )
+            legacy_batch_id = None
+            if blocked_handoff:
+                report = await batches.scan_stock_batch(
+                    db,
+                    account_id=pointer.account_id,
+                    instrument_id=pointer.instrument_id,
+                    now=captured["clock"][0],
+                )
+                assert report["new_triggers"] == 1, report
+                legacy_batch_id = UUID(report["batch_id"])
             rule = await durable.enable_rule(db, account_id=pointer.account_id, plan_id=plan.id)
             for day in (*sessions, datetime(2026, 11, 16, 15, tzinfo=UTC)):
                 prior = await db.scalar(
@@ -1530,6 +1544,7 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                     store,
                     monkeypatch,
                     synchronized_worker,
+                    legacy_batch_id=legacy_batch_id,
                 )
                 return
             async with factory() as db:
@@ -1680,6 +1695,8 @@ async def _assert_bound_daily_handoff(
     store,
     monkeypatch,
     worker,
+    *,
+    legacy_batch_id=None,
 ):
     from integration.test_sol_native_stage_pg import install_sol_http
     from nexus.agents.platform_native import credential_for_preparation
@@ -1788,9 +1805,8 @@ async def _assert_bound_daily_handoff(
                 AgentResearchRunRecord.instrument_id == pointer.instrument_id,
             )
         )
-        frozen = (await db.get(DataSnapshot, target.data_snapshot_id)).payload[
-            "agent_paper_context"
-        ]
+        snapshot = await db.get(DataSnapshot, target.data_snapshot_id)
+        frozen = snapshot.payload["agent_paper_context"]
         guard = await scope(db, day.date())
         assert guard is not None and guard["daily_limit"] == Decimal("13")
         credits = set(
@@ -1803,6 +1819,28 @@ async def _assert_bound_daily_handoff(
             "increment",
             *(f"research:{key}" for key in candidate_scope.instrument_ids),
         }
+        if legacy_batch_id is not None:
+            from nexus.persistence.models.monitoring import MonitorTrigger
+            from nexus.persistence.models.sec_research import SecEventResearchBinding
+
+            stale = (
+                await db.scalars(
+                    select(MonitorTrigger).where(MonitorTrigger.batch_id == legacy_batch_id)
+                )
+            ).one()
+            assert stale.status == "pending" and stale.research_run_id is None
+            fresh = (
+                await db.scalars(
+                    select(SecEventResearchBinding).where(
+                        SecEventResearchBinding.event_id == event.id
+                    )
+                )
+            ).one()
+            trigger = await db.get(MonitorTrigger, fresh.trigger_id)
+            assert trigger.research_run_id == original_run_id and trigger.id != stale.id
+            assert original_cost == Decimal("0.0897")
+            assert not await db.scalar(select(MonitorDailyEventReceipt.id))
+            assert frozen.get("pending_durable_sec") is None
         assert "pending_monitoring_v2" in frozen, frozen.get("pending_monitoring_v2_gap")
         context = frozen["pending_monitoring_v2"]
         assert {row["trigger_id"] for row in context["trigger_checks"]} == set(batch.trigger_ids)
@@ -1811,6 +1849,47 @@ async def _assert_bound_daily_handoff(
         }
         assert frozen.get("pending_durable_sec") is None
         job = await db.scalar(select(Job).where(Job.payload["run_id"].astext == str(target.id)))
+
+    if legacy_batch_id is not None:
+        from copy import deepcopy
+
+        from integration.test_monitor_kinds_pg import clone
+
+        assert context["partition"] == {
+            "version": "daily_batch_partition_v1",
+            "deferred": [
+                {
+                    "batch_id": str(legacy_batch_id),
+                    "trigger_ids": [str(stale.id)],
+                    "reason": "MONITOR_CONTENT_MISSING",
+                }
+            ],
+        }
+        assert frozen.get("pending_monitoring_v2_gap") is None
+        for invalid in ("omitted", "duplicate", "forged_reason", "wrong_member"):
+            payload = deepcopy(snapshot.payload)
+            forged = payload["agent_paper_context"]["pending_monitoring_v2"]
+            deferred = forged["partition"]["deferred"]
+            if invalid == "omitted":
+                forged.pop("partition")
+            elif invalid == "duplicate":
+                deferred.append(deferred[0])
+            elif invalid == "forged_reason":
+                deferred[0]["reason"] = "MONITOR_CONTENT_INVALID"
+            else:
+                deferred[0]["trigger_ids"] = [str(trigger.id)]
+            with pytest.raises(DBAPIError, match="MONITOR_DAILY_PARTITION_"):
+                async with factory.begin() as db:
+                    db.add(
+                        clone(
+                            snapshot,
+                            id=uuid4(),
+                            payload=payload,
+                            revision=sha256(
+                                json.dumps(payload, sort_keys=True).encode()
+                            ).hexdigest(),
+                        )
+                    )
 
     def respond(body, wire):
         for role in body.get("roles", ()):
@@ -1875,6 +1954,34 @@ async def _assert_bound_daily_handoff(
         daily = await db.get(MonitorDailyEventReceipt, proof.daily_receipt_id)
         assert daily.original_run_id == original_run_id and daily.run_id == target.id
         assert await read_event_research_status(db, event, clock.now()) == "addressed_daily"
+        if legacy_batch_id is not None:
+            from nexus.api.auth import VerifiedServiceActor
+            from nexus.api.routes.research import get_research_run
+
+            original = await db.get(MonitorTrigger, stale.id)
+            assert original.status == "pending" and original.research_run_id is None
+            actor = VerifiedServiceActor(actor_id="fixture", request_id=uuid4(), key_id="fixture")
+            legacy = await get_research_run(target.id, actor=actor, session=db)
+            assert "daily_monitoring_partition" not in json.loads(bytes(legacy.body))["data"]
+            response = await get_research_run(
+                target.id,
+                daily_monitoring_partition_view="1",
+                sec_research_view="1",
+                sec_event_id_view="1",
+                actor=actor,
+                session=db,
+            )
+            data = json.loads(bytes(response.body))["data"]
+            assert data["daily_monitoring_partition"] == {
+                "observed_at": context["decision_time"],
+                "included_trigger_ids": batch.trigger_ids,
+                "consumed_trigger_ids": batch.trigger_ids,
+                "deferred": context["partition"]["deferred"],
+            }
+            assert [
+                (item["event_id"], item["research_status"])
+                for item in data["durable_disclosure"]["events"]
+            ] == [(str(event.id), "addressed_daily")]
         assert not await db.scalar(select(SecDurableDailyEventReceipt.id))
         assert (
             await db.get(AgentResearchRunRecord, original_run_id)
@@ -1885,3 +1992,12 @@ async def _assert_bound_daily_handoff(
         assert set(await db.scalars(select(OutboxEvent.id))) == old_notice_ids
         assert await db.scalar(select(func.count()).select_from(MonitorIncrement)) == 1
         assert await db.scalar(select(func.count()).select_from(SecEventConsumptionReceipt)) == 1
+
+    if legacy_batch_id is not None:
+        from alembic import command
+        from alembic.config import Config
+
+        with pytest.raises(DBAPIError, match="MONITOR_DAILY_PARTITION_COMPATIBLE_READER_REQUIRED"):
+            await asyncio.to_thread(
+                command.downgrade, Config("engine/alembic.ini"), "0146_sec_handset_receipt"
+            )

@@ -563,8 +563,10 @@ async def read_frozen_daily_monitoring_context(
     if not isinstance(raw, dict):
         return None
     pending_sec = raw.get("pending_durable_sec")
+    pending_typed = raw.get("pending_monitoring_v2")
     if (
-        raw.get("pending_monitoring_v2_gap") is None
+        not (isinstance(pending_typed, dict) and pending_typed.get("partition"))
+        and raw.get("pending_monitoring_v2_gap") is None
         and raw.get("pending_durable_sec_gap") is None
         and not (isinstance(pending_sec, dict) and pending_sec.get("issues"))
     ):

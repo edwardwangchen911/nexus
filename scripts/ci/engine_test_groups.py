@@ -75,6 +75,8 @@ MERGE_SELECTORS = (
     "::test_two_ordinary_ny_sessions_complete_native_settlement_and_successor[natural-budget-protection]",
     "engine/tests/integration/test_durable_two_generation_pg.py"
     "::test_two_ordinary_ny_sessions_complete_native_settlement_and_successor[bound-event-daily-handoff]",
+    "engine/tests/integration/test_durable_two_generation_pg.py"
+    "::test_two_ordinary_ny_sessions_complete_native_settlement_and_successor[bound-event-with-legacy-gap]",
     "engine/tests/integration/test_durable_foundation_daily_pg.py"
     "::test_unbound_foundation_normal_sol_daily_addressed_receipt[legacy_batch_gap]",
     "engine/tests/integration/test_agent_paper_identity_preparation.py",

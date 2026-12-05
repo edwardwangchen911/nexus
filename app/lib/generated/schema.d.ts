@@ -2607,6 +2607,21 @@ export interface components {
             /** Truncated */
             truncated: boolean;
         };
+        /** DailyDeferredBatch */
+        DailyDeferredBatch: {
+            /**
+             * Batch Id
+             * Format: uuid
+             */
+            batch_id: string;
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "MONITOR_CONTENT_MISSING" | "MONITOR_ORIGINAL_REVIEW_UNAVAILABLE";
+            /** Trigger Ids */
+            trigger_ids: string[];
+        };
         /** DailyEventGap */
         DailyEventGap: {
             /**
@@ -2639,6 +2654,20 @@ export interface components {
              * @constant
              */
             scope: "whole_stock_typed_v2";
+        };
+        /** DailyMonitoringPartitionView */
+        DailyMonitoringPartitionView: {
+            /** Consumed Trigger Ids */
+            consumed_trigger_ids: string[];
+            /** Deferred */
+            deferred: components["schemas"]["DailyDeferredBatch"][];
+            /** Included Trigger Ids */
+            included_trigger_ids: string[];
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
         };
         /** DailyPendingItem */
         DailyPendingItem: {
@@ -7924,6 +7953,7 @@ export interface components {
             /** Budget Reason */
             budget_reason: "budget_exhausted" | null;
             daily_monitoring_gap?: components["schemas"]["DailyEventGap"] | null;
+            daily_monitoring_partition?: components["schemas"]["DailyMonitoringPartitionView"] | null;
             daily_sec_input_gap?: components["schemas"]["DailySecInputGap"] | null;
             /**
              * Data Snapshot Id
@@ -9948,6 +9978,7 @@ export interface operations {
                 as_of: string;
             };
             header?: {
+                "X-Nexus-Daily-Monitoring-Partition-View"?: string | null;
                 "X-Nexus-Daily-Monitoring-View"?: string | null;
                 "X-Nexus-Daily-SEC-Input-View"?: string | null;
                 "X-Nexus-Monitor-View"?: string | null;
@@ -12445,6 +12476,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                "X-Nexus-Daily-Monitoring-Partition-View"?: string | null;
                 "X-Nexus-Daily-Monitoring-View"?: string | null;
                 "X-Nexus-Daily-SEC-Input-View"?: string | null;
                 "X-Nexus-Monitor-View"?: string | null;

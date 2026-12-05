@@ -3525,6 +3525,41 @@ export const runtimeContractSchemas = {
     "title": "DailyBriefResponse",
     "type": "object"
   },
+  "DailyDeferredBatch": {
+    "additionalProperties": false,
+    "properties": {
+      "batch_id": {
+        "format": "uuid",
+        "title": "Batch Id",
+        "type": "string"
+      },
+      "reason": {
+        "enum": [
+          "MONITOR_CONTENT_MISSING",
+          "MONITOR_ORIGINAL_REVIEW_UNAVAILABLE"
+        ],
+        "title": "Reason",
+        "type": "string"
+      },
+      "trigger_ids": {
+        "items": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "title": "Trigger Ids",
+        "type": "array"
+      }
+    },
+    "required": [
+      "batch_id",
+      "trigger_ids",
+      "reason"
+    ],
+    "title": "DailyDeferredBatch",
+    "type": "object"
+  },
   "DailyEventGap": {
     "additionalProperties": false,
     "properties": {
@@ -3574,6 +3609,52 @@ export const runtimeContractSchemas = {
       "reason"
     ],
     "title": "DailyEventGap",
+    "type": "object"
+  },
+  "DailyMonitoringPartitionView": {
+    "additionalProperties": false,
+    "properties": {
+      "consumed_trigger_ids": {
+        "items": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "maxItems": 32,
+        "title": "Consumed Trigger Ids",
+        "type": "array"
+      },
+      "deferred": {
+        "items": {
+          "$ref": "#/components/schemas/DailyDeferredBatch"
+        },
+        "maxItems": 31,
+        "minItems": 1,
+        "title": "Deferred",
+        "type": "array"
+      },
+      "included_trigger_ids": {
+        "items": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "title": "Included Trigger Ids",
+        "type": "array"
+      },
+      "observed_at": {
+        "format": "date-time",
+        "title": "Observed At",
+        "type": "string"
+      }
+    },
+    "required": [
+      "observed_at",
+      "included_trigger_ids",
+      "consumed_trigger_ids",
+      "deferred"
+    ],
+    "title": "DailyMonitoringPartitionView",
     "type": "object"
   },
   "DailyPendingItem": {
@@ -16040,6 +16121,16 @@ export const runtimeContractSchemas = {
         "anyOf": [
           {
             "$ref": "#/components/schemas/DailyEventGap"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "daily_monitoring_partition": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/DailyMonitoringPartitionView"
           },
           {
             "type": "null"

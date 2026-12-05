@@ -1047,6 +1047,11 @@ class StagedCodexCommittee(CodexCommittee):
                     "Bear and evidence_audit review the unchanged exact proposal and each member; "
                     "portfolio may echo its hash only after both accept and the audit supports it."
                 )
+            if isinstance(context, dict) and context.get("partition") is not None:
+                payload["instructions"] = cast(str, payload["instructions"]) + (
+                    " The frozen partition lists original batches deferred for evidence gaps. "
+                    "Review only included trigger_checks. Deferred events remain pending."
+                )
             gap = daily_gap_from_inputs(frozen_inputs)
             if isinstance(gap, dict) and gap.get("purpose") == "daily_monitor_gap_v2":
                 payload["instructions"] = cast(str, payload["instructions"]) + (

@@ -184,6 +184,15 @@ export function ResearchPanel({ state, research, admission, submitting, notice, 
             {formatDisplayTime(research.daily_monitoring_gap.observed_at)}
           </time>
         </p> : null}
+        {research.daily_monitoring_partition ? <div className="research-page__gate" role="note">
+          <p>本轮纳入 {research.daily_monitoring_partition.included_trigger_ids.length} 项监控触发，已处理 {research.daily_monitoring_partition.consumed_trigger_ids.length} 项。</p>
+          <p>冻结时点 <time dateTime={research.daily_monitoring_partition.observed_at}>
+            {formatDisplayTime(research.daily_monitoring_partition.observed_at)}
+          </time></p>
+          <ul>{research.daily_monitoring_partition.deferred.map(batch => <li key={batch.batch_id}>
+            {batch.trigger_ids.length} 项原触发待复核 · {dailyMonitoringGapReasons[batch.reason]}
+          </li>)}</ul>
+        </div> : null}
         {research.daily_sec_input_gap ? <div className="research-page__gate" role="note">
           <p>本轮日研有 {research.daily_sec_input_gap.pending_count} 项 SEC 公告未纳入复核。
             {research.daily_sec_input_gap.reason ? `${dailySecGapReasons[research.daily_sec_input_gap.reason]}。` : null}

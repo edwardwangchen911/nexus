@@ -60,6 +60,31 @@ test("the original daily monitoring gap survives a read-only refresh", async ({ 
   expect(methods).toEqual(["GET", "GET"]);
 });
 
+test("daily review separates new consumption from old deferred batches", async ({ page }) => {
+  await installShellFixture(page);
+  const methods: string[] = [];
+  await page.route(`**/api/v1/research-runs/${runId}`, (route) => {
+    methods.push(route.request().method());
+    return route.fulfill({ json: researchEnvelope(researchData({
+      daily_monitoring_partition: {
+        observed_at: decisionTime,
+        included_trigger_ids: [runId],
+        consumed_trigger_ids: methods.length === 1 ? [] : [runId],
+        deferred: [
+          { batch_id: dataSnapshotId, trigger_ids: [instrumentId], reason: "MONITOR_CONTENT_MISSING" },
+        ],
+      },
+    })) });
+  });
+  await page.goto(`/research/${instrumentId}?run_id=${runId}`);
+  await expect(page.getByText("本轮纳入 1 项监控触发，已处理 0 项。")).toBeVisible();
+  await expect(page.getByText("1 项原触发待复核 · 冻结时缺少所需批次材料")).toBeVisible();
+  await page.getByRole("button", { name: "重新读取", exact: true }).click();
+  await expect(page.getByText("本轮纳入 1 项监控触发，已处理 1 项。")).toBeVisible();
+  await expect(page.getByText("1 项原触发待复核 · 冻结时缺少所需批次材料")).toBeVisible();
+  expect(methods).toEqual(["GET", "GET"]);
+});
+
 test("restricted SEC discovery stays visible through a later failed collection", async ({ page }) => {
   await installShellFixture(page);
   const at = "2026-11-17T03:00:00Z";
