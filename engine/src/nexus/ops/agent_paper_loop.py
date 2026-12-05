@@ -5873,7 +5873,7 @@ def main(argv: list[str] | None = None) -> int:
                             failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
                             require_research_bark_disabled(env_file)
                             failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
-                            require_research_intake_processes_quiescent()
+                            require_research_intake_processes_quiescent(recovery_settings)
                         else:
                             require_monitor_replacement_process_quiescence()
                         clean_replacement = asyncio.run(

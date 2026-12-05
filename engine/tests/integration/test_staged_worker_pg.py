@@ -15,7 +15,15 @@ async def test_staged_worker_preserves_normal_close_replacement_and_next_admissi
 
 
 async def exercise(
-    database_url, monkeypatch, tmp_path, outcome, phase_hook=None, independent=False, controls=None
+    database_url,
+    monkeypatch,
+    tmp_path,
+    outcome,
+    phase_hook=None,
+    independent=False,
+    controls=None,
+    *,
+    native_responses=True,
 ):
     from helpers.staged_worker import require_staged_monitor_account_available
 
@@ -56,7 +64,12 @@ async def exercise(
     # final output, mixed-event audit veto, original predecessor CAS, normal
     # finish/reconcile/shutdown and next-account admission. No live model I/O.
     await mixed.test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three_calls(
-        database_url, monkeypatch, tmp_path, unknown=outcome, independent=independent
+        database_url,
+        monkeypatch,
+        tmp_path,
+        unknown=outcome,
+        independent=independent,
+        native_responses=native_responses,
     )
 
 

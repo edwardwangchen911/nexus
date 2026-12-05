@@ -108,6 +108,13 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     from sqlalchemy.orm import SessionTransaction
 
     real_scalar = AsyncSession.scalar
+    ack_clock = (
+        DisposableClock(migrated_database_url)
+        if hold == "observation_ack_lost_after_commit"
+        else None
+    )
+    if ack_clock is not None:
+        migrated_database_url = ack_clock.uncached_url(migrated_database_url)
     factory, store, captured, pointer, calls, client, invoke = await setup(
         migrated_database_url, monkeypatch, tmp_path
     )
@@ -147,6 +154,22 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             )
 
     try:
+        if ack_clock is not None:
+            # Keep the post-commit read and same-bucket check independent of wall time.
+            async with factory.begin() as session:
+                db_now = await session.scalar(select(func.clock_timestamp()))
+                await ack_clock.set(
+                    session, refresh._bucket(db_now) + timedelta(minutes=6), running=False
+                )
+            logical_now = ack_clock.now
+
+            class AckClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return logical_now().astimezone(tz)
+
+            monkeypatch.setattr("nexus.research.sec_disclosure_index.datetime", AckClock)
+            monkeypatch.setattr("nexus.ops.research_identity_local.datetime", AckClock)
         async with factory.begin() as session:
             plan = await session.scalar(select(MonitorPlan).where(MonitorPlan.kind == "disclosure"))
             assert plan is not None
@@ -415,7 +438,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             monkeypatch.setattr(
                 host, "record_restricted_discovery", missing_observation_acknowledgement
             )
-        elif hold == "observation_ack_lost_after_commit":
+        elif ack_clock is not None:
             real_record = host.record_restricted_discovery
             real_commit = SessionTransaction.commit
 
@@ -479,7 +502,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             restricted_worker=worker,
             expected_probe=expected_probe,
         )
-        if hold == "observation_ack_lost_after_commit":
+        if ack_clock is not None:
             from nexus.ops.monitor_probe_idle import require_monitor_probe_idle
 
             assert result["status"] == "unknown"
@@ -500,8 +523,31 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 restricted_worker=worker,
                 expected_probe=expected_probe,
             )
-            assert repeated["items"] == [{"status": "already_claimed"}]
+            assert repeated["items"] == [{"status": "already_claimed"}], repeated
+            assert repeated["provider_requests"] == 0
+
+            async with factory.begin() as session:
+                await ack_clock.set(session, end, running=False)
+            expired = await invoke(
+                scheduled_at=bucket,
+                calendar_id=calendar_id,
+                restricted_worker=worker,
+                expected_probe=expected_probe,
+            )
+            assert expired["status"] == "missed_bucket", expired
+            assert expired["reason"] == "MONITOR_REFRESH_BUCKET_UNAVAILABLE"
+            assert expired["provider_requests"] == 0 and expired["items"] == []
             assert len(calls) == 2
+            async with factory() as session:
+                assert (await session.scalars(select(SecDiscoveryCheck.id))).one() == check.id
+                assert (
+                    await session.scalars(
+                        select(AuditEvent.id).where(AuditEvent.action == refresh.RESULT)
+                    )
+                ).one() == receipt.id
+                assert await session.scalar(select(OutboxEvent.id)) is None
+                assert await session.scalar(select(SecNotificationClaim.id)) is None
+                assert await session.scalar(select(func.count()).select_from(Job)) == job_count
             return
         if missing_observation:
             assert result["status"] == "unknown"

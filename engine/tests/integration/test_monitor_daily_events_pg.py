@@ -8,6 +8,7 @@ import pytest
 from integration.test_monitor_daily_receipts_pg import clone
 from integration.test_monitor_increment_pg import ready_trigger
 from nexus.persistence.models.data import DataSnapshot
+from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 
@@ -21,6 +22,8 @@ async def test_daily_v2_rejects_unbound_snapshot(migrated_database_url, monkeypa
     with pytest.raises(DBAPIError, match="MONITOR_DAILY_V2_CONTEXT_INVALID"):
         async with factory() as session, session.begin():
             session.add(clone(original, payload=payload, revision="f" * 64))
+            await session.flush()
+            await session.execute(text("SET CONSTRAINTS trg_daily_v2_snapshot IMMEDIATE"))
     await factory.kw["bind"].dispose()
 
 

@@ -50,8 +50,10 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         render_item=render_item,
+        version_table_schema="public",
     )
     with context.begin_transaction():
+        context.execute("SET LOCAL search_path TO public")
         context.run_migrations()
 
 
@@ -61,8 +63,11 @@ def do_run_migrations(connection: Connection) -> None:
         connection=connection,
         target_metadata=target_metadata,
         render_item=render_item,
+        version_table_schema="public",
     )
     with context.begin_transaction():
+        # The engine schema is public even when the caller has another search path.
+        context.execute("SET LOCAL search_path TO public")
         context.run_migrations()
 
 

@@ -65,6 +65,10 @@ async def test_nonempty_v4_roundtrip_and_v5_downgrade_fence(
                 text("""SELECT to_regprocedure(
                 'fixture_clock.single_sol_budget_model_compatible(uuid,uuid,numeric)') IS NULL""")
             )
+            assert await db.scalar(
+                text("""SELECT to_regclass('public.sec_monitor_rule_states') IS NOT NULL
+                  AND to_regclass('fixture_clock.sec_monitor_rule_states') IS NULL""")
+            )
             assert await facts(db) == before
 
         async def call(*args):

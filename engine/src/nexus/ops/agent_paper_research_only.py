@@ -94,7 +94,7 @@ async def start_research_only(
                     model_id=model_id,
                 )
                 stage, began = "research_handoff_process_recheck", monotonic_ns()
-                await asyncio.to_thread(require_research_intake_processes_quiescent)
+                await asyncio.to_thread(require_research_intake_processes_quiescent, settings)
                 stage, began = "research_handoff_activation_recheck", monotonic_ns()
                 await asyncio.to_thread(verify_activation)
                 # Only failures after this point can be a lost commit acknowledgment.

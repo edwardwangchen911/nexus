@@ -4,12 +4,13 @@ import argparse
 import asyncio
 import hashlib
 import json
-from copy import copy
+from copy import copy, deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, cast
 from uuid import UUID
 
+from openai_codex.models import JsonObject
 from pydantic import BaseModel
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,10 +19,10 @@ from nexus.agents.codex_capacity import candidate_capacity_envelope as candidate
 from nexus.agents.codex_sdk import (
     codex_input_allowance,
     codex_output_schema,
-    codex_request_hash,
+    codex_request_schema_hash,
     codex_request_wire,
 )
-from nexus.agents.codex_staged import StagedCodexCommittee
+from nexus.agents.codex_staged import DURABLE_SEC_DAILY_INSTRUCTIONS, StagedCodexCommittee
 from nexus.agents.codex_versions import (
     BOUNDED_STAGE_BUDGET_CONFIG_VERSION,
     FLEXIBLE_STAGE_BUDGET_CONFIG_VERSION,
@@ -29,7 +30,12 @@ from nexus.agents.codex_versions import (
     FORMAL_STAGE_CAPACITY_CONFIG_VERSION,
     FULL_INPUT_CAPACITY_CONFIG_VERSION,
 )
-from nexus.agents.committee import MONITORING_SCOPE_PROMPT_VERSIONS, ROLE_ORDER, CommitteeRoleOutput
+from nexus.agents.committee import (
+    DISCLOSURE_SCOPE_PROMPT_VERSION,
+    MONITORING_SCOPE_PROMPT_VERSIONS,
+    ROLE_ORDER,
+    CommitteeRoleOutput,
+)
 from nexus.agents.execution import CommitteeModel
 from nexus.agents.execution_authority import load_frozen_evidence
 from nexus.agents.models import ResearchRequest
@@ -47,13 +53,92 @@ from nexus.persistence.session import session_factory
 from nexus.settings import EngineSettings
 from nexus.worker import _committee
 
+_V10_STAGE_SCHEMAS = {
+    "research": ("_DisclosureResearchBatch", "_DisclosureResearchRole", "proposal"),
+    "critique": (
+        "_DisclosureCritiqueBatchForFrozenClaims",
+        "_DisclosureCritiqueRoleForFrozenClaims",
+        "review",
+    ),
+    "synthesis": ("FrozenSynthesisAssessmentBatch", None, "adoption_hash"),
+}
+
+
+def _historical_v10_stage_request(
+    payload: dict[str, object],
+    schema: JsonObject,
+    prompt_version: str | None,
+    recorded_hashes: set[object],
+) -> tuple[dict[str, object], JsonObject] | None:
+    """Project the pre-Foundation SEC shape on a persisted canonical stage digest match."""
+    if prompt_version != DISCLOSURE_SCOPE_PROMPT_VERSION or len(recorded_hashes) != 1:
+        return None
+    stage = payload.get("stage")
+    if not isinstance(stage, str) or stage not in _V10_STAGE_SCHEMAS:
+        return None
+    title, definition, field = _V10_STAGE_SCHEMAS[stage]
+    instructions = payload.get("instructions")
+    added_fields: dict[str, object] = {"durable_sec_pending_context_hash": None}
+    if stage in {"critique", "synthesis"}:
+        added_fields["durable_sec_pending_proposal"] = None
+    if stage == "synthesis":
+        added_fields["durable_sec_pending_reviews"] = {}
+    if (
+        schema.get("title") != title
+        or not isinstance(instructions, str)
+        or instructions.count(DURABLE_SEC_DAILY_INSTRUCTIONS) != 1
+        or {key: value for key, value in payload.items() if key.startswith("durable_sec_pending_")}
+        != added_fields
+    ):
+        return None
+    historical_payload = {key: value for key, value in payload.items() if key not in added_fields}
+    historical_payload["instructions"] = instructions.replace(DURABLE_SEC_DAILY_INSTRUCTIONS, "")
+    historical_schema = deepcopy(schema)
+    definitions = historical_schema.get("$defs")
+    if not isinstance(definitions, dict):
+        return None
+    node = historical_schema if definition is None else definitions.get(definition)
+    if not isinstance(node, dict):
+        return None
+    properties = node.get("properties")
+    required = node.get("required")
+    field = "durable_sec_pending_" + field
+    if not isinstance(properties, dict) or not isinstance(required, list):
+        return None
+    if field not in properties or required.count(field) != 1:
+        return None
+    del properties[field]
+    required.remove(field)
+    if stage == "research":
+        for definition_name in ("_DurableSecPendingProposal", "_DurableSecEventItem"):
+            if definition_name not in definitions:
+                return None
+            del definitions[definition_name]
+    if recorded_hashes != {codex_request_schema_hash(historical_payload, historical_schema)}:
+        return None
+    return historical_payload, historical_schema
+
 
 def summarize_stage_request(
-    payload: dict[str, object], output_model: type[BaseModel], *, max_wire_bytes: int | None = None
+    payload: dict[str, object],
+    output_model: type[BaseModel],
+    *,
+    max_wire_bytes: int | None = None,
+    prompt_version: str | None = None,
+    recorded_hashes: set[object] | None = None,
 ) -> dict[str, object]:
-    wire = codex_request_wire(payload)
     schema = codex_output_schema(output_model)
+    request_contract = {}
+    request_hash = codex_request_schema_hash(payload, schema)
+    if recorded_hashes and recorded_hashes != {request_hash}:
+        historical = _historical_v10_stage_request(payload, schema, prompt_version, recorded_hashes)
+        if historical is not None:
+            payload, schema = historical
+            request_hash = codex_request_schema_hash(payload, schema)
+            request_contract = {"request_contract": "v10_pre_foundation_sec"}
+    wire = codex_request_wire(payload)
     return {
+        **request_contract,
         "wire_bytes": len(wire.encode()),
         "schema_bytes": len(
             json.dumps(schema, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
@@ -61,7 +146,7 @@ def summarize_stage_request(
         "schema_encoding": "canonical_json_utf8",
         "input_allowance_units": codex_input_allowance(wire, schema),
         "server_token_count": None,
-        "request_hash": codex_request_hash(payload, output_model),
+        "request_hash": request_hash,
         **(
             {
                 "wire_limit_bytes": max_wire_bytes,
@@ -193,10 +278,8 @@ def inspect_critique_request(
             for index, claim in enumerate(output.claims)
         ]
         readback_committee = committee
-        if (
-            getattr(committee._prompts["portfolio"], "version", None)
-            in MONITORING_SCOPE_PROMPT_VERSIONS
-        ):
+        prompt_version = getattr(committee._prompts["portfolio"], "version", None)
+        if prompt_version in MONITORING_SCOPE_PROMPT_VERSIONS:
             # v8 also binds the original proposal and reviews, not just claim text.
             # Use an isolated view so inspection cannot mutate the producer state.
             readback_committee = copy(committee)
@@ -209,7 +292,7 @@ def inspect_critique_request(
             previous=previous,
             financial_table_candidate=financial_table_candidate,
         )
-        recorded_hashes = set()
+        recorded_hashes: set[object] = set()
         for record in records:
             value = record.payload
             if value.get("stage") == stage and value.get("stage_input_hash"):
@@ -220,7 +303,11 @@ def inspect_critique_request(
                     return unavailable
                 recorded_hashes.add(cast(str, identity.get("request_hash")))
         summary = summarize_stage_request(
-            payload, output_model, max_wire_bytes=committee._max_wire_bytes
+            payload,
+            output_model,
+            max_wire_bytes=committee._max_wire_bytes,
+            prompt_version=prompt_version,
+            recorded_hashes=None if financial_table_candidate else recorded_hashes,
         )
         matches = not financial_table_candidate and recorded_hashes == {summary["request_hash"]}
         return {
@@ -341,17 +428,14 @@ async def inspect_run(
                 frozen_inputs=inputs,
                 previous=[],
             )
-            research = summarize_stage_request(
-                payload, output_model, max_wire_bytes=committee._max_wire_bytes
-            )
-            recorded_hashes = {
+            recorded_hashes: set[object] = {
                 record.payload.get("stage_input_hash")
                 for record in records
                 if record.payload.get("stage") == "research"
                 and record.payload.get("stage_input_hash")
             }
             prior = tuple(record for record in records if record.role in ROLE_ORDER[:5])
-            original_research_matched = (
+            original_inputs_verified = (
                 len(prior) == len(ROLE_ORDER[:5])
                 and validate_stage_trace(
                     run,
@@ -365,8 +449,17 @@ async def inspect_run(
                     == input_summary["frozen_inputs_sha256"]
                     for record in prior
                 )
-                and recorded_hashes == {research["request_hash"]}
             )
+            research = summarize_stage_request(
+                payload,
+                output_model,
+                max_wire_bytes=committee._max_wire_bytes,
+                prompt_version=committee._prompts["portfolio"].version,
+                recorded_hashes=recorded_hashes if original_inputs_verified else None,
+            )
+            original_research_matched = original_inputs_verified and recorded_hashes == {
+                research["request_hash"]
+            }
             research.update(
                 {
                     "original_request_hash_matched": original_research_matched,
