@@ -1027,6 +1027,15 @@ class StagedCodexCommittee(CodexCommittee):
             )
         if disclosure:
             payload["disclosure_monitoring"] = disclosure_from_inputs(frozen_inputs)
+            security = frozen_inputs.get("security_snapshot")
+            if isinstance(security, dict) and "disclosure_review_target" in security:
+                payload["instructions"] = cast(str, payload["instructions"]) + (
+                    " The frozen disclosure_review_target gives the next scheduled market open. "
+                    "Aim to cover that opening only if evidence and source lifetime support it. "
+                    "To cover the opening, valid_until must be strictly later than "
+                    "next_market_open_at. A shorter proposal or no proposal is allowed. "
+                    "The target cannot extend evidence validity or replace any review."
+                )
             market = self._outputs.get("market_state")
             proposed = None if market is None else market.disclosure_proposal
             if stage != "research":
