@@ -323,13 +323,19 @@ async def _host_send_fence(session: AsyncSession, account_id: UUID) -> None:
         raise HostSendBlocked(INVALID)
 
 
-async def require_bark_sec_host_send(session: AsyncSession, account_id: UUID) -> None:
-    """Verify health for an independently permitted SEC notification only."""
+async def require_bark_sec_host_send(
+    session: AsyncSession, account_id: UUID, *, research_operation_id: str | None = None
+) -> None:
+    """Verify host health for a scoped Bark send, optionally pinning a research activation."""
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 
     await _host_send_fence(session, account_id)
     try:
         state = await latest_probe_state(session, account_id)
+        if research_operation_id is not None and (
+            not isinstance(state, ResearchOnlyState) or state.operation_id != research_operation_id
+        ):
+            raise ValueError(PAUSED)
         if isinstance(state, MonitorOnlyState):
             await verify_monitor_only_binding(session, state)
         elif isinstance(state, ResearchOnlyState) and not state.consecutive:
