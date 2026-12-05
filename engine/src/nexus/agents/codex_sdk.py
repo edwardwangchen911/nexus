@@ -500,11 +500,15 @@ async def sdk_status() -> dict[str, object]:
 
 def codex_request_hash(payload: Mapping[str, object], output_model: type[BaseModel]) -> str:
     """Fingerprint the submitted context and strict output schema, never model prose."""
+    return codex_request_schema_hash(payload, codex_output_schema(output_model))
+
+
+def codex_request_schema_hash(payload: Mapping[str, object], schema: JsonObject) -> str:
     return hashlib.sha256(
         json.dumps(
             {
                 "payload": payload,
-                "output_schema": codex_output_schema(output_model),
+                "output_schema": schema,
             },
             sort_keys=True,
             ensure_ascii=False,

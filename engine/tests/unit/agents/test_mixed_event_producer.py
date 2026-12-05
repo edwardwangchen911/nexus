@@ -7,10 +7,15 @@ from uuid import UUID
 import pytest
 from helpers.mixed_stage import add_mixed_fields
 from nexus.agents import codex_staged
-from nexus.agents.codex_sdk import codex_request_hash
-from nexus.agents.committee import ROLE_ORDER, load_portfolio_synthesis_prompt
+from nexus.agents.codex_sdk import codex_output_schema, codex_request_hash, codex_request_wire
+from nexus.agents.committee import (
+    DISCLOSURE_SCOPE_PROMPT_VERSION,
+    ROLE_ORDER,
+    load_portfolio_synthesis_prompt,
+)
 from nexus.agents.responses_budget import UsageSnapshot
 from nexus.monitoring.mixed_contracts import compile_mixed_proposal
+from nexus.ops.research_workload_inspection import _historical_v10_stage_request
 from nexus.strategy.intents import ResearchIntent
 from unit.agents.test_codex_sdk import (
     _assessment_payload,
@@ -302,12 +307,50 @@ V10_WIRE_HASHES = {
 }
 
 
+V10_RAW_WIRE_HASHES = {
+    ("research", False): "1ccf40c02593ea82dad3c9efb0aae9eaf8d1eb198ec62f1a5919bd18df10193d",
+    ("research", True): "9d2fb36ba4a3317f99da452cb7ba4a4aa86014ca7125f3c0ac41cd3c080e5229",
+    ("critique", False): "9874cd451ed1da7cf601af5bfc829ac0bc694f157a9317a47d1240b0aebe8992",
+    ("critique", True): "d906a6667bd6b13105e4e4fc6fc24594368622918ba786d9e11064c57dc76605",
+    ("synthesis", False): "60453e2a9597b723c2966d155444741540d33aaa3ea7cae59510c66483300247",
+    ("synthesis", True): "aee63c358b41c3721811533fde641b2c510df0e86bfe1a3037ba6d4f3c15770c",
+}
+
+
 @pytest.mark.parametrize("stage,inline", V10_WIRE_HASHES)
-def test_existing_v10_wire_and_output_schema_remain_byte_identical(stage, inline):
+def test_v10_historical_readback_preserves_original_wire_and_schema(stage, inline):
     payload, model = legacy_wire(stage, inline)
-    assert codex_request_hash(payload, model) == V10_WIRE_HASHES[stage, inline]
-    assert "mixed_event" not in json.dumps(model.model_json_schema())
-    assert "mixed_event" not in json.dumps(payload)
+    schema = codex_output_schema(model)
+    old_hash = V10_WIRE_HASHES[stage, inline]
+    current_hash = codex_request_hash(payload, model)
+    assert current_hash != old_hash
+    historical = _historical_v10_stage_request(
+        payload, schema, DISCLOSURE_SCOPE_PROMPT_VERSION, {old_hash}
+    )
+    assert historical is not None
+    old_payload, old_schema = historical
+    assert (
+        hashlib.sha256(codex_request_wire(old_payload).encode()).hexdigest()
+        == V10_RAW_WIRE_HASHES[stage, inline]
+    )
+    assert "mixed_event" not in json.dumps(old_schema)
+    assert "mixed_event" not in json.dumps(old_payload)
+    assert codex_request_hash(payload, model) == current_hash
+    assert "durable_sec_pending_context_hash" in payload
+    assert schema == codex_output_schema(model)
+
+
+def test_v10_historical_readback_requires_one_original_hash_and_no_sec_context():
+    payload, model = legacy_wire("critique", False)
+    schema = codex_output_schema(model)
+    original = V10_WIRE_HASHES["critique", False]
+    version = DISCLOSURE_SCOPE_PROMPT_VERSION
+    current = codex_request_hash(payload, model)
+    for recorded in (set(), {current}, {original, current}, {"0" * 64}):
+        assert _historical_v10_stage_request(payload, schema, version, recorded) is None
+    assert _historical_v10_stage_request(payload, schema, "different", {original}) is None
+    payload["durable_sec_pending_context_hash"] = "a" * 64
+    assert _historical_v10_stage_request(payload, schema, version, {original}) is None
 
 
 def test_research_intent_preserves_legacy_fields_with_a_durable_sec_extension():
