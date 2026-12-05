@@ -310,8 +310,17 @@ def test_existing_v10_wire_and_output_schema_remain_byte_identical(stage, inline
     assert "mixed_event" not in json.dumps(payload)
 
 
-def test_existing_research_intent_schema_remains_identical():
-    raw = json.dumps(ResearchIntent.model_json_schema(), sort_keys=True, separators=(",", ":"))
+def test_research_intent_preserves_legacy_fields_with_a_durable_sec_extension():
+    schema = ResearchIntent.model_json_schema()
+    assert schema["properties"].pop("durable_sec_pending_proposal") == {
+        "anyOf": [{"$ref": "#/$defs/DurableSecPendingProposal"}, {"type": "null"}],
+        "default": None,
+    }
+    proposal = schema["$defs"].pop("DurableSecPendingProposal")
+    event = schema["$defs"].pop("DurableSecPendingItem")
+    assert proposal["properties"]["items"]["items"] == {"$ref": "#/$defs/DurableSecPendingItem"}
+    assert "event_id" in event["required"] and "trigger_id" not in event["properties"]
+    raw = json.dumps(schema, sort_keys=True, separators=(",", ":"))
     assert (
         hashlib.sha256(raw.encode()).hexdigest()
         == "661efb0aab6b3ba85e75cdb0afa2783f048529ee43da0d2f23e54d5320268a5f"
