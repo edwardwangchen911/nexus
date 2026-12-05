@@ -38,7 +38,7 @@ from sqlalchemy import func, select, text
         "trigger",
         "no_trigger",
         "source_failure",
-        "new_sec_after_install",
+        "new_sec_after_price_install",
         "restart_next_session",
         "valid_next_session",
     ],
@@ -54,6 +54,8 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
     coordinated_start = restart_next_session or valid_next_session
     if coordinated_start:
         mode = "trigger"
+    reconcile_disclosure = mode in {"no_trigger", "new_sec_after_price_install"}
+    new_disclosures = mode == "new_sec_after_price_install"
     from nexus.market import object_store
     from nexus.ops import (
         monitor_disclosure_refresh,
@@ -70,12 +72,19 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
         # Ordinary daily reconciliation may install the audited SEC proposal.
         # A no-trigger source must therefore contain no new SEC facts either.
         added=0 if mode == "no_trigger" else 2,
-        kinds=("price",)
-        if mode in {"no_trigger", "new_sec_after_install"}
-        else ("price", "disclosure"),
+        kinds=("price",) if reconcile_disclosure else ("price", "disclosure"),
         monitoring_lifetime_days=4 if valid_next_session else None,
     )
     async with factory() as session:
+        if reconcile_disclosure:
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(MonitorPlan)
+                    .where(MonitorPlan.kind == "disclosure")
+                )
+                == 0
+            )
         parent = await session.get(AgentResearchRunRecord, pointer.source_run_id)
         plan = await session.scalar(
             select(MonitorPlan).where(
@@ -146,14 +155,20 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
     real_http = httpx.AsyncClient
     sec_calls = []
     price_calls = []
+    directory_url = "https://www.sec.gov/files/company_tickers_exchange.json"
+    issuer_url = "https://data.sec.gov/submissions/CIK0000123456.json"
+    sec_sources = {
+        directory_url: tmp_path / "baseline" / "directory.json",
+        issuer_url: tmp_path / "current" / "AAPL-submissions.json",
+    }
 
     def source_http(request):
-        sec_calls.append(str(request.url))
+        url = str(request.url)
+        sec_calls.append(url)
+        assert url in sec_sources
         if mode == "source_failure":
             return httpx.Response(503)
-        name = "directory.json" if request.url.host == "www.sec.gov" else "AAPL-submissions.json"
-        folder = "baseline" if name == "directory.json" else "current"
-        return httpx.Response(200, content=(tmp_path / folder / name).read_bytes())
+        return httpx.Response(200, content=sec_sources[url].read_bytes())
 
     monkeypatch.setattr(
         monitor_disclosure_refresh, "configured_exhibit_store", lambda session: sec_store
@@ -268,7 +283,7 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
         _observation_environment=environment,
     )
 
-    async def coordinated_tick(at, *, diagnostic=None):
+    async def coordinated_tick(at):
         from sqlalchemy.ext.asyncio import AsyncSession
 
         results = {}
@@ -298,7 +313,7 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
             assert coordinator.kick(at)
             await coordinator.close()
         assert not coordinator.busy
-        assert coordinator.last_diagnostic == diagnostic, json.dumps(results, default=str)
+        assert coordinator.last_diagnostic is None, json.dumps(results, default=str)
         assert not coordinator.kick(at)
         return results
 
@@ -311,16 +326,18 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
     assert observed["status"] == ("partial" if mode == "source_failure" else "refreshed"), (
         json.dumps(observed, default=str)
     )
-    if mode == "new_sec_after_install":
+    if reconcile_disclosure:
         async with factory() as session:
-            assert (
-                await session.scalar(
-                    select(func.count())
-                    .select_from(MonitorPlan)
-                    .where(MonitorPlan.kind == "disclosure")
+            disclosure_plan = (
+                await session.scalars(
+                    select(MonitorPlan).where(
+                        MonitorPlan.kind == "disclosure",
+                        MonitorPlan.account_id == pointer.account_id,
+                        MonitorPlan.instrument_id == pointer.instrument_id,
+                    )
                 )
-                == 0
-            )
+            ).one()
+            assert disclosure_plan.source_run_id == parent.id
     scanned = (
         initial["scanned"]
         if coordinated_start
@@ -328,58 +345,54 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
             settings, argparse.Namespace(action="scan", calendar_authority_id=CALENDAR_ID)
         )
     )
-    assert scanned.get("new_triggers", 0) == (3 if mode == "trigger" else 0), scanned
-    assert scanned.get("notifications", 0) == (1 if mode == "trigger" else 0)
+    expected_triggers = 3 if mode == "trigger" else 2 if new_disclosures else 0
+    assert scanned.get("new_triggers", 0) == expected_triggers, scanned
+    assert scanned.get("notifications", 0) == int(expected_triggers > 0)
     assert scanned["model_requests"] == 0
     if mode == "source_failure":
         assert scanned["unknown"] > 0 and scanned["false"] == 0
     if mode == "no_trigger":
-        assert scanned["false"] == 1 and not sec_calls
-    if mode == "new_sec_after_install":
-        assert scanned["false"] == 1 and not sec_calls
+        assert scanned["checks"] == scanned["false"] == 4
+    if reconcile_disclosure:
         async with factory() as session:
-            assert (
-                await session.scalar(
-                    select(func.count())
-                    .select_from(MonitorPlan)
-                    .where(MonitorPlan.kind == "disclosure")
+            disclosure_checks = (
+                await session.scalars(select(MonitorCheck).where(MonitorCheck.kind == "disclosure"))
+            ).all()
+            capture_checks = [
+                check for check in disclosure_checks if check.event_key.startswith("capture:")
+            ]
+            assert len(capture_checks) == 1
+            event_checks = [
+                check for check in disclosure_checks if check.event_key.startswith("sec:")
+            ]
+            assert len(event_checks) == (2 if new_disclosures else 0)
+            assert len(disclosure_checks) == len(capture_checks) + len(event_checks)
+            assert all(
+                check.plan_id == disclosure_plan.id
+                and check.instrument_id == pointer.instrument_id
+                and check.scheduled_at.isoformat() == observed["scheduled_at"]
+                and check.result == ("true" if new_disclosures else "false")
+                for check in disclosure_checks
+            )
+            claim = (
+                await session.scalars(
+                    select(AuditEvent).where(
+                        AuditEvent.action == "research.monitor.disclosure_refresh_claimed"
+                    )
                 )
-                == 1
-            )
-            stale = await session.scalar(
-                select(MonitorCheck).where(MonitorCheck.kind == "disclosure")
-            )
-            assert stale.result == "unknown" and stale.reason == "SEC_INDEX_STALE"
-            assert (
-                await session.scalar(
-                    select(func.count())
-                    .select_from(AuditEvent)
-                    .where(AuditEvent.action == "research.monitor.disclosure_refresh_claimed")
-                )
-                == 0
-            )
+            ).one()
+            assert claim.payload["scheduled_at"] == observed["scheduled_at"]
     assert len(price_calls) == 1
-    if mode == "new_sec_after_install":
-        assert not sec_calls
-    else:
-        assert len(sec_calls) == (
-            0 if mode == "no_trigger" else 1 if mode == "source_failure" else 2
-        )
+    first_bucket_requests = (
+        [directory_url] if mode == "source_failure" else [directory_url, issuer_url]
+    )
+    assert sec_calls == first_bucket_requests
     repeated = await research_monitor.run(settings, args)
     again = await research_monitor.run(
         settings, argparse.Namespace(action="scan", calendar_authority_id=CALENDAR_ID)
     )
-    if mode == "new_sec_after_install":
-        assert again["new_triggers"] == 2 and again["notifications"] == 1
-        assert len(price_calls) == 1 and len(sec_calls) == 2
-        await research_monitor.run(settings, args)
-        final = await research_monitor.run(
-            settings, argparse.Namespace(action="scan", calendar_authority_id=CALENDAR_ID)
-        )
-        assert final["new_triggers"] == final["notifications"] == 0
-        assert len(price_calls) == 1 and len(sec_calls) == 2
-    else:
-        assert again.get("new_triggers", 0) == 0 and len(price_calls) == 1
+    assert again.get("new_triggers", 0) == again.get("notifications", 0) == 0
+    assert len(price_calls) == 1 and sec_calls == first_bucket_requests
     assert repeated["model_requests"] == 0
     async with factory() as session:
         assert (
@@ -396,9 +409,10 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
             )
             == before
         )
-        if mode == "new_sec_after_install":
+        if new_disclosures:
             triggers = tuple(await session.scalars(select(MonitorTrigger)))
             assert len(triggers) == 2
+            assert {t.check_id for t in triggers} == {check.id for check in event_checks}
             assert all(
                 t.kind == "disclosure"
                 and t.cause == "disclosure_added"
@@ -414,14 +428,6 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
                 f"sec:{int(current['cik']):010d}:{accession}" for accession in added
             }
             assert len({t.batch_id for t in triggers}) == len({t.outbox_id for t in triggers}) == 1
-            assert (
-                await session.scalar(
-                    select(func.count())
-                    .select_from(AuditEvent)
-                    .where(AuditEvent.action == "research.monitor.disclosure_refresh_claimed")
-                )
-                == 1
-            )
         else:
             assert await session.scalar(select(func.count()).select_from(MonitorTrigger)) == (
                 3 if mode == "trigger" else 0
@@ -435,10 +441,7 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
                 )
             )
         )
-        if mode == "new_sec_after_install":
-            assert count == 1
-        else:
-            assert count == (1 if mode == "trigger" else 0)
+        assert count == int(expected_triggers > 0)
 
     if host_process:
         from helpers.monitor_host_process import assert_reconstruction
@@ -503,12 +506,12 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
         assert saved["research_monitor_episodes"] and saved["research_monitor_triggers"]
         requests = (tuple(price_calls), tuple(sec_calls))
         await factory.kw["bind"].dispose()
-        restarted = await coordinated_tick(now, diagnostic="MONITOR_OBSERVATIONS_INCOMPLETE")
-        assert restarted["observed"]["status"] == "partial"
+        restarted = await coordinated_tick(now)
+        assert restarted["observed"]["status"] == "refreshed"
         assert restarted["observed"]["provider_requests"] == 0
-        assert (
-            restarted["observed"]["sources"]["price"]["reason"] == "MONITOR_PRICE_REFRESH_EXPIRED"
-        ), json.dumps(restarted, default=str)
+        price = restarted["observed"]["sources"]["price"]
+        assert price["reason"] == "MONITOR_PRICE_ALREADY_FRESH"
+        assert price["reused"] is True
         assert restarted["observed"]["sources"]["disclosure"]["status"] == "unchanged"
         assert restarted["observed"]["sources"]["disclosure"]["provider_requests"] == 0
         assert restarted["observed"]["sources"]["disclosure"]["items"] == []
@@ -655,8 +658,10 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
             midpoint = threshold if matched else threshold * 2
             await _set_test_insert_clock(factory, captured["clock"][0])
             await factory.kw["bind"].dispose()
+            previous_sec_requests = len(sec_calls)
             tick = await coordinated_tick(captured["clock"][0])
             assert tick["observed"]["status"] == "refreshed", tick
+            assert sec_calls[previous_sec_requests:] == [directory_url, issuer_url]
             assert tick["scanned"]["new_triggers"] == (1 if offset == 10 else 0)
             assert tick["scanned"]["notifications"] == (1 if offset == 10 else 0)
             assert tick["scanned"]["expired"] == tick["scanned"]["unknown"] == 0
@@ -730,5 +735,5 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
             assert (tuple(price_calls), tuple(sec_calls)) == requests
         assert len(price_calls) == 4
         assert set(price_calls[-1]) == {"AAPL", "AVGO", "NVDA"}
-        assert len(sec_calls) == 6
+        assert sec_calls == [directory_url, issuer_url] * 4
     await factory.kw["bind"].dispose()
