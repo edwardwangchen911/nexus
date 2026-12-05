@@ -32,6 +32,7 @@ from nexus.persistence.models.monitoring import MonitorPlan
 from nexus.persistence.models.runtime import OutboxDeliveryAttempt, OutboxEvent
 from nexus.persistence.models.sec_monitor import SecDiscoveryEvent, SecNotificationClaim
 from nexus.research.durable_sec_index_storage import read_durable_index_capture
+from pydantic import TypeAdapter
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
@@ -435,7 +436,7 @@ async def test_durable_sec_api_projection_outlives_anchor_without_research_autho
                             "outbox_id": str(notice.outbox_id),
                             "attempt_id": str(attempt.id),
                             "source_thread_id": str(uuid4()),
-                            "source_question_id": "msg_" + "a" * 50
+                            "source_question_id": "call_" + "a" * 32
                             if server_response == "accepted"
                             else str(uuid4()),
                             "source_answer_id": f"msg_{uuid4()}"
@@ -556,6 +557,30 @@ async def test_durable_sec_api_projection_outlives_anchor_without_research_autho
 
                     assert "handset_receipt" not in notice_wire(legacy)
                     assert notice_wire(opted_in)["handset_receipt"]["status"] == "confirmed"
+                    if server_response == "accepted":
+                        from nexus.notifications import handset_receipts
+
+                        prior_question_type = TypeAdapter(handset_receipts.SourceMessageId)
+                        validate_record = handset_receipts._valid_record
+
+                        def validate_with_prior_question_type(row):
+                            prior_question_type.validate_python(
+                                row.payload["approval"]["source_question_id"]
+                            )
+                            return validate_record(row)
+
+                        with monkeypatch.context() as patch:
+                            patch.setattr(
+                                handset_receipts, "_valid_record", validate_with_prior_question_type
+                            )
+                            prior = await read_durable_sec_view(
+                                session, run, now=now, include_notice=True, include_handset=True
+                            )
+                        prior_notice = prior.events[0].notice
+                        assert prior_notice.outbox_id == updated.outbox_id
+                        assert prior_notice.server_result == "accepted"
+                        assert prior_notice.handset_receipt.status == "unverified"
+                        assert prior_notice.handset_receipt.confirmed_at is None
                     assert (
                         await session.scalar(
                             select(func.count()).select_from(OutboxDeliveryAttempt)
