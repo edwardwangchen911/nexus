@@ -7,7 +7,7 @@ separate integration gates. Compilation, pricing and preclaim checks are real.
 import copy
 import json
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
@@ -20,6 +20,7 @@ from nexus.agents.platform_wire import (
     compile_native_platform_stage,
     freeze_native_platform_allocation,
 )
+from nexus.monitoring.disclosure_context import DISCLOSURE_REVIEW_TARGET, DisclosureReviewTarget
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
 from nexus.settings import AgentRuntimeMode
 from pydantic import SecretStr
@@ -32,8 +33,14 @@ VERSIONS = (
 )
 
 
-def saved_pool(monkeypatch, version):
+def saved_pool(monkeypatch, version, *, review_target=False):
     _, _, compiler, inputs, price, original = native_case()
+    if review_target:
+        inputs["inputs"]["security_snapshot"][DISCLOSURE_REVIEW_TARGET] = DisclosureReviewTarget(
+            calendar_authority_id=uuid4(),
+            next_session=date(2026, 10, 28),
+            next_market_open_at=datetime(2026, 10, 28, 13, 30, tzinfo=UTC),
+        ).model_dump(mode="json")
     allocation = freeze_native_platform_allocation(
         compiler, **inputs, profile=original.profile, price_record=price, units_version=version
     )
@@ -49,6 +56,7 @@ def saved_pool(monkeypatch, version):
         model_hash=model.config_hash,
         pricing_version=model.version,
         status="prepared",
+        created_at=inputs["request"].decision_time + timedelta(seconds=45),
     )
     scope, job = uuid4(), uuid4()
     binding = dict(
@@ -65,6 +73,7 @@ def saved_pool(monkeypatch, version):
 
     class Storage:
         now = datetime(2026, 11, 3, 15, tzinfo=UTC)
+        paid_price_status = "ok"
 
         async def execute(self, query, params):
             sql = str(query)
@@ -88,25 +97,37 @@ def saved_pool(monkeypatch, version):
             pytest.fail("unexpected identity read")
 
         async def scalar(self, query, params=None):
+            sql = str(query)
             if (
-                str(query)
+                sql
                 == "SELECT id FROM research_stage_scope WHERE id=:scope AND NOT stopped FOR UPDATE"
             ):
                 assert params == {"scope": scope}
                 return scope
-            assert str(query) == "SELECT clock_timestamp()"
+            if sql == "SELECT public.nexus_sol_paid_price_status(:model,:at,:owner)":
+                assert params == {"model": model.id, "at": self.now, "owner": run.created_at}
+                return self.paid_price_status
+            assert sql == "SELECT clock_timestamp()"
+            assert params is None
             return self.now
 
     storage = Storage()
 
     async def route(session, job_id):
         assert session is storage and job_id == job
-        return {"kind": "increment", "platform_binding": binding}
+        return {"kind": "formal" if review_target else "increment", "platform_binding": binding}
 
     async def material(session, *, run, model):
         assert session is storage
         return compiler, inputs["request"], inputs["evidence_refs"], inputs["inputs"]
 
+    if review_target:
+
+        async def cycle_events(session, cycle_id):
+            assert session is storage and cycle_id == scope
+            return (SimpleNamespace(fact_ids={"research_run_ids": [str(run.id)]}),)
+
+        monkeypatch.setattr("nexus.paper.agent_cycle._events", cycle_events)
     monkeypatch.setattr("nexus.agents.research_stages.routes.selected_route", route)
     monkeypatch.setattr(platform_native, "native_prepared_material", material)
     return storage, settings, run, inputs, price, allocation, binding
@@ -157,7 +178,8 @@ async def test_recovered_pool_rebuilds_all_three_stages_with_saved_version(monke
     [
         ("input", "PLATFORM_NATIVE_INPUT_CHANGED"),
         ("credential", "PLATFORM_HTTP_CREDENTIAL_CHANGED"),
-        ("expired_price", "PLATFORM_PRICE_WINDOW_INVALID"),
+        ("changed_price", "PLATFORM_PRICE_CHANGED"),
+        ("missing_price", "PLATFORM_PRICE_SOURCE_MISSING"),
         ("version_without_hash", "PLATFORM_NATIVE_ROUTE_INVALID"),
     ],
 )
@@ -169,14 +191,59 @@ async def test_recovered_version_keeps_existing_authority_checks(
         inputs["inputs"]["financial_facts"]["items"][0]["value"] = "9.87"
     elif change == "credential":
         settings.openai_api_key = SecretStr("synthetic-different-key")
-    elif change == "expired_price":
-        storage.now = datetime(2026, 11, 10, tzinfo=UTC)
+    elif change == "changed_price":
+        storage.paid_price_status = "PLATFORM_PRICE_CHANGED"
+    elif change == "missing_price":
+        storage.paid_price_status = "PLATFORM_PRICE_SOURCE_MISSING"
     else:
         binding["allocation"]["units_version"] = next(v for v in VERSIONS if v != version)
     with pytest.raises(ValueError, match=f"^{code}$"):
         await platform_native.prepare_native_pool(
             storage, settings, run, deadline=monotonic() + 120
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_recovered_pool_accepts_stale_price_when_database_still_verifies_it(
+    monkeypatch, version
+):
+    storage, settings, run, _, price, allocation, original = saved_pool(monkeypatch, version)
+    before = copy.deepcopy(original)
+    storage.now = sol_price_record(price).expires_at + timedelta(seconds=1)
+    restored = await platform_native.prepare_native_pool(
+        storage, settings, run, deadline=monotonic() + 120
+    )
+    assert restored._platform_allocation == allocation
+    assert original == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_formal_preclaim_rejects_rollback_that_omits_the_frozen_sec_review_target(
+    monkeypatch, version
+):
+    storage, settings, run, inputs, _, allocation, original = saved_pool(
+        monkeypatch, version, review_target=True
+    )
+    before = copy.deepcopy(original)
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("preclaim must not send any provider request")
+
+    monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", forbidden)
+    restored = await platform_native.prepare_native_pool(
+        storage, settings, run, deadline=monotonic() + 120
+    )
+    assert restored._platform_allocation == allocation
+
+    # The earlier reader omits just this field. The saved route and allocation are untouched.
+    del inputs["inputs"]["security_snapshot"][DISCLOSURE_REVIEW_TARGET]
+    with pytest.raises(ValueError, match="^PLATFORM_NATIVE_INPUT_CHANGED$"):
+        await platform_native.prepare_native_pool(
+            storage, settings, run, deadline=monotonic() + 120
+        )
+    assert original == before
 
 
 @pytest.mark.asyncio
