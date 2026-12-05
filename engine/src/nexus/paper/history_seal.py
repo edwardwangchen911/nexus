@@ -53,6 +53,7 @@ from nexus.persistence.models.runtime import AuditEvent, Job, JobAttempt, JobLea
 
 if TYPE_CHECKING:
     from nexus.agents.research_stages.proof import TerminalProof
+    from nexus.settings import EngineSettings
 
 _ACTION = "paper.legacy_research.sealed"
 _SCHEMA = "paper_legacy_seal_v1"
@@ -79,9 +80,18 @@ _DESKTOP_CHILD = (
 _DESKTOP_PARENT = "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
 _DESKTOP_REPL = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl"
 _DESKTOP_NODE = "/Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node"
-_DESKTOP_APERITIF = (
-    "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/"
-    "Versions/158.0.8127.37/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)"
+_DESKTOP_APERITIF_ROOT = (
+    "/Applications/ChatGPT.app/Contents/Frameworks/Codex Framework.framework/Versions/"
+)
+_DESKTOP_APERITIF_SUFFIX = "/Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)"
+_DESKTOP_APERITIF = f"{_DESKTOP_APERITIF_ROOT}158.0.8127.37{_DESKTOP_APERITIF_SUFFIX}"
+_VERSIONED_DESKTOP_APERITIF = re.compile(
+    re.escape(_DESKTOP_APERITIF_ROOT) + r"[0-9]+(?:\.[0-9]+)+" + re.escape(_DESKTOP_APERITIF_SUFFIX)
+)
+_NATIVE_DESKTOP_APERITIF = re.compile(
+    re.escape(_DESKTOP_APERITIF_ROOT)
+    + r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){3}"
+    + re.escape(_DESKTOP_APERITIF_SUFFIX)
 )
 # NEXUS-APERITIF-RECOVERY-20261121-R1 pins the observed arm64 code objects.
 # An application update requires a new review, even if the installation paths match.
@@ -96,11 +106,11 @@ _AAPL_PROCESSES = {
     _AAPL_APERITIF: ("com.openai.codex.helper", "05dfe934a746e8d3aed323c43422eff5ed7329e1"),
     _DESKTOP_PARENT: ("com.openai.codex", "0e026cbe154d7efca1c73333657415106aea67ae"),
 }
-# NEXUS-RESEARCH-INTAKE-SIGNATURE-20261203-ALT-R1, for research recovery only.
-_RESEARCH_INTAKE_PROCESSES = {
-    _DESKTOP_CHILD: ("codex", "aa814219fe6804d152aef390caec04f033a2f677"),
-    _AAPL_APERITIF: ("com.openai.codex.helper", "b3b177a8127c7efd022e61d41f70a652f8037f86"),
-    _DESKTOP_PARENT: ("com.openai.codex", "b78a0bf62344daa91b5fb74793d0d2ceb33ed0e1"),
+# Only the two supported native research handoff chains can use these identities.
+_NATIVE_INTAKE_IDENTIFIERS = {
+    "candidate": "codex",
+    "aperitif": "com.openai.codex.helper",
+    "desktop": "com.openai.codex",
 }
 # The exact reviewed original account/cycle/run, without exposing the live identifiers.
 _AAPL_SCOPE = "760d7eee7cb0f14b82dca1188d4475502bb3bde02db10d118e4e96e22f62eebc"
@@ -213,11 +223,13 @@ def require_aapl_intake_processes_quiescent() -> None:
     _require_research_processes_quiescent(formal_recovery=False, pinned_signatures=_AAPL_PROCESSES)
 
 
-def require_research_intake_processes_quiescent() -> None:
-    """Verify the exact desktop objects reviewed for paid research recovery."""
-    _require_research_processes_quiescent(
-        formal_recovery=False, pinned_signatures=_RESEARCH_INTAKE_PROCESSES
-    )
+def require_research_intake_processes_quiescent(settings: EngineSettings) -> None:
+    """Verify the current signed desktop objects for native research recovery."""
+    from nexus.agents.platform_native import native_runtime_matches
+
+    if not native_runtime_matches(settings):
+        raise ResearchProcessDiagnosticError("HOST_IDENTITY_UNCONFIRMED")
+    _require_research_processes_quiescent(formal_recovery=False, native_research_intake=True)
 
 
 def _aperitif_file_identity(path: Path) -> _FileIdentity:
@@ -291,6 +303,7 @@ def _require_research_processes_quiescent(
     formal_recovery: bool,
     monitor_replacement: bool = False,
     pinned_signatures: Mapping[str, tuple[str, str]] | None = None,
+    native_research_intake: bool = False,
 ) -> None:
     """Inspect process identity and executable mappings; never argv or credentials."""
 
@@ -356,17 +369,21 @@ def _require_research_processes_quiescent(
     desktop = candidates(host)
     verified: set[int] = set()
     aperitif: dict[int, tuple[str, _ProcessMapping]] = {}
-    pinned_processes: dict[int, str] = {}
+    signed_processes: dict[int, tuple[str, tuple[str, str]]] = {}
 
-    def pinned_mappings(
-        signatures: Mapping[str, tuple[str, str]],
-    ) -> dict[int, tuple[str, _ProcessMapping]]:
-        def verify(item: tuple[int, str]) -> tuple[int, tuple[str, _ProcessMapping]]:
-            pid, executable = item
+    def signed_mappings() -> dict[int, tuple[str, _ProcessMapping]]:
+        def verify(
+            item: tuple[int, tuple[str, tuple[str, str]]],
+        ) -> tuple[int, tuple[str, _ProcessMapping]]:
+            pid, (executable, identity) = item
             return pid, (
                 executable,
                 _verify_aperitif_process(
-                    output, pid, executable, pinned_identity=signatures[executable]
+                    output,
+                    pid,
+                    executable,
+                    pinned_identity=identity,
+                    release_independent=native_research_intake,
                 ),
             )
 
@@ -374,23 +391,16 @@ def _require_research_processes_quiescent(
         # PIDs share neither proof nor subprocess, and each pass completes before
         # the next observation boundary.
         with ThreadPoolExecutor(max_workers=4) as workers:
-            return dict(workers.map(verify, pinned_processes.items()))
+            return dict(workers.map(verify, signed_processes.items()))
 
     for pid in desktop:
         parent = host.get(host[pid][0])
         ancestor = None if parent is None else host.get(parent[0])
         aperitif_path = None if parent is None else parent[3]
-        aperitif_chain = formal_recovery and (
-            aperitif_path == _DESKTOP_APERITIF
-            or monitor_replacement
-            and aperitif_path is not None
-            and re.fullmatch(
-                re.escape(_DESKTOP_APERITIF).replace(
-                    re.escape("158.0.8127.37"), r"[0-9]+(?:\.[0-9]+)+"
-                ),
-                aperitif_path,
-            )
-            is not None
+        aperitif_chain = aperitif_path is not None and (
+            (formal_recovery and aperitif_path == _DESKTOP_APERITIF)
+            or (monitor_replacement and _VERSIONED_DESKTOP_APERITIF.fullmatch(aperitif_path))
+            or (native_research_intake and _NATIVE_DESKTOP_APERITIF.fullmatch(aperitif_path))
         )
         chain: tuple[str, ...]
         roles: tuple[str, ...]
@@ -404,7 +414,7 @@ def _require_research_processes_quiescent(
         elif pinned_signatures is not None and aperitif_path == _AAPL_APERITIF:
             chain = (_DESKTOP_CHILD, _AAPL_APERITIF, _DESKTOP_PARENT)
             roles = ("candidate", "aperitif", "desktop")
-        elif pinned_signatures is not None:
+        elif pinned_signatures is not None or native_research_intake:
             raise ResearchProcessDiagnosticError("HOST_IDENTITY_UNCONFIRMED")
         elif (
             formal_recovery
@@ -451,8 +461,11 @@ def _require_research_processes_quiescent(
             if row[3] != executable:
                 raise identity_error("EXECUTABLE_MISMATCH")
             ancestors.add(pid)
-            if pinned_signatures is not None:
-                pinned_processes[pid] = executable
+            if native_research_intake:
+                signed_processes[pid] = (executable, (_NATIVE_INTAKE_IDENTIFIERS[role], ""))
+                verified.add(pid)
+            elif pinned_signatures is not None:
+                signed_processes[pid] = (executable, pinned_signatures[executable])
                 verified.add(pid)
             elif aperitif_chain or monitor_replacement and len(chain) == 2:
                 if pid not in aperitif:
@@ -477,8 +490,8 @@ def _require_research_processes_quiescent(
                     raise ResearchProcessDiagnosticError("HOST_MAPPING_UNCONFIRMED")
                 verified.add(pid)
             pid = row[0]
-    if pinned_signatures is not None and pinned_processes:
-        aperitif = pinned_mappings(pinned_signatures)
+    if signed_processes:
+        aperitif = signed_mappings()
     if desktop and not aperitif:
         after = snapshot()
         if candidates(after) != desktop or any(after.get(pid) != host[pid] for pid in verified):
@@ -519,13 +532,9 @@ def _require_research_processes_quiescent(
                 or "codex_cli_bin" in parts[1]
             ):
                 raise ResearchProcessDiagnosticError("CONTAINER_PROCESSES_UNCONFIRMED")
-    if (
-        pinned_signatures is not None
-        and pinned_processes
-        and pinned_mappings(pinned_signatures) != aperitif
-    ):
+    if signed_processes and signed_mappings() != aperitif:
         raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
-    if aperitif and not pinned_processes:
+    if aperitif and not signed_processes:
         for pid, (executable, before) in aperitif.items():
             if (
                 _verify_aperitif_process(

@@ -10,6 +10,7 @@ import stat
 import subprocess
 from contextlib import AbstractContextManager
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic_ns
@@ -339,7 +340,7 @@ class RecoveryActivation:
             research_only = self._research_only
             research_exit = origin is not None and len(origin) == 3
             require_process_quiet = (
-                require_research_intake_processes_quiescent
+                partial(require_research_intake_processes_quiescent, effective)
                 if research_only
                 else require_monitor_replacement_process_quiescence
                 if origin is not None or clean_stop
