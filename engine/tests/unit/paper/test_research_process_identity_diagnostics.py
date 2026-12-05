@@ -5,6 +5,7 @@ import os
 import subprocess
 from functools import partial
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -62,6 +63,7 @@ _APERITIF = (
         "aapl_replaced_process",
         "aapl_container_codex",
         "intake_valid",
+        "intake_parallel_signatures",
         "intake_direct",
         "intake_wrong_version",
         "intake_bad_version_component",
@@ -147,6 +149,7 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
     container_checks = 0
     mapping_reads = {}
     signatures = []
+    signature_pair = Barrier(2, timeout=3)
 
     def execute(command, **kwargs):
         nonlocal snapshots, container_checks
@@ -221,6 +224,8 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
                 assert f'cdhash H"{digest}"' in requirement
             signatures.append(subject)
             if path == helper:
+                if scenario == "parallel_signatures":
+                    signature_pair.wait()
                 if scenario == "signature_timeout":
                     raise subprocess.TimeoutExpired(command, timeout=kwargs["timeout"])
                 if scenario == "second_signature_failure" and signatures.count(subject) == 2:
@@ -261,7 +266,9 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
         if scenario == "sdk_config":
             settings.agent_runtime_mode = AgentRuntimeMode.CODEX_SDK
         check = partial(history_seal.require_research_intake_processes_quiescent, settings)
-    if scenario in {"valid", "direct"} or (replacement or intake) and scenario == "wrong_version":
+    if scenario in {"valid", "direct", "parallel_signatures"} or (
+        (replacement or intake) and scenario == "wrong_version"
+    ):
         check()
         assert snapshots == 2 and container_checks == 1
         assert mapping_reads == dict.fromkeys(paths, 4)
