@@ -543,10 +543,31 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
             paper = snapshot.payload["agent_paper_context"]
             assert paper.get("pending_monitoring_v2") is None
             if missing_index or late_content:
+                from nexus.api.auth import VerifiedServiceActor
+                from nexus.api.routes.research import get_research_run
+
                 assert paper.get("pending_durable_sec") is None
                 gap = paper["pending_durable_sec_gap"]
                 assert gap["reason"] == "DURABLE_SEC_PENDING_EVIDENCE_INVALID"
                 assert gap["pending_count"] == 1
+                response = await get_research_run(
+                    target.id,
+                    daily_sec_input_view="1",
+                    actor=VerifiedServiceActor(
+                        actor_id="fixture", request_id=uuid4(), key_id="fixture"
+                    ),
+                    session=db,
+                )
+                payload = json.loads(bytes(response.body))["data"]["daily_sec_input_gap"]
+                assert payload == {
+                    "observed_at": gap["observed_at"],
+                    "pending_count": gap["pending_count"],
+                    "reason": gap["reason"],
+                    "issues": [
+                        {"event_key": issue["event_key"], "reason": issue["reason"]}
+                        for issue in gap["issues"]
+                    ],
+                }
                 if missing_index:
                     assert paper["disclosure_monitoring"]["gap_reason"] == "SEC_BASELINE_INVALID"
                 else:

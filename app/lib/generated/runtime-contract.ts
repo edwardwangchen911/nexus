@@ -3642,6 +3642,70 @@ export const runtimeContractSchemas = {
     "title": "DailyPendingProposal",
     "type": "object"
   },
+  "DailySecInputGap": {
+    "additionalProperties": false,
+    "properties": {
+      "issues": {
+        "items": {
+          "$ref": "#/components/schemas/DailySecInputIssue"
+        },
+        "maxItems": 32,
+        "title": "Issues",
+        "type": "array"
+      },
+      "observed_at": {
+        "format": "date-time",
+        "title": "Observed At",
+        "type": "string"
+      },
+      "pending_count": {
+        "minimum": 1,
+        "title": "Pending Count",
+        "type": "integer"
+      },
+      "reason": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/SecGapReason"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "observed_at",
+      "pending_count",
+      "reason",
+      "issues"
+    ],
+    "title": "DailySecInputGap",
+    "type": "object"
+  },
+  "DailySecInputIssue": {
+    "additionalProperties": false,
+    "properties": {
+      "event_key": {
+        "title": "Event Key",
+        "type": "string"
+      },
+      "reason": {
+        "enum": [
+          "DURABLE_SEC_EVENT_CONFLICT",
+          "DURABLE_SEC_EVENT_EVIDENCE_UNAVAILABLE"
+        ],
+        "title": "Reason",
+        "type": "string"
+      }
+    },
+    "required": [
+      "event_key",
+      "reason"
+    ],
+    "title": "DailySecInputIssue",
+    "type": "object"
+  },
   "DecisionReadiness": {
     "enum": [
       "DECISION_READY",
@@ -15941,6 +16005,16 @@ export const runtimeContractSchemas = {
           }
         ]
       },
+      "daily_sec_input_gap": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/DailySecInputGap"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "data_snapshot_id": {
         "format": "uuid",
         "title": "Data Snapshot Id",
@@ -16806,6 +16880,14 @@ export const runtimeContractSchemas = {
     ],
     "title": "SearchAxisSummaryResponse",
     "type": "object"
+  },
+  "SecGapReason": {
+    "enum": [
+      "DURABLE_SEC_PENDING_OVERFLOW",
+      "DURABLE_SEC_PENDING_EVIDENCE_INVALID",
+      "DURABLE_SEC_PENDING_CAPACITY"
+    ],
+    "type": "string"
   },
   "SelectedMarketSeriesResponse": {
     "additionalProperties": false,

@@ -10,16 +10,29 @@ describe("research Engine response boundary", () => {
       purpose: "daily_monitor_gap_v2", scope: "whole_stock_typed_v2", max_pending: 32,
       observed_at: decisionTime, pending_count: 3, reason: "MONITOR_CONTENT_MISSING",
     };
+    const secGap = {
+      observed_at: decisionTime, pending_count: 1, reason: null,
+      issues: [{ event_key: "sec:0001045810:0001045810-26-000090", reason: "DURABLE_SEC_EVENT_CONFLICT" }],
+    } as const;
     const response = await sanitizeEngineResponse(json(researchEnvelope(researchData({
       daily_monitoring_gap: gap,
+      daily_sec_input_gap: { ...secGap, issues: [...secGap.issues] },
     }))), undefined, path);
     expect(response.status).toBe(200);
-    expect((await response.json()).data.daily_monitoring_gap).toEqual(gap);
+    const { data } = await response.json();
+    expect(data.daily_monitoring_gap).toEqual(gap);
+    expect(data.daily_sec_input_gap).toEqual(secGap);
 
     const malformed = await sanitizeEngineResponse(json(researchEnvelope(researchData({
       daily_monitoring_gap: { ...gap, reason: "unknown_rule" },
     }))), undefined, path);
     expect(malformed.status).toBe(500);
+    const secGapWithRawDocument = { ...secGap, issues: [{ ...secGap.issues[0], raw_document: "private text" }] };
+    const malformedSec = await sanitizeEngineResponse(json(researchEnvelope(researchData({
+      daily_sec_input_gap: secGapWithRawDocument,
+    }))), undefined, path);
+    expect(malformedSec.status).toBe(500);
+    expect(await malformedSec.text()).not.toContain("private text");
   });
 
   it("preserves issuer fund units and unknowns through the real response boundary", async () => {

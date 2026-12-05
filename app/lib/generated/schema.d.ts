@@ -2682,6 +2682,29 @@ export interface components {
              */
             run_id: string;
         };
+        /** DailySecInputGap */
+        DailySecInputGap: {
+            /** Issues */
+            issues: components["schemas"]["DailySecInputIssue"][];
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /** Pending Count */
+            pending_count: number;
+            reason: components["schemas"]["SecGapReason"] | null;
+        };
+        /** DailySecInputIssue */
+        DailySecInputIssue: {
+            /** Event Key */
+            event_key: string;
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "DURABLE_SEC_EVENT_CONFLICT" | "DURABLE_SEC_EVENT_EVIDENCE_UNAVAILABLE";
+        };
         /** @enum {string} */
         DecisionReadiness: "DECISION_READY" | "NOT_READY" | "RECONCILIATION_PENDING" | "DATA_STALE" | "RECONCILIATION_REQUIRED";
         /** DiagnosticItemResponse */
@@ -7890,6 +7913,7 @@ export interface components {
             /** Budget Reason */
             budget_reason: "budget_exhausted" | null;
             daily_monitoring_gap?: components["schemas"]["DailyEventGap"] | null;
+            daily_sec_input_gap?: components["schemas"]["DailySecInputGap"] | null;
             /**
              * Data Snapshot Id
              * Format: uuid
@@ -8170,6 +8194,8 @@ export interface components {
             /** Candidate Value Count */
             candidate_value_count: number;
         };
+        /** @enum {string} */
+        SecGapReason: "DURABLE_SEC_PENDING_OVERFLOW" | "DURABLE_SEC_PENDING_EVIDENCE_INVALID" | "DURABLE_SEC_PENDING_CAPACITY";
         /**
          * SelectedMarketSeriesResponse
          * @description At most one repository-selected historical series in a market page.
@@ -9912,6 +9938,7 @@ export interface operations {
             };
             header?: {
                 "X-Nexus-Daily-Monitoring-View"?: string | null;
+                "X-Nexus-Daily-SEC-Input-View"?: string | null;
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;
@@ -12407,6 +12434,7 @@ export interface operations {
             query?: never;
             header?: {
                 "X-Nexus-Daily-Monitoring-View"?: string | null;
+                "X-Nexus-Daily-SEC-Input-View"?: string | null;
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;

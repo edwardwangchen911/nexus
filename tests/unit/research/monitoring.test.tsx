@@ -25,6 +25,18 @@ it("reports the frozen daily monitoring gap without claiming review or coverage"
   expect(screen.queryByText("MONITOR_CONTENT_MISSING")).not.toBeInTheDocument();
 });
 
+it("identifies the SEC announcement skipped at the daily research cutoff", () => {
+  render(<ResearchPanel state="ready" research={researchData({
+    daily_sec_input_gap: {
+      observed_at: at, pending_count: 1, reason: null,
+      issues: [{ event_key: "sec:0001045810:0001045810-26-000090", reason: "DURABLE_SEC_EVENT_EVIDENCE_UNAVAILABLE" }],
+    },
+  })} admission={null} submitting={false} notice={null} replay onRefresh={vi.fn()} onRun={vi.fn()} />);
+  expect(screen.getByText(/本轮日研有 1 项 SEC 公告未纳入复核/)).toHaveTextContent("2026-10-24 19:30:00 北京时间");
+  expect(screen.getByText(/0001045810-26-000090/)).toHaveTextContent("冻结时原件证据不可用");
+  expect(screen.queryByText(/监控触发未纳入复核/)).not.toBeInTheDocument();
+});
+
 function monitoring(overrides: Partial<PriceMonitoringView> = {}): PriceMonitoringView {
   return {
     coverage_reason: null,
