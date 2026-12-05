@@ -42,6 +42,11 @@ type CodexMessageId = Annotated[
     ),
 ]
 type SourceMessageId = UUID | CodexMessageId
+type CodexPromptCallId = Annotated[
+    str,
+    StringConstraints(pattern=r"\Acall_[0-9a-f]{32}\z"),
+]
+type SourceQuestionId = SourceMessageId | CodexPromptCallId
 
 _POSSIBLY_SENT = frozenset(
     {
@@ -65,7 +70,7 @@ class HandsetApproval(BaseModel):
     outbox_id: UUID
     attempt_id: UUID
     source_thread_id: UUID
-    source_question_id: SourceMessageId
+    source_question_id: SourceQuestionId
     source_answer_id: SourceMessageId
     source_authorization_id: SourceMessageId
     confirmed_at: datetime
