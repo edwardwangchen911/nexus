@@ -80,6 +80,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "sec_refresh_crosses_cutoff",
         "daily_handoff",
         "daily_handoff_blocked",
+        "daily_handoff_capacity",
         "distinct_first_claim",
     ],
     ids=[
@@ -101,6 +102,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "sec-refresh-rolls-back-marker-at-cutoff",
         "bound-event-daily-handoff",
         "bound-event-with-legacy-gap",
+        "partition-capacity-fallback",
         "distinct-first-claim",
     ],
 )
@@ -117,7 +119,8 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
     at = datetime(2026, 11, 11, 15, tzinfo=UTC)
     sessions = (datetime(2026, 11, 12, 15, tzinfo=UTC), datetime(2026, 11, 13, 15, tzinfo=UTC))
     host_handoff = budget_pressure == "host_handoff"
-    blocked_handoff = budget_pressure == "daily_handoff_blocked"
+    capacity_handoff = budget_pressure == "daily_handoff_capacity"
+    blocked_handoff = budget_pressure == "daily_handoff_blocked" or capacity_handoff
     daily_handoff = budget_pressure == "daily_handoff" or blocked_handoff
     if host_handoff:
         sessions = (sessions[0].replace(hour=14, minute=24),)
@@ -193,7 +196,7 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
         url,
         monkeypatch,
         tmp_path,
-        added=1 if blocked_handoff else 2,
+        added=1 if blocked_handoff and not capacity_handoff else 2,
         kinds=("disclosure",),
         independent=True,
     )
@@ -233,7 +236,7 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                     instrument_id=pointer.instrument_id,
                     now=captured["clock"][0],
                 )
-                assert report["new_triggers"] == 1, report
+                assert report["new_triggers"] == (2 if capacity_handoff else 1), report
                 legacy_batch_id = UUID(report["batch_id"])
             rule = await durable.enable_rule(db, account_id=pointer.account_id, plan_id=plan.id)
             for day in (*sessions, datetime(2026, 11, 16, 15, tzinfo=UTC)):
@@ -1545,6 +1548,7 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                     monkeypatch,
                     synchronized_worker,
                     legacy_batch_id=legacy_batch_id,
+                    capacity_handoff=capacity_handoff,
                 )
                 return
             async with factory() as db:
@@ -1697,6 +1701,7 @@ async def _assert_bound_daily_handoff(
     worker,
     *,
     legacy_batch_id=None,
+    capacity_handoff=False,
 ):
     from integration.test_sol_native_stage_pg import install_sol_http
     from nexus.agents.platform_native import credential_for_preparation
@@ -1765,6 +1770,24 @@ async def _assert_bound_daily_handoff(
             formal_model_config_id=settings.agent_paper_formal_model_config_id,
         )
         assert reservation.replay is None and reservation.decision_slot_at == slot
+    if capacity_handoff:
+        from nexus.agents import platform_native
+
+        allocate = platform_native.native_run_allocation
+        capacity_frozen = []
+
+        async def reject_first_partition(db, *, run, model):
+            snapshot = await db.get(DataSnapshot, run.data_snapshot_id)
+            raw = snapshot.payload.get("agent_paper_context", {})
+            typed = raw.get("pending_monitoring_v2", {})
+            if typed.get("partition"):
+                capacity_frozen.append(typed)
+                raise ValueError("PLATFORM_INPUT_TOO_LARGE")
+            return await allocate(db, run=run, model=model)
+
+        # Keep normal admission, the savepoint retry and the capacity decision
+        # handler. Inject only the allocator's exact provider-independent outcome.
+        monkeypatch.setattr(platform_native, "native_run_allocation", reject_first_partition)
     async with factory.begin() as db:
         authority = await load_quasi_realtime_cycle_authority(
             db,
@@ -1819,6 +1842,35 @@ async def _assert_bound_daily_handoff(
             "increment",
             *(f"research:{key}" for key in candidate_scope.instrument_ids),
         }
+        if capacity_handoff:
+            from nexus.api.auth import VerifiedServiceActor
+            from nexus.api.routes.research import get_research_run
+            from nexus.persistence.models.monitoring import MonitorTrigger
+
+            (first,) = capacity_frozen
+            assert len(first["trigger_checks"]) == 1
+            (omitted,) = first["partition"]["deferred"]
+            assert len(omitted["trigger_ids"]) == 2
+            assert frozen.get("pending_monitoring_v2") is None
+            assert frozen["pending_monitoring_v2_gap"]["reason"] == "MONITOR_CONTENT_CAPACITY"
+            assert frozen["pending_monitoring_v2_gap"]["pending_count"] == 3
+            for identifier in (first["trigger_checks"][0]["trigger_id"], *omitted["trigger_ids"]):
+                assert await db.get(MonitorTrigger, UUID(identifier)) is not None
+            assert not await db.scalar(select(MonitorDailyEventReceipt.id))
+            assert not await db.scalar(select(SecEventConsumptionReceipt.id))
+            response = await get_research_run(
+                target.id,
+                daily_monitoring_view="1",
+                daily_monitoring_partition_view="1",
+                actor=VerifiedServiceActor(
+                    actor_id="fixture", request_id=uuid4(), key_id="fixture"
+                ),
+                session=db,
+            )
+            data = json.loads(bytes(response.body))["data"]
+            assert data["daily_monitoring_gap"] == frozen["pending_monitoring_v2_gap"]
+            assert data["daily_monitoring_partition"] is None
+            return
         if legacy_batch_id is not None:
             from nexus.persistence.models.monitoring import MonitorTrigger
             from nexus.persistence.models.sec_research import SecEventResearchBinding

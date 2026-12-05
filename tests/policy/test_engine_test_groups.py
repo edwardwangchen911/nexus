@@ -91,6 +91,7 @@ def test_durable_sec_natural_chain_cases_are_merge_required() -> None:
         "natural-budget-protection",
         "bound-event-daily-handoff",
         "bound-event-with-legacy-gap",
+        "partition-capacity-fallback",
     ):
         selector = f"{test_file}::{case}[{scenario}]"
         assert MERGE_SELECTORS.count(selector) == 1

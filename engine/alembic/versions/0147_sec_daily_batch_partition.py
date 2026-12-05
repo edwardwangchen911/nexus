@@ -38,7 +38,7 @@ def upgrade() -> None:
     # independently verifies the original disposition before compiling a partition.
     op.execute("""
         CREATE FUNCTION public.nexus_daily_partition_closed_batch(batch uuid, cutoff timestamptz)
-        RETURNS boolean LANGUAGE plpgsql STABLE
+        RETURNS boolean LANGUAGE plpgsql VOLATILE
         SET search_path=pg_catalog,public SET timezone='UTC' AS $$
         DECLARE
             original_run CONSTANT uuid := '01a1ef15-3481-73ba-9379-7e7c3b034c38';
@@ -50,9 +50,12 @@ def upgrade() -> None:
             facts_digest text;
         BEGIN
             SELECT b.account_id INTO account FROM research_monitor_batches b WHERE b.id=batch;
-            IF NOT FOUND OR NOT pg_try_advisory_xact_lock_shared(hashtextextended(
+            IF NOT FOUND THEN RETURN false; END IF;
+            -- The audit read must use a fresh statement snapshot after taking the lock.
+            IF NOT pg_try_advisory_xact_lock_shared(hashtextextended(
                 'nexus:original-monitor-disposition:'||account::text||':'||original_run::text,0
-            )) OR EXISTS (
+            )) THEN RETURN false; END IF;
+            IF EXISTS (
                 SELECT FROM research_monitor_triggers t WHERE t.batch_id=batch
                 AND t.research_run_id IS DISTINCT FROM original_run
             ) OR NOT EXISTS (
