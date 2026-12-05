@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +11,8 @@ import pytest
 from nexus.ops import manual_paper
 from nexus.paper import history_seal
 from nexus.paper import manual_preparation_close as close
+from nexus.settings import AgentRuntimeMode, EngineSettings
+from pydantic import SecretStr
 
 _DESKTOP = (
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
@@ -59,12 +62,23 @@ _APERITIF = (
         "aapl_replaced_process",
         "aapl_container_codex",
         "intake_valid",
+        "intake_direct",
         "intake_wrong_version",
+        "intake_bad_version_component",
+        "intake_noncanonical_version",
+        "intake_wrong_installation",
+        "intake_inserted_parent",
+        "intake_wrong_uid",
+        "intake_changed_inode",
         "intake_bad_live_signature",
         "intake_bad_disk_signature",
+        "intake_wrong_role_signature",
+        "intake_wrong_team_signature",
         "intake_second_signature_failure",
         "intake_replaced_process",
+        "intake_updated_during_check",
         "intake_container_codex",
+        "intake_sdk_config",
     ],
 )
 def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, scenario):
@@ -87,8 +101,15 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
         paths[202] = _APERITIF.replace("/Applications/", "/tmp/Applications/")
     if scenario == "wrong_version":
         version = "158.0.8127.89" if aapl or intake else "158.0.8127.37"
-        paths[202] = helper.replace(version, "158.0.8127.38")
+        paths[202] = helper.replace(version, "159.0.9000.101" if intake else "158.0.8127.38")
+    if scenario == "bad_version_component":
+        paths[202] = helper.replace("158.0.8127.89", "158.0.invalid.89")
+    if scenario == "noncanonical_version":
+        paths[202] = helper.replace("158.0.8127.89", "158.00.8127.89")
     pids = {201: 202, 202: 203, 203: 1}
+    if scenario == "direct":
+        pids[201] = 203
+        del pids[202], paths[202]
     if scenario == "inserted_parent":
         pids[202] = 204
         pids[204] = 203
@@ -122,15 +143,6 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
                 "0e026cbe154d7efca1c73333657415106aea67ae",
             ),
         }
-    if intake:
-        identifiers = {
-            _DESKTOP: ("codex", "aa814219fe6804d152aef390caec04f033a2f677"),
-            helper: ("com.openai.codex.helper", "b3b177a8127c7efd022e61d41f70a652f8037f86"),
-            history_seal._DESKTOP_PARENT: (
-                "com.openai.codex",
-                "b78a0bf62344daa91b5fb74793d0d2ceb33ed0e1",
-            ),
-        }
     snapshots = 0
     container_checks = 0
     mapping_reads = {}
@@ -153,6 +165,8 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
                     else _BIRTH
                 )
                 owner = os.getuid() + (scenario == "wrong_uid")
+                if scenario == "updated_during_check" and pid == 202 and snapshots > 1:
+                    path = path.replace("158.0.8127.89", "159.0.9000.101")
                 lines.append(f"{pid} {parent} {owner} {birth} {path}")
             if scenario == "codex_after_container_check" and snapshots == 2:
                 assert container_checks == 1
@@ -192,9 +206,16 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
             identifier, digest = identifiers.get(path, ("com.openai.codex.helper", ""))
             requirement = command[-2]
             assert "anchor apple generic" in requirement
-            assert f'identifier "{identifier}"' in requirement
-            assert 'certificate leaf[subject.OU] = "2DC432GLL2"' in requirement
-            if replacement:
+            team = "2DC432GLL2"
+            if path == _DESKTOP and scenario == "wrong_role_signature":
+                identifier = "com.openai.codex"
+            if path == _DESKTOP and scenario == "wrong_team_signature":
+                team = "ANOTHERTEAM"
+            if f'identifier "{identifier}"' not in requirement or (
+                f'certificate leaf[subject.OU] = "{team}"' not in requirement
+            ):
+                return subprocess.CompletedProcess(command, 1, "", "/private/canary")
+            if replacement or intake:
                 assert "cdhash" not in requirement
             else:
                 assert f'cdhash H"{digest}"' in requirement
@@ -231,12 +252,20 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
     if aapl:
         check = history_seal.require_aapl_intake_processes_quiescent
     if intake:
-        check = history_seal.require_research_intake_processes_quiescent
-    if scenario == "valid" or replacement and scenario == "wrong_version":
+        settings = EngineSettings(
+            agent_runtime_mode=AgentRuntimeMode.RESPONSES,
+            openai_api_key=SecretStr("sk-proj-" + "synthetic-only" * 5),
+            openai_extraction_model="gpt-6.1-sol",
+            openai_reasoning_model="gpt-6.1-sol",
+        )
+        if scenario == "sdk_config":
+            settings.agent_runtime_mode = AgentRuntimeMode.CODEX_SDK
+        check = partial(history_seal.require_research_intake_processes_quiescent, settings)
+    if scenario in {"valid", "direct"} or (replacement or intake) and scenario == "wrong_version":
         check()
         assert snapshots == 2 and container_checks == 1
-        assert mapping_reads == {201: 4, 202: 4, 203: 4}
-        assert set(signatures) == {"201", "202", "203", *paths.values()}
+        assert mapping_reads == dict.fromkeys(paths, 4)
+        assert set(signatures) == {*map(str, paths), *paths.values()}
         assert all(signatures.count(subject) == 2 for subject in signatures)
     else:
         if scenario == "maintenance":
@@ -249,6 +278,8 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
         if scenario in {
             "bad_live_signature",
             "bad_disk_signature",
+            "wrong_role_signature",
+            "wrong_team_signature",
             "signature_timeout",
             "second_signature_failure",
         }:
@@ -257,10 +288,13 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
             assert error.value.code == "CONTAINER_LIST_UNCONFIRMED"
         if scenario == "container_codex":
             assert error.value.code == "CONTAINER_PROCESSES_UNCONFIRMED"
-        if scenario == "codex_after_container_check":
+        if scenario in {"codex_after_container_check", "updated_during_check"}:
             assert error.value.code == "HOST_CHANGED_DURING_CHECK"
         if scenario == "maintenance":
             assert not signatures
+        if scenario == "sdk_config":
+            assert error.value.code == "HOST_IDENTITY_UNCONFIRMED"
+            assert snapshots == container_checks == 0
 
 
 def test_aperitif_mapping_rejects_relative_paths_and_symlinks(tmp_path):
