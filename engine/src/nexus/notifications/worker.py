@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from uuid import UUID
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
@@ -21,6 +22,7 @@ from nexus.notifications.bark import (
     validate_bark_read_only_url,
     validate_local_bark_server_url,
 )
+from nexus.notifications.bark_diagnostic import dispatch_one_diagnostic
 from nexus.notifications.bark_sec_permits import BarkSecConsumer
 from nexus.notifications.durable_sec import DURABLE_SEC_EVENT
 from nexus.notifications.durable_sec_gate import (
@@ -220,6 +222,41 @@ async def run_bark_sec_worker(
         consumer=settings.identity(),
         verify_config=verify_config,
     )
+
+
+async def run_bark_diagnostic_worker(
+    settings: BarkSecWorkerSettings,
+    *,
+    test_id: UUID,
+    verify_config: Callable[[], None],
+    client: httpx.AsyncClient | None = None,
+) -> bool:
+    if settings.database_url is None:
+        raise BarkWorkerConfigurationError("BARK_CONFIGURATION_INVALID")
+    credentials = load_bark_credentials(settings)
+    factory = session_factory(EngineSettings(database_url=settings.database_url.get_secret_value()))
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(factory.kw["bind"].dispose)
+        transport = (
+            client
+            if client is not None
+            else await stack.enter_async_context(
+                httpx.AsyncClient(timeout=settings.request_timeout_seconds)
+            )
+        )
+        return await dispatch_one_diagnostic(
+            factory,
+            test_id=test_id,
+            consumer=settings.identity(),
+            verify_config=verify_config,
+            publisher=BarkPublisher(
+                client=transport,
+                server_url=settings.server_url,
+                device_key=credentials.device_key,
+                encryption_key=credentials.encryption_key,
+                read_only_url=settings.read_only_url,
+            ),
+        )
 
 
 async def _run_bark_worker(
