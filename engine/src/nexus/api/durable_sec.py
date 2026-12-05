@@ -46,6 +46,8 @@ from nexus.persistence.models.monitoring import MonitorCheck, MonitorIncrement, 
 from nexus.persistence.models.runtime import AuditEvent, Job, OutboxDeliveryAttempt, OutboxEvent
 from nexus.persistence.models.sec_daily import SecDurableDailyEventReceipt
 from nexus.persistence.models.sec_monitor import (
+    BarkSecNoticeBinding,
+    BarkSecNoticePermit,
     SecDiscoveryCheck,
     SecDiscoveryEvent,
     SecDiscoveryEventRevision,
@@ -353,7 +355,23 @@ async def _read_notice(
     ):
         return None
     if outbox.status == "queued" and outbox.attempt_count == 0 and attempt is None:
-        return DurableSecNoticeView(outbox_id=outbox.id, status="queued", attempt_count=0)
+        original_permit_expired = await session.scalar(
+            select(BarkSecNoticePermit.id)
+            .join(BarkSecNoticeBinding, BarkSecNoticeBinding.permit_id == BarkSecNoticePermit.id)
+            .where(
+                BarkSecNoticeBinding.outbox_id == outbox.id,
+                BarkSecNoticeBinding.discovery_id == event.id,
+                BarkSecNoticeBinding.created_at <= now,
+                BarkSecNoticePermit.rule_id == event.rule_id,
+                BarkSecNoticePermit.expires_at <= now,
+            )
+        )
+        return DurableSecNoticeView(
+            outbox_id=outbox.id,
+            status="queued",
+            attempt_count=0,
+            closeout_reason="permit_expired" if original_permit_expired is not None else None,
+        )
     if (
         outbox.attempt_count != 1
         or attempt is None

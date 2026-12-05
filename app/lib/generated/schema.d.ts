@@ -3022,7 +3022,8 @@ export interface components {
             attempt_count: 0 | 1;
             /** Attempted At */
             attempted_at: string | null;
-            closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | null;
+            /** Closeout Reason */
+            closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | "permit_expired" | null;
             /**
              * Device Result
              * @default unknown

@@ -65,11 +65,14 @@ export const noticeLeaseExpiryLabel = "发送尝试已过期，结果尚未确�
 
 function NoticeReceipt({ notice }: { notice: Notice }): React.ReactElement {
   const handset = notice.handset_receipt;
+  const permitExpired = notice.closeout_reason === "permit_expired"
+    && notice.status === "queued" && notice.attempt_count === 0;
   return <>
     <dl className="decision-card__versions">
-      <div><dt>通知记录</dt><dd>{noticeStatuses[notice.status]} · {notice.attempt_count} 次尝试</dd></div>
-      <div><dt>通知服务结果</dt><dd>{serverResults[notice.server_result]}</dd></div>
-      <div><dt>手机实收</dt><dd>{handset?.status === "confirmed" ? "用户确认收到"
+      <div><dt>通知记录</dt><dd>{permitExpired ? "发送许可已到期"
+        : noticeStatuses[notice.status]} · {notice.attempt_count} 次尝试</dd></div>
+      <div><dt>通知服务结果</dt><dd>{permitExpired ? "未发送" : serverResults[notice.server_result]}</dd></div>
+      <div><dt>手机实收</dt><dd>{permitExpired ? "无本次投递" : handset?.status === "confirmed" ? "用户确认收到"
         : handset?.status === "unverified" ? "确认记录无法核验" : "待核验"}</dd></div>
       {handset?.confirmed_at ? <div><dt>用户确认时间</dt>
         <dd>{formatDisplayTime(handset.confirmed_at)}</dd></div> : null}
