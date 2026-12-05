@@ -541,7 +541,7 @@ async def require_settled_account_cycle_history(
     terminal_statuses = {"completed", "unavailable", "failed"}
     for page in cycles.partitions(64):
         terminal_facts: dict[UUID, list[dict[str, object]]] = defaultdict(list)
-        if read_only and not (session.new or session.dirty or session.deleted):
+        if not (session.new or session.dirty or session.deleted):
             closed = [cycle_id for cycle_id, status in page if status in terminal_statuses]
             if closed:
                 # The cycle-event triggers forbid mutations and appends after
@@ -853,12 +853,13 @@ async def _legacy_require_cycle_jobs_settled(
     """A terminal cycle cannot hide a queued job, lease, or unknown model usage."""
     facts = _terminal_event_facts
     if facts is None:
-        events = await session.scalars(
-            select(AgentPaperCycleEventRecord).where(
-                AgentPaperCycleEventRecord.cycle_id == cycle_id
+        facts = list(
+            await session.scalars(
+                select(AgentPaperCycleEventRecord.fact_ids).where(
+                    AgentPaperCycleEventRecord.cycle_id == cycle_id
+                )
             )
         )
-        facts = [event.fact_ids for event in events]
     run_ids: set[UUID] = set()
     try:
         for fact_ids in facts:
