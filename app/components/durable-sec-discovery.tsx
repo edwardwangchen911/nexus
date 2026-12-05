@@ -58,11 +58,15 @@ export const noticeFailureLabels = {
 } satisfies Record<components["schemas"]["FailureReason"], string>;
 
 function NoticeReceipt({ notice }: { notice: Notice }): React.ReactElement {
+  const handset = notice.handset_receipt;
   return <>
     <dl className="decision-card__versions">
       <div><dt>通知记录</dt><dd>{noticeStatuses[notice.status]} · {notice.attempt_count} 次尝试</dd></div>
       <div><dt>通知服务结果</dt><dd>{serverResults[notice.server_result]}</dd></div>
-      <div><dt>手机实收</dt><dd>待核验</dd></div>
+      <div><dt>手机实收</dt><dd>{handset?.status === "confirmed" ? "用户确认收到"
+        : handset?.status === "unverified" ? "确认记录无法核验" : "待核验"}</dd></div>
+      {handset?.confirmed_at ? <div><dt>用户确认时间</dt>
+        <dd>{formatDisplayTime(handset.confirmed_at)}</dd></div> : null}
     </dl>
     {notice.failure_reason ? <p>{noticeFailureLabels[notice.failure_reason]}</p> : null}
     <details>

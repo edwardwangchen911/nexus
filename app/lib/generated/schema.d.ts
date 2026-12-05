@@ -2682,6 +2682,29 @@ export interface components {
              */
             run_id: string;
         };
+        /** DailySecInputGap */
+        DailySecInputGap: {
+            /** Issues */
+            issues: components["schemas"]["DailySecInputIssue"][];
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /** Pending Count */
+            pending_count: number;
+            reason: components["schemas"]["SecGapReason"] | null;
+        };
+        /** DailySecInputIssue */
+        DailySecInputIssue: {
+            /** Event Key */
+            event_key: string;
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "DURABLE_SEC_EVENT_CONFLICT" | "DURABLE_SEC_EVENT_EVIDENCE_UNAVAILABLE";
+        };
         /** @enum {string} */
         DecisionReadiness: "DECISION_READY" | "NOT_READY" | "RECONCILIATION_PENDING" | "DATA_STALE" | "RECONCILIATION_REQUIRED";
         /** DiagnosticItemResponse */
@@ -2927,6 +2950,16 @@ export interface components {
             /** Research Status */
             research_status?: ("observation_only" | "no_receipt" | "bound" | "increment_failed" | "addressed_increment" | "addressed_daily" | "unverified") | null;
         };
+        /** DurableSecHandsetReceiptView */
+        DurableSecHandsetReceiptView: {
+            /** Confirmed At */
+            confirmed_at: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "confirmed" | "unverified";
+        };
         /** DurableSecNoticeView */
         DurableSecNoticeView: {
             /**
@@ -2936,6 +2969,7 @@ export interface components {
             attempt_count: 0 | 1;
             /** Attempted At */
             attempted_at: string | null;
+            closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | null;
             /**
              * Device Result
              * @default unknown
@@ -2945,6 +2979,7 @@ export interface components {
             failure_reason: components["schemas"]["FailureReason"] | null;
             /** Finished At */
             finished_at: string | null;
+            handset_receipt?: components["schemas"]["DurableSecHandsetReceiptView"] | null;
             /**
              * Outbox Id
              * Format: uuid
@@ -4344,6 +4379,8 @@ export interface components {
              */
             request_id: string;
         };
+        /** @constant */
+        NoticeCloseoutReason: "lease_expired";
         /** OpenOrderResponse */
         OpenOrderResponse: {
             /**
@@ -6663,6 +6700,7 @@ export interface components {
              * @enum {string}
              */
             event_review: "addressed" | "unresolved" | "unverified" | "not_performed";
+            notification_closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | null;
             notification_failure_reason?: components["schemas"]["FailureReason"] | null;
             /**
              * Notification Status
@@ -7886,6 +7924,7 @@ export interface components {
             /** Budget Reason */
             budget_reason: "budget_exhausted" | null;
             daily_monitoring_gap?: components["schemas"]["DailyEventGap"] | null;
+            daily_sec_input_gap?: components["schemas"]["DailySecInputGap"] | null;
             /**
              * Data Snapshot Id
              * Format: uuid
@@ -8166,6 +8205,8 @@ export interface components {
             /** Candidate Value Count */
             candidate_value_count: number;
         };
+        /** @enum {string} */
+        SecGapReason: "DURABLE_SEC_PENDING_OVERFLOW" | "DURABLE_SEC_PENDING_EVIDENCE_INVALID" | "DURABLE_SEC_PENDING_CAPACITY";
         /**
          * SelectedMarketSeriesResponse
          * @description At most one repository-selected historical series in a market page.
@@ -9908,9 +9949,12 @@ export interface operations {
             };
             header?: {
                 "X-Nexus-Daily-Monitoring-View"?: string | null;
+                "X-Nexus-Daily-SEC-Input-View"?: string | null;
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;
+                "X-Nexus-SEC-Handset-View"?: string | null;
+                "X-Nexus-SEC-Notice-Closeout-View"?: string | null;
                 "X-Nexus-SEC-Notice-View"?: string | null;
                 "X-Nexus-SEC-Preparation-View"?: string | null;
                 "X-Nexus-SEC-Research-View"?: string | null;
@@ -12402,9 +12446,12 @@ export interface operations {
             query?: never;
             header?: {
                 "X-Nexus-Daily-Monitoring-View"?: string | null;
+                "X-Nexus-Daily-SEC-Input-View"?: string | null;
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;
+                "X-Nexus-SEC-Handset-View"?: string | null;
+                "X-Nexus-SEC-Notice-Closeout-View"?: string | null;
                 "X-Nexus-SEC-Notice-View"?: string | null;
                 "X-Nexus-SEC-Preparation-View"?: string | null;
                 "X-Nexus-SEC-Research-View"?: string | null;

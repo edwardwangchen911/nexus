@@ -3642,6 +3642,70 @@ export const runtimeContractSchemas = {
     "title": "DailyPendingProposal",
     "type": "object"
   },
+  "DailySecInputGap": {
+    "additionalProperties": false,
+    "properties": {
+      "issues": {
+        "items": {
+          "$ref": "#/components/schemas/DailySecInputIssue"
+        },
+        "maxItems": 32,
+        "title": "Issues",
+        "type": "array"
+      },
+      "observed_at": {
+        "format": "date-time",
+        "title": "Observed At",
+        "type": "string"
+      },
+      "pending_count": {
+        "minimum": 1,
+        "title": "Pending Count",
+        "type": "integer"
+      },
+      "reason": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/SecGapReason"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "required": [
+      "observed_at",
+      "pending_count",
+      "reason",
+      "issues"
+    ],
+    "title": "DailySecInputGap",
+    "type": "object"
+  },
+  "DailySecInputIssue": {
+    "additionalProperties": false,
+    "properties": {
+      "event_key": {
+        "title": "Event Key",
+        "type": "string"
+      },
+      "reason": {
+        "enum": [
+          "DURABLE_SEC_EVENT_CONFLICT",
+          "DURABLE_SEC_EVENT_EVIDENCE_UNAVAILABLE"
+        ],
+        "title": "Reason",
+        "type": "string"
+      }
+    },
+    "required": [
+      "event_key",
+      "reason"
+    ],
+    "title": "DailySecInputIssue",
+    "type": "object"
+  },
   "DecisionReadiness": {
     "enum": [
       "DECISION_READY",
@@ -4294,6 +4358,37 @@ export const runtimeContractSchemas = {
     "title": "DurableSecEventView",
     "type": "object"
   },
+  "DurableSecHandsetReceiptView": {
+    "additionalProperties": false,
+    "properties": {
+      "confirmed_at": {
+        "anyOf": [
+          {
+            "format": "date-time",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Confirmed At"
+      },
+      "status": {
+        "enum": [
+          "confirmed",
+          "unverified"
+        ],
+        "title": "Status",
+        "type": "string"
+      }
+    },
+    "required": [
+      "status",
+      "confirmed_at"
+    ],
+    "title": "DurableSecHandsetReceiptView",
+    "type": "object"
+  },
   "DurableSecNoticeView": {
     "additionalProperties": false,
     "properties": {
@@ -4316,6 +4411,16 @@ export const runtimeContractSchemas = {
           }
         ],
         "title": "Attempted At"
+      },
+      "closeout_reason": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/NoticeCloseoutReason"
+          },
+          {
+            "type": "null"
+          }
+        ]
       },
       "device_result": {
         "const": "unknown",
@@ -4344,6 +4449,16 @@ export const runtimeContractSchemas = {
           }
         ],
         "title": "Finished At"
+      },
+      "handset_receipt": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/DurableSecHandsetReceiptView"
+          },
+          {
+            "type": "null"
+          }
+        ]
       },
       "outbox_id": {
         "format": "uuid",
@@ -7438,6 +7553,10 @@ export const runtimeContractSchemas = {
     ],
     "title": "NewsResponse",
     "type": "object"
+  },
+  "NoticeCloseoutReason": {
+    "const": "lease_expired",
+    "type": "string"
   },
   "OpenOrderResponse": {
     "additionalProperties": false,
@@ -12949,6 +13068,16 @@ export const runtimeContractSchemas = {
         "title": "Event Review",
         "type": "string"
       },
+      "notification_closeout_reason": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/NoticeCloseoutReason"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "notification_failure_reason": {
         "anyOf": [
           {
@@ -15917,6 +16046,16 @@ export const runtimeContractSchemas = {
           }
         ]
       },
+      "daily_sec_input_gap": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/DailySecInputGap"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "data_snapshot_id": {
         "format": "uuid",
         "title": "Data Snapshot Id",
@@ -16782,6 +16921,14 @@ export const runtimeContractSchemas = {
     ],
     "title": "SearchAxisSummaryResponse",
     "type": "object"
+  },
+  "SecGapReason": {
+    "enum": [
+      "DURABLE_SEC_PENDING_OVERFLOW",
+      "DURABLE_SEC_PENDING_EVIDENCE_INVALID",
+      "DURABLE_SEC_PENDING_CAPACITY"
+    ],
+    "type": "string"
   },
   "SelectedMarketSeriesResponse": {
     "additionalProperties": false,

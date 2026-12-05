@@ -45,6 +45,7 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
     headers.set("X-Nexus-Monitor-View", "1");
     if (method === "GET") {
       headers.set("X-Nexus-SEC-Notice-View", "1");
+      headers.set("X-Nexus-SEC-Handset-View", "1");
       headers.set("X-Nexus-SEC-Research-View", "1");
       headers.set("X-Nexus-SEC-Event-Id-View", "1");
       headers.set("X-Nexus-SEC-Collection-View", "1");
