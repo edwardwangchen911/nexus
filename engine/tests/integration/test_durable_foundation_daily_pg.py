@@ -919,6 +919,31 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                         1,
                         "accepted",
                     )
+                from nexus.api.auth import VerifiedServiceActor
+                from nexus.api.routes.research import get_research_run
+
+                actor = VerifiedServiceActor(
+                    actor_id="fixture", request_id=uuid4(), key_id="fixture"
+                )
+                response = await get_research_run(
+                    child.id, daily_sec_review_view="1", actor=actor, session=db
+                )
+                payload = json.loads(bytes(response.body))["data"]
+                reviewed = {item["event_key"]: item for item in payload["daily_sec_reviews"]}
+                assert set(reviewed) == {event.event_key, second_event.event_key}
+                saved = reviewed[addressed_event.event_key]
+                assert (saved["judgment"], saved["receipt_status"]) == ("addressed", "recorded")
+                assert datetime.fromisoformat(saved["receipt_at"]) == rows[0].created_at
+                pending_review = reviewed[pending_event.event_key]
+                assert pending_review["judgment"] == (
+                    "addressed" if competing_event_claim else "unresolved"
+                )
+                assert (pending_review["receipt_status"], pending_review["receipt_at"]) == (
+                    "not_recorded",
+                    None,
+                )
+                legacy = await get_research_run(child.id, actor=actor, session=db)
+                assert "daily_sec_reviews" not in json.loads(bytes(legacy.body))["data"]
             from nexus.monitoring.durable_sec_daily import freeze_durable_sec_pending
 
             pending, gap = await freeze_durable_sec_pending(

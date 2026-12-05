@@ -1,6 +1,6 @@
 "use client";
 
-import { DurableSecDiscovery } from "../../../components/durable-sec-discovery";
+import { DailySecReviews, DurableSecDiscovery } from "../../../components/durable-sec-discovery";
 
 import { RefreshCw, ScanSearch } from "lucide-react";
 import { useParams, useSearchParams } from "next/navigation";
@@ -206,8 +206,11 @@ export function ResearchPanel({ state, research, admission, submitting, notice, 
             </li>)}
           </ul> : null}
         </div> : null}
+        {research.daily_sec_reviews?.length ? <DailySecReviews reviews={research.daily_sec_reviews} /> : null}
+        {research.daily_sec_reviews === null && research.intent?.durable_sec_pending_proposal ?
+          <p className="research-page__gate" role="note">本次日研逐事件依据待核验。</p> : null}
         {research.durable_disclosure ? <DurableSecDiscovery discovery={research.durable_disclosure}
-          dailyProposal={research.intent?.durable_sec_pending_proposal} /> : null}
+          dailyProposal={research.daily_sec_reviews === undefined ? research.intent?.durable_sec_pending_proposal : undefined} /> : null}
         {([["价格监控", research.monitoring, research.monitoring_applicability?.price],
           ["SEC 公告监控", research.disclosure_monitoring, research.monitoring_applicability?.disclosure]] as const).map(([label, view, applicability]) =>
           view ? null : <p key={label} className="research-page__gate">{label} · {applicability === "not_applicable"

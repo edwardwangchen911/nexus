@@ -54,6 +54,7 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
       headers.set("X-Nexus-Daily-Monitoring-View", "1");
       headers.set("X-Nexus-Daily-Monitoring-Partition-View", "1");
       headers.set("X-Nexus-Daily-SEC-Input-View", "1");
+      headers.set("X-Nexus-Daily-SEC-Review-View", "1");
     }
   }
   const protectedHeaders = createEngineHmacHeaders({ keyId: config.keyId, secret: config.secret, method, pathAndQuery: resolved.pathAndQuery, timestamp: Math.floor(Date.now() / 1000), nonce: uuidv7(), actorId: init.actor.userId, requestId: init.actor.requestId || uuidv7(), body });

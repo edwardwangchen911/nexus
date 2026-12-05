@@ -546,9 +546,9 @@ def _parse_frozen_snapshot_context(
 
 
 async def read_frozen_daily_monitoring_context(
-    session: AsyncSession, run: AgentResearchRunRecord
+    session: AsyncSession, run: AgentResearchRunRecord, *, include_sec_reviews: bool = False
 ) -> AgentPaperResearchContext | None:
-    """Read decision-time monitoring exclusions without re-evaluating today's queue."""
+    """Read saved monitoring inputs without re-evaluating today's queue."""
     bindings = [
         item
         for item in run.evidence_manifest
@@ -568,7 +568,9 @@ async def read_frozen_daily_monitoring_context(
         not (isinstance(pending_typed, dict) and pending_typed.get("partition"))
         and raw.get("pending_monitoring_v2_gap") is None
         and raw.get("pending_durable_sec_gap") is None
-        and not (isinstance(pending_sec, dict) and pending_sec.get("issues"))
+        and not (
+            isinstance(pending_sec, dict) and (include_sec_reviews or pending_sec.get("issues"))
+        )
     ):
         return None
     context = _parse_frozen_snapshot_context(

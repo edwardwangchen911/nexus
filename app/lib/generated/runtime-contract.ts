@@ -3787,6 +3787,63 @@ export const runtimeContractSchemas = {
     "title": "DailySecInputIssue",
     "type": "object"
   },
+  "DailySecReviewItem": {
+    "additionalProperties": false,
+    "properties": {
+      "event_id": {
+        "format": "uuid",
+        "title": "Event Id",
+        "type": "string"
+      },
+      "event_key": {
+        "title": "Event Key",
+        "type": "string"
+      },
+      "judgment": {
+        "enum": [
+          "addressed",
+          "unresolved"
+        ],
+        "title": "Judgment",
+        "type": "string"
+      },
+      "rationale": {
+        "title": "Rationale",
+        "type": "string"
+      },
+      "receipt_at": {
+        "anyOf": [
+          {
+            "format": "date-time",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Receipt At"
+      },
+      "receipt_status": {
+        "enum": [
+          "recorded",
+          "not_recorded",
+          "unverified"
+        ],
+        "title": "Receipt Status",
+        "type": "string"
+      }
+    },
+    "required": [
+      "event_id",
+      "event_key",
+      "judgment",
+      "rationale",
+      "receipt_status",
+      "receipt_at"
+    ],
+    "title": "DailySecReviewItem",
+    "type": "object"
+  },
   "DecisionReadiness": {
     "enum": [
       "DECISION_READY",
@@ -16146,6 +16203,21 @@ export const runtimeContractSchemas = {
             "type": "null"
           }
         ]
+      },
+      "daily_sec_reviews": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/components/schemas/DailySecReviewItem"
+            },
+            "maxItems": 32,
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Daily Sec Reviews"
       },
       "data_snapshot_id": {
         "format": "uuid",

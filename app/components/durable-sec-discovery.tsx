@@ -36,6 +36,11 @@ const researchStatuses = {
   addressed_daily: "已保存日研的逐事件处理回执。",
   unverified: "逐事件处理证据待核验。",
 } satisfies Record<ResearchStatus, string>;
+const dailyReceiptLabels = {
+  recorded: "本次日研已保存处理回执。",
+  not_recorded: "本次日研暂无处理回执。",
+  unverified: "本次日研的处理回执待核验。",
+} satisfies Record<components["schemas"]["DailySecReviewItem"]["receipt_status"], string>;
 const serverResults = {
   accepted: "Bark 已接受",
   http_error: "收到非成功 HTTP 响应",
@@ -87,6 +92,20 @@ const collectionStatuses = {
   failed: "采集失败",
   unknown: "采集结果待核验",
 } as const;
+
+export function DailySecReviews({ reviews }: { reviews: components["schemas"]["DailySecReviewItem"][] }): React.ReactElement {
+  return <section className="decision-card" aria-label="本次日研 SEC 逐事件复核">
+    <h2>本次日研 SEC 逐事件复核</h2>
+    {reviews.map((review) => <article className="decision-card__section" key={review.event_id}>
+      <h3>{review.event_key.split(":").at(-1)}</h3>
+      <p>本次日研判断 · {review.judgment === "unresolved" ? "未决" : "已回答"}</p>
+      <p>{review.rationale}</p>
+      <p>{dailyReceiptLabels[review.receipt_status]}{review.receipt_at ? <>
+        回执时间 <time dateTime={review.receipt_at}>{formatDisplayTime(review.receipt_at)}</time>
+      </> : null}</p>
+    </article>)}
+  </section>;
+}
 
 export function DurableSecDiscovery({ discovery, dailyProposal }: {
   discovery: View;
