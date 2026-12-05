@@ -1678,6 +1678,53 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                     )
                     assert displayed.run_id is None and displayed.usage_status == "not_started"
 
+                # The USD day has changed while New York is still on the first
+                # session date. Keep the existing claim across the closed market.
+                rollover = day.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(
+                    days=1
+                )
+                captured["clock"][0] = rollover
+                async with factory.begin() as db:
+                    await controller.set(db, rollover, running=False, refresh_defaults=True)
+                    utc_day, ny_day = (
+                        await db.execute(
+                            text("""
+                        SELECT (pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date,
+                               (pg_catalog.clock_timestamp() AT TIME ZONE 'America/New_York')::date
+                    """)
+                        )
+                    ).one()
+                    assert (utc_day, ny_day) == (rollover.date(), day.date())
+                after_rollover = await run(settings, contender)
+                assert after_rollover["status"] == "blocked", after_rollover
+                assert await row_ids() == before and calls == calls_before
+
+                from nexus.monitoring.durable_sec_claims import claim_increment_day
+
+                async with factory.begin() as db:
+                    original = (
+                        await db.scalars(
+                            select(MonitorIncrement).where(MonitorIncrement.run_id == run_ids[-1])
+                        )
+                    ).one()
+                    original_claim = await claim_increment_day(
+                        db, original, calendar_authority_id=CALENDAR_ID, now=rollover
+                    )
+                    assert original_claim is not None and original_claim.run_id == original.run_id
+                    assert original_claim.session_date == day.date()
+                    rival = MonitorIncrement(
+                        id=uuid4(),
+                        account_id=original.account_id,
+                        instrument_id=original.instrument_id,
+                        session_date=original.session_date,
+                        run_id=uuid4(),
+                    )
+                    with pytest.raises(ValueError, match="^DURABLE_SEC_DAY_ALREADY_CLAIMED$"):
+                        await claim_increment_day(
+                            db, rival, calendar_authority_id=CALENDAR_ID, now=rollover
+                        )
+                assert await row_ids() == before
+
         assert calls == ["research", "critique", "synthesis"] * 2
         assert len(clients) == 6 and all(client.is_closed for client in clients)
         assert len(set(run_ids)) == 2 and len(set(plan_ids)) == 3 and len(set(event_ids)) == 2
