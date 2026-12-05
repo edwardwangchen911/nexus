@@ -31,6 +31,17 @@ const dailyMonitoringGapReasons = {
   MONITOR_ORIGINAL_REVIEW_UNAVAILABLE: "原研究的逐事件复核证据不可用",
 } satisfies Record<components["schemas"]["DailyEventGap"]["reason"], string>;
 
+const dailySecGapReasons = {
+  DURABLE_SEC_PENDING_OVERFLOW: "待复核公告超过单次冻结上限",
+  DURABLE_SEC_PENDING_EVIDENCE_INVALID: "冻结时未能核验所需公告证据",
+  DURABLE_SEC_PENDING_CAPACITY: "公告材料超过本轮研究的输入容量",
+} satisfies Record<NonNullable<components["schemas"]["DailySecInputGap"]["reason"]>, string>;
+
+const dailySecIssueReasons = {
+  DURABLE_SEC_EVENT_CONFLICT: "公告元数据存在冲突",
+  DURABLE_SEC_EVENT_EVIDENCE_UNAVAILABLE: "冻结时原件证据不可用",
+} satisfies Record<components["schemas"]["DailySecInputIssue"]["reason"], string>;
+
 type Props = {
   state: DataStateKind;
   research: Research | null;
@@ -173,6 +184,19 @@ export function ResearchPanel({ state, research, admission, submitting, notice, 
             {formatDisplayTime(research.daily_monitoring_gap.observed_at)}
           </time>
         </p> : null}
+        {research.daily_sec_input_gap ? <div className="research-page__gate" role="note">
+          <p>本轮日研有 {research.daily_sec_input_gap.pending_count} 项 SEC 公告未纳入复核。
+            {research.daily_sec_input_gap.reason ? `${dailySecGapReasons[research.daily_sec_input_gap.reason]}。` : null}
+            冻结时点 <time dateTime={research.daily_sec_input_gap.observed_at}>
+              {formatDisplayTime(research.daily_sec_input_gap.observed_at)}
+            </time>
+          </p>
+          {research.daily_sec_input_gap.issues.length > 0 ? <ul>
+            {research.daily_sec_input_gap.issues.map(issue => <li key={issue.event_key}>
+              {issue.event_key.split(":").at(-1)} · {dailySecIssueReasons[issue.reason]}
+            </li>)}
+          </ul> : null}
+        </div> : null}
         {research.durable_disclosure ? <DurableSecDiscovery discovery={research.durable_disclosure}
           dailyProposal={research.intent?.durable_sec_pending_proposal} /> : null}
         {([["价格监控", research.monitoring, research.monitoring_applicability?.price],

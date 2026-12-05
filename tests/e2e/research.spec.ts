@@ -37,6 +37,10 @@ test("the original daily monitoring gap survives a read-only refresh", async ({ 
       purpose: "daily_monitor_gap_v2", scope: "whole_stock_typed_v2", max_pending: 32,
       observed_at: decisionTime, pending_count: 3, reason: "MONITOR_CONTENT_MISSING",
     },
+    daily_sec_input_gap: {
+      observed_at: decisionTime, pending_count: 1, reason: "DURABLE_SEC_PENDING_EVIDENCE_INVALID",
+      issues: [{ event_key: "sec:0000123456:0000123456-26-000099", reason: "DURABLE_SEC_EVENT_EVIDENCE_UNAVAILABLE" }],
+    },
   });
   await page.route(`**/api/v1/research-runs/${runId}`, (route) => {
     methods.push(route.request().method());
@@ -46,9 +50,13 @@ test("the original daily monitoring gap survives a read-only refresh", async ({ 
   const gap = page.getByText(/本轮日研有 3 项监控触发未纳入复核/);
   await expect(gap).toContainText("冻结时缺少所需批次材料");
   await expect(gap.locator("time")).toHaveAttribute("datetime", decisionTime);
+  const sec = page.getByText(/本轮日研有 1 项 SEC 公告未纳入复核/);
+  await expect(sec.locator("time")).toHaveAttribute("datetime", decisionTime);
+  await expect(page.getByText(/0000123456-26-000099/)).toContainText("冻结时原件证据不可用");
   await page.getByRole("button", { name: "重新读取", exact: true }).click();
   await expect.poll(() => methods.length).toBe(2);
   await expect(gap).toBeVisible();
+  await expect(sec).toBeVisible();
   expect(methods).toEqual(["GET", "GET"]);
 });
 

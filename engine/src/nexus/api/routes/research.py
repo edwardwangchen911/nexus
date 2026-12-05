@@ -24,7 +24,10 @@ from nexus.agents.concentration import condition_evaluations_match
 from nexus.agents.execution_authority import load_frozen_evidence
 from nexus.agents.models import ResearchRequest
 from nexus.agents.observation_readback import ObservationReadback, readable_semantics
-from nexus.agents.paper_context import read_frozen_daily_event_gap
+from nexus.agents.paper_context import (
+    AgentPaperResearchContext,
+    read_frozen_daily_monitoring_context,
+)
 from nexus.agents.persistence import (
     admit_research_run,
     load_complete_prompt_authority,
@@ -43,6 +46,8 @@ from nexus.api.research_monitoring import read_monitoring_view
 from nexus.api.research_stages import read_stage_trace
 from nexus.api.schemas.agents import (
     AgentRunStatus,
+    DailySecInputGap,
+    DailySecInputIssue,
     ResearchAdmissionEnvelope,
     ResearchAdmissionResponse,
     ResearchRunCreateRequest,
@@ -181,6 +186,7 @@ def _research_wire(
     include_sec_collection: bool = False,
     include_sec_preparation: bool = False,
     include_daily_monitoring_gap: bool = False,
+    include_daily_sec_input_gap: bool = False,
 ) -> JSONResponse:
     # A previous BFF rejects unknown keys. Negotiate the additive fields so
     # either service can roll back independently, including the create receipt.
@@ -192,6 +198,8 @@ def _research_wire(
     content = payload.model_dump(mode="json", exclude=exclude)
     if not include_daily_monitoring_gap:
         content["data"].pop("daily_monitoring_gap", None)
+    if not include_daily_sec_input_gap:
+        content["data"].pop("daily_sec_input_gap", None)
     legacy_disclosure = content["data"].get("disclosure_monitoring")
     if legacy_disclosure is not None and not include_sec_notice_closeout:
         for trigger in legacy_disclosure["triggers"]:
@@ -313,6 +321,9 @@ async def get_research_run(
     daily_monitoring_view: Annotated[
         str | None, Header(alias="X-Nexus-Daily-Monitoring-View")
     ] = None,
+    daily_sec_input_view: Annotated[
+        str | None, Header(alias="X-Nexus-Daily-SEC-Input-View")
+    ] = None,
     actor: VerifiedServiceActor = Depends(require_service_actor),
     session: AsyncSession = Depends(transactional_session),
 ) -> JSONResponse:
@@ -333,6 +344,7 @@ async def get_research_run(
                 include_sec_collection=sec_collection_view == "1",
                 include_sec_preparation=sec_preparation_view == "1",
                 include_daily_monitoring_gap=daily_monitoring_view == "1",
+                include_daily_sec_input_gap=daily_sec_input_view == "1",
             ),
             meta=SuccessMetaResponse(request_id=actor.request_id, as_of=run.decision_time),
         ),
@@ -344,6 +356,7 @@ async def get_research_run(
         include_sec_collection=sec_collection_view == "1",
         include_sec_preparation=sec_preparation_view == "1",
         include_daily_monitoring_gap=daily_monitoring_view == "1",
+        include_daily_sec_input_gap=daily_sec_input_view == "1",
     )
 
 
@@ -373,6 +386,9 @@ async def get_instrument_research(
     ] = None,
     daily_monitoring_view: Annotated[
         str | None, Header(alias="X-Nexus-Daily-Monitoring-View")
+    ] = None,
+    daily_sec_input_view: Annotated[
+        str | None, Header(alias="X-Nexus-Daily-SEC-Input-View")
     ] = None,
     actor: VerifiedServiceActor = Depends(require_service_actor),
     session: AsyncSession = Depends(transactional_session),
@@ -417,6 +433,7 @@ async def get_instrument_research(
                 include_sec_collection=sec_collection_view == "1",
                 include_sec_preparation=sec_preparation_view == "1",
                 include_daily_monitoring_gap=daily_monitoring_view == "1",
+                include_daily_sec_input_gap=daily_sec_input_view == "1",
             ),
             meta=SuccessMetaResponse(request_id=actor.request_id, as_of=bounded_as_of),
         ),
@@ -428,6 +445,7 @@ async def get_instrument_research(
         include_sec_collection=sec_collection_view == "1",
         include_sec_preparation=sec_preparation_view == "1",
         include_daily_monitoring_gap=daily_monitoring_view == "1",
+        include_daily_sec_input_gap=daily_sec_input_view == "1",
     )
 
 
@@ -463,6 +481,7 @@ async def _hydrate_response(
     include_sec_collection: bool = False,
     include_sec_preparation: bool = False,
     include_daily_monitoring_gap: bool = False,
+    include_daily_sec_input_gap: bool = False,
 ) -> ResearchRunResponse:
     with (
         identity_parse_scope(),
@@ -554,6 +573,11 @@ async def _hydrate_response(
             if _declares_monitoring(run)
             else None
         )
+        daily_context = (
+            await read_frozen_daily_monitoring_context(session, run)
+            if include_daily_monitoring_gap or include_daily_sec_input_gap
+            else None
+        )
         return response.model_copy(
             update={
                 "monitoring": monitoring,
@@ -578,8 +602,13 @@ async def _hydrate_response(
                 ),
                 "stage_trace": None if original_failure else await read_stage_trace(session, run),
                 "daily_monitoring_gap": (
-                    await read_frozen_daily_event_gap(session, run)
-                    if include_daily_monitoring_gap
+                    daily_context.pending_monitoring_v2_gap
+                    if daily_context is not None and include_daily_monitoring_gap
+                    else None
+                ),
+                "daily_sec_input_gap": (
+                    _daily_sec_input_gap(daily_context)
+                    if daily_context is not None and include_daily_sec_input_gap
                     else None
                 ),
                 "inputs": await read_research_inputs(
@@ -590,6 +619,25 @@ async def _hydrate_response(
                 ),
             }
         )
+
+
+def _daily_sec_input_gap(context: AgentPaperResearchContext) -> DailySecInputGap | None:
+    gap = context.pending_durable_sec_gap
+    pending = context.pending_durable_sec
+    if gap is not None:
+        count, issues = gap.pending_count, gap.issues
+    elif pending is not None and pending.issues:
+        count, issues = len(pending.issues), pending.issues
+    else:
+        return None
+    return DailySecInputGap(
+        observed_at=context.decision_time,
+        pending_count=count,
+        reason=gap.reason if gap is not None else None,
+        issues=tuple(
+            DailySecInputIssue(event_key=item.event_key, reason=item.reason) for item in issues
+        ),
+    )
 
 
 def _declares_disclosure_monitoring(run: AgentResearchRunRecord) -> bool:

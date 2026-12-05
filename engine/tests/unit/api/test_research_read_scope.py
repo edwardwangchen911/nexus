@@ -11,9 +11,10 @@ from uuid import uuid4
 import pytest
 from nexus.agents import paper_context
 from nexus.api.routes import research
-from nexus.api.schemas.agents import ResearchRunEnvelope, ResearchRunResponse
+from nexus.api.schemas.agents import DailySecInputGap, ResearchRunEnvelope, ResearchRunResponse
 from nexus.api.schemas.integrations import SuccessMetaResponse
 from nexus.monitoring.daily_v2_context import DailyEventGap
+from nexus.monitoring.durable_sec_daily import DurableSecPendingGap, PendingSecIssue
 from nexus.research.sec_exhibit_storage import configured_exhibit_store
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -62,8 +63,10 @@ async def test_research_hydration_reads_one_version_and_rechecks_next_request(
     monkeypatch.setattr(research, "read_stage_trace", AsyncMock(return_value=None))
     monkeypatch.setattr(research, "read_research_inputs", AsyncMock(return_value=None))
     saved_gap = object()
-    gap_reader = AsyncMock(return_value=saved_gap)
-    monkeypatch.setattr(research, "read_frozen_daily_event_gap", gap_reader)
+    gap_reader = AsyncMock(return_value=SimpleNamespace(pending_monitoring_v2_gap=saved_gap))
+    sec_gap = object()
+    monkeypatch.setattr(research, "read_frozen_daily_monitoring_context", gap_reader)
+    monkeypatch.setattr(research, "_daily_sec_input_gap", lambda _: sec_gap)
     monkeypatch.setattr(
         research,
         "_response",
@@ -89,10 +92,12 @@ async def test_research_hydration_reads_one_version_and_rechecks_next_request(
                 None,
                 observation_reader=reader,
                 include_daily_monitoring_gap=include_gap,
+                include_daily_sec_input_gap=include_gap,
             )
             assert response["update"]["daily_monitoring_gap"] is (
                 saved_gap if include_gap else None
             )
+            assert response["update"]["daily_sec_input_gap"] is (sec_gap if include_gap else None)
             assert gap_reader.await_count == int(include_gap)
         assert len(reads) == 1
         assert session.info["sec_exhibit_store"] is store
@@ -127,6 +132,18 @@ async def test_frozen_daily_gap_uses_exact_snapshot_and_original_decision_time()
             candidate_position_weight="0", cash_weight="1", projection_hash="a" * 64
         ),
         pending_monitoring_v2_gap=gap,
+        pending_durable_sec_gap=DurableSecPendingGap(
+            observed_at=at,
+            pending_count=1,
+            reason="DURABLE_SEC_PENDING_EVIDENCE_INVALID",
+            issues=(
+                PendingSecIssue(
+                    event_id=uuid4(),
+                    event_key="sec:0001045810:0001045810-26-000090",
+                    reason="DURABLE_SEC_EVENT_EVIDENCE_UNAVAILABLE",
+                ),
+            ),
+        ),
     )
     wire = {"agent_paper_context": context.model_dump(mode="json")}
     digest = sha256(
@@ -153,11 +170,20 @@ async def test_frozen_daily_gap_uses_exact_snapshot_and_original_decision_time()
         revision=sha256(json.dumps(wire, sort_keys=True).encode()).hexdigest(),
     )
     session = SimpleNamespace(get=AsyncMock(return_value=snapshot))
-    read = paper_context.read_frozen_daily_event_gap
+    read = paper_context.read_frozen_daily_monitoring_context
     assert await read(session, run) is None
     session.get.assert_not_awaited()
     run.evidence_manifest = [binding]
-    assert await read(session, run) == gap
+    frozen = await read(session, run)
+    assert frozen == context
+    assert frozen.pending_monitoring_v2_gap == gap
+    result = research._daily_sec_input_gap(frozen)
+    assert result is not None
+    assert result.pending_count == 1 and result.reason == "DURABLE_SEC_PENDING_EVIDENCE_INVALID"
+    assert result.issues[0].model_dump() == {
+        "event_key": "sec:0001045810:0001045810-26-000090",
+        "reason": "DURABLE_SEC_EVENT_EVIDENCE_UNAVAILABLE",
+    }
     session.get.assert_awaited_once_with(paper_context.DataSnapshot, run.data_snapshot_id)
     run.instrument_id = uuid4()
     assert await read(session, run) is None
@@ -176,8 +202,13 @@ async def test_frozen_daily_gap_uses_exact_snapshot_and_original_decision_time()
 def test_frozen_daily_gap_requires_the_new_readback_header() -> None:
     at = datetime(2026, 12, 1, 15, 1, tzinfo=UTC)
     gap = DailyEventGap(observed_at=at, pending_count=3, reason="MONITOR_CONTENT_MISSING")
+    sec_gap = DailySecInputGap(
+        observed_at=at, pending_count=2, reason="DURABLE_SEC_PENDING_CAPACITY", issues=()
+    )
     payload = ResearchRunEnvelope(
-        data=ResearchRunResponse.model_construct(daily_monitoring_gap=gap),
+        data=ResearchRunResponse.model_construct(
+            daily_monitoring_gap=gap, daily_sec_input_gap=sec_gap
+        ),
         meta=SuccessMetaResponse(request_id=str(uuid4()), as_of=at),
     )
     older = json.loads(research._research_wire(payload, "1").body)
@@ -186,3 +217,8 @@ def test_frozen_daily_gap_requires_the_new_readback_header() -> None:
     )
     assert "daily_monitoring_gap" not in older["data"]
     assert current["data"]["daily_monitoring_gap"] == gap.model_dump(mode="json")
+    assert (
+        "daily_sec_input_gap" not in older["data"] and "daily_sec_input_gap" not in current["data"]
+    )
+    sec = json.loads(research._research_wire(payload, "1", include_daily_sec_input_gap=True).body)
+    assert sec["data"]["daily_sec_input_gap"] == sec_gap.model_dump(mode="json")
