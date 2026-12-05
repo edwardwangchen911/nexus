@@ -11,14 +11,18 @@ from datetime import UTC, datetime
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.domain.ids import new_uuid7
+from nexus.jobs.models import job_input_hash
 from nexus.notifications.bark import (
     BARK_EVENT_SCHEMAS,
     BarkPublisher,
     validate_bark_read_only_url,
     validate_local_bark_server_url,
 )
+from nexus.notifications.bark_sec_permits import BarkSecConsumer
+from nexus.notifications.durable_sec import DURABLE_SEC_EVENT
 from nexus.notifications.durable_sec_gate import (
     DurableSecPublisher,
     notice_claim_condition,
@@ -27,6 +31,7 @@ from nexus.notifications.durable_sec_gate import (
 from nexus.outbox.dispatcher import dispatch_outbox_once
 from nexus.outbox.models import Publisher, PublisherSpec
 from nexus.outbox.registry import PublisherRegistry
+from nexus.persistence.models.runtime import OutboxEvent
 from nexus.persistence.session import session_factory
 from nexus.settings import EngineSettings
 
@@ -81,25 +86,56 @@ class BarkWorkerSettings(BaseModel):
     def validate_enabled_configuration(self) -> BarkWorkerSettings:
         if not self.enabled:
             return self
-        if (
-            self.database_url is None
-            or self.device_key is None
-            or self.encryption_key is None
-            or self.activated_at is None
-        ):
+        self._validate_connection()
+        if self.activated_at is None:
             raise ValueError("enabled Bark worker configuration is incomplete")
-        validate_local_bark_server_url(self.server_url)
         if self.activated_at.tzinfo is None or self.activated_at.utcoffset() != UTC.utcoffset(
             self.activated_at
         ):
             raise ValueError("Bark activation time must use UTC")
         self.activated_at = self.activated_at.astimezone(UTC)
+        return self
+
+    def _validate_connection(self) -> None:
+        if self.database_url is None or self.device_key is None or self.encryption_key is None:
+            raise ValueError("enabled Bark worker configuration is incomplete")
+        validate_local_bark_server_url(self.server_url)
         if self.read_only_url is not None:
             validate_bark_read_only_url(self.read_only_url)
-        return self
 
     def __repr_args__(self) -> list[tuple[str | None, object]]:
         return []
+
+
+class BarkSecWorkerSettings(BarkWorkerSettings):
+    """Connection identity for a worker whose send permission comes from the database."""
+
+    consumer_key: SecretStr = Field(validation_alias="NEXUS_BARK_SEC_CONSUMER_KEY")
+
+    @model_validator(mode="after")
+    def validate_enabled_configuration(self) -> BarkSecWorkerSettings:
+        self._validate_connection()
+        if self.enabled or self.activated_at is not None:
+            raise ValueError("SEC Bark cannot use legacy activation settings")
+        if re.fullmatch(r"[a-f0-9]{64}", self.consumer_key.get_secret_value()) is None:
+            raise ValueError("SEC Bark consumer key is invalid")
+        return self
+
+    def identity(self) -> BarkSecConsumer:
+        credentials = load_bark_credentials(self)
+        return BarkSecConsumer(
+            recipient_digest=job_input_hash(
+                {
+                    "server": self.server_url,
+                    "device": credentials.device_key,
+                    "encryption": credentials.encryption_key.decode("ascii"),
+                    "read_url": self.read_only_url,
+                }
+            ),
+            consumer_digest=job_input_hash(
+                {"sec_consumer_key": self.consumer_key.get_secret_value()}
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -135,7 +171,7 @@ def load_bark_credentials(settings: BarkWorkerSettings) -> BarkCredentials:
     )
 
 
-def build_bark_registry(publisher: Publisher) -> PublisherRegistry:
+def build_bark_registry(publisher: Publisher, *, sec_only: bool = False) -> PublisherRegistry:
     """Register only notification-safe Paper and research-trigger contracts."""
     return PublisherRegistry(
         PublisherSpec(
@@ -144,7 +180,7 @@ def build_bark_registry(publisher: Publisher) -> PublisherRegistry:
             consumer_idempotent=True,
             publisher=publisher,
         )
-        for event_type, schema_version in BARK_EVENT_SCHEMAS
+        for event_type, schema_version in ((DURABLE_SEC_EVENT,) if sec_only else BARK_EVENT_SCHEMAS)
     )
 
 
@@ -160,6 +196,43 @@ async def run_bark_worker(
     if not settings.enabled:
         return 0
     if settings.database_url is None or settings.activated_at is None:
+        raise BarkWorkerConfigurationError("BARK_CONFIGURATION_INVALID")
+    return await _run_bark_worker(
+        settings, run_forever=run_forever, client=client, clock=clock, sleep=sleep
+    )
+
+
+async def run_bark_sec_worker(
+    settings: BarkSecWorkerSettings,
+    *,
+    run_forever: bool,
+    client: httpx.AsyncClient | None = None,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    verify_config: Callable[[], None] | None = None,
+) -> int:
+    return await _run_bark_worker(
+        settings,
+        run_forever=run_forever,
+        client=client,
+        clock=clock,
+        sleep=sleep,
+        consumer=settings.identity(),
+        verify_config=verify_config,
+    )
+
+
+async def _run_bark_worker(
+    settings: BarkWorkerSettings,
+    *,
+    run_forever: bool,
+    client: httpx.AsyncClient | None,
+    clock: Callable[[], datetime],
+    sleep: Callable[[float], Awaitable[None]],
+    consumer: BarkSecConsumer | None = None,
+    verify_config: Callable[[], None] | None = None,
+) -> int:
+    if settings.database_url is None:
         raise BarkWorkerConfigurationError("BARK_CONFIGURATION_INVALID")
     credentials = load_bark_credentials(settings)
     factory = session_factory(EngineSettings(database_url=settings.database_url.get_secret_value()))
@@ -178,8 +251,19 @@ async def run_bark_worker(
             encryption_key=credentials.encryption_key,
             read_only_url=settings.read_only_url,
         )
-        registry = build_bark_registry(DurableSecPublisher(factory, publisher))
+        stack.push_async_callback(factory.kw["bind"].dispose)
+        registry = build_bark_registry(
+            DurableSecPublisher(factory, publisher, consumer=consumer, verify_config=verify_config),
+            sec_only=consumer is not None,
+        )
+        condition = notice_claim_condition(consumer=consumer)
+
+        async def guard(session: AsyncSession, event: OutboxEvent) -> bool:
+            return await notice_claim_guard(session, event, consumer=consumer)
+
         while True:
+            if verify_config is not None:
+                verify_config()
             worked = await dispatch_outbox_once(
                 factory,
                 registry=registry,
@@ -187,8 +271,8 @@ async def run_bark_worker(
                 clock=clock,
                 claim_registered_only=True,
                 created_at_or_after=settings.activated_at,
-                claim_condition=notice_claim_condition(),
-                claim_guard=notice_claim_guard,
+                claim_condition=condition,
+                claim_guard=guard,
             )
             if worked:
                 delivered += 1

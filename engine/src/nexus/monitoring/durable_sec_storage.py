@@ -22,6 +22,7 @@ from nexus.monitoring.durable_sec_contracts import (
 from nexus.monitoring.durable_sec_evaluation import evaluate_discovery, stable_event_key
 from nexus.monitoring.sec_index_reader import read_monitor_index
 from nexus.monitoring.storage import lock_security
+from nexus.notifications.bark_sec_permits import bind_prospective_notice, read_active_permit
 from nexus.notifications.durable_sec import DURABLE_SEC_EVENT, DurableSecNotification
 from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.market import InstrumentAlias
@@ -29,6 +30,7 @@ from nexus.persistence.models.monitoring import MonitorCheck, MonitorPlan, Monit
 from nexus.persistence.models.runtime import AuditEvent, OutboxEvent
 from nexus.persistence.models.sec_conflicts import SecDisclosureKeyConflict
 from nexus.persistence.models.sec_monitor import (
+    BarkSecNoticePermit,
     SecDiscoveryCheck,
     SecDiscoveryEvent,
     SecDiscoveryEventRevision,
@@ -238,6 +240,8 @@ async def record_discovery(
     capture_id: UUID | None,
     scheduled_at: datetime,
 ) -> SecDiscoveryCheck:
+    # Only a permit visible before the original discovery can qualify its notice.
+    permit = await read_active_permit(session, rule_id=rule_id)
     check, discovered = await _record_discovery_facts(
         session,
         account_id=account_id,
@@ -247,7 +251,7 @@ async def record_discovery(
         receipt=None,
     )
     for event in discovered:
-        await _publish_discovery_notice(session, event)
+        await _publish_discovery_notice(session, event, permit=permit)
     return check
 
 
@@ -473,7 +477,9 @@ async def _record_discovery_facts(
     return check, discovered
 
 
-async def _publish_discovery_notice(session: AsyncSession, event: SecDiscoveryEvent) -> None:
+async def _publish_discovery_notice(
+    session: AsyncSession, event: SecDiscoveryEvent, *, permit: BarkSecNoticePermit | None
+) -> None:
     entry = SecIndexEntry.model_validate(event.entry)
     now = event.first_seen_at
     outbox_id = new_uuid7()
@@ -523,3 +529,11 @@ async def _publish_discovery_notice(session: AsyncSession, event: SecDiscoveryEv
         )
     )
     await session.flush()
+    if permit is not None:
+        await bind_prospective_notice(
+            session,
+            candidate=permit,
+            discovery=event,
+            outbox_id=outbox_id,
+            accepted_at=entry.accepted_at,
+        )

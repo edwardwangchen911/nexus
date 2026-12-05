@@ -66,10 +66,9 @@ SPY 可使用收盘后、摘要冻结前已持久化的合格当日日线。两�
 
 ## 3. 准备本地配置
 
-**受管研究宿主处于 `monitor_only` 或 `research_only` 且数据库保留 Bark 禁发时，只做只读核查。**
-直接修改 `infra/.env.local` 中的开关或启动发送器，无法解除数据库保护，还可能使研究宿主无法恢复接单。
-这种情况下跳过下文的配置变更、注册和启动步骤。已有 Bark Server 可用第 5 节的 `/ping` 检查，
-原通知按各自编号读回。保持发送器停止，等待独立的正式通知恢复入口可用并获得启用授权。
+**受管研究宿主继续保留 `infra/.env.local` 的 `NEXUS_BARK_ENABLED=false`，旧发送容器保持停用。**
+适用该模式时跳过下文的旧发送器注册和启动步骤，按本文末尾的专用 SEC 通知入口核对。已有 Bark Server
+可用 `/ping` 检查，原通知继续按各自编号读回。
 
 用本机受保护编辑器修改 Git 忽略的 `infra/.env.local`。不要把真实值粘贴到聊天或命令参数。
 注册前先保持通知 worker 关闭，选择一段 16 位 ASCII 共享密钥；device key 和启用时间暂时留空：
@@ -212,3 +211,26 @@ claim 提交但外发前退出可能零次发送，这是保守终态；不为�
 停服期间落盘且仍可领取的事件不获得补发授权：保持停止，不删除、不改上限或移动起点。
 最终检查到恢复生效须复用现有受控互斥边界；不能证明无生产窗口时只部署代码，暂不恢复通知。
 活动研究、准备或扫描期间不切换宿主，不启动普通Worker、不新建手动研究。
+
+## 受管宿主的专用 SEC 通知
+
+专用消费者只认数据库许可绑定的 SEC 公告。部署可保持关闭。正式启用与手机测试各按用户授权执行。
+`infra/.env.local` 无需改动，原 Bark 容器继续停用，原禁发记录继续有效。
+
+- 消费者配置与操作员配置分别保存于 `.secrets` 下，文件归各自的运行用户所有，权限 `0600`。
+  消费者目录只读挂载，仅放 `worker.json`，内含 `role` 为 `worker`、专用数据库连接、既有固定接收端的
+  Bark 配置和 `NEXUS_BARK_SEC_CONSUMER_KEY`。密钥为 32 字节随机值的 64 位小写十六进制编码。
+  用 `nexus-engine-bark-sec --config <worker.json> identity` 只读取得接收端与消费者摘要。
+- 操作员配置使用 `role` 为 `operator`，保存其数据库连接、`account_id`、已授权的 `rule_ids`、
+  `recipient_digest` 和 `consumer_digest`。操作员文件不挂入消费者容器。
+- `nexus-engine-bark-sec --config <operator.json> issue` 接收 `--operation-id`、`--rule-id`、
+  `--expires-at`（带时区）和逐项登记的 `--cover-hold`。`status --permit-id` 只读核对原许可；
+  `revoke --permit-id --operation-id` 登记撤销。提交结果未知时按原编号只读核对。
+  如果正在传输，撤销会返回 `BARK_SEC_SEND_FENCE_BUSY`，表示尚未撤销。
+- 使用 `infra/compose.bark-sec.yaml` 的 `bark-sec-notifications` 专用消费者。用
+  `NEXUS_BARK_SEC_IMAGE` 指定验证后的本地完整镜像 ID，并显式提供 `NEXUS_BARK_SEC_CONFIG_DIR`、
+  `NEXUS_BARK_SEC_UID` 和 `NEXUS_BARK_SEC_GID`。只启动专用消费者，复用既有 Bark Server，避免启动旧发送器。
+
+原件受理、首次发现和原队列必须落在同一许可期内。从停用状态恢复时使用新的许可编号，原队列、
+原投递回执和每公告最多一次的保护照旧。受限观察、状态不明、过期许可及真正暂停状态继续拒发。
+先撤销并读回确认，再停专用消费者。0145 有许可记录时保留数据库及原审计，使用已验证的兼容版本回退。

@@ -1,0 +1,23 @@
+services:
+  bark-sec-notifications:
+    profiles: ["sec-notifications"]
+    image: ${NEXUS_BARK_SEC_IMAGE:-nexus-engine:bark-sec-unconfigured}
+    command: ["nexus-engine-bark-sec", "--config", "/run/nexus/bark-sec/worker.json", "run"]
+    network_mode: "service:bark-server"
+    user: "${NEXUS_BARK_SEC_UID:-999}:${NEXUS_BARK_SEC_GID:-999}"
+    read_only: true
+    restart: "no"
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - type: bind
+        source: ${NEXUS_BARK_SEC_CONFIG_DIR:-./.bark-sec.disabled}
+        target: /run/nexus/bark-sec
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      postgres:
+        condition: service_healthy
+      bark-server:
+        condition: service_healthy

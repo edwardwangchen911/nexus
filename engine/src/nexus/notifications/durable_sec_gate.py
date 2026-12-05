@@ -1,5 +1,6 @@
 """Pause-aware notice delivery with bounded security, rule, and send locks."""
 
+from collections.abc import Callable
 from uuid import UUID
 
 from sqlalchemy import String, and_, exists, func, or_, select, text, union_all
@@ -7,6 +8,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
 from nexus.monitoring.storage import lock_security
+from nexus.notifications.bark_sec_permits import (
+    BarkSecConsumer,
+    prospective_notice_condition,
+    require_bark_sec_send_fence,
+    require_prospective_sec_notice,
+)
 from nexus.notifications.durable_sec import DURABLE_SEC_EVENT, DurableSecNotification
 from nexus.notifications.research_monitor import RESEARCH_MONITOR_EVENT
 from nexus.notifications.research_monitor_batch import RESEARCH_MONITOR_BATCH_EVENT
@@ -67,7 +74,9 @@ def _held_notice(
     )
 
 
-def notice_claim_condition(*, check_host: bool = True) -> ColumnElement[bool]:
+def notice_claim_condition(
+    *, check_host: bool = True, consumer: BarkSecConsumer | None = None
+) -> ColumnElement[bool]:
     latest = (
         select(SecMonitorRuleState.state)
         .where(SecMonitorRuleState.rule_id == SecMonitorRule.id)
@@ -188,6 +197,17 @@ def notice_claim_condition(*, check_host: bool = True) -> ColumnElement[bool]:
         .where(SecNotificationClaim.outbox_id == OutboxEvent.id)
         .correlate(OutboxEvent)
     )
+    unchanged_source_checks = (
+        ~blocked,
+        ~conflicted_claim,
+        ~conflicted_legacy,
+        ~legacy_revision,
+        ~claim_revision,
+    )
+    if consumer is not None:
+        return and_(
+            *unchanged_source_checks, durable, exact, prospective_notice_condition(consumer)
+        )
     held = (
         tuple(
             ~_held_notice(model)
@@ -197,11 +217,7 @@ def notice_claim_condition(*, check_host: bool = True) -> ColumnElement[bool]:
         else ()
     )
     return and_(
-        ~blocked,
-        ~conflicted_claim,
-        ~conflicted_legacy,
-        ~legacy_revision,
-        ~claim_revision,
+        *unchanged_source_checks,
         *held,
         ~bark_hold_exists(),
         or_(and_(durable, exact), and_(~durable, or_(claimed, ~legacy_scope))),
@@ -232,26 +248,44 @@ async def _notice_send_accounts(session: AsyncSession, event: OutboxEvent) -> se
     return accounts
 
 
-async def notice_claim_guard(session: AsyncSession, event: OutboxEvent) -> bool:
+async def notice_claim_guard(
+    session: AsyncSession, event: OutboxEvent, *, consumer: BarkSecConsumer | None = None
+) -> bool:
     """A queue row is not a claim until its current persisted owner permits it."""
     try:
-        await require_bark_send(session)
-        for account_id in sorted(await _notice_send_accounts(session, event)):
-            await require_host_send(session, account_id)
+        if consumer is not None:
+            await require_bark_sec_send_fence(session)
+            await require_prospective_sec_notice(session, event, consumer)
+        else:
+            await require_bark_send(session)
+            for account_id in sorted(await _notice_send_accounts(session, event)):
+                await require_host_send(session, account_id)
     except HostSendBlocked:
         return False
     return True
 
 
 class DurableSecPublisher:
-    def __init__(self, factory: async_sessionmaker[AsyncSession], publisher: Publisher):
+    def __init__(
+        self,
+        factory: async_sessionmaker[AsyncSession],
+        publisher: Publisher,
+        *,
+        consumer: BarkSecConsumer | None = None,
+        verify_config: Callable[[], None] | None = None,
+    ):
         self.factory, self.publisher = factory, publisher
+        self.consumer = consumer
+        self.verify_config = verify_config
 
     async def __call__(self, message: OutboxMessage) -> None:
         async with self.factory() as session, session.begin():
             if await session.scalar(text("SHOW transaction_isolation")) != "read committed":
                 raise ValueError("DURABLE_SEC_NOTICE_ISOLATION_INVALID")
-            await require_bark_send(session)
+            if self.consumer is None:
+                await require_bark_send(session)
+            else:
+                await require_bark_sec_send_fence(session)
             claims = tuple(
                 await session.scalars(
                     select(SecNotificationClaim).where(
@@ -305,7 +339,7 @@ class DurableSecPublisher:
                     OutboxEvent.id == message.event_id,
                     OutboxEvent.status == "delivering",
                     OutboxEvent.available_at > text("pg_catalog.clock_timestamp()"),
-                    notice_claim_condition(check_host=False),
+                    notice_claim_condition(check_host=False, consumer=self.consumer),
                 )
                 .with_for_update(of=OutboxEvent)
                 .execution_options(populate_existing=True)
@@ -327,8 +361,13 @@ class DurableSecPublisher:
                 if value.discovery_id != message.aggregate_id:
                     raise ValueError("DURABLE_SEC_NOTICE_INVALID")
             try:
-                for account_id in sorted(await _notice_send_accounts(session, row)):
-                    await require_host_send(session, account_id)
+                if self.consumer is not None:
+                    if self.verify_config is not None:
+                        self.verify_config()
+                    await require_prospective_sec_notice(session, row, self.consumer)
+                else:
+                    for account_id in sorted(await _notice_send_accounts(session, row)):
+                        await require_host_send(session, account_id)
             except HostSendHeld as error:
                 raise PublisherSendHeld(
                     account_id=error.account_id,

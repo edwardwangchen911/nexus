@@ -27,7 +27,7 @@ from nexus.persistence.models.monitoring import (
 )
 from nexus.persistence.models.paper import AgentPaperCycleRecord
 from nexus.persistence.models.runtime import Job, OutboxEvent
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 
 
@@ -238,6 +238,10 @@ async def test_normal_scan_to_worker_keeps_batch_and_research_unchanged(
                 for model in (AgentResearchRunRecord, Job)
             ]
         )
+    # Keep the historical scan fixed. The final send gate checks delivery
+    # leases against PostgreSQL's live clock, outside that research fixture.
+    async with factory() as session:
+        dispatch_at = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
     seen = []
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -262,11 +266,11 @@ async def test_normal_scan_to_worker_keeps_batch_and_research_unchanged(
             ),
             run_forever=False,
             client=client,
-            clock=lambda: batch.sealed_at + timedelta(seconds=1),
+            clock=lambda: dispatch_at,
         )
         if fail_first:
             assert await run_bark_worker(**options) == 1
-            options["clock"] = lambda: batch.sealed_at + timedelta(seconds=4)
+            options["clock"] = lambda: dispatch_at + timedelta(seconds=3)
             assert await run_bark_worker(**options) == 1
         else:
             first = asyncio.create_task(run_bark_worker(**options))
