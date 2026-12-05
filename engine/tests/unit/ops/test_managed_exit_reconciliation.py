@@ -618,8 +618,16 @@ def test_first_nasdaq_port_append_preserves_the_original_config(previous, additi
 @pytest.mark.parametrize(
     "fault",
     [
-        None, "other_project", "pending", "active", "older_boot", "symlink",
-        "changed_after_load", "unsafe_mode", "no_checked_hash", "missing_stop",
+        None,
+        "other_project",
+        "pending",
+        "active",
+        "older_boot",
+        "symlink",
+        "changed_after_load",
+        "unsafe_mode",
+        "no_checked_hash",
+        "missing_stop",
     ],
 )
 def test_first_nasdaq_append_requires_the_current_formal_clean_stop(tmp_path, monkeypatch, fault):
@@ -693,7 +701,7 @@ def test_clean_research_handoff_checks_existing_bark_container(
 
     def docker(args, **kwargs):
         if args[1] == "ps":
-            return "abcdef123456\n"
+            return "abcdef123456\n" if args[-1].endswith("=bark-notifications") else ""
         return json.dumps(
             [
                 {
@@ -710,3 +718,66 @@ def test_clean_research_handoff_checks_existing_bark_container(
     else:
         with pytest.raises(ValueError, match="BARK_NOT_DISABLED"):
             recovery.require_research_bark_disabled(env)
+
+
+@pytest.mark.parametrize("simulated_legacy", [False, True])
+def test_research_handoff_recognizes_exact_independent_bark_consumer(
+    tmp_path, monkeypatch, simulated_legacy
+):
+    env = tmp_path / "locked.env"
+    env.write_text("NEXUS_BARK_ENABLED=false\n")
+    image = "sha256:" + "a" * 64
+    server = "b" * 64
+    dedicated = {
+        "Id": "c" * 64,
+        "Image": image,
+        "Config": {
+            "Image": image,
+            "Cmd": (
+                ["nexus-engine-bark-notifications"]
+                if simulated_legacy
+                else ["nexus-engine-bark-sec", "--config", "/run/nexus/bark-sec/worker.json", "run"]
+            ),
+            "Entrypoint": [],
+            "Env": [],
+            "User": "501:20",
+            "Labels": {
+                "com.docker.compose.project": "nexus-fosun-live",
+                "com.docker.compose.service": "bark-sec-notifications",
+                "org.nexus.bark-sec-contract": "v1",
+            },
+        },
+        "HostConfig": {
+            "NetworkMode": "container:" + server,
+            "ReadonlyRootfs": True,
+            "RestartPolicy": {"Name": "no"},
+        },
+        "State": {"Running": True},
+        "Mounts": [{"Type": "bind", "Destination": "/run/nexus/bark-sec", "RW": False}],
+    }
+
+    def docker(args, **kwargs):
+        if args[1] == "ps":
+            return "c" * 12 if args[-1].endswith("=bark-sec-notifications") else ""
+        if args[-1] == server:
+            return json.dumps(
+                [
+                    {
+                        "Id": server,
+                        "Config": {
+                            "Labels": {
+                                "com.docker.compose.project": "nexus-fosun-live",
+                                "com.docker.compose.service": "bark-server",
+                            }
+                        },
+                    }
+                ]
+            )
+        return json.dumps([dedicated])
+
+    monkeypatch.setattr(recovery.subprocess, "check_output", docker)
+    if simulated_legacy:
+        with pytest.raises(ValueError, match="BARK_NOT_DISABLED"):
+            recovery.require_research_bark_disabled(env)
+    else:
+        recovery.require_research_bark_disabled(env)

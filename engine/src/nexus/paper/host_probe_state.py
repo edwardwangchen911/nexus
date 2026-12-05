@@ -43,7 +43,7 @@ class HostSendHeld(HostSendBlocked):
 
 
 _SEND_SCOPE = "agent-paper-host-send:"
-_BARK_SEND_SCOPE = "agent-paper-bark-send"
+BARK_SEND_SCOPE = "agent-paper-bark-send"
 
 
 class ProbeState(BaseModel):
@@ -307,6 +307,11 @@ async def require_host_send(
     session: AsyncSession, account_id: UUID, *, native_research: bool = False
 ) -> None:
     """Retain a shared hold through send submission without the portfolio lock."""
+    await _host_send_fence(session, account_id)
+    await check_host_send_state(session, account_id, native_research=native_research)
+
+
+async def _host_send_fence(session: AsyncSession, account_id: UUID) -> None:
     if (
         await session.scalar(text("SHOW transaction_isolation")) != "read committed"
         or await session.scalar(
@@ -316,7 +321,40 @@ async def require_host_send(
         is not True
     ):
         raise HostSendBlocked(INVALID)
-    await check_host_send_state(session, account_id, native_research=native_research)
+
+
+async def require_bark_sec_host_send(session: AsyncSession, account_id: UUID) -> None:
+    """Verify health for an independently permitted SEC notification only."""
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+
+    await _host_send_fence(session, account_id)
+    try:
+        state = await latest_probe_state(session, account_id)
+        if isinstance(state, MonitorOnlyState):
+            await verify_monitor_only_binding(session, state)
+        elif isinstance(state, ResearchOnlyState) and not state.consecutive:
+            await verify_research_only_binding(session, state)
+        elif type(state) is ProbeState and not state.consecutive:
+            await _verified_host(
+                session,
+                worker=state.worker,
+                started=datetime.fromisoformat(state.started),
+                version=state.version,
+            )
+        else:
+            raise ValueError(PAUSED)
+        if (
+            await session.scalar(
+                select(WorkerHeartbeat.migration_head).where(
+                    WorkerHeartbeat.queue == "agent_paper",
+                    WorkerHeartbeat.worker_id == state.worker,
+                )
+            )
+            != CURRENT_MIGRATION_HEAD
+        ):
+            raise ValueError(INVALID)
+    except ValueError as error:
+        raise HostSendBlocked(str(error)) from error
 
 
 def bark_hold_exists(*, sealed_history: str | None = None) -> Exists:
@@ -338,7 +376,7 @@ async def require_bark_send(session: AsyncSession) -> None:
         await session.scalar(text("SHOW transaction_isolation")) != "read committed"
         or await session.scalar(
             text("SELECT pg_try_advisory_xact_lock_shared(hashtextextended(:scope, 0))"),
-            {"scope": _BARK_SEND_SCOPE},
+            {"scope": BARK_SEND_SCOPE},
         )
         is not True
         or await session.scalar(select(bark_hold_exists())) is not False
@@ -607,7 +645,7 @@ async def publish_research_only_start(
     if (
         await session.scalar(
             text("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope, 0))"),
-            {"scope": _BARK_SEND_SCOPE},
+            {"scope": BARK_SEND_SCOPE},
         )
         is not True
         or await session.scalar(
