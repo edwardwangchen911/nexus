@@ -31,11 +31,11 @@ def test_bark_sec_config_requires_role_and_private_file(tmp_path):
         load_config(path, "worker")
 
 
-def test_handset_approval_keeps_original_codex_message_references():
+@pytest.mark.parametrize("question", ["msg_" + "a" * 50, "call_" + "a" * 32])
+def test_handset_approval_keeps_original_codex_source_references(question):
     from nexus.notifications.handset_receipts import HandsetApproval
 
     answer = uuid4()
-    question = "msg_" + "a" * 50
     payload = {
         field: str(uuid4())
         for field in (
@@ -59,5 +59,17 @@ def test_handset_approval_keeps_original_codex_message_references():
     assert approval["source_authorization_id"] == str(answer)
     with pytest.raises(ValueError):
         HandsetApproval.model_validate(payload | {"source_question_id": str(answer)})
-    with pytest.raises(ValueError):
-        HandsetApproval.model_validate(payload | {"source_question_id": "msg_" + "a" * 49})
+    for invalid in (
+        "msg_" + "a" * 49,
+        "call_" + "a" * 31,
+        "call_" + "a" * 33,
+        "call_" + "A" * 32,
+        "call_" + "ａ" * 32,
+        "call_" + "a" * 32 + "\n",
+        " call_" + "a" * 32,
+    ):
+        with pytest.raises(ValueError):
+            HandsetApproval.model_validate(payload | {"source_question_id": invalid})
+    for field in ("source_answer_id", "source_authorization_id"):
+        with pytest.raises(ValueError):
+            HandsetApproval.model_validate(payload | {field: "call_" + "a" * 32})
