@@ -444,6 +444,11 @@ async def test_filled_hold_and_complete_watch_follow_normal_monitoring_without_n
         notifications.append(_decrypted_bark_notification(request))
         return httpx.Response(200, json={"code": 200})
 
+    # The monitoring clock is historical. The publisher checks lease expiry with
+    # PostgreSQL's real clock, so claim the notification on that same timeline.
+    async with factory() as session:
+        delivery_clock = await session.execute(select(func.clock_timestamp()))
+        delivery_at = max(clock[0], delivery_clock.scalar_one())
     async with httpx.AsyncClient(transport=httpx.MockTransport(synthetic_transport)) as client:
         options = {
             "settings": bark_settings(migrated_database_url).model_copy(
@@ -451,7 +456,7 @@ async def test_filled_hold_and_complete_watch_follow_normal_monitoring_without_n
             ),
             "run_forever": False,
             "client": client,
-            "clock": lambda: clock[0],
+            "clock": lambda: delivery_at,
         }
         assert await run_bark_worker(**options) == 1
         assert await run_bark_worker(**options) == 0
@@ -626,13 +631,20 @@ async def test_filled_hold_and_complete_watch_follow_normal_monitoring_without_n
     from integration.test_monitor_view_pg import business_facts
 
     before_reads = await business_facts(factory)
-    application = app(migrated_database_url, now=clock[0])
-    monkeypatch.setattr("nexus.api.routes.research.utc_now", lambda: clock[0])
+    read_at = min(clock[0], delivery_at - timedelta(microseconds=1))
+    application = app(migrated_database_url, now=max(clock[0], delivery_at))
+    monkeypatch.setattr("nexus.api.routes.research.utc_now", lambda: read_at)
     path = f"/internal/v1/research-runs/{held_run.id}"
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=application), base_url="http://test"
         ) as client:
+            historical = await client.get(path, headers=headers("GET", path))
+            assert historical.status_code == 200, historical.text
+            historical_trigger = historical.json()["data"]["monitoring"]["triggers"][0]
+            assert historical_trigger["notification_status"] == "unknown"
+
+            read_at = max(clock[0], delivery_at)
             response = await client.get(path, headers=headers("GET", path))
         assert response.status_code == 200, response.text
         data = response.json()["data"]
