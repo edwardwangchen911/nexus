@@ -3,7 +3,7 @@
 from datetime import date, datetime
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import CheckConstraint, FetchedValue, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -124,6 +124,7 @@ class BarkSecNoticePermit(ImmutableCreatedAt, Base):
         CheckConstraint("recipient_digest ~ '^[0-9a-f]{64}$'", name="recipient_digest"),
         CheckConstraint("consumer_digest ~ '^[0-9a-f]{64}$'", name="consumer_digest"),
         CheckConstraint("hold_digest ~ '^[0-9a-f]{64}$'", name="hold_digest"),
+        CheckConstraint("issuing_xid ~ '^[1-9][0-9]{0,19}$'", name="issuing_xid"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
@@ -131,6 +132,7 @@ class BarkSecNoticePermit(ImmutableCreatedAt, Base):
     recipient_digest: Mapped[str] = mapped_column(String(64))
     consumer_digest: Mapped[str] = mapped_column(String(64))
     hold_digest: Mapped[str] = mapped_column(String(64))
+    issuing_xid: Mapped[str] = mapped_column(String(20), server_default=FetchedValue())
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime())
 
     @property

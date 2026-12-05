@@ -21,13 +21,23 @@ def upgrade() -> None:
         sa.Column("recipient_digest", sa.String(64), nullable=False),
         sa.Column("consumer_digest", sa.String(64), nullable=False),
         sa.Column("hold_digest", sa.String(64), nullable=False),
+        sa.Column("issuing_xid", sa.String(20), nullable=False),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint("created_at < expires_at", name="expiry"),
         sa.CheckConstraint("recipient_digest ~ '^[0-9a-f]{64}$'", name="recipient_digest"),
         sa.CheckConstraint("consumer_digest ~ '^[0-9a-f]{64}$'", name="consumer_digest"),
         sa.CheckConstraint("hold_digest ~ '^[0-9a-f]{64}$'", name="hold_digest"),
+        sa.CheckConstraint("issuing_xid ~ '^[1-9][0-9]{0,19}$'", name="issuing_xid"),
     )
     op.create_index("ix_bark_sec_notice_permits_rule_id", "bark_sec_notice_permits", ["rule_id"])
+    op.execute("""CREATE FUNCTION public.bark_sec_permit_origin() RETURNS trigger
+    LANGUAGE plpgsql AS $$ BEGIN
+     NEW.issuing_xid := pg_catalog.pg_current_xact_id()::text;
+     RETURN NEW;
+    END $$""")
+    op.execute("""CREATE TRIGGER bark_sec_permit_origin BEFORE INSERT
+        ON public.bark_sec_notice_permits FOR EACH ROW
+        EXECUTE FUNCTION public.bark_sec_permit_origin()""")
     op.create_table(
         "bark_sec_notice_revocations",
         sa.Column("id", sa.Uuid(), primary_key=True),
@@ -87,7 +97,7 @@ def upgrade() -> None:
       WHERE event.id = NEW.discovery_id AND queued.id = NEW.outbox_id
         AND event.xmin = pg_current_xact_id_if_assigned()::xid
         AND queued.xmin = event.xmin AND claim.xmin = event.xmin
-        AND permit.xmin IS DISTINCT FROM pg_current_xact_id_if_assigned()::xid
+        AND permit.issuing_xid IS DISTINCT FROM pg_catalog.pg_current_xact_id_if_assigned()::text
         AND NOT EXISTS (SELECT FROM public.bark_sec_notice_revocations AS stopped
                         WHERE stopped.permit_id = permit.id)
         AND event.observation_receipt_id IS NULL AND claim.legacy_trigger_id IS NULL
@@ -118,3 +128,4 @@ def downgrade() -> None:
     op.execute("DROP FUNCTION public.bark_sec_binding_guard()")
     op.drop_table("bark_sec_notice_revocations")
     op.drop_table("bark_sec_notice_permits")
+    op.execute("DROP FUNCTION public.bark_sec_permit_origin()")

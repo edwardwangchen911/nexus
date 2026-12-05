@@ -162,7 +162,16 @@ async def test_sec_permit_visibility_identity_revocation_and_new_hold(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case", ["current", "late", "uncommitted", "revoke_after_claim", "config_drift"]
+    "case",
+    [
+        "current",
+        "late",
+        "uncommitted",
+        "savepoint",
+        "nested_discovery",
+        "revoke_after_claim",
+        "config_drift",
+    ],
 )
 async def test_normal_discovery_binds_only_new_accepted_filing(
     migrated_database_url, monkeypatch, tmp_path, case
@@ -209,7 +218,7 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
     worker = BarkSecWorkerSettings.model_validate(
         shared_config | {"NEXUS_BARK_SEC_CONSUMER_KEY": scope_secret}
     )
-    should_bind = case not in {"late", "uncommitted"}
+    should_bind = case not in {"late", "uncommitted", "savepoint", "nested_discovery"}
     try:
         async with factory.begin() as session:
             plan = await session.scalar(select(MonitorPlan).where(MonitorPlan.kind == "disclosure"))
@@ -227,7 +236,7 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
             expires_at=accepted_early + timedelta(hours=1),
         )
         permit = None
-        if case != "uncommitted":
+        if case not in {"uncommitted", "savepoint"}:
             async with factory.begin() as session:
                 permit = await issue_permit(session, **permit_request)
         async with factory() as session:
@@ -298,6 +307,23 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
                 continue_scan.set()
             assert permit.effective_at < accepted
             check, notices = scan_task.result()
+        elif case == "savepoint":
+
+            async def early_permit_clock(_session):
+                return accepted - timedelta(microseconds=1)
+
+            async with factory.begin() as session:
+                async with session.begin_nested():
+                    with monkeypatch.context() as clock_patch:
+                        clock_patch.setattr(bark_sec_permits, "_clock", early_permit_clock)
+                        permit = await issue_permit(session, **permit_request)
+                assert permit.effective_at < accepted
+                now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+                check, notices = await durable_sec_host.scan_registered(session, rule, now)
+        elif case == "nested_discovery":
+            async with factory.begin() as session, session.begin_nested():
+                now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+                check, notices = await durable_sec_host.scan_registered(session, rule, now)
         else:
             check, notices = await scan()
         assert check.result == "true" and notices == 1

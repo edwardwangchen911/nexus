@@ -120,8 +120,8 @@ async def read_active_permit(session: AsyncSession, *, rule_id: UUID) -> BarkSec
             .where(
                 BarkSecNoticePermit.created_at <= func.pg_catalog.clock_timestamp(),
                 text(
-                    "bark_sec_notice_permits.xmin IS DISTINCT FROM "
-                    "pg_current_xact_id_if_assigned()::xid"
+                    "bark_sec_notice_permits.issuing_xid IS DISTINCT FROM "
+                    "pg_catalog.pg_current_xact_id_if_assigned()::text"
                 ),
             )
             .limit(2)
@@ -215,7 +215,11 @@ async def bind_prospective_notice(
     accepted_at: datetime,
 ) -> None:
     if (
-        candidate.rule_id != discovery.rule_id
+        # The database binding verifies that the original rows belong to the
+        # current top-level discovery transaction. Keep nested scans read-only
+        # with respect to notification authority.
+        session.in_nested_transaction()
+        or candidate.rule_id != discovery.rule_id
         or discovery.observation_receipt_id is not None
         or not candidate.effective_at < accepted_at <= discovery.first_seen_at
     ):
