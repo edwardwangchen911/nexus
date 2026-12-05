@@ -28,15 +28,20 @@ from nexus.notifications.worker import (
 from nexus.ops import bark_sec
 from nexus.outbox.models import PublisherSpec
 from nexus.outbox.registry import PublisherRegistry
-from nexus.paper.host_probe_state import RESEARCH_SCHEMA, ResearchOnlyState, _store_state
+from nexus.paper.host_probe_state import (
+    RESEARCH_SCHEMA,
+    HostSendBlocked,
+    ResearchOnlyState,
+    _store_state,
+)
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 from nexus.persistence.models.runtime import OutboxDeliveryAttempt, OutboxEvent, WorkerHeartbeat
 from pydantic import SecretStr
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
 
-async def diagnostic_context(database, monkeypatch, tmp_path):
+async def diagnostic_context(database, monkeypatch, tmp_path, *, heartbeat_age=timedelta()):
     factory, _, _, pointer, _, client, _ = await setup(database, monkeypatch, tmp_path)
     monkeypatch.undo()
     await client.aclose()
@@ -47,13 +52,13 @@ async def diagnostic_context(database, monkeypatch, tmp_path):
     async with factory.begin() as session:
         now = await session.scalar(select(func.pg_catalog.clock_timestamp()))
         hold_id = await _append_hold(session, account_id)
-        started = now - timedelta(seconds=1)
+        started = now - timedelta(minutes=1)
         session.add(
             WorkerHeartbeat(
                 queue="agent_paper",
                 worker_id=host_id,
                 started_at=started,
-                seen_at=now,
+                seen_at=now - heartbeat_age,
                 process_version=version,
                 migration_head=CURRENT_MIGRATION_HEAD,
             )
@@ -413,5 +418,100 @@ async def test_no_second_attempt_after_grant_or_claim_commit_reply_is_lost(
         async with factory.begin() as db:
             final = await read_diagnostic_authority(db, scope)
             assert final["attempt_count"] == 1 and final["status"] == "unknown"
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_outbox_lock_wait_cannot_outlive_the_host_heartbeat(
+    migrated_database_url, monkeypatch, tmp_path
+):
+    factory, worker, _, scope, now = await diagnostic_context(
+        migrated_database_url, monkeypatch, tmp_path, heartbeat_age=timedelta(seconds=20)
+    )
+    checked = asyncio.Event()
+    lock_acquired = asyncio.Event()
+    requests = []
+    checks = 0
+    final_pid = None
+    original_gate = bark_diagnostic._require_live
+    original_dispatch = bark_diagnostic.dispatch_outbox_once
+    expiry = now + timedelta(minutes=4)
+
+    async def observed_gate(session, *args, **kwargs):
+        nonlocal checks, final_pid
+        grant = await original_gate(session, *args, **kwargs)
+        checks += 1
+        if checks == 2:
+            final_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            checked.set()
+        return grant
+
+    async def hold_row():
+        async with factory.begin() as holder:
+            locked = await holder.scalar(
+                select(OutboxEvent).where(OutboxEvent.id == scope.test_id).with_for_update()
+            )
+            holder_pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+            lock_acquired.set()
+            async with asyncio.timeout(12):
+                await checked.wait()
+                while True:
+                    async with factory() as observer:
+                        blocked = await observer.scalar(
+                            text("SELECT :holder = ANY(pg_blocking_pids(:sender))"),
+                            {"holder": holder_pid, "sender": final_pid},
+                        )
+                    if blocked:
+                        break
+                    await asyncio.sleep(0.1)
+            # Advance the real database clock while keeping the authorized
+            # outbox row locked. Unlike the permit and lease, the beat expires.
+            await holder.execute(text("SELECT pg_sleep(12)"))
+            at = await holder.scalar(select(func.pg_catalog.clock_timestamp()))
+            beat = await holder.scalar(select(WorkerHeartbeat.seen_at))
+            assert beat + timedelta(seconds=30) < at < min(expiry, locked.available_at)
+
+    async def delayed_dispatch(*args, **kwargs):
+        registry = kwargs["registry"]
+        kind, schema = next(iter(registry.keys))
+        current = registry.resolve(kind, schema)
+
+        async def publish(message):
+            holder = asyncio.create_task(hold_row())
+            try:
+                async with asyncio.timeout(18):
+                    await lock_acquired.wait()
+                    await current.publisher(message)
+            finally:
+                await holder
+
+        kwargs["registry"] = PublisherRegistry([PublisherSpec(kind, schema, True, publish)])
+        return await original_dispatch(*args, **kwargs, raise_publisher_errors=True)
+
+    async def receive(request):
+        requests.append(request.url.path)
+        return httpx.Response(200, json={"code": 200})
+
+    try:
+        async with factory.begin() as db:
+            await issue_diagnostic(db, scope, expiry)
+        monkeypatch.setattr(bark_diagnostic, "_require_live", observed_gate)
+        monkeypatch.setattr(bark_diagnostic, "dispatch_outbox_once", delayed_dispatch)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as transport:
+            try:
+                assert await run_bark_diagnostic_worker(
+                    worker, test_id=scope.test_id, verify_config=lambda: None, client=transport
+                )
+            except HostSendBlocked:
+                assert checked.is_set()
+            assert not await run_bark_diagnostic_worker(
+                worker, test_id=scope.test_id, verify_config=lambda: None, client=transport
+            )
+        assert checked.is_set()
+        assert requests == []
+        async with factory.begin() as db:
+            result = await read_diagnostic_authority(db, scope)
+            assert result["attempt_count"] == 1 and result["status"] == "unknown"
     finally:
         await factory.kw["bind"].dispose()

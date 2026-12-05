@@ -366,7 +366,7 @@ async def dispatch_one_diagnostic(
         if message.event_id != test_id or delivery is None or delivery.attempt_no != 1:
             raise ValueError(INACTIVE)
         async with factory.begin() as session:
-            grant = await _require_live(session, test_id, consumer)
+            await _require_live(session, test_id, consumer)
             row = await session.scalar(
                 select(OutboxEvent).where(OutboxEvent.id == test_id).with_for_update()
             )
@@ -397,6 +397,8 @@ async def dispatch_one_diagnostic(
             ):
                 raise ValueError(INACTIVE)
             verify_config()
+            # The row lock may outlast the original, time-bounded host proof.
+            grant = await _require_live(session, test_id, consumer)
             if (
                 not attempt.started_at
                 <= await _now(session)
