@@ -34,8 +34,10 @@ from nexus.jobs.daily_research import (
     admit_agent_paper_research,
 )
 from nexus.jobs.models import JobType, job_input_hash
+from nexus.monitoring.disclosure_context import DisclosureReviewTarget
 from nexus.paper.agent_cycle_authority import (
     CycleAuthority,
+    load_agent_paper_service_calendar_authority,
     load_cycle_authority,
     load_recorded_schwab_cycle_authority,
     prepare_candidates,
@@ -1822,6 +1824,37 @@ async def _start_cycle(
     )
 
 
+async def _disclosure_review_target(
+    session: AsyncSession, authority: CycleAuthority
+) -> DisclosureReviewTarget | None:
+    from pydantic import ValidationError
+
+    try:
+        calendar = await load_agent_paper_service_calendar_authority(
+            session,
+            now=authority.decision_time,
+            expected_calendar_authority_id=authority.calendar_authority_id,
+            expected_session=authority.decision_session,
+        )
+    except ValueError as error:
+        if str(error) != "AGENT_PAPER_CALENDAR_UNAVAILABLE":
+            raise
+        return None
+    if (
+        calendar.next_market_open_at is None
+        or calendar.next_market_open_at <= authority.decision_time
+    ):
+        return None
+    try:
+        return DisclosureReviewTarget(
+            calendar_authority_id=calendar.calendar_authority_id,
+            next_session=calendar.next_session,
+            next_market_open_at=calendar.next_market_open_at,
+        )
+    except ValidationError:
+        return None
+
+
 async def _admit_cycle_research(
     session: AsyncSession,
     *,
@@ -1901,6 +1934,8 @@ async def _admit_cycle_research(
                         now=authority.decision_time,
                         formal_stage_capacity=formal_stage_capacity,
                     )
+                review_target = None
+                target_loaded = False
                 for candidate in manifest:
                     failure_instrument_id = candidate.instrument_id
                     failure_phase = "prompt_selection"
@@ -1955,6 +1990,9 @@ async def _admit_cycle_research(
                     if authority.execution_session == authority.decision_session:
                         if not isinstance(candidate, CandidateManifestEntry):
                             raise ValueError("AGENT_PAPER_RESEARCH_CONTEXT_INVALID")
+                        if formal_stage_capacity and disclosure_scope and not target_loaded:
+                            review_target = await _disclosure_review_target(session, authority)
+                            target_loaded = True
                         research_snapshot_id = (
                             await prepare_agent_paper_research_snapshot(
                                 session,
@@ -1963,6 +2001,9 @@ async def _admit_cycle_research(
                                 candidate=candidate,
                                 projection=projection,
                                 disclosure_scope=disclosure_scope,
+                                disclosure_review_target=review_target
+                                if disclosure_scope
+                                else None,
                                 omit_monitor_event_bundle=candidate.instrument_id
                                 in omit_monitor_events_for,
                             )

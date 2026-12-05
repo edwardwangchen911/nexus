@@ -1,8 +1,9 @@
 """Freeze a verified SEC index baseline at research T0, without collecting anything."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal, Self
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from botocore import exceptions as store_errors  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -19,6 +20,27 @@ from nexus.research.durable_sec_index_storage import SOURCE as DURABLE_SOURCE
 from nexus.research.durable_sec_index_storage import DurableIndexCapture
 from nexus.research.sec_exhibit_storage import configured_exhibit_store
 from nexus.research.sec_index_storage import SOURCE, IndexCapture
+
+DISCLOSURE_REVIEW_TARGET = "disclosure_review_target"
+
+
+class DisclosureReviewTarget(BaseModel):
+    """Advisory next-open target, frozen apart from the existing SEC baseline."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    calendar_authority_id: UUID
+    next_session: date
+    next_market_open_at: datetime
+
+    @model_validator(mode="after")
+    def _open_matches_session(self) -> Self:
+        if (
+            require_utc(self.next_market_open_at).astimezone(ZoneInfo("America/New_York")).date()
+            != self.next_session
+        ):
+            raise ValueError("DISCLOSURE_REVIEW_TARGET_INVALID")
+        return self
 
 
 class FrozenDisclosureBaseline(BaseModel):

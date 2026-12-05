@@ -32,7 +32,9 @@ from nexus.backtest.universe import universe_definition_parse_scope
 from nexus.monitoring.daily_context import DailyMonitorContext, DailyMonitorGap
 from nexus.monitoring.daily_v2_context import DailyEventContext, DailyEventGap
 from nexus.monitoring.disclosure_context import (
+    DISCLOSURE_REVIEW_TARGET,
     DisclosureMonitoringContext,
+    DisclosureReviewTarget,
     freeze_disclosure_baseline,
     validate_disclosure_baseline,
 )
@@ -193,6 +195,7 @@ async def prepare_agent_paper_research_snapshot(
     candidate: CandidateManifestEntry,
     projection: PaperPortfolioProjection,
     disclosure_scope: bool = False,
+    disclosure_review_target: DisclosureReviewTarget | None = None,
     omit_monitor_event_bundle: bool = False,
 ) -> DataSnapshot:
     """Add exact cycle facts to an existing slow research snapshot without mutating it."""
@@ -383,11 +386,19 @@ async def prepare_agent_paper_research_snapshot(
         **{
             key: value
             for key, value in base.payload.items()
-            if key not in {"portfolio_context", "agent_paper_context"}
+            if key not in {"portfolio_context", "agent_paper_context", DISCLOSURE_REVIEW_TARGET}
         },
         "evidence_ids": [str(item.evidence_ref_id) for item in base_evidence],
         "agent_paper_context": context.model_dump(mode="json"),
     }
+    if (
+        disclosure is not None
+        and disclosure.ready
+        and disclosure_review_target is not None
+        and disclosure_review_target.next_market_open_at > decision_time
+    ):
+        # Bind the hint to this snapshot's revision without changing the legacy context bytes.
+        payload[DISCLOSURE_REVIEW_TARGET] = disclosure_review_target.model_dump(mode="json")
     snapshot_revision = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     snapshot_id = await session.scalar(
         insert(DataSnapshot)
