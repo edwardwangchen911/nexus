@@ -244,7 +244,8 @@ claim 提交但外发前退出可能零次发送，这是保守终态；不为�
   `account_id`、`rule_ids` 和一项 `approval`。该项包含 `operation_id`、`rule_id`、`event_id`、
   `outbox_id`、`attempt_id`、`source_thread_id`、`source_question_id`、`source_answer_id`、
   `source_authorization_id` 及带 UTC 时区的 `confirmed_at`。答复同时明确要求登记时，答复与授权
-  可引用同一条用户消息。配置中只保留可复核的引用和时间，不保存消息正文、设备标识或 Bark 凭据。
+  可引用同一条用户消息。照录原平台消息编号，包括 Codex 的 `msg_` 前缀。配置中只保留可复核的
+  引用和时间，不保存消息正文、设备标识或 Bark 凭据。
 - `nexus-engine-bark-sec --config <receipt-operator.json> record-receipt --operation-id <ID>`
   只追加独立审计记录。结果未知时用同一配置和编号执行 `receipt-status --operation-id <ID>`，
   继续沿原编号读回。操作员文件不进入消费者容器。

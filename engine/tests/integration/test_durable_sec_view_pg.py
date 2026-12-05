@@ -435,9 +435,15 @@ async def test_durable_sec_api_projection_outlives_anchor_without_research_autho
                             "outbox_id": str(notice.outbox_id),
                             "attempt_id": str(attempt.id),
                             "source_thread_id": str(uuid4()),
-                            "source_question_id": str(uuid4()),
-                            "source_answer_id": str(uuid4()),
-                            "source_authorization_id": str(uuid4()),
+                            "source_question_id": "msg_" + "a" * 50
+                            if server_response == "accepted"
+                            else str(uuid4()),
+                            "source_answer_id": f"msg_{uuid4()}"
+                            if server_response == "accepted"
+                            else str(uuid4()),
+                            "source_authorization_id": f"msg_{uuid4()}"
+                            if server_response == "accepted"
+                            else str(uuid4()),
                             "confirmed_at": notice.finished_at.isoformat(),
                         },
                     }

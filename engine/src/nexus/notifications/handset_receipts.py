@@ -2,10 +2,17 @@
 
 from datetime import datetime
 from hashlib import sha256
-from typing import Self
+from typing import Annotated, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +34,14 @@ ACTOR = "local-bark-receipt-operator"
 NOT_ELIGIBLE = "BARK_SEC_RECEIPT_NOT_ELIGIBLE"
 CONFLICT = "BARK_SEC_RECEIPT_CONFLICT"
 UNVERIFIED = "BARK_SEC_RECEIPT_UNVERIFIED"
+
+type CodexMessageId = Annotated[
+    str,
+    StringConstraints(
+        pattern=r"^msg_(?:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[0-9a-f]{50})$"
+    ),
+]
+type SourceMessageId = UUID | CodexMessageId
 
 _POSSIBLY_SENT = frozenset(
     {
@@ -50,9 +65,9 @@ class HandsetApproval(BaseModel):
     outbox_id: UUID
     attempt_id: UUID
     source_thread_id: UUID
-    source_question_id: UUID
-    source_answer_id: UUID
-    source_authorization_id: UUID
+    source_question_id: SourceMessageId
+    source_answer_id: SourceMessageId
+    source_authorization_id: SourceMessageId
     confirmed_at: datetime
 
     @field_validator("confirmed_at")
@@ -62,7 +77,9 @@ class HandsetApproval(BaseModel):
 
     @model_validator(mode="after")
     def separate_question(self) -> Self:
-        if self.source_question_id in {self.source_answer_id, self.source_authorization_id}:
+        question = str(self.source_question_id).removeprefix("msg_")
+        other_references = (self.source_answer_id, self.source_authorization_id)
+        if any(question == str(reference).removeprefix("msg_") for reference in other_references):
             raise ValueError("The user's confirmation and authorization cannot be the question")
         return self
 
