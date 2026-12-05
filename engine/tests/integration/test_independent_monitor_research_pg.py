@@ -697,7 +697,12 @@ async def test_legacy_independent_rollback_keeps_original_admission_contract(
 
     monkeypatch.setattr(routes, "register_new_prepared_runs", legacy_birth)
     await test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three_calls(
-        migrated_database_url, monkeypatch, tmp_path, "rollback", independent=True
+        migrated_database_url,
+        monkeypatch,
+        tmp_path,
+        "rollback",
+        independent=True,
+        native_responses=False,
     )
 
 

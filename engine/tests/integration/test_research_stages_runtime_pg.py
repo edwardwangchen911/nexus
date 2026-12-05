@@ -326,7 +326,14 @@ async def test_formal_durable_sec_sdk_is_refused_before_first_send(
 
     monkeypatch.setattr(worker, "run_agent_worker_once", checked)
     with pytest.raises(Observed):
-        await scenario(migrated_database_url, monkeypatch, tmp_path, "unresolved", independent=True)
+        await scenario(
+            migrated_database_url,
+            monkeypatch,
+            tmp_path,
+            "unresolved",
+            independent=True,
+            native_responses=False,
+        )
 
 
 @pytest.mark.asyncio

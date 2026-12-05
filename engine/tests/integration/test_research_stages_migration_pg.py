@@ -524,6 +524,7 @@ async def test_formal_increment_route_uses_its_own_birth_and_preserves_parent(
             tmp_path,
             "unresolved",
             independent=independent_parent,
+            native_responses=False,
         )
     factory = saved.value.captured["fixture"][0]
     try:
