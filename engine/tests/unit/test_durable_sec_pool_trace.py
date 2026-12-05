@@ -1,11 +1,13 @@
 """Real httpcore pool wait; qualification is a clock component, not SQL evidence."""
 
 import asyncio
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import httpcore
 import httpx
 import pytest
+from nexus.agents.research_stages import routes
 from nexus.monitoring import durable_sec_permission as permission
 from nexus.monitoring import original_occupancy
 
@@ -53,6 +55,7 @@ async def test_https_proxy_tunnel_preserves_fence_until_provider_headers(monkeyp
             )
 
     monkeypatch.setattr(original_occupancy, "require_for_send", qualify)
+    monkeypatch.setattr(routes, "stage_send_account", AsyncMock(return_value=None))
     monkeypatch.setattr(permission, "require_new_send", no_sec_dependencies)
     transport = httpx.AsyncHTTPTransport(proxy="http://127.0.0.1:1")
     monkeypatch.setattr(transport._pool, "_network_backend", Backend([]))
@@ -126,6 +129,7 @@ async def test_real_pool_wait_cannot_send_headers_after_fence_expiry(monkeypatch
         acquired.set()
         return True
 
+    monkeypatch.setattr(routes, "stage_send_account", AsyncMock(return_value=None))
     monkeypatch.setattr(permission, "require_new_send", qualify)
 
     async def handler(reader, writer):

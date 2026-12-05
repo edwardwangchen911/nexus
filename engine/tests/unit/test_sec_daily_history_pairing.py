@@ -13,7 +13,9 @@ from nexus.research.sec_disclosure_index import SecIndexEntry
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mutation", (None, "instrument", "issuer", "entry", "future"))
+@pytest.mark.parametrize(
+    "mutation", (None, "instrument", "issuer", "entry", "future", "observation_only")
+)
 async def test_historical_daily_content_exact_event_pair(monkeypatch, mutation):
     now = datetime(2026, 11, 12, 15, tzinfo=UTC)
     account, instrument, rule_id, event_id, cycle_id = (uuid4() for _ in range(5))
@@ -24,7 +26,9 @@ async def test_historical_daily_content_exact_event_pair(monkeypatch, mutation):
         filed_at=now.replace(hour=0),
         primary_document="entry.htm",
     )
-    event = SimpleNamespace(
+    event = SecDiscoveryEvent(
+        id=event_id,
+        capture_id=uuid4(),
         account_id=account,
         instrument_id=instrument,
         rule_id=rule_id,
@@ -32,6 +36,7 @@ async def test_historical_daily_content_exact_event_pair(monkeypatch, mutation):
         metadata_hash="a" * 64,
         entry=entry.model_dump(mode="json"),
         first_seen_at=now,
+        observation_receipt_id=uuid4() if mutation == "observation_only" else None,
     )
     rule = SimpleNamespace(account_id=account, instrument_id=instrument, issuer_cik="0000123456")
     archive = SimpleNamespace(instrument_id=instrument, issuer_cik=rule.issuer_cik, entry=entry)
@@ -51,7 +56,7 @@ async def test_historical_daily_content_exact_event_pair(monkeypatch, mutation):
         metadata_hash=event.metadata_hash,
         entry=event.entry,
         first_seen_at=event.first_seen_at,
-        capture_id=uuid4(),
+        capture_id=event.capture_id,
         capture_hash="b" * 64,
         content=content,
     )
@@ -78,12 +83,14 @@ async def test_historical_daily_content_exact_event_pair(monkeypatch, mutation):
         ),
         issues=(),
     )
+    read_capture = AsyncMock(return_value=(SimpleNamespace(revision="b" * 64), capture))
     monkeypatch.setattr(
-        "nexus.research.durable_sec_index_storage.read_durable_index_capture",
-        AsyncMock(return_value=(SimpleNamespace(revision="b" * 64), capture)),
+        "nexus.research.durable_sec_index_storage.read_durable_index_capture", read_capture
     )
     monkeypatch.setattr(
         "nexus.research.sec_exhibit_storage.configured_exhibit_store", lambda _: object()
     )
     monkeypatch.setattr(daily, "read_filing_content", AsyncMock(return_value=content))
     assert await daily.validate_durable_sec_pending(session, context) is (mutation is None)
+    if mutation == "observation_only":
+        read_capture.assert_not_awaited()
