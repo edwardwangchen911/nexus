@@ -253,7 +253,15 @@ async def test_native_independent_price_sec_scan_to_single_stock_successor(
         test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three_calls as full_chain,
     )
 
-    await full_chain(migrated_database_url, monkeypatch, tmp_path, outcome, independent=True)
+    await full_chain(
+        migrated_database_url,
+        monkeypatch,
+        tmp_path,
+        outcome,
+        independent=True,
+        # This control exercises the SDK-only byte-budget fallback before claim.
+        native_responses=outcome != "tokenizer_missing",
+    )
 
 
 @pytest.mark.asyncio
