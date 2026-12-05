@@ -176,8 +176,16 @@ async def _claim(
         require_held_disclosure_closed,
         require_monitor_probe_idle,
     )
-    from nexus.paper.host_probe_state import require_host_admitting, require_monitor_only_capture
+    from nexus.paper.host_probe_state import (
+        SaturatedResearchOnlyState,
+        require_host_admitting,
+        require_monitor_only_capture,
+    )
 
+    if isinstance(
+        expected_probe, SaturatedResearchOnlyState
+    ) and scheduled <= datetime.fromisoformat(expected_probe.recorded_at):
+        raise ValueError("MONITOR_REFRESH_BUCKET_UNAVAILABLE")
     if restricted_worker is None:
         await require_host_admitting(session, account_id)
     else:

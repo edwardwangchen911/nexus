@@ -40,6 +40,9 @@ async def test_observation_only_has_database_fences(migrated_database_url):
         ("missing_event", None),
         ("mismatched_event", None),
         ("new", "committed_pause"),
+        ("new", "saturation"),
+        ("new", "saturation-lost-ack"),
+        ("new", "saturation-rollback"),
         ("new", "denial"),
         ("failed", "denial"),
         ("new", "other_rule_closed"),
@@ -59,6 +62,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
 ):
     import json
     from asyncio import to_thread
+    from contextlib import asynccontextmanager
     from datetime import datetime, timedelta
     from hashlib import sha256
     from pathlib import Path
@@ -113,8 +117,14 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         if hold == "observation_ack_lost_after_commit"
         else None
     )
-    if ack_clock is not None:
-        migrated_database_url = ack_clock.uncached_url(migrated_database_url)
+    saturation_clock = (
+        DisposableClock(migrated_database_url)
+        if hold in {"saturation", "saturation-lost-ack", "saturation-rollback"}
+        else None
+    )
+    controlled_clock = ack_clock or saturation_clock
+    if controlled_clock is not None:
+        migrated_database_url = controlled_clock.uncached_url(migrated_database_url)
     factory, store, captured, pointer, calls, client, invoke = await setup(
         migrated_database_url, monkeypatch, tmp_path
     )
@@ -145,8 +155,13 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
 
     async def check_downgrade_is_refused():
         config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
-        with pytest.raises(DBAPIError, match="SEC_PROBE_COMPATIBLE_READER_ROLLBACK_REQUIRED"):
-            await to_thread(command.downgrade, config, "0143_frozen_sol_reserve")
+        code, predecessor = (
+            ("SEC_OBJECT_PROBE_COMPATIBLE_READER_REQUIRED", "0147_sec_daily_batch_partition")
+            if saturation_clock is not None
+            else ("SEC_PROBE_COMPATIBLE_READER_ROLLBACK_REQUIRED", "0143_frozen_sol_reserve")
+        )
+        with pytest.raises(DBAPIError, match=code):
+            await to_thread(command.downgrade, config, predecessor)
         async with factory() as session:
             assert (
                 await session.scalar(text("SELECT version_num FROM alembic_version"))
@@ -154,14 +169,13 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             )
 
     try:
-        if ack_clock is not None:
-            # Keep the post-commit read and same-bucket check independent of wall time.
+        if controlled_clock is not None:
             async with factory.begin() as session:
                 db_now = await session.scalar(select(func.clock_timestamp()))
-                await ack_clock.set(
+                await controlled_clock.set(
                     session, refresh._bucket(db_now) + timedelta(minutes=6), running=False
                 )
-            logical_now = ack_clock.now
+            logical_now = controlled_clock.now
 
             class AckClock(datetime):
                 @classmethod
@@ -251,6 +265,16 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     reason="READ_PROBE_DEADLINE" if committed else probe.DENY_REASON,
                     pause_outcome=None if committed else "commit_unknown",
                 )
+                if saturation_clock is not None:
+                    proof = proof.model_copy(
+                        update={
+                            "reason": "RESEARCH_ONLY_ACTIVE",
+                            "stage": "research_only_startup",
+                            "consecutive": 0,
+                            "total": 0,
+                            "pause_outcome": None,
+                        }
+                    )
                 bark = {"notifications_allowed": False, "seal": proof.sealed_history}
                 session.add(
                     IdempotencyRecord(
@@ -428,6 +452,107 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         monkeypatch.setattr(
             refresh, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(serve))
         )
+        if saturation_clock is not None:
+            from nexus.jobs.models import QueueName
+            from nexus.jobs.repository import upsert_worker_heartbeat
+            from nexus.ops.pending_probe import ReadProbeSaturation
+
+            proof = ReadProbeSaturation(uuid4(), 5, 10)
+            args = dict(
+                account_id=pointer.account_id,
+                worker=worker,
+                started=now,
+                version="candidate-test",
+                proof=proof,
+            )
+            with pytest.raises(ValueError, match=probe.INVALID):
+                await probe.publish_and_confirm_saturation_hold(
+                    factory, **args, operation_id=uuid4()
+                )
+
+            class FaultedPublication:
+                first = True
+
+                @asynccontextmanager
+                async def begin(self):
+                    if not self.first:
+                        async with factory.begin() as reader:
+                            yield reader
+                        return
+                    self.first = False
+                    async with factory.begin() as writer:
+                        yield writer
+                        if hold == "saturation-rollback":
+                            raise OSError("controlled rollback")
+                    raise OSError("controlled lost acknowledgement")
+
+            if hold == "saturation-rollback":
+                with pytest.raises(ValueError, match=probe.INVALID):
+                    await probe.publish_and_confirm_saturation_hold(
+                        FaultedPublication(), **args, operation_id=operation
+                    )
+                async with factory.begin() as session:
+                    previous = await probe.latest_probe_state(session, pointer.account_id)
+                    assert previous is not None and previous.consecutive == 0
+                    assert not await session.scalar(
+                        select(AuditEvent.id).where(
+                            AuditEvent.action == "research.monitor.pending_read_saturated"
+                        )
+                    )
+                assert not calls
+                return
+            publish_factory = FaultedPublication() if hold == "saturation-lost-ack" else factory
+            state = await probe.publish_and_confirm_saturation_hold(
+                publish_factory, **args, operation_id=operation
+            )
+            expected_probe = state
+            assert state.saturation_probe_id == str(proof.probe_id)
+            with pytest.raises(ValueError, match=probe.INVALID):
+                await probe.publish_and_confirm_saturation_hold(
+                    factory, **args, operation_id=operation
+                )
+            rejected = await invoke(
+                scheduled_at=bucket,
+                calendar_id=calendar_id,
+                restricted_worker=worker,
+                expected_probe=expected_probe,
+            )
+            assert rejected["provider_requests"] == 0 and not calls
+            next_bucket = bucket + timedelta(minutes=5)
+            while now < next_bucket:
+                now += timedelta(seconds=15)
+                async with factory.begin() as session:
+                    await saturation_clock.set(session, now, running=False)
+                    await probe.require_monitor_only_capture(
+                        session, pointer.account_id, worker, expected_probe=state
+                    )
+                    pulse = await upsert_worker_heartbeat(
+                        session,
+                        queue=QueueName.AGENT_PAPER,
+                        worker_id=worker,
+                        started_at=args["started"],
+                        seen_at=now,
+                        process_version=state.version,
+                        migration_head=CURRENT_MIGRATION_HEAD,
+                    )
+                    assert pulse.started_at == args["started"] and pulse.seen_at == now
+                    with pytest.raises(probe.HostSendBlocked):
+                        await probe.require_host_send(
+                            session, pointer.account_id, native_research=True
+                        )
+                    with pytest.raises(probe.HostSendBlocked):
+                        await probe.require_bark_sec_host_send(session, pointer.account_id)
+            async with factory.begin() as session:
+                with pytest.raises(ValueError, match=probe.INVALID):
+                    await probe.publish_probe_state(
+                        session,
+                        account_id=pointer.account_id,
+                        worker=worker,
+                        started=args["started"],
+                        version=state.version,
+                        deadline=None,
+                    )
+            bucket = next_bucket
         if hold == "committed_pause":
             await check_downgrade_is_refused()
         if missing_observation:
@@ -790,7 +915,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 now=now,
             )
             event_id = event.id
-        if hold == "denial":
+        if hold == "denial" or saturation_clock is not None:
             await check_downgrade_is_refused()
             for race in ("newer_hold", "unmarked_event"):
                 with pytest.raises(IntegrityError, match="SEC_OBSERVATION_ORIGIN_INVALID"):

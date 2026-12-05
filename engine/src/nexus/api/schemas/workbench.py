@@ -30,6 +30,7 @@ class WorkbenchLoopResponse(_StrictSchema):
             "HEARTBEAT_INVALID",
             "READ_PROBE_DEADLINE",
             "READ_PROBE_PAUSE_UNCONFIRMED",
+            "READ_PROBE_OBJECT_SATURATED",
             "RESEARCH_SETTLEMENT_HOLD",
         ]
         | None

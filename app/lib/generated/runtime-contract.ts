@@ -19709,6 +19709,7 @@ export const runtimeContractSchemas = {
               "HEARTBEAT_INVALID",
               "READ_PROBE_DEADLINE",
               "READ_PROBE_PAUSE_UNCONFIRMED",
+              "READ_PROBE_OBJECT_SATURATED",
               "RESEARCH_SETTLEMENT_HOLD"
             ],
             "type": "string"

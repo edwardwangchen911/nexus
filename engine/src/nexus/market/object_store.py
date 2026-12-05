@@ -79,6 +79,13 @@ class ProviderObjectIOUnavailable(RuntimeError):
         self.error_code = error_code
 
 
+class ObjectIOSlotUnavailable(ProviderObjectIOUnavailable):
+    """The local gate rejected the operation before it could start a worker."""
+
+    def __init__(self) -> None:
+        super().__init__("OBJECT_IO_SATURATED")
+
+
 class _S3Client(Protocol):
     def put_object(self, **kwargs: object) -> Mapping[str, object]: ...
 
@@ -432,7 +439,7 @@ async def _run_object_io[T](
 ) -> T:
     """Run one bounded blocking request without an interpreter-exit join hazard."""
     if not _OBJECT_IO_GATE.acquire(blocking=False):
-        raise ProviderObjectIOUnavailable("OBJECT_IO_SATURATED")
+        raise ObjectIOSlotUnavailable()
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _OBJECT_IO_TIMEOUT_SECONDS
     future: asyncio.Future[object] = loop.create_future()

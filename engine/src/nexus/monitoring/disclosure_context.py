@@ -12,9 +12,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.domain.time import require_utc
-from nexus.market.object_store import ProviderObjectIOUnavailable
+from nexus.market.object_store import ObjectIOSlotUnavailable, ProviderObjectIOUnavailable
 from nexus.monitoring.sec_index_reader import read_monitor_index
-from nexus.ops.pending_probe import probe_terminal_proof_step
+from nexus.ops.pending_probe import probe_terminal_proof_step, record_baseline_slot_refusal
 from nexus.persistence.models.data import DataArtifact, DataSnapshot
 from nexus.research.durable_sec_index_storage import SOURCE as DURABLE_SOURCE
 from nexus.research.durable_sec_index_storage import DurableIndexCapture
@@ -207,6 +207,10 @@ async def validate_disclosure_baseline(
         match error.error_code:
             case "OBJECT_IO_SATURATED":
                 probe_terminal_proof_step("sec_baseline_storage_saturated")
+                if isinstance(error, ObjectIOSlotUnavailable) and record_baseline_slot_refusal(
+                    error
+                ):
+                    raise
             case "OBJECT_IO_DEADLINE_EXCEEDED":
                 probe_terminal_proof_step("sec_baseline_storage_deadline_exceeded")
             case _:

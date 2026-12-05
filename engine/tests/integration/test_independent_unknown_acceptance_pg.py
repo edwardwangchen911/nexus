@@ -5,7 +5,7 @@ import json
 from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from helpers import disclosure_observations
@@ -652,6 +652,39 @@ async def test_independent_acceptance_preserves_native_facts_and_history_gates(
                         )
                         assert await pending_diagnostic() == step
                         read_original.assert_awaited_once()
+                # A real shared object-pool rejection in this pending proof has no
+                # blocking read of its own and must remain distinct from a deadline.
+                import threading
+
+                from nexus.market import object_store
+
+                gate = threading.BoundedSemaphore(1)
+                assert gate.acquire(blocking=False)
+                submitted = Mock()
+
+                async def read_at_full_gate(*args, **kwargs):
+                    return await object_store._run_object_io(submitted)
+
+                try:
+                    with monkeypatch.context() as fault:
+                        fault.setattr(object_store, "_OBJECT_IO_GATE", gate)
+
+                        def store_with_full_gate(session):
+                            store = make_store(session)
+                            fault.setattr(store, "read_raw", read_at_full_gate)
+                            return store
+
+                        fault.setattr(
+                            disclosure_context, "configured_exhibit_store", store_with_full_gate
+                        )
+                        result = await bounded_probe(
+                            lambda: manual_work_pending(host_settings, account_id=row.account_id),
+                            asyncio.timeout(None),
+                        )
+                    assert type(result).__name__ == "ReadProbeSaturation"
+                    submitted.assert_not_called()
+                finally:
+                    gate.release()
                 assert await facts(factory) == before
                 assert not await manual_work_pending(host_settings, account_id=row.account_id)
             if case == "readonly_manual_queue_late":
