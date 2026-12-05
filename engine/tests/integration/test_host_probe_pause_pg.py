@@ -517,7 +517,12 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
 
         monkeypatch.setattr(agent_paper_monitor_only, "session_factory", lambda _: MonitorFactory())
 
+        # The persisted heartbeat is checked against PostgreSQL's clock.
+        async with factory.begin() as session:
+            monitor_now = await session.scalar(select(func.clock_timestamp()))
+
         async def wait_for_pulse(_seconds):
+            nonlocal monitor_now
             async with factory.begin() as session:
                 live = await session.scalar(
                     select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == successor_worker)
@@ -533,6 +538,7 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
                     await require_host_send(session, account, native_research=True)
                 with pytest.raises(HostSendBlocked):
                     await require_bark_send(session)
+                monitor_now = await session.scalar(select(func.clock_timestamp()))
             if len(pulses) == 3:
                 shutdown.set()
 
@@ -544,8 +550,8 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
             env_file=tmp_path / ".env.test",
             operation_id=successor,
             verify_activation=lambda: None,
-            started_at=datetime.now(UTC),
-            clock=lambda: datetime.now(UTC),
+            started_at=monitor_now,
+            clock=lambda: monitor_now,
             shutdown=shutdown,
             wait_sleep=wait_for_pulse,
             replacement=replacement,
