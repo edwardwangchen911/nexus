@@ -1,0 +1,138 @@
+diff --git a/apns/apns.go b/apns/apns.go
+index 6d845b4..5257966 100644
+--- a/apns/apns.go
++++ b/apns/apns.go
+@@ -5,0 +6 @@ import (
++	"errors"
+@@ -6,0 +8 @@ import (
++	"net"
+@@ -107 +109,6 @@ func ReCreateAPNS(maxClientCount int) error {
+-func Push(msg *PushMessage) (code int, err error) {
++func Push(msg *PushMessage) (int, error) {
++	return PushObserved(msg, nil)
++}
++
++// PushObserved reports only bounded outcome facts from the original APNs call.
++func PushObserved(msg *PushMessage, observe func(int, string, time.Duration)) (code int, err error) {
+@@ -134,0 +142 @@ func Push(msg *PushMessage) (code int, err error) {
++	started := time.Now()
+@@ -142,0 +151,15 @@ func Push(msg *PushMessage) (code int, err error) {
++	if observe != nil {
++		status, outcome := 0, "no_confirmed_response"
++		if err == nil {
++			status, outcome = resp.StatusCode, "apns_rejected"
++			if status == http.StatusOK {
++				outcome = "apns_accepted"
++			}
++		} else {
++			var networkError net.Error
++			if errors.As(err, &networkError) && networkError.Timeout() {
++				outcome = "no_confirmed_response_timeout"
++			}
++		}
++		observe(status, outcome, time.Since(started))
++	}
+diff --git a/nexus_bark_observability.go b/nexus_bark_observability.go
+new file mode 100644
+index 0000000..89ff083
+--- /dev/null
++++ b/nexus_bark_observability.go
+@@ -0,0 +1,62 @@
++package main
++
++import (
++	"encoding/json"
++	"os"
++	"regexp"
++	"time"
++
++	"github.com/gofiber/fiber/v2"
++)
++
++const nexusBarkEventHeader = "X-Nexus-Bark-Event-ID"
++
++var nexusBarkEventID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
++
++type nexusBarkLog struct {
++	Event      string    `json:"event"`
++	EventID    string    `json:"event_id"`
++	At         time.Time `json:"at"`
++	Outcome    string    `json:"outcome,omitempty"`
++	APNsStatus *int      `json:"apns_status,omitempty"`
++	ElapsedMS  *int64    `json:"elapsed_ms,omitempty"`
++}
++
++func emitNexusBarkLog(event nexusBarkLog) {
++	line, err := json.Marshal(event)
++	if err == nil {
++		_, _ = os.Stderr.Write(append(line, '\n'))
++	}
++}
++
++func nexusBarkReceived(c *fiber.Ctx) string {
++	if c.Method() != fiber.MethodPost || c.Path() != "/push" {
++		return ""
++	}
++	eventID := c.Get(nexusBarkEventHeader)
++	if !nexusBarkEventID.MatchString(eventID) {
++		return ""
++	}
++	emitNexusBarkLog(nexusBarkLog{
++		Event: "bark_push_received", EventID: eventID, At: time.Now().UTC(),
++	})
++	return eventID
++}
++
++func nexusBarkAPNsObserver(eventID string) func(int, string, time.Duration) {
++	if eventID == "" {
++		return nil
++	}
++	return func(status int, outcome string, elapsed time.Duration) {
++		event := nexusBarkLog{
++			Event: "bark_apns_result", EventID: eventID,
++			At: time.Now().UTC(), Outcome: outcome,
++		}
++		if status != 0 {
++			event.APNsStatus = &status
++		}
++		milliseconds := elapsed.Milliseconds()
++		event.ElapsedMS = &milliseconds
++		emitNexusBarkLog(event)
++	}
++}
+diff --git a/route_push.go b/route_push.go
+index 8da18f4..748dee3 100644
+--- a/route_push.go
++++ b/route_push.go
+@@ -51 +51 @@ func routeDoPush(c *fiber.Ctx) error {
+-		return routeDoPushV2(c)
++		return routeDoPushV2(c, nexusBarkReceived(c))
+@@ -92 +92 @@ func routeDoPushV1(c *fiber.Ctx) error {
+-func routeDoPushV2(c *fiber.Ctx) error {
++func routeDoPushV2(c *fiber.Ctx, eventID string) error {
+@@ -131 +131 @@ func routeDoPushV2(c *fiber.Ctx) error {
+-		code, err := push(params)
++		code, err := pushWithNexusObservation(params, eventID)
+@@ -208,0 +209,4 @@ func push(params map[string]interface{}) (int, error) {
++	return pushWithNexusObservation(params, "")
++}
++
++func pushWithNexusObservation(params map[string]interface{}, eventID string) (int, error) {
+@@ -266 +270 @@ func push(params map[string]interface{}) (int, error) {
+-	code, err := apns.Push(&msg)
++	code, err := apns.PushObserved(&msg, nexusBarkAPNsObserver(eventID))
+diff --git a/router.go b/router.go
+index 56f0730..a662ce8 100644
+--- a/router.go
++++ b/router.go
+@@ -5 +4,0 @@ import (
+-	"os"
+@@ -11 +9,0 @@ import (
+-	fiberlogger "github.com/gofiber/fiber/v2/middleware/logger"
+@@ -71,5 +69 @@ func routerSetup(router fiber.Router) {
+-		router.Use(fiberlogger.New(fiberlogger.Config{
+-			Format:     "${time}     INFO    ${ip} -> [${status}] ${method} ${latency} ${route} => ${url} ${body}\n",
+-			TimeFormat: "2006-01-02 15:04:05",
+-			Output:     os.Stdout,
+-		}))
++		// The upstream access logger includes request bodies and URLs.
