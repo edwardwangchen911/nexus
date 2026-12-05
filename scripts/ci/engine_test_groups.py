@@ -69,6 +69,12 @@ MERGE_SELECTORS = (
     "engine/tests/integration/test_research_orphan_seal_pg.py",
     "engine/tests/integration/test_candidate_multistock_path.py::test_v11_formal_synthesis_sdk_lifecycle",
     "engine/tests/integration/test_current_preparation_recovery_pg.py",
+    "engine/tests/integration/test_durable_two_generation_pg.py"
+    "::test_two_ordinary_ny_sessions_complete_native_settlement_and_successor[two-generations]",
+    "engine/tests/integration/test_durable_two_generation_pg.py"
+    "::test_two_ordinary_ny_sessions_complete_native_settlement_and_successor[natural-budget-protection]",
+    "engine/tests/integration/test_durable_two_generation_pg.py"
+    "::test_two_ordinary_ny_sessions_complete_native_settlement_and_successor[bound-event-daily-handoff]",
     "engine/tests/integration/test_agent_paper_identity_preparation.py",
     "engine/tests/integration/test_manual_paper_cycle_pg.py",
     "engine/tests/integration/test_manual_partial_history_seal_pg.py::test_explicit_manual_seal_retains_known_lower_bound_and_closes_unused_jobs",
@@ -149,6 +155,8 @@ MERGE_SELECTORS = (
     "engine/tests/integration/test_platform_restore_pg.py",
     "engine/tests/integration/test_platform_settlement_read_fault_pg.py",
     "engine/tests/integration/test_monitor_batches_pg.py",
+    "engine/tests/integration/test_bark_sec_permits_pg.py",
+    "engine/tests/integration/test_durable_sec_view_pg.py",
     "engine/tests/integration/test_single_sol_budget_pg.py",
     "engine/tests/integration/test_monitor_filing_content_pg.py",
     "engine/tests/integration/test_monitor_content_collector_pg.py",

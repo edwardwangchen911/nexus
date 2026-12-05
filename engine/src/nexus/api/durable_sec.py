@@ -332,7 +332,8 @@ async def _read_notice(
             finished_at=finished,
             server_result="accepted",
             handset_receipt=await _handset_view(session, event, outbox, attempt, now)
-            if include_handset else None,
+            if include_handset
+            else None,
         )
     detail = (
         await read_delivery_failure(
@@ -358,13 +359,17 @@ async def _read_notice(
         ),
         server_result="http_error" if reason is FailureReason.HTTP_REJECTED else "unconfirmed",
         handset_receipt=await _handset_view(session, event, outbox, attempt, now)
-        if include_handset and eligible_attempt("unconfirmed", reason) else None,
+        if include_handset and eligible_attempt("unconfirmed", reason)
+        else None,
     )
 
 
 async def _handset_view(
-    session: AsyncSession, event: SecDiscoveryEvent, outbox: OutboxEvent,
-    attempt: OutboxDeliveryAttempt, now: datetime,
+    session: AsyncSession,
+    event: SecDiscoveryEvent,
+    outbox: OutboxEvent,
+    attempt: OutboxDeliveryAttempt,
+    now: datetime,
 ) -> DurableSecHandsetReceiptView | None:
     try:
         confirmed = await read_handset_confirmation(session, event, outbox, attempt, now)

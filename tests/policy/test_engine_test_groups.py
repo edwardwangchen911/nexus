@@ -62,6 +62,27 @@ def test_compact_profile_normal_paths_and_migration_are_merge_required() -> None
         assert path in selectors_for("pg-c")
 
 
+def test_prospective_bark_permit_integration_is_merge_required() -> None:
+    path = "engine/tests/integration/test_bark_sec_permits_pg.py"
+    assert MERGE_SELECTORS.count(path) == 1
+    assert path in selectors_for("pg-d")
+
+
+def test_handset_receipt_integration_is_merge_required() -> None:
+    path = "engine/tests/integration/test_durable_sec_view_pg.py"
+    assert MERGE_SELECTORS.count(path) == 1
+    assert path in selectors_for("pg-d")
+
+
+def test_durable_sec_natural_chain_cases_are_merge_required() -> None:
+    test_file = "engine/tests/integration/test_durable_two_generation_pg.py"
+    case = "test_two_ordinary_ny_sessions_complete_native_settlement_and_successor"
+    for scenario in ("two-generations", "natural-budget-protection", "bound-event-daily-handoff"):
+        selector = f"{test_file}::{case}[{scenario}]"
+        assert MERGE_SELECTORS.count(selector) == 1
+        assert selector in selectors_for("pg-b")
+
+
 @pytest.mark.parametrize("group", MERGE_GROUPS[1:])
 def test_postgres_runner_selects_group_and_propagates_failure(tmp_path: Path, group: str) -> None:
     (tmp_path / "pytest.py").write_text(
