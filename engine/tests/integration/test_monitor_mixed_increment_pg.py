@@ -83,8 +83,9 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
     independent=False,
     accepted_unknown_root=None,
     forward=False,
+    native_responses=False,
 ):
-    native_unknown = accepted_unknown_root is not None
+    use_responses = native_responses or accepted_unknown_root is not None
     frozen_without_price = unknown == "superseded_unfrozen_price"
     if frozen_without_price:
         unknown = "sec_only"
@@ -225,7 +226,7 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
                 market_close_at=monday.replace(hour=20),
             )
         )
-    if not native_unknown:
+    if not use_responses:
         settings = settings.model_copy(
             update={
                 "agent_paper_formal_model_config_id": parent.model_config_id,
@@ -456,23 +457,39 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
             row["vote"] = "oppose"
         return json.dumps(body), usage
 
-    if not native_unknown:
+    if not use_responses:
         monkeypatch.setattr(codex_staged, "invoke_codex", tracked)
     else:
-        from helpers.mixed_stage import add_mixed_fields
+        from helpers.mixed_stage import add_mixed_fields, use_prepared_stage_fixture
         from integration.test_sol_native_stage_pg import install_sol_http
         from nexus.monitoring.durable_sec_permission import has_sec_dependencies
 
         async with factory() as session:
             assert await has_sec_dependencies(session, member.run_id)
 
-        async def lose_critique_response(wire):
+        async def observe_native_request(wire):
             assert_frozen_inputs(wire)
-            if wire["stage"] == "critique":
+            if unknown is True and wire["stage"] == "critique":
                 raise httpx.ReadError("PRIVATE_TRANSPORT_DETAIL")
 
+        async def observe_native_body(wire):
+            # The protected source lock lasts through headers. Exercise the
+            # concurrent scan while the worker is reading the response body.
+            if unknown is False and wire["stage"] == "research":
+                entered.set()
+                await release.wait()
+
+        async def native_response(body, wire):
+            if unknown is False:
+                await use_prepared_stage_fixture(body, wire, native)
+            add_mixed_fields(body, wire)
+
         stages, clients = install_sol_http(
-            monkeypatch, store, model_response=add_mixed_fields, on_request=lose_critique_response
+            monkeypatch,
+            store,
+            model_response=native_response,
+            on_request=observe_native_request,
+            before_body=observe_native_body,
         )
     if unknown == "tokenizer_missing":
         from nexus.agents import codex_token_budget
@@ -560,7 +577,7 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
     assert stages == (
         ["research", "critique"] if unknown is True else ["research", "critique", "synthesis"]
     )
-    if native_unknown:
+    if use_responses:
         assert all(client.is_closed for client in clients)
     assert not await run_agent_worker_once(
         settings, job_ids=(member.job_id,), formal_stage_capacity=True
@@ -586,7 +603,7 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
         await assert_shared_day_preserved(
             session, budgets_before, budget_day, shared_before, reservation
         )
-        if native_unknown:
+        if use_responses and unknown is True:
             from nexus.agents.committee import StageFailureDiagnostic
             from nexus.agents.research_stages.proof import read_terminal_proof
             from nexus.agents.research_stages.protocol import stage_evidence, usage_known

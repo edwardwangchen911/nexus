@@ -192,7 +192,14 @@ async def test_formal_increment_scan_settlement_and_next_admission(
 
     controlled_sdk(monkeypatch)
     captured = advancing_formal_clock(monkeypatch)
-    await scenario(migrated_database_url, monkeypatch, tmp_path, outcome, independent=True)
+    await scenario(
+        migrated_database_url,
+        monkeypatch,
+        tmp_path,
+        outcome,
+        independent=True,
+        native_responses=outcome != "capacity",
+    )
     async with captured["factory"]() as session:
         assert await session.scalar(text("SELECT count(*) FROM research_stage_route")) == 4
         assert await session.scalar(text("SELECT count(*) FROM research_stage_terminal")) == (
