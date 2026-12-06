@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Protocol
 from urllib.parse import parse_qsl, urlsplit
+from zoneinfo import ZoneInfo
 
 from pydantic import SecretStr
 
+from nexus.domain.time import require_utc
 from nexus.providers.fred import FRED_SERIES, FredValidationError
 
 _FRED_PATH = "/fred/series/observations"
 _ALFRED_PATH = "/alfred/series/observations"
+_FRED_TZ = ZoneInfo("America/Chicago")
+
+
+def fred_provider_date(now: datetime) -> date:
+    """Return the date used to reject future FRED real-time periods."""
+    return require_utc(now).astimezone(_FRED_TZ).date()
 
 
 class FixedOriginBytes(Protocol):

@@ -19,7 +19,7 @@ from nexus.jobs.daily_pipeline import assert_daily_pipeline_schema_ready
 from nexus.market.object_store import S3ProviderEvidenceStore
 from nexus.ops.daily_once import DailyOnceSettings
 from nexus.ops.fosun_local import load_local_environment, local_read_environment
-from nexus.providers.fred_http import FredHttpTransport
+from nexus.providers.fred_http import FredHttpTransport, fred_provider_date
 from nexus.providers.http import AllowedOrigin, FixedOriginHttpClient, HttpRequestPolicy
 from nexus.research.fred_collection import collect_fred_vintage, load_fred_collection
 from nexus.research.fred_observations import FredVintageCollection, FredVintageRequest
@@ -54,7 +54,9 @@ def validate_local_import(settings: DailyOnceSettings) -> None:
 async def collect(
     request: FredVintageRequest, *, key: SecretStr, directory: Path
 ) -> dict[str, object]:
-    if not key.get_secret_value().strip() or request.vintage > datetime.now(UTC).date():
+    if not key.get_secret_value().strip() or request.vintage > fred_provider_date(
+        datetime.now(UTC)
+    ):
         raise ValueError("FRED_CONFIG_INVALID")
     async with httpx.AsyncClient(follow_redirects=False, timeout=30) as client:
         transport = FredHttpTransport(
@@ -144,7 +146,9 @@ def main() -> None:
         key = SecretStr("")
         if request is not None:
             key = SecretStr(environment.get("FRED_API_KEY", ""))
-            if not key.get_secret_value().strip() or request.vintage > datetime.now(UTC).date():
+            if not key.get_secret_value().strip() or request.vintage > fred_provider_date(
+                datetime.now(UTC)
+            ):
                 raise ValueError
             args.output_dir.mkdir(mode=0o700)
         else:
