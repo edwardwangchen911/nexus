@@ -28,12 +28,18 @@ async def budget_model_compatible(
 
 
 async def inspect_service_budget_scope(
-    session: AsyncSession, settings: EngineSettings, *, now: datetime
+    session: AsyncSession,
+    settings: EngineSettings,
+    *,
+    now: datetime,
+    check_live_host: bool = True,
 ) -> dict[str, object]:
     """Readiness only. Actual allocation still rechecks under the shared day lock.
 
     Active/unknown owners are checked by the existing account-occupancy reader.
     Unconverted, still-valid explicit intents also retain their exact model choice.
+    A prospective recovery already checked that no host is live; it reads the
+    ledger without giving an exited activation present-day authority.
     """
     from nexus.paper.single_sol_budget import remaining_obligations
 
@@ -61,8 +67,17 @@ async def inspect_service_budget_scope(
         from nexus.paper.routine_budget import _policies
         from nexus.paper.routine_budget import remaining as routine_remaining
         from nexus.paper.routine_budget import scope as routine_scope
+        from nexus.paper.routine_managed_calendar import current_managed_calendar
 
         routine = await routine_scope(session, now.date())
+        has_routine_policy = routine is not None or bool(await _policies(session))
+        if has_routine_policy and check_live_host:
+            await current_managed_calendar(
+                session,
+                settings,
+                now=now,
+                existing_id=None if routine is None else routine["calendar_id"],
+            )
         if routine is not None:
             if (
                 routine["account_id"] != settings.agent_paper_account_id
@@ -72,7 +87,7 @@ async def inspect_service_budget_scope(
                 raise ValueError("ROUTINE_BUDGET_SCOPE_INVALID")
             left, _ = await routine_remaining(session, routine, now=now)
             return {"status": "routine", "remaining_obligations": len(left)}
-        if await _policies(session):
+        if has_routine_policy:
             return {"status": "pending_initialization", "remaining_obligations": 5}
         return {"status": "no_guard", "remaining_obligations": 0}
     if (

@@ -108,6 +108,18 @@ async def _run_native_portfolio_http(
         data = json.loads(request.content)
         assert data["model"] == "gpt-6.1-sol" and data["reasoning"] == {"effort": "medium"}
         assert data["store"] is False and data["tools"] == []
+        if case == "complete":
+            trace = request.extensions["trace"]
+            price_lock = text(
+                "SELECT pg_try_advisory_xact_lock("
+                "hashtextextended('nexus:sol-price-publication',0))"
+            )
+            await trace("http11.send_request_headers.started", {})
+            async with factory() as observer:
+                assert await observer.scalar(price_lock) is False
+            await trace("http11.send_request_headers.complete", {})
+            async with factory() as observer:
+                assert await observer.scalar(price_lock) is True
         actual.append(request.url.path)
         if case == "timeout":
             raise httpx.ReadTimeout("synthetic observation timeout", request=request)

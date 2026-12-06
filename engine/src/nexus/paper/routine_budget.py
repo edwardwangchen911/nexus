@@ -12,6 +12,7 @@ from nexus.agents.persistence import _lock_budget_day, _shared_daily_budget_used
 from nexus.audit.service import append_audit_event
 from nexus.domain.ids import new_uuid7
 from nexus.paper.research_request import database_now
+from nexus.paper.routine_managed_calendar import current_managed_calendar
 from nexus.paper.single_sol_obligations import closed_settlements, original_slot
 from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.persistence.models.data import DataSnapshot
@@ -150,6 +151,17 @@ async def _ensure_scope(
     )
     if not sol_business_model_matches(model) or len(batch.instrument_ids) != 3:
         raise BudgetExhausted("ROUTINE_BUDGET_AUTHORITY_UNAVAILABLE")
+    try:
+        managed_id = await current_managed_calendar(
+            session,
+            settings,
+            now=fresh,
+            existing_id=None if guard is None else guard["calendar_id"],
+        )
+    except ValueError as error:
+        raise BudgetExhausted(str(error)) from error
+    if (await database_now(session)).date() != now.date():
+        raise BudgetExhausted("ROUTINE_BUDGET_WINDOW_CLOSED")
     if guard is not None:
         if (guard["account_id"], guard["batch_id"], guard["policy_id"], guard["daily_limit"]) != (
             settings.agent_paper_account_id,
@@ -180,8 +192,11 @@ async def _ensure_scope(
         if read_only:
             raise BudgetExhausted("ROUTINE_BUDGET_CURRENT_SCOPE_REQUIRED")
         calendar_id = (
-            await select_agent_paper_service_calendar_authority(session, now=fresh)
-        ).calendar_authority_id
+            managed_id
+            or (
+                await select_agent_paper_service_calendar_authority(session, now=fresh)
+            ).calendar_authority_id
+        )
     slot = original_slot(fresh.date())
     is_session = await session.scalar(
         text(

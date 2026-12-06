@@ -164,25 +164,26 @@ async def select_agent_paper_service_calendar_authority(
     session: AsyncSession,
     *,
     now: datetime,
+    calendar_authority_id: UUID | None = None,
 ) -> ServiceCalendarAuthority:
     require_utc(now)
     ny = ZoneInfo("America/New_York")
     local_date = now.astimezone(ny).date()
+    query = select(ExchangeCalendarAuthorityRecord).where(
+        ExchangeCalendarAuthorityRecord.exchange == "XNYS",
+        ExchangeCalendarAuthorityRecord.completeness_status == "complete",
+        ExchangeCalendarAuthorityRecord.range_start <= local_date,
+        ExchangeCalendarAuthorityRecord.range_end > local_date,
+        ExchangeCalendarAuthorityRecord.published_at <= now,
+        ExchangeCalendarAuthorityRecord.created_at <= now,
+    )
+    if calendar_authority_id is not None:
+        query = query.where(ExchangeCalendarAuthorityRecord.id == calendar_authority_id)
     authority = await session.scalar(
-        select(ExchangeCalendarAuthorityRecord)
-        .where(
-            ExchangeCalendarAuthorityRecord.exchange == "XNYS",
-            ExchangeCalendarAuthorityRecord.completeness_status == "complete",
-            ExchangeCalendarAuthorityRecord.range_start <= local_date,
-            ExchangeCalendarAuthorityRecord.range_end > local_date,
-            ExchangeCalendarAuthorityRecord.published_at <= now,
-            ExchangeCalendarAuthorityRecord.created_at <= now,
-        )
-        .order_by(
+        query.order_by(
             ExchangeCalendarAuthorityRecord.published_at.desc(),
             ExchangeCalendarAuthorityRecord.id.desc(),
-        )
-        .limit(1)
+        ).limit(1)
     )
     if authority is None:
         raise ValueError("AGENT_PAPER_CALENDAR_UNAVAILABLE")

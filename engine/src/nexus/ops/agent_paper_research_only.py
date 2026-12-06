@@ -16,10 +16,10 @@ from nexus.paper.host_probe_state import (
     MonitorReplacement,
     latest_probe_state,
     publish_research_only_start,
-    verify_research_only_binding,
 )
+from nexus.paper.routine_managed_calendar import confirm_startup_calendar, record_startup_calendar
 from nexus.paper.target_service import lock_portfolio_account
-from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD, SCHEMA_ADMISSION_LOCK_KEY
 from nexus.persistence.session import session_factory
 from nexus.settings import EngineSettings
 
@@ -47,6 +47,7 @@ async def start_research_only(
     seen_at: datetime,
     attempt: UUID,
     source: MonitorReplacement,
+    calendar_authority_id: UUID,
     verify_activation: Callable[[], None],
 ) -> None:
     from nexus.ops.agent_paper_loop import agent_paper_host_identity
@@ -71,6 +72,16 @@ async def start_research_only(
     try:
         try:
             async with asyncio.timeout(15), factory.begin() as session:
+                stage, began = "research_handoff_schema", monotonic_ns()
+                await session.execute(
+                    text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:scope, 0))"),
+                    {"scope": SCHEMA_ADMISSION_LOCK_KEY},
+                )
+                if (
+                    await session.scalar(text("SELECT version_num FROM public.alembic_version"))
+                    != CURRENT_MIGRATION_HEAD
+                ):
+                    raise ValueError(_BLOCKED)
                 stage, began = "research_handoff_first_heartbeat", monotonic_ns()
                 await lock_portfolio_account(session, account_id)
                 await upsert_worker_heartbeat(
@@ -93,6 +104,14 @@ async def start_research_only(
                     source=source,
                     model_id=model_id,
                 )
+                stage, began = "research_handoff_calendar_binding", monotonic_ns()
+                await record_startup_calendar(
+                    session,
+                    settings,
+                    published,
+                    calendar_id=calendar_authority_id,
+                    first_seen=seen_at,
+                )
                 stage, began = "research_handoff_process_recheck", monotonic_ns()
                 await asyncio.to_thread(require_research_intake_processes_quiescent, settings)
                 stage, began = "research_handoff_activation_recheck", monotonic_ns()
@@ -106,6 +125,8 @@ async def start_research_only(
             await session.execute(text("SET TRANSACTION READ ONLY"))
             if expected is None or await latest_probe_state(session, account_id) != expected:
                 raise ValueError(_BLOCKED)
-            await verify_research_only_binding(session, expected)
+            await confirm_startup_calendar(
+                session, settings, expected, calendar_id=calendar_authority_id, first_seen=seen_at
+            )
     finally:
         await factory.kw["bind"].dispose()

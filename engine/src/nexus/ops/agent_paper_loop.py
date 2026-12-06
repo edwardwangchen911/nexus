@@ -3202,6 +3202,7 @@ async def run_local_agent_paper_loop(
                     seen_at=clock(),
                     attempt=research_operation_id,
                     source=source,
+                    calendar_authority_id=calendar_authority_id,
                     verify_activation=verify_research_activation,
                 )
 

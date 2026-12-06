@@ -375,7 +375,9 @@ async def inspect_recovery_readiness(
                 stage, started = "daily_budget_scope", monotonic_ns()
                 from nexus.paper.single_sol_compat import inspect_service_budget_scope
 
-                budget_scope = await inspect_service_budget_scope(session, settings, now=now)
+                budget_scope = await inspect_service_budget_scope(
+                    session, settings, now=now, check_live_host=False
+                )
                 # Existing acceptance/seal and consumed-lease proofs remain authoritative.
                 # Never replace them with a blanket historical cost/lease predicate.
                 stage, started = "account_occupancy", monotonic_ns()
