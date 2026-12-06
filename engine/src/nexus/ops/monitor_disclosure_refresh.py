@@ -139,12 +139,23 @@ async def _refresh_transaction[T](
     # The enclosing refresh deadline still applies. Only a confirmed pre-write
     # lock miss can wait; errors from executing or committing a claim propagate.
     while True:
+        operation_rejection: ValueError | None = None
         try:
             async with account_transaction_turn(settings), factory() as session, session.begin():
-                return await operation(session)
+                try:
+                    return await operation(session)
+                except ValueError as error:
+                    operation_rejection = error
+                    raise
         except _RefreshAccountLockBusy:
             # Release both the database transaction and the local scheduling turn.
             await asyncio.sleep(1)
+        except ValueError as error:
+            # Only validation from the operation is local to this issuer. A
+            # different failure from the transaction boundary blocks the batch.
+            if error is not operation_rejection:
+                raise RuntimeError("SEC_REFRESH_TRANSACTION_UNCONFIRMED") from error
+            raise
 
 
 async def _claim(

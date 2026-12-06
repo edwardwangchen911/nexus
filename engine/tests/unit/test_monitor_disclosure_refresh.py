@@ -1,11 +1,11 @@
 import json
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from nexus.market.object_store import ProviderObjectIOUnavailable
+from nexus.market.object_store import ObjectIOSlotUnavailable, ProviderObjectIOUnavailable
 from nexus.monitoring import durable_sec_host
 from nexus.ops import monitor_disclosure_refresh as refresh
 from nexus.ops.monitor_disclosure_refresh import refresh_disclosure_observations
@@ -13,8 +13,28 @@ from nexus.settings import EngineSettings
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", ["OBJECT_IO_SATURATED", "OBJECT_IO_DEADLINE_EXCEEDED"])
-async def test_unavailable_issuer_identity_does_not_skip_next_issuer(tmp_path, monkeypatch, code):
+@pytest.mark.parametrize(
+    "fault,restricted,exit_fails,continue_bucket",
+    [
+        (ObjectIOSlotUnavailable(), False, False, True),
+        (ProviderObjectIOUnavailable("OBJECT_IO_DEADLINE_EXCEEDED"), False, False, True),
+        (ObjectIOSlotUnavailable(), True, False, True),
+        (ObjectIOSlotUnavailable(), True, True, False),
+        (ProviderObjectIOUnavailable("OBJECT_IO_SATURATED"), True, False, False),
+        (ProviderObjectIOUnavailable("OBJECT_IO_DEADLINE_EXCEEDED"), True, False, False),
+    ],
+    ids=[
+        "ordinary-no-slot",
+        "ordinary-deadline",
+        "restricted-no-slot",
+        "restricted-transaction-exit-failed",
+        "restricted-unproven-no-slot",
+        "restricted-deadline",
+    ],
+)
+async def test_issuer_identity_unavailable_at_claim(
+    tmp_path, monkeypatch, fault, restricted, exit_fails, continue_bucket
+):
     account, unavailable, next_issuer, identity, capture_id = (uuid4() for _ in range(5))
     bucket = datetime(2026, 10, 9, 14, tzinfo=UTC)
     rule = SimpleNamespace(instrument_id=unavailable, effective_at=bucket, created_at=bucket)
@@ -25,8 +45,13 @@ async def test_unavailable_issuer_identity_does_not_skip_next_issuer(tmp_path, m
         database_url="postgresql+asyncpg://localhost/nexus_test_monitor",
         object_store_endpoint="http://127.0.0.1:9000",
     )
+    calendar = uuid4()
+    worker = "restricted-worker" if restricted else None
+    expected_probe = SimpleNamespace(worker=worker) if restricted else None
     collected = []
     receipts = []
+    discoveries = []
+    reached_fault = False
 
     async def noop(*args, **kwargs):
         return None
@@ -38,13 +63,21 @@ async def test_unavailable_issuer_identity_does_not_skip_next_issuer(tmp_path, m
         return "active"
 
     async def unavailable_identity(*_args):
-        raise ProviderObjectIOUnavailable(code)
+        nonlocal reached_fault
+        reached_fault = True
+        raise fault
+
+    @asynccontextmanager
+    async def begin():
+        yield
+        if reached_fault and exit_fails:
+            raise ValueError("synthetic transaction close failure")
 
     class Factory:
         kw = {"bind": SimpleNamespace(dispose=noop)}
 
         def __call__(self):
-            return nullcontext(SimpleNamespace(begin=nullcontext, scalar=clock))
+            return nullcontext(SimpleNamespace(begin=begin, scalar=clock))
 
     async def scope(*_args, **_kwargs):
         return bucket, (unavailable, next_issuer)
@@ -58,9 +91,11 @@ async def test_unavailable_issuer_identity_does_not_skip_next_issuer(tmp_path, m
                 scheduled=bucket,
                 repo_root=tmp_path,
                 contact="example@example.invalid",
+                restricted_scope=(worker, calendar) if restricted else None,
             )
         return {
             "archive_dir": str(tmp_path / "next"),
+            "operation_id": str(uuid4()),
             "identity_snapshot_id": str(identity),
             "issuer_cik": "0001730168",
         }
@@ -83,9 +118,15 @@ async def test_unavailable_issuer_identity_does_not_skip_next_issuer(tmp_path, m
     async def receipt(_session, *, action, payload, **_kwargs):
         receipts.append((action, payload["issuer_cik"]))
 
+    async def discovery(_session, *, instrument_id, expected_probe, **_kwargs):
+        assert expected_probe is not None and expected_probe.worker == worker
+        discoveries.append(instrument_id)
+        return SimpleNamespace(id=uuid4())
+
     monkeypatch.setattr(durable_sec_host, "_lock", noop)
     monkeypatch.setattr(durable_sec_host, "rule_state", active)
     monkeypatch.setattr(durable_sec_host, "current_identity", unavailable_identity)
+    monkeypatch.setattr(durable_sec_host, "record_restricted_discovery", discovery)
     monkeypatch.setattr(refresh, "session_factory", lambda _: Factory())
     monkeypatch.setattr(refresh, "account_transaction_turn", lambda _: nullcontext())
     monkeypatch.setattr(refresh, "_scope", scope)
@@ -98,15 +139,72 @@ async def test_unavailable_issuer_identity_does_not_skip_next_issuer(tmp_path, m
     result = await refresh_disclosure_observations(
         settings,
         account_id=account,
-        calendar_authority_id=uuid4(),
+        calendar_authority_id=calendar,
         scheduled_at=bucket,
         repo_root=tmp_path,
         environment={},
+        restricted_worker=worker,
+        expected_probe=expected_probe,
     )
+    if not continue_bucket:
+        assert result["reason"] == "SEC_INDEX_REFRESH_UNAVAILABLE"
+        assert result["provider_requests"] == result["model_requests"] == 0
+        assert collected == receipts == discoveries == []
+        return
     assert [item["status"] for item in result["items"]] == ["unknown", "refreshed"]
     assert result["provider_requests"] == 1 and result["model_requests"] == 0
     assert collected == [tmp_path / "next"]
     assert receipts == [(refresh.RESULT, "0001730168")]
+    assert discoveries == ([next_issuer] if restricted else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    ["turn_entry", "session_entry", "transaction_entry", "rollback", "busy_cleanup", "operation"],
+)
+async def test_refresh_transaction_distinguishes_operation_from_boundary_errors(
+    monkeypatch, failure
+):
+    operation_error = ValueError("same error text")
+    boundary_error = ValueError("same error text")
+    called = []
+
+    @asynccontextmanager
+    async def boundary(name):
+        if failure == f"{name}_entry":
+            raise boundary_error
+        try:
+            yield SimpleNamespace(begin=lambda: boundary("transaction"))
+        except (ValueError, refresh._RefreshAccountLockBusy):
+            if name == "transaction" and failure in {"rollback", "busy_cleanup"}:
+                raise boundary_error from None
+            raise
+
+    async def operation(_session):
+        called.append(True)
+        if failure == "busy_cleanup":
+            raise refresh._RefreshAccountLockBusy
+        raise operation_error
+
+    async def unexpected_retry(_delay):
+        pytest.fail("unconfirmed transaction exit must not retry")
+
+    monkeypatch.setattr(refresh, "account_transaction_turn", lambda _settings: boundary("turn"))
+    monkeypatch.setattr(refresh.asyncio, "sleep", unexpected_retry)
+    if failure == "operation":
+        with pytest.raises(ValueError) as raised:
+            await refresh._refresh_transaction(
+                lambda: boundary("session"), EngineSettings(), operation
+            )
+        assert raised.value is operation_error
+    else:
+        with pytest.raises(RuntimeError, match="SEC_REFRESH_TRANSACTION_UNCONFIRMED") as raised:
+            await refresh._refresh_transaction(
+                lambda: boundary("session"), EngineSettings(), operation
+            )
+        assert raised.value.__cause__ is boundary_error
+    assert bool(called) is (not failure.endswith("_entry"))
 
 
 @pytest.mark.asyncio
