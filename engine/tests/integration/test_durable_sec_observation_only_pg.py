@@ -45,6 +45,9 @@ async def test_observation_only_has_database_fences(migrated_database_url):
         ("new", "saturation-rollback"),
         ("new", "denial"),
         ("new", "claim_slot_refused"),
+        ("new", "claim_commit_ack_lost"),
+        ("new", "claim_rollback"),
+        ("new", "claim_session_close_failed"),
         ("failed", "denial"),
         ("new", "other_rule_closed"),
         ("new", "other_rule_open"),
@@ -668,6 +671,72 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 heartbeat.seen_at = now
             captured["clock"][0] = now
             bucket = refresh._bucket(now)
+        if hold in {"claim_commit_ack_lost", "claim_rollback", "claim_session_close_failed"}:
+            real_claim = refresh._claim
+            real_commit = SessionTransaction.commit
+            real_close = AsyncSession.close
+            captured_claims = []
+
+            async def claim_before_boundary_failure(session, **kwargs):
+                claim = await real_claim(session, **kwargs)
+                assert claim is not None and "operation_id" in claim
+                captured_claims.append(claim["operation_id"])
+                session.info["lose_claim_confirmation"] = True
+                return claim
+
+            def commit_with_claim_failure(transaction, *args, **kwargs):
+                if transaction.parent is not None or not transaction.session.info.pop(
+                    "lose_claim_confirmation", False
+                ):
+                    return real_commit(transaction, *args, **kwargs)
+                if hold == "claim_rollback":
+                    transaction.rollback()
+                    raise ValueError("claim commit failed before submission")
+                committed = real_commit(transaction, *args, **kwargs)
+                if hold == "claim_commit_ack_lost":
+                    raise ValueError("claim commit acknowledgement lost")
+                transaction.session.info["lose_close_confirmation"] = True
+                return committed
+
+            async def close_after_claim(session):
+                lose = session.info.pop("lose_close_confirmation", False)
+                await real_close(session)
+                if lose:
+                    raise ValueError("session close acknowledgement lost")
+
+            with monkeypatch.context() as fault:
+                fault.setattr(refresh, "_claim", claim_before_boundary_failure)
+                fault.setattr(SessionTransaction, "commit", commit_with_claim_failure)
+                fault.setattr(AsyncSession, "close", close_after_claim)
+                result = await invoke(
+                    scheduled_at=bucket,
+                    calendar_id=calendar_id,
+                    restricted_worker=worker,
+                    expected_probe=expected_probe,
+                )
+            assert result["reason"] == "SEC_INDEX_REFRESH_UNAVAILABLE"
+            assert result["provider_requests"] == result["model_requests"] == 0
+            assert not calls and len(captured_claims) == 1
+            async with factory() as session:
+                claims = (
+                    await session.scalars(
+                        select(AuditEvent).where(AuditEvent.action == refresh.CLAIM)
+                    )
+                ).all()
+                assert [claim.payload["operation_id"] for claim in claims] == (
+                    [] if hold == "claim_rollback" else captured_claims
+                )
+                assert (
+                    await session.scalar(
+                        select(AuditEvent).where(AuditEvent.action == refresh.RESULT)
+                    )
+                    is None
+                )
+                assert await session.scalar(select(SecDiscoveryCheck)) is None
+                assert await probe.latest_probe_state(session, pointer.account_id) == expected_probe
+                assert await session.scalar(select(func.count()).select_from(Job)) == job_count
+                assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
+            return
         result = await invoke(
             scheduled_at=bucket,
             calendar_id=calendar_id,

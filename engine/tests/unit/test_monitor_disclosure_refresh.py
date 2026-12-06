@@ -159,6 +159,55 @@ async def test_issuer_identity_unavailable_at_claim(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    ["turn_entry", "session_entry", "transaction_entry", "rollback", "busy_cleanup", "operation"],
+)
+async def test_refresh_transaction_distinguishes_operation_from_boundary_errors(
+    monkeypatch, failure
+):
+    operation_error = ValueError("same error text")
+    boundary_error = ValueError("same error text")
+    called = []
+
+    @asynccontextmanager
+    async def boundary(name):
+        if failure == f"{name}_entry":
+            raise boundary_error
+        try:
+            yield SimpleNamespace(begin=lambda: boundary("transaction"))
+        except (ValueError, refresh._RefreshAccountLockBusy):
+            if name == "transaction" and failure in {"rollback", "busy_cleanup"}:
+                raise boundary_error from None
+            raise
+
+    async def operation(_session):
+        called.append(True)
+        if failure == "busy_cleanup":
+            raise refresh._RefreshAccountLockBusy
+        raise operation_error
+
+    async def unexpected_retry(_delay):
+        pytest.fail("unconfirmed transaction exit must not retry")
+
+    monkeypatch.setattr(refresh, "account_transaction_turn", lambda _settings: boundary("turn"))
+    monkeypatch.setattr(refresh.asyncio, "sleep", unexpected_retry)
+    if failure == "operation":
+        with pytest.raises(ValueError) as raised:
+            await refresh._refresh_transaction(
+                lambda: boundary("session"), EngineSettings(), operation
+            )
+        assert raised.value is operation_error
+    else:
+        with pytest.raises(RuntimeError, match="SEC_REFRESH_TRANSACTION_UNCONFIRMED") as raised:
+            await refresh._refresh_transaction(
+                lambda: boundary("session"), EngineSettings(), operation
+            )
+        assert raised.value.__cause__ is boundary_error
+    assert bool(called) is (not failure.endswith("_entry"))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("enabled,formal", [(False, True), (True, False)])
 async def test_disabled_or_legacy_has_no_database_or_provider_io(tmp_path, enabled, formal):
     account = uuid4()
