@@ -91,10 +91,16 @@ async def test_compact_natural_cycle_consumes_existing_legacy_day_protection(
     async def concurrent_downgrade(*args, **kwargs):
         await convert(*args, **kwargs)
         if not fenced:
-            with pytest.raises(DBAPIError, match="could not obtain lock"):
+            with pytest.raises(DBAPIError) as refused:
                 await asyncio.to_thread(
                     command.downgrade, Config("engine/alembic.ini"), "0118_compact_sol_profile"
                 )
+            # A writer that already owns a claim can fence this multi-step
+            # downgrade at 0149's DDL or at the original compact credit lock.
+            assert getattr(refused.value.orig, "sqlstate", None) == "55P03"
+            assert await args[0].scalar(text("SELECT version_num FROM alembic_version")) == (
+                CURRENT_MIGRATION_HEAD
+            )
             fenced.append(True)
 
     if downgrade_race:
