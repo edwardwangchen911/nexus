@@ -1,11 +1,34 @@
 """Keep former budget writers outside the managed startup calendar contract."""
 
 from alembic import op
+from sqlalchemy import text
 
 revision = "0149_managed_calendar_budget"
 down_revision = "0148_sec_object_probe_hold"
 branch_labels = None
 depends_on = None
+
+_PAID_PRICE_CHECK = "public.nexus_sol_paid_price_status(uuid,timestamptz,timestamptz)"
+_PRICE_BODY = "\n          SELECT * INTO m FROM public.agent_model_configs WHERE id=selected;"
+_PRICE_SEND_GUARD = """
+          IF EXISTS (
+              SELECT FROM pg_catalog.pg_locks l
+              CROSS JOIN (SELECT hashtextextended('nexus:sol-price-publication',0) AS key) lock_key
+              WHERE l.pid=pg_backend_pid()
+                AND l.database=(SELECT oid FROM pg_catalog.pg_database
+                                WHERE datname=current_database())
+                AND l.locktype='advisory' AND l.granted AND l.mode='ShareLock'
+                AND l.classid::bigint=((lock_key.key >> 32) & 4294967295)
+                AND l.objid::bigint=(lock_key.key & 4294967295) AND l.objsubid=1
+          ) THEN
+              IF NOT coalesce(
+                  current_setting('nexus.sol_paid_writer',true) =
+                  'sol-paid-send-v1:' || (SELECT version_num FROM public.alembic_version)
+                  || ':' || pg_current_xact_id_if_assigned()::text, false)
+              THEN RAISE EXCEPTION 'SOL_PAID_WRITER_SCHEMA_MISMATCH' USING ERRCODE='23514';
+              END IF;
+          END IF;
+"""
 
 
 def _fence_schema_admission() -> None:
@@ -21,14 +44,43 @@ def _fence_schema_admission() -> None:
             PERFORM pg_advisory_xact_lock(
                 hashtextextended('nexus:intraday-schema-admission:v1', 0)
             );
+            -- Old senders hold this lock through application request headers.
+            PERFORM pg_advisory_xact_lock(
+                hashtextextended('nexus:sol-price-publication', 0)
+            );
             PERFORM set_config('nexus.schema_admission_previous_lock_timeout',
                                previous_timeout, true);
         END $$;
     """)
 
 
+def _replace_paid_price_check(*, enable_send_guard: bool) -> None:
+    definition = op.get_bind().scalar(
+        text("SELECT pg_get_functiondef(to_regprocedure(:signature))"),
+        {"signature": _PAID_PRICE_CHECK},
+    )
+    if not isinstance(definition, str) or definition.count(_PRICE_BODY) != 1:
+        raise RuntimeError("SOL_PAID_PRICE_PREDECESSOR_INVALID")
+    if enable_send_guard:
+        if definition.count("\n STABLE\n") != 1 or _PRICE_SEND_GUARD in definition:
+            raise RuntimeError("SOL_PAID_PRICE_PREDECESSOR_INVALID")
+        definition = definition.replace("\n STABLE\n", "\n", 1).replace(
+            _PRICE_BODY, _PRICE_SEND_GUARD + _PRICE_BODY, 1
+        )
+    else:
+        if definition.count(_PRICE_SEND_GUARD) != 1 or "\n STABLE\n" in definition:
+            raise RuntimeError("SOL_PAID_PRICE_PREDECESSOR_INVALID")
+        definition = definition.replace(_PRICE_SEND_GUARD, "", 1).replace(
+            "\n LANGUAGE plpgsql\n", "\n LANGUAGE plpgsql\n STABLE\n", 1
+        )
+    # Keep the original object and parsed dependencies. The lock check needs
+    # the default VOLATILE behavior. The original price body stays byte-identical.
+    op.execute(definition)
+
+
 def upgrade() -> None:
     _fence_schema_admission()
+    _replace_paid_price_check(enable_send_guard=True)
     op.execute("""
         CREATE FUNCTION public.nexus_sol_portfolio_cycle(owner_cycle uuid)
         RETURNS boolean LANGUAGE sql STABLE SET search_path=pg_catalog,public AS $$
@@ -138,4 +190,5 @@ def downgrade() -> None:
     op.execute("DROP FUNCTION public.nexus_sol_portfolio_run_writer_guard()")
     op.execute("DROP FUNCTION public.nexus_require_sol_portfolio_writer()")
     op.execute("DROP FUNCTION public.nexus_sol_portfolio_cycle(uuid)")
+    _replace_paid_price_check(enable_send_guard=False)
     _restore_lock_timeout()

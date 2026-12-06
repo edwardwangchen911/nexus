@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.platform_profile import sol_business_model_matches
+from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD, SCHEMA_ADMISSION_LOCK_KEY
 from nexus.persistence.models.agents import AgentModelConfigRecord
 
 PRICE_ERRORS = frozenset(
@@ -72,6 +73,25 @@ async def require_final_sol_price(
     """Order the final send against publication of contradictory price evidence."""
     if await session.scalar(text("SHOW transaction_isolation")) != "read committed":
         raise ValueError("PLATFORM_PRICE_SCOPE_UNCONFIRMED")
+    # The transport rechecks on the same transaction at headers.started. Keep
+    # the schema lock through that boundary, and sample the head after locking.
+    schema_locked = await session.scalar(
+        text("SELECT pg_try_advisory_xact_lock_shared(hashtextextended(:scope,0))"),
+        {"scope": SCHEMA_ADMISSION_LOCK_KEY},
+    )
+    if schema_locked is not True:
+        raise ValueError("SOL_PAID_WRITER_SCHEMA_MISMATCH")
+    writer = await session.scalar(
+        text("""
+            SELECT set_config('nexus.sol_paid_writer',
+                              'sol-paid-send-v1:' || :head || ':' ||
+                              pg_current_xact_id()::text,true)
+            WHERE (SELECT version_num FROM alembic_version) = :head
+        """),
+        {"head": CURRENT_MIGRATION_HEAD},
+    )
+    if writer is None:
+        raise ValueError("SOL_PAID_WRITER_SCHEMA_MISMATCH")
     locked = await session.scalar(
         text(
             "SELECT pg_try_advisory_xact_lock_shared("

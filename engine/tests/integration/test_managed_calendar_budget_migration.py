@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from nexus.agents.sol_price_authority import require_final_sol_price
 from nexus.audit.service import append_audit_event
 from nexus.ops import research_monitor
 from nexus.paper.routine_managed_calendar import ACTION, SCHEMA
@@ -143,14 +144,25 @@ async def test_legacy_budget_entry_rechecks_version_after_waiting_for_real_migra
 
 
 @pytest.mark.asyncio
-async def test_portfolio_ddl_times_out_without_publishing_half_an_upgrade(migrated_database_url):
+@pytest.mark.parametrize("old_lock", ["claim", "send"])
+async def test_old_writer_can_delay_upgrade_without_publishing_half_an_upgrade(
+    migrated_database_url, old_lock
+):
     config = Config("engine/alembic.ini")
     await asyncio.to_thread(command.downgrade, config, _PREVIOUS)
     factory = session_factory(EngineSettings(database_url=migrated_database_url))
     try:
         async with factory.begin() as old:
-            # Old resume writes this table without the schema advisory lock.
-            await old.execute(text("LOCK TABLE idempotency_records IN ROW EXCLUSIVE MODE"))
+            # Neither old transaction takes the schema advisory lock.
+            if old_lock == "claim":
+                await old.execute(text("LOCK TABLE idempotency_records IN ROW EXCLUSIVE MODE"))
+            else:
+                await old.execute(
+                    text("""
+                        SELECT pg_advisory_xact_lock_shared(
+                            hashtextextended('nexus:sol-price-publication',0))
+                    """)
+                )
             with pytest.raises(DBAPIError, match="lock timeout"):
                 await asyncio.to_thread(command.upgrade, config, "head")
             assert await old.scalar(text("SELECT version_num FROM alembic_version")) == _PREVIOUS
@@ -175,6 +187,35 @@ async def test_portfolio_ddl_times_out_without_publishing_half_an_upgrade(migrat
                 )
                 == 2
             )
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_paid_schema_check_is_only_required_on_the_final_send_lock(migrated_database_url):
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    model_id = uuid4()
+    status = text("SELECT nexus_sol_paid_price_status(:model,clock_timestamp(),NULL)")
+    params = {"model": model_id}
+    lock_key = "hashtextextended('nexus:sol-price-publication',0)"
+    try:
+        async with factory.begin() as old_sender, factory.begin() as observer:
+            await old_sender.execute(text(f"SELECT pg_advisory_xact_lock_shared({lock_key})"))
+            assert await observer.scalar(status, params) == "PLATFORM_PRICE_SOURCE_MISSING"
+            with pytest.raises(DBAPIError, match="SOL_PAID_WRITER_SCHEMA_MISMATCH"):
+                async with old_sender.begin_nested():
+                    await old_sender.scalar(status, params)
+            with pytest.raises(ValueError, match="^PLATFORM_PRICE_SOURCE_MISSING$"):
+                await require_final_sol_price(
+                    old_sender, model_id=model_id, owner_created_at=datetime.now(UTC)
+                )
+        async with factory.begin() as publisher:
+            await publisher.execute(text(f"SELECT pg_advisory_xact_lock({lock_key})"))
+            assert await publisher.scalar(status, params) == "PLATFORM_PRICE_SOURCE_MISSING"
+            await publisher.execute(text(f"SELECT pg_advisory_xact_lock_shared({lock_key})"))
+            with pytest.raises(DBAPIError, match="SOL_PAID_WRITER_SCHEMA_MISMATCH"):
+                async with publisher.begin_nested():
+                    await publisher.scalar(status, params)
     finally:
         await factory.kw["bind"].dispose()
 
