@@ -439,6 +439,7 @@ PYTHONPATH=engine/src .venv/bin/python -m nexus.ops.fred_local --repo-root "$PWD
 
 `collect` 只需已配置的 `FRED_API_KEY`，固定官方 origin、单请求不重试、全轮 60 秒，
 最多 metadata 加 4 页；每个已收原件及不含密钥的请求 receipt 均先保存，首次错误立即停止。
+请求的 vintage 到达美国中部日期后才创建采集目录并发出请求；决策可见时间仍按原证据计算。
 失败目录不复用，不能据此自动重采。`import` 不外呼 FRED，要求显式本地数据库和五项
 对象存储配置，重核原件/分页/metadata/calendar 后才在一个事务内创建日期独立的宏观事实与引用。
 正常进程环境变量覆盖本地配置文件，不改变调用进程的环境。
