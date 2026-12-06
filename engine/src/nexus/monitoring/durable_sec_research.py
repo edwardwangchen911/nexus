@@ -387,6 +387,21 @@ async def prepare_durable_sec_research_batch(
         except ValueError:
             continue
         selected.append((event, entry))
+    if partial_refresh is not None:
+        # A partial wakeup can replace only whole existing batches. Batches
+        # outside this selection can continue with their original custody.
+        selected_ids = {event.id for event, _ in selected}
+        pending_members: dict[UUID, set[UUID]] = {batch_id: set() for batch_id in pending_batches}
+        for binding in prior_rows:
+            if binding.batch_id in pending_members:
+                pending_members[binding.batch_id].add(binding.event_id)
+        pending_batches = set()
+        for batch_id, members in pending_members.items():
+            if members.isdisjoint(selected_ids):
+                continue
+            if not members.issubset(selected_ids):
+                raise ValueError("DURABLE_SEC_PENDING_EVENTS_DEFERRED")
+            pending_batches.add(batch_id)
     if len(pending_batches) == 1:
         candidate_id = next(iter(pending_batches))
         old_bindings = [binding for binding in prior_rows if binding.batch_id == candidate_id]
@@ -402,13 +417,6 @@ async def prepare_durable_sec_research_batch(
         return None
     if len(selected) > 32:
         raise ValueError("MONITOR_PENDING_OVERFLOW")
-    if partial_refresh is not None:
-        selected_ids = {event.id for event, _ in selected}
-        if any(
-            binding.batch_id in pending_batches and binding.event_id not in selected_ids
-            for binding in prior_rows
-        ):
-            raise ValueError("DURABLE_SEC_PENDING_EVENTS_DEFERRED")
     published = await _time(session)
     if published < now or not plan.effective_at <= published < plan.valid_until:
         raise ValueError("MONITOR_AWAITING_RECONCILIATION")
