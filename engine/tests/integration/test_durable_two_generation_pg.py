@@ -82,6 +82,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "daily_handoff_blocked",
         "daily_handoff_capacity",
         "distinct_first_claim",
+        "unknown_first_rival",
     ],
     ids=[
         "two-generations",
@@ -104,6 +105,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "bound-event-with-legacy-gap",
         "partition-capacity-fallback",
         "distinct-first-claim",
+        "unknown-first-rival",
     ],
 )
 async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor(
@@ -401,6 +403,9 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
             assert trace is not None, "Active SEC request must have a send fence"
             await trace("http11.send_request_headers.started", {})
             await trace("http11.send_request_headers.complete", {})
+            if budget_pressure == "unknown_first_rival":
+                calls.append("research")
+                raise httpx.ReadTimeout("controlled timeout after request headers")
             return await normal_mock(self, request)
 
         if not host_handoff:
@@ -533,7 +538,7 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 )
                 return stored
 
-            async def prepare_rival_batch(scheduled):
+            async def record_rival_event(scheduled):
                 rival = {
                     **entry,
                     "accession_number": "0000123456-26-000098",
@@ -562,34 +567,36 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                         scheduled_at=scheduled,
                     )
                     assert check.result == "true", check.reason
+                    event = await db.scalar(
+                        select(SecDiscoveryEvent).where(
+                            SecDiscoveryEvent.event_key
+                            == f"sec:{rule.issuer_cik}:{rival['accession_number']}"
+                        )
+                    )
+                    assert event is not None
+                    return rival_index.id, event
+
+            async def prepare_rival_batch(scheduled):
+                rival_index_id, rival_event = await record_rival_event(scheduled)
                 async with factory.begin() as db:
                     rival_batch = await bridge.prepare_durable_sec_research_batch(
                         db, account_id=pointer.account_id, rule_id=rule.id
                     )
                     assert rival_batch is not None and rival_batch.id != batch.id
-                    rival_event, rival_binding = (
-                        await db.execute(
-                            select(SecDiscoveryEvent, SecEventResearchBinding)
-                            .join(
-                                SecEventResearchBinding,
-                                SecEventResearchBinding.event_id == SecDiscoveryEvent.id,
-                            )
-                            .where(
-                                SecEventResearchBinding.batch_id == rival_batch.id,
-                                SecDiscoveryEvent.event_key
-                                == f"sec:{rule.issuer_cik}:{rival['accession_number']}",
-                            )
+                    rival_binding = await db.scalar(
+                        select(SecEventResearchBinding).where(
+                            SecEventResearchBinding.batch_id == rival_batch.id,
+                            SecEventResearchBinding.event_id == rival_event.id,
                         )
-                    ).one()
-                    assert rival_event.event_key.endswith(rival["accession_number"])
-                    assert rival_binding.plan_id == plan_ids[-1]
+                    )
+                    assert rival_binding is not None and rival_binding.plan_id == plan_ids[-1]
                 monkeypatch.setattr(filing, "AT", controller.now() - timedelta(seconds=8))
                 await run(
                     settings,
                     argparse.Namespace(
                         action="import-content",
-                        index_snapshot_id=rival_index.id,
-                        accession=rival["accession_number"],
+                        index_snapshot_id=rival_index_id,
+                        accession=rival_event.entry["accession_number"],
                         archive_dir=filing.archive(tmp_path / "rival-event", rival_event.entry),
                     ),
                 )
@@ -1342,6 +1349,84 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                     closed_at,
                 )
                 assert calls == []
+                return
+            if budget_pressure == "unknown_first_rival":
+                from nexus.agents.research_stages.proof import read_terminal_proof
+                from nexus.monitoring.admission import require_monitor_account_available
+
+                job_id, run_id = UUID(admitted["job_id"]), UUID(admitted["run_id"])
+                assert await synchronized_worker(
+                    settings, job_ids=(job_id,), formal_stage_capacity=True
+                )
+                async with factory() as db:
+                    proof = await read_terminal_proof(db, run_id=run_id, now=controller.now())
+                    child = await db.get(AgentResearchRunRecord, run_id)
+                    job = await db.get(Job, job_id)
+                    hold = (
+                        await db.scalars(
+                            select(AgentDailyBudgetReservationRecord).where(
+                                AgentDailyBudgetReservationRecord.run_id == run_id
+                            )
+                        )
+                    ).one()
+                    assert proof is not None and proof.cleanup_confirmed and not proof.known
+                    assert child.status == job.status == "failed" and child.settled_cost_usd is None
+                    assert job.attempt_count == 1 and calls == ["research"]
+                    assert hold.state == "reserved" and hold.settled_usd is None
+
+                received = controller.now().replace(second=0, microsecond=0)
+                received += timedelta(minutes=5 - received.minute % 5)
+                captured["clock"][0] = received
+                async with factory.begin() as db:
+                    await controller.set(db, received, running=False, refresh_defaults=True)
+                    unchanged = await save_capture(db, raw)
+                async with factory.begin() as db:
+                    unchanged_check = await durable.record_discovery(
+                        db,
+                        account_id=pointer.account_id,
+                        rule_id=rule.id,
+                        capture_id=unchanged.id,
+                        scheduled_at=received,
+                    )
+                    assert unchanged_check.result != "true"
+                received += timedelta(minutes=5)
+                monkeypatch.setattr(candidate, "AT", received)
+                captured["clock"][0] = received
+                async with factory.begin() as db:
+                    await controller.set(db, received, running=False, refresh_defaults=True)
+                await append_session_fresh_inputs(
+                    factory, pointer.instrument_id, controller.now(), decision_session=day.date()
+                )
+                _, rival_event = await record_rival_event(received)
+                before = await row_ids()
+
+                async def prepare_after_unknown():
+                    async with factory.begin() as db:
+                        with pytest.raises(ValueError, match="^MONITOR_AWAITING_RECONCILIATION$"):
+                            await bridge.prepare_durable_sec_research_batch(
+                                db, account_id=pointer.account_id, rule_id=rule.id
+                            )
+
+                await asyncio.gather(prepare_after_unknown(), prepare_after_unknown())
+                assert not await synchronized_worker(
+                    settings, job_ids=(job_id,), formal_stage_capacity=True
+                )
+                assert await row_ids() == before and calls == ["research"]
+                async with factory.begin() as db:
+                    with pytest.raises(ValueError, match="^MONITOR_ACCOUNT_BUSY_OR_UNKNOWN$"):
+                        await require_monitor_account_available(
+                            db, account_id=pointer.account_id, now=controller.now()
+                        )
+                    (claim,) = tuple(await db.scalars(select(SecAutoIncrementDayClaim)))
+                    assert claim.run_id == run_id and claim.session_date == day.date()
+                    assert not await db.scalar(
+                        select(SecEventResearchBinding.id).where(
+                            SecEventResearchBinding.event_id == rival_event.id
+                        )
+                    )
+                    held = await db.get(AgentDailyBudgetReservationRecord, hold.id)
+                    assert held.state == "reserved" and held.settled_usd is None
+                    assert held.reserved_usd == hold.reserved_usd
                 return
             if budget_pressure == "cleanup_unconfirmed":
                 from nexus.agents.research_stages.proof import read_terminal_proof
