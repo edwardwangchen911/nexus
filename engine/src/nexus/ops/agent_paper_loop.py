@@ -82,7 +82,13 @@ from nexus.ops.local_stack import LocalStackConfigurationError, _validate_local_
 from nexus.ops.openai_local import local_settings
 from nexus.ops.paper_once import PaperAdvanceRequest, read_agent_window_advance_result
 from nexus.ops.paper_once import run_once as run_paper_once
-from nexus.ops.pending_probe import ReadProbeDeadline, ReadProbeSaturation, bounded_probe
+from nexus.ops.pending_probe import (
+    READ_PHASES,
+    STAGES,
+    ReadProbeDeadline,
+    ReadProbeSaturation,
+    bounded_probe,
+)
 from nexus.ops.preparation_diagnostics import (
     PHASES,
     exception_code,
@@ -2244,6 +2250,37 @@ class _PendingProbeStep(StrEnum):
     RESUME_RECORD = "resume_record"
 
 
+def _emit_pending_read_deadline(deadline: ReadProbeDeadline) -> None:
+    """Record completed read timing even when the durable pause keeps the host running."""
+    try:
+        if deadline.stage not in STAGES or not 0 <= deadline.stage_ms <= deadline.elapsed_ms:
+            return
+        timings = {
+            phase: value
+            for phase, value in deadline.read_phase_ms
+            if phase in READ_PHASES and type(value) is int and 0 <= value <= deadline.elapsed_ms
+        }
+        if timings:
+            print(
+                json.dumps(
+                    {
+                        "event": "agent_paper_pending_read_deadline",
+                        "occurred_at": datetime.now(UTC).isoformat(),
+                        "stage": deadline.stage,
+                        "stage_ms": deadline.stage_ms,
+                        "elapsed_ms": deadline.elapsed_ms,
+                        "read_phase_ms": timings,
+                    },
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+    except Exception:
+        # Timing is diagnostic only. Failure to log cannot alter pause or recovery.
+        return
+
+
 def _emit_agent_paper_unknown_failure(
     stage: str,
     occurred_at: datetime,
@@ -2280,7 +2317,6 @@ def _emit_agent_paper_unknown_failure(
             )
             from nexus.ops.pending_probe import (
                 INDEPENDENT_PROOF_STEPS,
-                STAGES,
                 TERMINAL_PROOF_STEPS,
             )
 
@@ -2552,6 +2588,7 @@ async def run_foreground_loop(
                             restricted_hold_confirmed = await record_probe(result) is True
                         probe_step = _PendingProbeStep.PAUSE_HEARTBEAT
                         await persist_heartbeat()
+                        _emit_pending_read_deadline(result)
                         paused = must_probe = True
                         continue
                     if paused:
@@ -2570,6 +2607,8 @@ async def run_foreground_loop(
                     if result or must_probe:
                         break
                 except Exception as error:
+                    if read_deadline is not None:
+                        _emit_pending_read_deadline(read_deadline)
                     return stop_unknown(
                         "inspect",
                         error=error,

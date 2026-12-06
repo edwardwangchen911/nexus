@@ -6440,7 +6440,7 @@ def test_object_saturation_hold_cannot_resume_normal_dispatch(monkeypatch, confi
 
 
 @pytest.mark.parametrize("durable", [True, False])
-def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatch, durable):
+def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatch, capsys, durable):
     from nexus.ops.pending_probe import ReadProbeDeadline
 
     start = NOW
@@ -6449,7 +6449,17 @@ def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatc
     restricted = []
     heartbeats = []
     inspections = []
-    deadline = ReadProbeDeadline("independent_proof", 10_000, 15_000)
+    deadline = ReadProbeDeadline(
+        "independent_proof",
+        10_000,
+        15_000,
+        read_phase_ms=(
+            ("before_manual_requests", 2_000),
+            ("independent_proof", 10_000),
+            ("private-marker", 7_000),
+            ("native_claims", 20_000),
+        ),
+    )
 
     async def inspect():
         inspections.append(current)
@@ -6496,6 +6506,16 @@ def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatc
     )
     assert inspections == [start]
     assert original_monitor == [start]
+    timing = [
+        json.loads(line)
+        for line in capsys.readouterr().err.splitlines()
+        if '"event": "agent_paper_pending_read_deadline"' in line
+    ]
+    assert len(timing) == 1
+    assert timing[0]["read_phase_ms"] == {
+        "before_manual_requests": 2_000,
+        "independent_proof": 10_000,
+    }
     if durable:
         assert action is A.STOP_REQUESTED
         assert restricted == [start + timedelta(seconds=30), start + timedelta(seconds=45)]
