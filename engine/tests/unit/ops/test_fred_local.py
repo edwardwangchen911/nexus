@@ -2,6 +2,7 @@
 
 import json
 import sys
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -80,6 +81,72 @@ def test_collect_normal_main_uses_fixed_origin_no_retries_and_archives(
     assert (directory / "complete.json").exists()
     assert directory.stat().st_mode & 0o077 == 0
     assert b"test-key" not in (directory / "000.receipt.json").read_bytes()
+
+
+@pytest.mark.parametrize(
+    "central_midnight",
+    [datetime(2026, 8, 28, 5, tzinfo=UTC), datetime(2026, 12, 6, 6, tzinfo=UTC)],
+)
+def test_collect_waits_for_fred_calendar_date(monkeypatch, tmp_path, capsys, central_midnight):
+    from nexus.ops import fred_local
+
+    now = central_midnight - timedelta(seconds=1)
+    requests = []
+    real_client = httpx.AsyncClient
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=UTC):
+            return now.astimezone(tz)
+
+    def response(request):
+        requests.append(request)
+        return httpx.Response(400)
+
+    directory = tmp_path / "capture"
+    vintage = central_midnight.date().isoformat()
+    monkeypatch.setattr(fred_local, "datetime", Clock)
+    monkeypatch.setattr(
+        fred_local, "load_local_environment", lambda *args: {"FRED_API_KEY": "test-key"}
+    )
+    monkeypatch.setattr(
+        fred_local.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(response), **kwargs),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "fred_local",
+            "collect",
+            "--series",
+            "CPIAUCSL",
+            "--start",
+            "2026-07-01",
+            "--end",
+            "2026-08-01",
+            "--vintage",
+            vintage,
+            "--output-dir",
+            str(directory),
+        ],
+    )
+
+    with pytest.raises(SystemExit) as early:
+        fred_local.main()
+    assert early.value.code == 2
+    assert json.loads(capsys.readouterr().err)["code"] == "FRED_CONFIG_INVALID"
+    assert not directory.exists()
+    assert not requests
+
+    now = central_midnight
+    with pytest.raises(SystemExit) as rejected:
+        fred_local.main()
+    assert rejected.value.code == 1
+    assert len(requests) == 1
+    assert requests[0].url.params["realtime_start"] == vintage
+    assert json.loads((directory / "failure.json").read_bytes())["http_status"] == 400
 
 
 def test_import_rejects_redirected_database_before_store_construction():
