@@ -19,8 +19,8 @@ from uuid import UUID
 from dotenv import dotenv_values
 from sqlalchemy import text
 
+from nexus.ops import agent_paper_loop
 from nexus.ops import agent_paper_recovery as recovery
-from nexus.ops.agent_paper_loop import acquire_agent_paper_lock
 from nexus.ops.price_renewal import require_equivalent_price_renewal
 from nexus.paper.manual_entry import manual_host_scope
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -307,7 +307,7 @@ def reconcile_managed_exit(
             for code in helper_codes
         ):
             allowed |= helper_codes
-        with service._service_control_lock(), acquire_agent_paper_lock():
+        with service._service_control_lock(), agent_paper_loop.acquire_agent_paper_lock():
             manager = service._recovery_module()
             old_attempt = None
             origin_digest = None
