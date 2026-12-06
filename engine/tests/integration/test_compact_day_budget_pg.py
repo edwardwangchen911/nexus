@@ -187,66 +187,72 @@ async def test_compact_increment_worker_settles_and_replaces_under_legacy_guard(
 
 
 @pytest.mark.asyncio
-async def test_downgrade_first_prevents_a_waiting_compact_credit_from_committing(
+async def test_calendar_rollback_first_prevents_natural_claim_and_budget_credits(
     migrated_database_url, monkeypatch, tmp_path, legacy_day_guard
 ):
-    from integration import test_candidate_multistock_path as candidates
-    from nexus.paper import single_sol_budget
+    from nexus.paper import agent_cycle
 
-    convert, start = single_sol_budget._convert, candidates.start_schwab_agent_paper_cycle
+    reserve = agent_cycle.reserve_schwab_agent_paper_trigger
     locked, release = threading.Event(), threading.Event()
-    rejected, results = [], []
+    previous = "0148_sec_object_probe_hold"
+    claim_refused = []
 
     def barrier(_conn, _cursor, statement, _parameters, _context, _executemany):
-        if (
-            statement.startswith("DO $$ BEGIN")
-            and "COMPACT_BUDGET_DOWNGRADE_FORBIDDEN" in statement
-        ):
+        # The real 0149 rollback has already dropped both triggers and
+        # holds their relation locks until the Alembic transaction commits.
+        if statement == "DROP FUNCTION public.nexus_sol_portfolio_cycle(uuid)":
             locked.set()
             if not release.wait(15):
                 raise RuntimeError("isolated downgrade barrier expired")
 
-    async def blocked_credit(*args, **kwargs):
-        task = asyncio.create_task(
-            asyncio.to_thread(
-                command.downgrade, Config("engine/alembic.ini"), "0118_compact_sol_profile"
-            )
+    async def reserve_after_downgrade_lock(session, **kwargs):
+        # Start the downgrade before the normal trigger's first claim. Starting
+        # it at credit insertion would give the trigger the write lock first.
+        await session.execute(text("SET LOCAL lock_timeout='1s'"))
+        downgrade = asyncio.create_task(
+            asyncio.to_thread(command.downgrade, Config("engine/alembic.ini"), previous)
         )
         try:
             assert await asyncio.to_thread(locked.wait, 10)
-            try:
-                await convert(*args, **kwargs)
-            except DBAPIError as error:
-                assert getattr(error.orig, "sqlstate", None) == "55P03"
-                rejected.append(True)
-                raise
-            pytest.fail("credit committed through a downgrade's write fence")
+            with pytest.raises(DBAPIError) as refused:
+                await reserve(session, **kwargs)
+            assert getattr(refused.value.orig, "sqlstate", None) == "55P03"
+            assert "idempotency_records" in (refused.value.statement or "")
+            claim_refused.append(True)
+            await session.rollback()
+            raise refused.value
         finally:
             release.set()
-            await asyncio.wait_for(task, 15)
-
-    async def observe(*args, **kwargs):
-        result = await start(*args, **kwargs)
-        results.append(result.status)
-        return result
+            await asyncio.wait_for(downgrade, 15)
 
     event.listen(Engine, "before_cursor_execute", barrier)
-    monkeypatch.setattr(single_sol_budget, "_convert", blocked_credit)
-    monkeypatch.setattr(candidates, "start_schwab_agent_paper_cycle", observe)
+    monkeypatch.setattr(
+        agent_cycle, "reserve_schwab_agent_paper_trigger", reserve_after_downgrade_lock
+    )
     try:
-        # The original DB lock error escapes preparation and rolls back. Do not
-        # relabel this as the budget-refusal result or change the success fixture.
-        with pytest.raises(DBAPIError, match="lock timeout"):
+        with pytest.raises(DBAPIError) as refused:
             await budget.test_natural_research_and_synthesis_convert_their_own_native_reservations(
                 migrated_database_url, monkeypatch, tmp_path, "local-budgeted-single-sol-v1"
             )
-        assert rejected == [True] and results == []
+        assert getattr(refused.value.orig, "sqlstate", None) == "55P03"
+        assert claim_refused == [True]
+        assert legacy_day_guard == []
         factory = session_factory(EngineSettings(database_url=migrated_database_url))
         try:
             async with factory() as db:
                 assert await db.scalar(text("SELECT version_num FROM alembic_version")) == (
-                    "0118_compact_sol_profile"
+                    previous
                 )
+                assert (
+                    await db.scalar(
+                        text(
+                            "SELECT count(*) FROM idempotency_records "
+                            "WHERE route = 'agent-paper-schwab-trigger-v2'"
+                        )
+                    )
+                    == 0
+                )
+                assert await db.scalar(text("SELECT count(*) FROM agent_paper_cycles")) == 0
                 assert await db.scalar(text("SELECT count(*) FROM single_sol_budget_credits")) == 0
                 assert (
                     await db.scalar(text("SELECT count(*) FROM agent_daily_budget_reservations"))
