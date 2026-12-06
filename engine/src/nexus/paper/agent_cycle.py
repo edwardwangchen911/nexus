@@ -74,6 +74,7 @@ from nexus.paper.portfolio_policy import PORTFOLIO_ALLOCATION_POLICY_HASH, PORTF
 from nexus.paper.portfolio_proposal import KNOWN_PORTFOLIO_PROPOSAL_REJECTIONS
 from nexus.paper.projection import load_paper_projection
 from nexus.paper.service import create_paper_order_batch
+from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD, SCHEMA_ADMISSION_LOCK_KEY
 from nexus.persistence.models.agent_versions import AgentVersionEvaluationRecord
 from nexus.persistence.models.agents import (
     AgentPortfolioSynthesisRunRecord,
@@ -1050,6 +1051,24 @@ async def resume_schwab_agent_paper_cycle(
     )
     if not idempotency_key or len(idempotency_key) > 255:
         raise ValueError("AGENT_PAPER_REQUEST_INVALID")
+    if formal_stage_capacity:
+        # Take this before any account, cycle, or budget lock. Both new-write
+        # guards check the same top-level transaction through any savepoint.
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:scope, 0))"),
+            {"scope": SCHEMA_ADMISSION_LOCK_KEY},
+        )
+        writer = await session.scalar(
+            text("""
+                SELECT set_config('nexus.sol_portfolio_writer',
+                                  'sol-portfolio-v1:' || :head || ':' ||
+                                  pg_current_xact_id()::text, true)
+                WHERE (SELECT version_num FROM alembic_version) = :head
+            """),
+            {"head": CURRENT_MIGRATION_HEAD},
+        )
+        if writer is None:
+            raise ValueError("SOL_PORTFOLIO_WRITER_SCHEMA_MISMATCH")
     cycle = await session.get(AgentPaperCycleRecord, cycle_id)
     if (
         cycle is None
