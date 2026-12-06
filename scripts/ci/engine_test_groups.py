@@ -145,6 +145,9 @@ MERGE_SELECTORS = (
     "engine/tests/integration/test_platform_producer_pg.py",
     "engine/tests/integration/test_compact_sol_binding_pg.py",
     "engine/tests/integration/test_compact_day_budget_pg.py",
+    "engine/tests/integration/test_managed_calendar_budget_migration.py",
+    "engine/tests/integration/test_host_probe_pause_pg.py"
+    "::test_research_handoff_requires_and_preserves_independent_bark_hold",
     "engine/tests/integration/test_compact_sol_preparation_pg.py",
     "engine/tests/integration/test_compact_sol_lifecycle_pg.py",
     "engine/tests/integration/test_sol_profile_cli_pg.py",

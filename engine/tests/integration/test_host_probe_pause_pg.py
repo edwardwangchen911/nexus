@@ -215,13 +215,24 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
     from datetime import UTC, datetime
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+    from uuid import UUID
+    from zoneinfo import ZoneInfo
 
+    import exchange_calendars
     from nexus.agents import research_usage, sol_price_authority
+    from nexus.audit.service import append_audit_event
+    from nexus.backtest.engine import exchange_calendar_content_hash
     from nexus.jobs.models import job_input_hash
     from nexus.notifications.durable_sec_gate import DurableSecPublisher, notice_claim_guard
     from nexus.ops import agent_paper_monitor_only, agent_paper_research_only, research_monitor
     from nexus.ops.agent_paper_loop import AgentPaperLoopAction, agent_paper_host_identity
-    from nexus.paper import history_seal, host_probe_state, manual_request
+    from nexus.ops.backtest_once import prepare_calendar_once
+    from nexus.paper import (
+        history_seal,
+        host_probe_state,
+        manual_request,
+        routine_managed_calendar,
+    )
     from nexus.paper.host_probe_state import (
         BARK_HOLD_ROUTE,
         MONITOR_SCHEMA,
@@ -236,7 +247,16 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
         require_host_send,
     )
     from nexus.paper.manual_host_exit import record_host_exit
-    from nexus.persistence.models.runtime import IdempotencyRecord
+    from nexus.paper.routine_managed_calendar import (
+        CONFLICT,
+        UNCONFIRMED,
+        current_managed_calendar,
+    )
+    from nexus.persistence.models.backtest import (
+        ExchangeCalendarAuthorityRecord,
+        ExchangeCalendarSessionRecord,
+    )
+    from nexus.persistence.models.runtime import AuditEvent, IdempotencyRecord
     from pydantic import SecretStr
 
     account, old_attempt, attempt = uuid4(), uuid4(), uuid4()
@@ -254,6 +274,14 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
         openai_extraction_model="gpt-6.1-sol",
         openai_reasoning_model="gpt-6.1-sol",
     )
+    market_day = datetime.now(ZoneInfo("America/New_York")).date()
+    nyse = exchange_calendars.get_calendar("XNYS")
+    calendar = await prepare_calendar_once(
+        settings,
+        nyse.date_to_session(market_day - timedelta(days=7), direction="previous").date(),
+        nyse.date_to_session(market_day + timedelta(days=9), direction="next").date(),
+    )
+    calendar_id = UUID(str(calendar["calendar_authority_id"]))
     factory = session_factory(settings)
     old_worker, version = agent_paper_host_identity(
         settings, worker_id=f"agent-paper-loop-{old_attempt}", account_id=account
@@ -353,19 +381,57 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
             old_attempt, old_worker, version, digest, CURRENT_MIGRATION_HEAD, now, seal, "d" * 64
         )
         monkeypatch.setattr(agent_paper_research_only, "session_factory", lambda _: Factory())
-        await agent_paper_research_only.start_research_only(
-            settings,
+        start_arguments = dict(
             account_id=account,
             worker_id=worker,
             started_at=now,
             seen_at=now,
             attempt=attempt,
             source=source,
-            verify_activation=lambda: None,
+            calendar_authority_id=calendar_id,
+        )
+        if monitor_commit == "confirmed":
+            activation_checks = 0
+
+            def reject_final_activation():
+                nonlocal activation_checks
+                activation_checks += 1
+                if activation_checks == 2:
+                    raise ValueError("SYNTHETIC_ACTIVATION_REJECTED")
+
+            with pytest.raises(agent_paper_research_only.ResearchHandoffUnpublished) as blocked:
+                await agent_paper_research_only.start_research_only(
+                    settings, **start_arguments, verify_activation=reject_final_activation
+                )
+            assert blocked.value.diagnostic["failed_stage"] == "research_handoff_activation_recheck"
+            async with factory.begin() as session:
+                assert await latest_probe_state(session, account) == old
+                assert not await session.scalar(
+                    select(WorkerHeartbeat.id).where(
+                        WorkerHeartbeat.worker_id.like(f"agent-paper-loop-{attempt}:%")
+                    )
+                )
+                assert not await session.scalar(
+                    select(AuditEvent.id).where(
+                        AuditEvent.payload["operation_id"].astext == str(attempt)
+                    )
+                )
+        await agent_paper_research_only.start_research_only(
+            settings, **start_arguments, verify_activation=lambda: None
         )
         async with factory.begin() as session:
             state = await latest_probe_state(session, account)
             assert isinstance(state, ResearchOnlyState) and state.operation_id == str(attempt)
+            calendar_proof = (
+                await session.scalars(
+                    select(AuditEvent).where(
+                        AuditEvent.action == "research.routine_budget.managed_calendar",
+                        AuditEvent.payload["operation_id"].astext == str(attempt),
+                    )
+                )
+            ).one()
+            assert calendar_proof.payload["calendar_authority_id"] == str(calendar_id)
+            assert calendar_proof.payload["calendar_content_hash"] == calendar["content_hash"]
             assert (
                 await session.scalar(
                     select(func.count())
@@ -381,6 +447,124 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
             with pytest.raises(HostSendBlocked):
                 await require_bark_send(session)
             assert await notice_claim_guard(session, SimpleNamespace()) is False
+        later_calendar = await prepare_calendar_once(
+            settings,
+            nyse.date_to_session(market_day - timedelta(days=12), direction="previous").date(),
+            nyse.date_to_session(market_day + timedelta(days=9), direction="next").date(),
+        )
+        later_id = UUID(str(later_calendar["calendar_authority_id"]))
+        assert later_id != calendar_id
+        async with factory.begin() as session:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            fresh = await session.scalar(select(func.clock_timestamp()))
+            assert (
+                await current_managed_calendar(session, settings, now=fresh, existing_id=None)
+                == calendar_id
+            )
+            with pytest.raises(ValueError, match=CONFLICT):
+                await current_managed_calendar(session, settings, now=fresh, existing_id=later_id)
+        async with factory.begin() as session:
+            duplicate = await session.begin_nested()
+            await append_audit_event(
+                session,
+                actor_id=calendar_proof.actor_id,
+                action=calendar_proof.action,
+                schema_version=calendar_proof.schema_version,
+                payload=calendar_proof.payload,
+                occurred_at=calendar_proof.occurred_at,
+            )
+            with pytest.raises(ValueError, match=UNCONFIRMED):
+                await current_managed_calendar(
+                    session, settings, now=fresh, existing_id=calendar_id
+                )
+            await duplicate.rollback()
+        if monitor_commit == "confirmed":
+            async with factory.begin() as session:
+                # Both heartbeat and startup audit still exist independently.
+                with monkeypatch.context() as missing_state:
+                    missing_state.setattr(
+                        routine_managed_calendar, "latest_probe_state", AsyncMock(return_value=None)
+                    )
+                    with pytest.raises(ValueError, match=UNCONFIRMED):
+                        await current_managed_calendar(
+                            session, settings, now=fresh, existing_id=calendar_id
+                        )
+                savepoint = await session.begin_nested()
+                original_started = datetime.fromisoformat(state.started)
+                await record_host_exit(
+                    session,
+                    worker_id=state.worker,
+                    started_at=original_started,
+                    process_version=state.version,
+                )
+                session.add(
+                    WorkerHeartbeat(
+                        queue="agent_paper",
+                        worker_id=f"unclassified-{uuid4()}",
+                        process_version=version,
+                        migration_head=CURRENT_MIGRATION_HEAD,
+                        started_at=original_started,
+                        seen_at=fresh,
+                    )
+                )
+                await session.flush()
+                with pytest.raises(ValueError, match=UNCONFIRMED):
+                    await current_managed_calendar(session, settings, now=fresh, existing_id=None)
+                await savepoint.rollback()
+
+            # At the same UTC date after the prior NYSE close, deleting the next
+            # session must be detected even if the two later sessions still agree.
+            async with factory.begin() as session:
+                original = await session.get(ExchangeCalendarAuthorityRecord, calendar_id)
+                assert original is not None
+                rows = (
+                    await session.scalars(
+                        select(ExchangeCalendarSessionRecord)
+                        .where(ExchangeCalendarSessionRecord.calendar_authority_id == calendar_id)
+                        .order_by(ExchangeCalendarSessionRecord.session)
+                    )
+                ).all()
+                active = [row for row in rows if row.market_close_at > fresh]
+                prior, removed, following, future = active[:4]
+                when = prior.market_close_at + timedelta(minutes=1)
+                assert when.date() == prior.session and removed.session != when.date()
+                assert following.session < future.session
+                keep = [row for row in rows if row.session != removed.session]
+                correction_id = uuid4()
+                corrected = ExchangeCalendarAuthorityRecord(
+                    id=correction_id,
+                    exchange=original.exchange,
+                    version="fixture-correction",
+                    source="fixture",
+                    range_start=original.range_start,
+                    range_end=original.range_end,
+                    query_parameters={},
+                    completeness_status="complete",
+                    content_hash=exchange_calendar_content_hash(
+                        tuple(row.session for row in keep),
+                        {row.session: row.decision_at for row in keep},
+                    ),
+                    published_at=await session.scalar(select(func.clock_timestamp())),
+                )
+                savepoint = await session.begin_nested()
+                session.add(corrected)
+                await session.flush()
+                session.add_all(
+                    ExchangeCalendarSessionRecord(
+                        calendar_authority_id=correction_id,
+                        session=row.session,
+                        market_open_at=row.market_open_at,
+                        market_close_at=row.market_close_at,
+                        decision_at=row.decision_at,
+                    )
+                    for row in keep
+                )
+                await session.flush()
+                with pytest.raises(ValueError, match=CONFLICT):
+                    await current_managed_calendar(
+                        session, settings, now=when, existing_id=calendar_id
+                    )
+                await savepoint.rollback()
         publish_notice = AsyncMock()
         with pytest.raises(HostSendBlocked):
             await DurableSecPublisher(factory, publish_notice)(SimpleNamespace())
