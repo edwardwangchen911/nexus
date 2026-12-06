@@ -16,6 +16,7 @@ from sqlalchemy import select, text
 from nexus.jobs.models import QueueName
 from nexus.jobs.repository import upsert_worker_heartbeat
 from nexus.monitoring.host import PriceMonitorCoordinator
+from nexus.ops.heartbeat_diagnostics import heartbeat_failure_fields
 from nexus.ops.monitor_disclosure_refresh import refresh_disclosure_observations
 from nexus.ops.preparation_diagnostics import exception_code
 from nexus.paper.host_probe_state import (
@@ -67,6 +68,7 @@ def _report_pulse_failure(phase: str, started: int, error: Exception) -> None:
                     "phase": phase,
                     "phase_elapsed_ms": (monotonic_ns() - started) // 1_000_000,
                     "code": code,
+                    **heartbeat_failure_fields(error),
                 },
                 sort_keys=True,
             ),

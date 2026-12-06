@@ -78,6 +78,11 @@ from nexus.ops.fosun_local import load_local_environment
 from nexus.ops.fred_local import collect as collect_fred
 from nexus.ops.fred_local import import_collection as import_fred_collection
 from nexus.ops.fred_local import validate_local_import
+from nexus.ops.heartbeat_diagnostics import (
+    HeartbeatPhase,
+    heartbeat_failure_fields,
+    heartbeat_phase,
+)
 from nexus.ops.local_stack import LocalStackConfigurationError, _validate_local_env
 from nexus.ops.openai_local import local_settings
 from nexus.ops.paper_once import PaperAdvanceRequest, read_agent_window_advance_result
@@ -902,43 +907,52 @@ async def heartbeat_agent_paper_loop(
     engine = create_async_engine(settings.database_url)
     try:
         factory = async_sessionmaker(engine, expire_on_commit=False)
-        async with factory.begin() as session:
-            if expected_hold is not None:
-                from nexus.paper.host_probe_state import (
-                    MonitorOnlyState,
-                    SaturatedResearchOnlyState,
-                    latest_probe_state,
-                    require_monitor_only_capture,
-                )
-                from nexus.paper.target_service import lock_portfolio_account
-
-                if (
-                    account_id is None
-                    or expected_hold.worker != worker_id
-                    or not expected_hold.consecutive
-                    or expected_hold.version != process_version
-                ):
-                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-                await lock_portfolio_account(session, account_id)
-                if await latest_probe_state(session, account_id) != expected_hold:
-                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-                if isinstance(expected_hold, MonitorOnlyState):
-                    await require_monitor_only_capture(session, account_id, worker_id)
-                elif isinstance(expected_hold, SaturatedResearchOnlyState):
-                    await require_monitor_only_capture(
-                        session, account_id, worker_id, expected_probe=expected_hold
+        with heartbeat_phase(HeartbeatPhase.TRANSACTION):
+            async with factory.begin() as session:
+                if expected_hold is not None:
+                    from nexus.paper.host_probe_state import (
+                        MonitorOnlyState,
+                        SaturatedResearchOnlyState,
+                        latest_probe_state,
+                        require_monitor_only_capture,
                     )
-            await upsert_worker_heartbeat(
-                session,
-                queue=QueueName.AGENT_PAPER,
-                worker_id=worker_id,
-                process_version=process_version,
-                migration_head=CURRENT_MIGRATION_HEAD,
-                started_at=started_at,
-                seen_at=seen_at,
-            )
+                    from nexus.paper.target_service import lock_portfolio_account
+
+                    if (
+                        account_id is None
+                        or expected_hold.worker != worker_id
+                        or not expected_hold.consecutive
+                        or expected_hold.version != process_version
+                    ):
+                        raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                with heartbeat_phase(HeartbeatPhase.DATABASE_CONNECTION):
+                    await session.connection()
+                if expected_hold is not None:
+                    assert account_id is not None
+                    with heartbeat_phase(HeartbeatPhase.ACCOUNT_LOCK):
+                        await lock_portfolio_account(session, account_id)
+                    with heartbeat_phase(HeartbeatPhase.HOLD_VALIDATION):
+                        if await latest_probe_state(session, account_id) != expected_hold:
+                            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                        if isinstance(expected_hold, MonitorOnlyState):
+                            await require_monitor_only_capture(session, account_id, worker_id)
+                        elif isinstance(expected_hold, SaturatedResearchOnlyState):
+                            await require_monitor_only_capture(
+                                session, account_id, worker_id, expected_probe=expected_hold
+                            )
+                with heartbeat_phase(HeartbeatPhase.WRITE):
+                    await upsert_worker_heartbeat(
+                        session,
+                        queue=QueueName.AGENT_PAPER,
+                        worker_id=worker_id,
+                        process_version=process_version,
+                        migration_head=CURRENT_MIGRATION_HEAD,
+                        started_at=started_at,
+                        seen_at=seen_at,
+                    )
     finally:
-        await engine.dispose()
+        with heartbeat_phase(HeartbeatPhase.CLEANUP):
+            await engine.dispose()
 
 
 async def _select_initial_service_calendar_authority_id(
@@ -2398,6 +2412,7 @@ def _emit_agent_paper_unknown_failure(
                 if isinstance(error, SQLAlchemyError)
                 else "unexpected_exception"
             )
+        payload.update(heartbeat_failure_fields(error))
         phase = getattr(error, "_nexus_agent_paper_failure_phase", None)
         if phase in _SAFE_PREPARATION_FAILURE_PHASES:
             payload["failure_phase"] = phase
@@ -3483,7 +3498,8 @@ async def run_local_agent_paper_loop(
 
             async def heartbeat(seen_at: datetime) -> None:
                 if verify_research_activation is not None:
-                    await asyncio.to_thread(verify_research_activation)
+                    with heartbeat_phase(HeartbeatPhase.ACTIVATION):
+                        await asyncio.to_thread(verify_research_activation)
                 await heartbeat_agent_paper_loop(
                     settings,
                     worker_id=worker_id,
