@@ -220,13 +220,16 @@ describe("durable SEC discovery facts", () => {
     expect(screen.queryByText("Bark 已接受")).not.toBeInTheDocument();
   });
 
-  it("shows an unclaimed notice as unsent once its original permit expires", () => {
+  it.each([
+    ["permit_expired", "发送许可已到期"],
+    ["permit_revoked", "发送许可已撤销"],
+  ] as const)("shows an unclaimed notice as unsent for %s", (closeout, label) => {
     render(<DurableSecDiscovery discovery={{ ...view, events: [{ ...view.events[0], notice: {
       outbox_id: "00000000-0000-4000-8000-000000000099", status: "queued", attempt_count: 0,
       attempted_at: null, finished_at: null, failure_reason: null,
-      server_result: "unconfirmed", device_result: "unknown", closeout_reason: "permit_expired",
+      server_result: "unconfirmed", device_result: "unknown", closeout_reason: closeout,
     } }] }} />);
-    expect(screen.getByText("发送许可已到期 · 0 次尝试")).toBeVisible();
+    expect(screen.getByText(`${label} · 0 次尝试`)).toBeVisible();
     expect(screen.getByText("未发送")).toBeVisible();
     expect(screen.getByText("无本次投递")).toBeVisible();
     expect(screen.queryByText(/等待领取/)).not.toBeInTheDocument();
