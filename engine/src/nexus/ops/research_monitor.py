@@ -12,6 +12,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
 
 from nexus.agents.sol_price_authority import PRICE_ERRORS
+from nexus.monitoring.durable_sec_contracts import SecRefreshProof
 from nexus.monitoring.durable_sec_refreeze import SUPERSEDED as SEC_BATCH_SUPERSEDED
 from nexus.monitoring.installation import install_plan_from_output
 from nexus.monitoring.scanning import scan_account
@@ -381,15 +382,33 @@ async def refresh_configured_observations(
                 "provider_requests": None,
                 "model_requests": 0,
             }
-        if source == "disclosure" and results[source].get("status") in {"refreshed", "unchanged"}:
+        status = results[source].get("status")
+        if source == "disclosure" and status in {"refreshed", "unchanged", "partial"}:
             try:
                 from nexus.monitoring.durable_sec_host import prepare_registered_research
 
+                receipts = None
+                if status == "partial":
+                    items = results[source]["items"]
+                    if not isinstance(items, list):
+                        raise ValueError("SEC_RESEARCH_REFRESH_RECEIPT_INVALID")
+                    receipts = tuple(
+                        SecRefreshProof(
+                            instrument_id=UUID(item["instrument_id"]),
+                            operation_id=UUID(item["operation_id"]),
+                            receipt_id=UUID(item["receipt_id"]),
+                            snapshot_id=UUID(item["snapshot_id"]),
+                            snapshot_hash=item["snapshot_hash"],
+                        )
+                        for item in items
+                        if item["status"] == "refreshed" and "receipt_id" in item
+                    )
                 bridge = await prepare_registered_research(
                     settings,
                     account_id=settings.agent_paper_account_id,
                     calendar_authority_id=calendar_authority_id,
                     scheduled_at=bucket,
+                    confirmed_refreshes=receipts,
                 )
                 results[source]["research_bridge"] = bridge
                 bridge_incomplete = bridge.get("status") == "partial"

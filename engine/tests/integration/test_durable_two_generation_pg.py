@@ -663,6 +663,31 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                         scheduled_at=received.replace(minute=received.minute // 5 * 5),
                     )
                     assert checked.result == "true", checked.reason
+                    cutoff = received.replace(minute=received.minute // 5 * 5)
+                    original_counts = await row_ids()
+                    with pytest.raises(ValueError, match="DURABLE_SEC_RESEARCH_EVIDENCE_INVALID"):
+                        await bridge.prepare_durable_sec_research_batch(
+                            db,
+                            account_id=pointer.account_id,
+                            rule_id=rule.id,
+                            partial_refresh=(cutoff, uuid4()),
+                        )
+                    earlier = await bridge.prepare_durable_sec_research_batch(
+                        db,
+                        account_id=pointer.account_id,
+                        rule_id=rule.id,
+                        partial_refresh=(cutoff, capture.id),
+                    )
+                    assert earlier is not None and earlier.id == original_batch
+                    members = tuple(
+                        await db.scalars(
+                            select(SecEventResearchBinding.event_id).where(
+                                SecEventResearchBinding.batch_id == earlier.id
+                            )
+                        )
+                    )
+                    assert members == (event.id,)
+                    assert await row_ids() == original_counts
                     batch = await bridge.prepare_durable_sec_research_batch(
                         db, account_id=pointer.account_id, rule_id=rule.id
                     )

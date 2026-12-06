@@ -563,7 +563,7 @@ async def refresh_disclosure_observations(
                             "snapshot_hash": row.revision,
                             "provider_requests": collected["provider_requests"],
                         }
-                        await append_audit_event(
+                        receipt = await append_audit_event(
                             session,
                             actor_id="research-monitor",
                             action=RESULT,
@@ -572,6 +572,12 @@ async def refresh_disclosure_observations(
                             payload={**claim, **item},
                         )
                         result_ready = True
+                    if claim.get("durable_sec") is True and restricted_worker is None:
+                        item.update(
+                            instrument_id=str(instrument),
+                            operation_id=claim["operation_id"],
+                            receipt_id=str(receipt.id),
+                        )
                 except SQLAlchemyError:
                     # A database commit outcome is unknown; never fabricate a terminal result.
                     raise
