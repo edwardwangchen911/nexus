@@ -1,9 +1,9 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { DurableSecDiscovery } from "../../../app/components/durable-sec-discovery";
 import { ResearchPanel } from "../../../app/(protected)/research/[instrumentId]/page";
 import { researchData } from "./fixtures";
-import { disclosureMonitoring } from "./disclosure-monitoring-fixture";
+import { disclosureMonitoring, disclosureTrigger } from "./disclosure-monitoring-fixture";
 import type { components } from "../../../app/lib/generated/schema";
 import { runtimeContractSchemas } from "../../../app/lib/generated/runtime-contract";
 const at = "2026-11-17T03:00:00Z";
@@ -93,6 +93,28 @@ describe("durable SEC discovery facts", () => {
     expect(screen.getByText("首次发现时间")).toBeVisible();
     expect(screen.getByText(/未覆盖部分保持未知/)).toBeVisible();
     expect(fetch).not.toHaveBeenCalled(); fetch.mockRestore();
+  });
+  it("does not contradict a confirmed handset receipt in the matching plan history", () => {
+    const event = view.events[0];
+    const notice: components["schemas"]["DurableSecNoticeView"] = {
+      outbox_id: "00000000-0000-4000-8000-000000000099", status: "published", attempt_count: 1,
+      attempted_at: at, finished_at: at, server_result: "accepted",
+      device_result: "unknown", failure_reason: null,
+      handset_receipt: { status: "confirmed", confirmed_at: at },
+    };
+    render(<ResearchPanel state="partial" admission={null} submitting={false} notice={null}
+      replay={true} onRefresh={vi.fn()} onRun={vi.fn()} research={researchData({
+        durable_disclosure: { ...view, events: [{ ...event, notice }] },
+        disclosure_monitoring: disclosureMonitoring({ triggers: [
+          disclosureTrigger({ event_key: event.event_key, notification_status: "published" }),
+        ] }),
+      })} />);
+    fireEvent.click(screen.getByText(/查看最近.*项披露事件/));
+    const discovery = within(screen.getByRole("region", { name: "长期 SEC 公告发现" }));
+    const plan = within(screen.getByRole("region", { name: "SEC 披露监控记录" }));
+    expect(discovery.getByText("用户确认收到")).toBeVisible();
+    expect(plan.getByText("通知发布处理已完成")).toBeVisible();
+    expect(plan.queryByText(/设备送达状态未知/)).not.toBeInTheDocument();
   });
   it("does not infer no events from a missing check", () => {
     render(<DurableSecDiscovery discovery={{ ...view, latest_check: null }} />);
