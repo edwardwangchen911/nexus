@@ -44,6 +44,7 @@ async def test_observation_only_has_database_fences(migrated_database_url):
         ("new", "saturation-lost-ack"),
         ("new", "saturation-rollback"),
         ("new", "denial"),
+        ("new", "claim_slot_refused"),
         ("failed", "denial"),
         ("new", "other_rule_closed"),
         ("new", "other_rule_open"),
@@ -66,6 +67,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     from datetime import datetime, timedelta
     from hashlib import sha256
     from pathlib import Path
+    from threading import BoundedSemaphore
     from types import SimpleNamespace
     from uuid import uuid4
     from zoneinfo import ZoneInfo
@@ -78,6 +80,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     from nexus.api.durable_sec import read_durable_sec_view
     from nexus.audit.service import append_audit_event
     from nexus.jobs.models import job_input_hash
+    from nexus.market import object_store
     from nexus.monitoring import durable_sec_host as host
     from nexus.monitoring import durable_sec_storage as storage
     from nexus.monitoring.durable_sec_claims import claim_notice
@@ -122,7 +125,8 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         if hold in {"saturation", "saturation-lost-ack", "saturation-rollback"}
         else None
     )
-    controlled_clock = ack_clock or saturation_clock
+    refused_clock = DisposableClock(migrated_database_url) if hold == "claim_slot_refused" else None
+    controlled_clock = ack_clock or saturation_clock or refused_clock
     if controlled_clock is not None:
         migrated_database_url = controlled_clock.uncached_url(migrated_database_url)
     factory, store, captured, pointer, calls, client, invoke = await setup(
@@ -265,6 +269,8 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     reason="READ_PROBE_DEADLINE" if committed else probe.DENY_REASON,
                     pause_outcome=None if committed else "commit_unknown",
                 )
+                if refused_clock is not None:
+                    proof = proof.model_copy(update={"pause_outcome": "rejected"})
                 if saturation_clock is not None:
                     proof = proof.model_copy(
                         update={
@@ -621,6 +627,47 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     evidence_file.write_bytes(verified_bytes)
                     evidence_file.chmod(0o600)
             evidence_file.write_bytes(verified_bytes)
+        if refused_clock is not None:
+
+            def unexpected_read():
+                pytest.fail("slot refusal must happen before an object reader starts")
+
+            async def refused_identity(*_args):
+                return await object_store._run_object_io(unexpected_read)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(object_store, "_OBJECT_IO_GATE", BoundedSemaphore(0))
+                fault.setattr(host, "current_identity", refused_identity)
+                refused = await invoke(
+                    scheduled_at=bucket,
+                    calendar_id=calendar_id,
+                    restricted_worker=worker,
+                    expected_probe=expected_probe,
+                )
+            assert refused["items"] == [
+                {"status": "unknown", "reason": "SEC_BASELINE_SCOPE_UNAVAILABLE"}
+            ]
+            assert refused["provider_requests"] == refused["model_requests"] == 0
+            assert not calls
+            async with factory.begin() as session:
+                assert await session.scalar(select(SecDiscoveryCheck)) is None
+                assert (
+                    await session.scalar(
+                        select(AuditEvent).where(
+                            AuditEvent.action.in_((refresh.CLAIM, refresh.RESULT))
+                        )
+                    )
+                    is None
+                )
+                assert await probe.latest_probe_state(session, pointer.account_id) == expected_probe
+                later = bucket + timedelta(minutes=5, seconds=1)
+                now = await refused_clock.set(session, later, running=False)
+                heartbeat = await session.scalar(
+                    select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == worker)
+                )
+                heartbeat.seen_at = now
+            captured["clock"][0] = now
+            bucket = refresh._bucket(now)
         result = await invoke(
             scheduled_at=bucket,
             calendar_id=calendar_id,
