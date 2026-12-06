@@ -1,5 +1,5 @@
 import json
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import uuid4
@@ -14,24 +14,26 @@ from nexus.settings import EngineSettings
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "fault,restricted,continue_bucket",
+    "fault,restricted,exit_fails,continue_bucket",
     [
-        (ObjectIOSlotUnavailable(), False, True),
-        (ProviderObjectIOUnavailable("OBJECT_IO_DEADLINE_EXCEEDED"), False, True),
-        (ObjectIOSlotUnavailable(), True, True),
-        (ProviderObjectIOUnavailable("OBJECT_IO_SATURATED"), True, False),
-        (ProviderObjectIOUnavailable("OBJECT_IO_DEADLINE_EXCEEDED"), True, False),
+        (ObjectIOSlotUnavailable(), False, False, True),
+        (ProviderObjectIOUnavailable("OBJECT_IO_DEADLINE_EXCEEDED"), False, False, True),
+        (ObjectIOSlotUnavailable(), True, False, True),
+        (ObjectIOSlotUnavailable(), True, True, False),
+        (ProviderObjectIOUnavailable("OBJECT_IO_SATURATED"), True, False, False),
+        (ProviderObjectIOUnavailable("OBJECT_IO_DEADLINE_EXCEEDED"), True, False, False),
     ],
     ids=[
         "ordinary-no-slot",
         "ordinary-deadline",
         "restricted-no-slot",
+        "restricted-transaction-exit-failed",
         "restricted-unproven-no-slot",
         "restricted-deadline",
     ],
 )
 async def test_issuer_identity_unavailable_at_claim(
-    tmp_path, monkeypatch, fault, restricted, continue_bucket
+    tmp_path, monkeypatch, fault, restricted, exit_fails, continue_bucket
 ):
     account, unavailable, next_issuer, identity, capture_id = (uuid4() for _ in range(5))
     bucket = datetime(2026, 10, 9, 14, tzinfo=UTC)
@@ -49,6 +51,7 @@ async def test_issuer_identity_unavailable_at_claim(
     collected = []
     receipts = []
     discoveries = []
+    reached_fault = False
 
     async def noop(*args, **kwargs):
         return None
@@ -60,13 +63,21 @@ async def test_issuer_identity_unavailable_at_claim(
         return "active"
 
     async def unavailable_identity(*_args):
+        nonlocal reached_fault
+        reached_fault = True
         raise fault
+
+    @asynccontextmanager
+    async def begin():
+        yield
+        if reached_fault and exit_fails:
+            raise ValueError("synthetic transaction close failure")
 
     class Factory:
         kw = {"bind": SimpleNamespace(dispose=noop)}
 
         def __call__(self):
-            return nullcontext(SimpleNamespace(begin=nullcontext, scalar=clock))
+            return nullcontext(SimpleNamespace(begin=begin, scalar=clock))
 
     async def scope(*_args, **_kwargs):
         return bucket, (unavailable, next_issuer)
