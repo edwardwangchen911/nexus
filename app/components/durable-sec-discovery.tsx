@@ -14,7 +14,7 @@ const reasons = {
   coverage_incomplete: "覆盖依据尚不完整；独立可证的新增仍会单独核验，其余保持未知。",
   accepted_cutoff_unproven: "SEC 原件已核验，尚无完整受理截止证明。",
   coverage_conflict: "覆盖记录或公告元数据存在矛盾，受影响部分保持未知。",
-  source_stale: "本次原件已超过新鲜度要求。",
+  source_stale: "此前留存的原件已超过新鲜度要求。",
   collection_failed: "本轮 SEC 原件采集失败，暂时无法确认是否有新公告。",
   source_invalid: "原件或发行人身份未通过核验。",
   time_invalid: "原件接收时间或核对区间未通过核验。",
@@ -115,6 +115,7 @@ export function DurableSecDiscovery({ discovery, dailyProposal }: {
   dailyProposal?: DailyProposal | null;
 }): React.ReactElement {
   const check = discovery.latest_check;
+  const staleOriginals = check?.reason === "source_stale";
   const collection = discovery.latest_collection;
   const collectionSlot = Date.parse(collection?.scheduled_at ?? "");
   const checkSlot = Date.parse(check?.scheduled_at ?? "");
@@ -155,7 +156,9 @@ export function DurableSecDiscovery({ discovery, dailyProposal }: {
       {check.result === "unknown" ? <p>{reasons[check.reason ?? "evidence_unverified"]}不按“没有公告”处理。</p> : null}
       {check.coverage_details ? <div>
         {check.coverage_details.unread_history_files ? <p>另有 {check.coverage_details.unread_history_files} 份历史分片未纳入本次核验，不能据此给出完整范围的无新增结论。</p> : null}
-        <p>{check.coverage_details.invalid_rows ? `${check.coverage_details.invalid_rows} 行原件存在问题，受影响记录保持未知。` : "已核验原件没有发现坏行。"}</p>
+        <p>{check.coverage_details.invalid_rows
+          ? `${staleOriginals ? "此前留存的原件" : "已核验原件"}中有 ${check.coverage_details.invalid_rows} 行存在问题，受影响记录保持未知。`
+          : staleOriginals ? "此前留存的原件核验时未发现坏行。" : "已核验原件没有发现坏行。"}</p>
         {!check.coverage_details.coverage_start_known ? <p>本次覆盖起点尚未核验。</p> : null}
       </div> : null}
     </section> : <p>尚无可核验的已保存检查；不表示没有公告。</p>}
