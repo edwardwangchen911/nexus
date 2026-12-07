@@ -13,7 +13,13 @@ from sqlalchemy.sql.selectable import Exists
 
 from nexus.audit.service import append_audit_event
 from nexus.jobs.models import job_input_hash
-from nexus.ops.pending_probe import STAGES, ReadProbeDeadline, ReadProbeSaturation
+from nexus.ops.pending_probe import (
+    STAGES,
+    PauseWritePhase,
+    ReadProbeDeadline,
+    ReadProbeSaturation,
+    mark_pause_write,
+)
 from nexus.paper.manual_host_exit import valid_host_exit
 from nexus.paper.target_service import lock_portfolio_account
 from nexus.persistence.models.runtime import IdempotencyRecord, WorkerHeartbeat
@@ -504,9 +510,13 @@ async def publish_probe_state(
 ) -> ProbeState:
     from nexus.ops.monitor_probe_idle import require_monitor_probe_idle
 
+    mark_pause_write(PauseWritePhase.ACCOUNT_LOCK)
     await lock_portfolio_account(session, account_id)
+    mark_pause_write(PauseWritePhase.VERIFY_IDLE)
     await require_monitor_probe_idle(session, account_id)
+    mark_pause_write(PauseWritePhase.VERIFY_HOST)
     await _verified_host(session, worker=worker, started=started, version=version)
+    mark_pause_write(PauseWritePhase.CURRENT_STATE)
     old = await latest_probe_state(session, account_id)
     if isinstance(old, DeniedProbeState | MonitorOnlyState | SaturatedResearchOnlyState):
         # A real pause or resume cannot overwrite a deny-only witness.
@@ -540,6 +550,7 @@ async def publish_probe_state(
         if isinstance(old, ResearchOnlyState)
         else ProbeState.model_validate(data)
     )
+    mark_pause_write(PauseWritePhase.PRIMARY_WRITE)
     await _store_state(
         session,
         account_id,
@@ -814,7 +825,9 @@ async def publish_and_confirm_probe_state(
     try:
         async with asyncio.timeout(write_timeout), factory.begin() as session:
             if deadline is not None and allow_denial:
+                mark_pause_write(PauseWritePhase.ACCOUNT_LOCK)
                 await lock_portfolio_account(session, account_id)
+                mark_pause_write(PauseWritePhase.PRIOR_STATE)
                 previous = await latest_probe_state(session, account_id)
                 previous_read = True
             expected = await publish_probe_state(
@@ -825,9 +838,11 @@ async def publish_and_confirm_probe_state(
                 version=version,
                 deadline=deadline,
             )
+            mark_pause_write(PauseWritePhase.PRIMARY_COMMIT)
     except (SQLAlchemyError, OSError, TimeoutError, RuntimeError, ValueError) as error:
         if deadline is None or (expected is None and not previous_read):
             raise
+        mark_pause_write(PauseWritePhase.PRIMARY_READBACK)
         async with factory.begin() as reader:
             await reader.execute(text("SET TRANSACTION READ ONLY"))
             observed = await latest_probe_state(reader, account_id)
@@ -837,6 +852,7 @@ async def publish_and_confirm_probe_state(
             raise
         denial = None
         try:
+            mark_pause_write(PauseWritePhase.DENIAL_WRITE)
             async with factory.begin() as session:
                 denial = await publish_probe_denial(
                     session,
@@ -851,9 +867,11 @@ async def publish_and_confirm_probe_state(
                     if isinstance(error, ValueError) and error.args == (INVALID,)
                     else "commit_unknown",
                 )
+                mark_pause_write(PauseWritePhase.DENIAL_COMMIT)
         except (SQLAlchemyError, OSError, TimeoutError, RuntimeError, ValueError):
             if denial is None:
                 raise
+        mark_pause_write(PauseWritePhase.DENIAL_READBACK)
         async with factory.begin() as reader:
             await reader.execute(text("SET TRANSACTION READ ONLY"))
             if await latest_probe_state(reader, account_id) != denial:

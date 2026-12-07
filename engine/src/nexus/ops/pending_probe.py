@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import StrEnum
 from time import monotonic
 from uuid import UUID
 
@@ -107,6 +108,49 @@ class ProbeTrace:
 
 
 trace: ContextVar[ProbeTrace | None] = ContextVar("pending_probe", default=None)
+
+
+class PauseWritePhase(StrEnum):
+    ACCOUNT_LOCK = "account_lock"
+    PRIOR_STATE = "prior_state"
+    VERIFY_IDLE = "verify_idle"
+    VERIFY_HOST = "verify_host"
+    CURRENT_STATE = "current_state"
+    PRIMARY_WRITE = "primary_write"
+    PRIMARY_COMMIT = "primary_commit"
+    PRIMARY_READBACK = "primary_readback"
+    DENIAL_WRITE = "denial_write"
+    DENIAL_COMMIT = "denial_commit"
+    DENIAL_READBACK = "denial_readback"
+
+
+@dataclass
+class PauseWriteTrace:
+    started: float = field(default_factory=monotonic)
+    since: float = field(default_factory=monotonic)
+    phase: PauseWritePhase | None = None
+
+    def diagnostic(self) -> dict[str, str | int] | None:
+        if self.phase is None:
+            return None
+        end = monotonic()
+        return {
+            "phase": self.phase.value,
+            "phase_ms": int((end - self.since) * 1000),
+            "elapsed_ms": int((end - self.started) * 1000),
+        }
+
+
+pause_write_trace: ContextVar[PauseWriteTrace | None] = ContextVar(
+    "pause_write_trace", default=None
+)
+
+
+def mark_pause_write(phase: PauseWritePhase) -> None:
+    current = pause_write_trace.get()
+    if current is not None:
+        current.phase = phase
+        current.since = monotonic()
 
 
 def probe_stage(stage: str) -> None:
