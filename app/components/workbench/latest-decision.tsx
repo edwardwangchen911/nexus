@@ -42,16 +42,23 @@ export function LatestDecision({ cycle, orders, recordLabel, emptyLabel = "尚�
           <time className="numeric-data" dateTime={cycle.decision_time}>决策时间 {formatDisplayTime(cycle.decision_time)}</time>
         </div>
       </header>
-      <div className="workbench-decision__gates">
-        <div data-tone={risk.tone}><ShieldCheck aria-hidden="true" size={18} /><span><small>风控检查</small><strong>{risk.label}</strong></span></div>
-        <div data-tone={execution?.tone ?? "warning"}><ArrowRight aria-hidden="true" size={18} /><span><small>执行结果</small><strong>{noOrderDeferred ? "未生成模拟订单" : execution?.label ?? "暂不可核对"}</strong></span></div>
-      </div>
-      {decision.summary.key === "decision_recorded" ? null : (
-        <div className="workbench-decision__summary">
-          <Bot aria-hidden="true" size={24} />
-          <div><strong>{deferred && decision.candidates.length ? `${decision.candidates.length} 只标的暂缓` : decision.summary.label}</strong><p>{deferred ? "研究已完成，逐只查看缺口和复核条件。" : decision.summary.detail}</p></div>
+      {deferred ? (
+        <div className="workbench-decision__deferred">
+          <div><small>本轮判断</small><strong>{decision.candidates.length ? `${decision.candidates.length} 只标的暂缓` : "暂缓决策"}</strong></div>
+          <div><small>执行结果</small><strong>{noOrderDeferred ? "未生成模拟订单" : execution?.label ?? "暂不可核对"}</strong></div>
         </div>
-      )}
+      ) : <>
+        <div className="workbench-decision__gates">
+          <div data-tone={risk.tone}><ShieldCheck aria-hidden="true" size={18} /><span><small>风控检查</small><strong>{risk.label}</strong></span></div>
+          <div data-tone={execution?.tone ?? "warning"}><ArrowRight aria-hidden="true" size={18} /><span><small>执行结果</small><strong>{execution?.label ?? "暂不可核对"}</strong></span></div>
+        </div>
+        {decision.summary.key === "decision_recorded" ? null : (
+          <div className="workbench-decision__summary">
+            <Bot aria-hidden="true" size={24} />
+            <div><strong>{decision.summary.label}</strong><p>{decision.summary.detail}</p></div>
+          </div>
+        )}
+      </>}
       {!deferred && decision.candidates.length > 0 ? (
         <ul className="workbench-candidates" aria-label="决策候选">
           {decision.candidates.map((candidate) => (
