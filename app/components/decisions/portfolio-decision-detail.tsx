@@ -3,6 +3,7 @@ import { formatDisplayTime } from "../../lib/display-format";
 import { cycleDecisionPresentation, executionPresentation } from "../../lib/product-status";
 import type { components } from "../../lib/generated/schema";
 import { Badge } from "../ui/badge";
+import { DeferredResearch } from "./deferred-research";
 import { instrumentLabel, TargetComparison } from "./target-comparison";
 
 type Detail = components["schemas"]["AgentPaperManagementCycleResponse"];
@@ -65,7 +66,9 @@ export function PortfolioDecisionDetail({ detail, paperHref }: { detail: Detail;
   const OutcomeIcon = outcomeIcons[outcome.tone];
   const execution = executionPresentation(detail.cycle, detail.orders);
   const executionLabel = execution.key === "unknown" ? "结果未知" : execution.label;
-  const orderLabel = activation?.target_version_id && activation.result_code === "NO_ORDER_REQUIRED" ? "本轮无需下单"
+  const noOrderDeferred = detail.cycle.result_code === "PORTFOLIO_ASSESSMENT_DEFERRED" && execution.key === "no_order";
+  const orderLabel = noOrderDeferred ? "未生成模拟订单"
+    : activation?.target_version_id && activation.result_code === "NO_ORDER_REQUIRED" ? "本轮无需下单"
     : activation?.result_code === "TARGET_ACTIVATION_BLOCKED" ? "未建立调整计划"
     : detail.historical_source ? "归档记录，仅供回看" : executionLabel;
   const planLink = detail.blocking_plan ? "查看前序调整计划" : "查看调整计划";
@@ -73,6 +76,8 @@ export function PortfolioDecisionDetail({ detail, paperHref }: { detail: Detail;
     : activation?.target_version_id ? "已关联目标"
     : activation?.result_code === "TARGET_ACTIVATION_BLOCKED" || detail.blocker?.category === "resource_occupied" ? "未生效" : "已记录";
   const choices = synthesis?.choices ?? [];
+  const deferred = choices.filter((choice) => choice.action === "defer");
+  const otherChoices = choices.filter((choice) => choice.action !== "defer");
   const cashRationale = synthesis?.cash_rationale;
 
   return (
@@ -100,6 +105,7 @@ export function PortfolioDecisionDetail({ detail, paperHref }: { detail: Detail;
           </div>
         </dl>
         <footer className="portfolio-decision__context">
+          <span className="numeric-data">交易日 {detail.cycle.decision_session}</span>
           <span>决策时间 <time dateTime={detail.cycle.decision_time}>{formatDisplayTime(detail.cycle.decision_time)}</time></span>
           {plan ? (
             <span className="portfolio-decision__plan">
@@ -130,29 +136,33 @@ export function PortfolioDecisionDetail({ detail, paperHref }: { detail: Detail;
         </aside>
       ) : null}
 
-      <section className="portfolio-judgment" aria-label="本轮投资判断">
+      <section className={deferred.length ? "portfolio-judgment portfolio-judgment--deferred" : "portfolio-judgment"} aria-label="本轮投资判断">
         <h2>本轮投资判断</h2>
-        {choices.length ? (
+        {otherChoices.length ? (
           <ul>
-            {choices.map((choice) => (
+            {otherChoices.map((choice) => (
               <li key={choice.instrument_id}>
                 <strong>{instrumentLabel(detail, choice.instrument_id)}</strong>
                 <Badge variant="secondary">{actions[choice.action]}</Badge>
               </li>
             ))}
           </ul>
-        ) : <p>{synthesis ? "本轮未记录逐只标的的判断。" : "本轮没有可展示的组合层面研究判断。"}</p>}
+        ) : deferred.length ? null : <p>{synthesis ? "本轮未记录逐只标的的判断。" : "本轮没有可展示的组合层面研究判断。"}</p>}
+        {deferred.map((choice) => {
+          const binding = detail.security_research?.find((item) => item.instrument_id === choice.instrument_id);
+          return <DeferredResearch key={`${detail.cycle.cycle_id}:${choice.instrument_id}:${binding?.research_run_id ?? ""}`} binding={binding} choice={choice} symbol={instrumentLabel(detail, choice.instrument_id)} />;
+        })}
       </section>
 
       {active || proposal ? <TargetComparison detail={detail} /> : null}
 
-      {choices.length || cashRationale ? (
+      {otherChoices.length || cashRationale ? (
         <section className="portfolio-report__panel portfolio-evidence" aria-label="投资依据与风险">
           <header className="portfolio-report__heading">
             <ScanSearch aria-hidden="true" size={19} />
             <h2>投资依据与风险</h2>
           </header>
-          {choices.map((choice) => (
+          {otherChoices.map((choice) => (
             <article className="portfolio-evidence__item" key={choice.instrument_id}>
               <header>
                 <h3>{instrumentLabel(detail, choice.instrument_id)}</h3>
