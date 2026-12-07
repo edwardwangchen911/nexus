@@ -41,16 +41,42 @@ for (const viewport of [{ width: 1280, height: 910 }, { width: 390, height: 844 
     await page.emulateMedia({ reducedMotion: "reduce" });
     await installFixtures(page, []);
     await page.route(`**/api/v1/paper/management/cycles/${agentPaperCycle.cycle_id}`, (route) => route.fulfill({ json: { data: managementDetail, meta: meta() } }));
-    await page.goto(`/decisions/${agentPaperCycle.cycle_id}`);
+    if (viewport.width === 1280) {
+      await page.goto("/workspace");
+      const latest = page.getByRole("region", { name: "最新决策" });
+      const candidate = latest.getByRole("list", { name: "决策候选" }).getByRole("listitem");
+      const explanation = candidate.locator("details > p");
+      await expect(candidate.getByText("AAPL")).toBeVisible();
+      await expect(explanation).toBeHidden();
+      await candidate.getByText("AAPL").click();
+      await expect(explanation).toBeVisible();
+      await latest.getByRole("link", { name: "查看完整决策" }).click();
+    } else {
+      await page.goto(`/decisions/${agentPaperCycle.cycle_id}`);
+    }
     const conclusion = page.getByRole("note", { name: "目标生效结论" });
-    await expect(conclusion).toContainText("目标 V7 继续生效");
-    await expect(conclusion).toContainText("提案 …0008");
-    await expect(page.getByRole("table", { name: "确定性目标对照" })).toContainText("标的 …0009");
+    await expect(conclusion).toContainText("本轮提案未生效");
+    await expect(conclusion).toContainText("目标 V7");
+    await expect(conclusion.getByRole("link", { name: "查看前序调整计划" })).toHaveAttribute("href", /\/paper\?plan=/);
     const table = page.getByRole("table", { name: "确定性目标对照" });
+    await expect(table).toContainText("标的 …0009");
+    await expect(table.getByRole("row", { name: /标的 .*0009/ })).toContainText("提案新增配置");
     expect((await conclusion.boundingBox())!.y).toBeLessThan((await table.boundingBox())!.y);
     await expect(table).toContainText("不更新研究有效期");
-    const disclosure = page.getByText("查看政策版本与证据依据", { exact: true });
-    await disclosure.focus(); await page.keyboard.press("Enter");
+    await expect(table.getByRole("columnheader", { name: "当前目标 V7" })).toBeAttached();
+
+    const choice = page.locator(".portfolio-choice summary").filter({ hasText: "拟纳入" });
+    await expect(page.getByText("估值可能回落。")).toBeHidden();
+    await choice.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByText("估值可能回落。")).toBeVisible();
+    await page.keyboard.press("Enter");
+    await expect(page.getByText("估值可能回落。")).toBeHidden();
+
+    const disclosure = page.getByText("查看政策版本与原始记录", { exact: true });
+    await expect(page.getByText("提案有效期", { exact: true })).toBeHidden();
+    await disclosure.focus();
+    await page.keyboard.press("Enter");
     await expect(page.getByText("提案有效期", { exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await assertReleaseAccessibility(page);

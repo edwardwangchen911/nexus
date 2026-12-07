@@ -59,8 +59,8 @@ export function DecisionDetailPanel({ state, detail, onRefresh }: { state: DataS
     {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
     <a className="decision-detail-page__back" href="/decisions"><ArrowLeft aria-hidden="true" size={16} />返回决策记录</a>
     <header className="decision-detail-hero">
-      <div><p className="eyebrow">DECISION EVIDENCE LEDGER</p><h1>{management ? "组合决策详情" : primary ? `${primary.label} · ${primary.symbol}` : decision?.summary.label ?? "决策详情"}</h1><p>{management ? "核对本轮组合取舍、确定性配置与目标生效依据。" : primary?.detail ?? decision?.summary.detail ?? "读取已保存的周期事实。"}</p></div>
-      <div className="page-actions"><span className="mode-badge">内部模拟</span><span className="state-chip" data-state={state}>{dataStateLabels[state]}</span><button className="button button--quiet" type="button" onClick={onRefresh}><RefreshCw aria-hidden="true" size={17} />刷新记录</button></div>
+      <div>{management ? null : <p className="eyebrow">DECISION EVIDENCE LEDGER</p>}<h1>{management ? "组合决策详情" : primary ? `${primary.label} · ${primary.symbol}` : decision?.summary.label ?? "决策详情"}</h1>{management ? null : <p>{primary?.detail ?? decision?.summary.detail ?? "读取已保存的周期事实。"}</p>}</div>
+      <div className="page-actions"><span className="mode-badge">内部模拟</span><span className="state-chip" data-state={state}>{management && state === "ready" ? "记录已读取" : dataStateLabels[state]}</span><button className="button button--quiet" type="button" onClick={onRefresh}><RefreshCw aria-hidden="true" size={17} />刷新记录</button></div>
       {detail ? <dl><div><dt>决策时间</dt><dd className="numeric-data">{formatDisplayTime(detail.cycle.decision_time)}</dd></div><div><dt>周期 ID</dt><dd className="numeric-data">{detail.cycle.cycle_id}</dd></div><div><dt>执行结论</dt><dd>{resultUnknown ? "结果未知" : execution?.label}</dd></div></dl> : null}
     </header>
     {hasFacts && detail?.cycle.status === "unavailable" && detail.cycle.result_code === "RESEARCH_ADMISSION_UNAVAILABLE" && detail.cycle.admission_failure ? <AdmissionFailureNotice cycle={detail.cycle} /> : null}
