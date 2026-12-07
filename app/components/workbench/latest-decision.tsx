@@ -27,6 +27,8 @@ export function LatestDecision({ cycle, orders, historical = false, emptyLabel =
   const decision = cycleDecisionPresentation(cycle);
   const risk = riskPresentation(cycle);
   const execution = orders ? executionPresentation(cycle, orders.filter((order) => cycle.order_ids.includes(order.order_id))) : null;
+  const deferred = cycle.status === "completed" && cycle.result_code === "PORTFOLIO_ASSESSMENT_DEFERRED";
+  const noOrderDeferred = deferred && execution?.key === "no_order";
   const tradeDay = /^\d{4}-\d{2}-\d{2}$/.test(cycle.decision_session) ? cycle.decision_session : "未核对";
   return (
     <section className="workbench-panel workbench-decision" aria-label="最新决策">
@@ -42,15 +44,15 @@ export function LatestDecision({ cycle, orders, historical = false, emptyLabel =
       </header>
       <div className="workbench-decision__gates">
         <div data-tone={risk.tone}><ShieldCheck aria-hidden="true" size={18} /><span><small>风控检查</small><strong>{risk.label}</strong></span></div>
-        <div data-tone={execution?.tone ?? "warning"}><ArrowRight aria-hidden="true" size={18} /><span><small>执行结果</small><strong>{execution?.label ?? "暂不可核对"}</strong></span></div>
+        <div data-tone={execution?.tone ?? "warning"}><ArrowRight aria-hidden="true" size={18} /><span><small>执行结果</small><strong>{noOrderDeferred ? "未生成模拟订单" : execution?.label ?? "暂不可核对"}</strong></span></div>
       </div>
       {decision.summary.key === "decision_recorded" ? null : (
         <div className="workbench-decision__summary">
           <Bot aria-hidden="true" size={24} />
-          <div><strong>{decision.summary.label}</strong><p>{decision.summary.detail}</p></div>
+          <div><strong>{deferred && decision.candidates.length ? `${decision.candidates.length} 只标的暂缓` : decision.summary.label}</strong><p>{deferred ? "研究已完成，逐只查看缺口和复核条件。" : decision.summary.detail}</p></div>
         </div>
       )}
-      {decision.candidates.length > 0 ? (
+      {!deferred && decision.candidates.length > 0 ? (
         <ul className="workbench-candidates" aria-label="决策候选">
           {decision.candidates.map((candidate) => (
             <li key={candidate.instrumentId} data-tone={candidate.tone}>

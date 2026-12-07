@@ -275,7 +275,7 @@ test("partial assessment closes without execution through normal BFF and pages",
       await expect(latestRegion.getByText(`交易日 ${recent.decision_session}`, { exact: true })).toBeVisible();
       await expect(latestRegion.getByRole("link", { name: "查看完整决策" })).toHaveAttribute("href", `/decisions/${recent.cycle_id}`);
       if (recent.cycle_id === id) {
-        await expect(latestRegion.getByText("暂缓执行", { exact: true })).toBeVisible();
+        await expect(latestRegion.getByText("未生成模拟订单", { exact: true })).toBeVisible();
       }
       expect(currentData.session.decision_session).not.toBe(original.cycle.decision_session);
     } else {
