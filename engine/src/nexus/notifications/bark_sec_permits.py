@@ -1,7 +1,7 @@
 """Prospective permissions for the dedicated SEC Bark sender."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from re import fullmatch
 from uuid import UUID
 
@@ -17,6 +17,8 @@ from nexus.paper.host_probe_state import (
     BARK_HOLD_ROUTE,
     BARK_SEND_SCOPE,
     HostSendBlocked,
+    MonitorOnlyState,
+    latest_probe_state,
     require_bark_sec_host_send,
 )
 from nexus.persistence.models.runtime import IdempotencyRecord, OutboxEvent
@@ -24,6 +26,9 @@ from nexus.persistence.models.sec_monitor import (
     BarkSecNoticeBinding,
     BarkSecNoticePermit,
     BarkSecNoticeRevocation,
+    BarkSecObservationEnable,
+    BarkSecObservationNotice,
+    SecDiscoveryCheck,
     SecDiscoveryEvent,
     SecMonitorRule,
     SecMonitorRuleState,
@@ -155,6 +160,97 @@ def prospective_notice_condition(consumer: BarkSecConsumer) -> ColumnElement[boo
     )
 
 
+async def enable_observation_notices(
+    session: AsyncSession, *, permit_id: UUID, effective_at: datetime
+) -> BarkSecObservationEnable:
+    """Activate an additional origin for this exact permit, without issuing a new permit."""
+    await _fence_change(session)
+    await session.execute(text("SET LOCAL transaction_timeout='8s'"))
+    effective_at = require_utc(effective_at)
+    prior = await session.get(BarkSecObservationEnable, permit_id)
+    if prior is not None:
+        if prior.effective_at != effective_at:
+            raise ValueError(SCOPE_INVALID)
+        return prior
+    permit = await session.get(BarkSecNoticePermit, permit_id)
+    if permit is None or await read_active_permit(session, rule_id=permit.rule_id) != permit:
+        raise ValueError(SCOPE_INVALID)
+    if not await _clock(session) + timedelta(seconds=30) <= effective_at < permit.expires_at:
+        raise ValueError(SCOPE_INVALID)
+    enabled = BarkSecObservationEnable(permit_id=permit.id, effective_at=effective_at)
+    session.add(enabled)
+    await session.flush()
+    return enabled
+
+
+async def read_observation_enable(
+    session: AsyncSession, rule_id: UUID
+) -> BarkSecObservationEnable | None:
+    if session.in_nested_transaction():
+        return None
+    enables = (
+        await session.scalars(
+            select(BarkSecObservationEnable)
+            .join(BarkSecNoticePermit, BarkSecNoticePermit.id == BarkSecObservationEnable.permit_id)
+            .where(
+                BarkSecNoticePermit.rule_id == rule_id,
+                BarkSecObservationEnable.effective_at < func.pg_catalog.transaction_timestamp(),
+                BarkSecNoticePermit.expires_at > func.pg_catalog.clock_timestamp(),
+                ~exists().where(BarkSecNoticeRevocation.permit_id == BarkSecNoticePermit.id),
+            )
+            .limit(2)
+        )
+    ).all()
+    return enables[0] if len(enables) == 1 else None
+
+
+async def stage_observation_notice(
+    session: AsyncSession,
+    *,
+    discovery: SecDiscoveryEvent,
+    check: SecDiscoveryCheck,
+    enable: BarkSecObservationEnable,
+    outbox_id: UUID,
+) -> bool:
+    """Stage the origin proof before the original claim/outbox/binding are inserted."""
+    if session.in_nested_transaction() or discovery.observation_receipt_id is None:
+        return False
+    try:
+        await require_bark_sec_send_fence(session)
+        state = await latest_probe_state(session, discovery.account_id)
+        if not isinstance(state, MonitorOnlyState):
+            return False
+        await require_bark_sec_host_send(
+            session, discovery.account_id, monitor_operation_id=state.operation_id
+        )
+    except HostSendBlocked:
+        return False
+    permit = await read_active_permit(session, rule_id=discovery.rule_id)
+    rule = await session.get(SecMonitorRule, discovery.rule_id)
+    entry = SecIndexEntry.model_validate(discovery.entry)
+    if (
+        permit is None
+        or rule is None
+        or enable.permit_id != permit.id
+        or not max(rule.effective_at, permit.effective_at, enable.effective_at)
+        < entry.accepted_at
+        <= discovery.first_seen_at
+        or await _clock(session) >= permit.expires_at
+    ):
+        return False
+    session.add(
+        BarkSecObservationNotice(
+            discovery_id=discovery.id,
+            outbox_id=outbox_id,
+            permit_id=permit.id,
+            check_id=check.id,
+            host_operation_id=UUID(state.operation_id),
+        )
+    )
+    await session.flush()
+    return True
+
+
 async def require_prospective_sec_notice(
     session: AsyncSession, outbox: OutboxEvent, consumer: BarkSecConsumer
 ) -> None:
@@ -167,7 +263,7 @@ async def require_prospective_sec_notice(
     if binding is None or binding.discovery_id != outbox.aggregate_id:
         raise HostSendBlocked(SCOPE_INVALID)
     original = await session.get(SecDiscoveryEvent, binding.discovery_id)
-    if original is None or original.observation_receipt_id is not None:
+    if original is None:
         raise HostSendBlocked(SCOPE_INVALID)
     rule = await session.get(SecMonitorRule, original.rule_id)
     permit = await read_active_permit(session, rule_id=original.rule_id)
@@ -201,7 +297,24 @@ async def require_prospective_sec_notice(
         or not original.first_seen_at <= binding.created_at < permit.expires_at
     ):
         raise HostSendBlocked(SCOPE_INVALID)
-    await require_bark_sec_host_send(session, original.account_id)
+    monitor_operation_id = None
+    if original.observation_receipt_id is not None:
+        proof = await session.get(BarkSecObservationNotice, original.id)
+        enabled = await session.get(BarkSecObservationEnable, permit.id)
+        if (
+            proof is None
+            or enabled is None
+            or (proof.outbox_id, proof.permit_id) != (outbox.id, permit.id)
+            or proof.created_at != binding.created_at
+            or not max(rule.effective_at, permit.effective_at, enabled.effective_at)
+            < entry.accepted_at
+            <= original.first_seen_at
+        ):
+            raise HostSendBlocked(SCOPE_INVALID)
+        monitor_operation_id = str(proof.host_operation_id)
+    await require_bark_sec_host_send(
+        session, original.account_id, monitor_operation_id=monitor_operation_id
+    )
     if await _clock(session) >= permit.expires_at:
         raise HostSendBlocked(SCOPE_INVALID)
 
@@ -242,6 +355,23 @@ async def bind_prospective_notice(
     session.add(
         BarkSecNoticeBinding(
             outbox_id=outbox_id, discovery_id=discovery.id, permit_id=permit.id, created_at=now
+        )
+    )
+    await session.flush()
+
+
+async def bind_observation_notice(
+    session: AsyncSession, discovery_id: UUID, outbox_id: UUID
+) -> None:
+    proof = await session.get(BarkSecObservationNotice, discovery_id)
+    if proof is None or proof.outbox_id != outbox_id:
+        raise ValueError(SCOPE_INVALID)
+    session.add(
+        BarkSecNoticeBinding(
+            outbox_id=outbox_id,
+            discovery_id=discovery_id,
+            permit_id=proof.permit_id,
+            created_at=proof.created_at,
         )
     )
     await session.flush()
