@@ -612,6 +612,8 @@ async def inspect_agent_paper_candidate_static_readiness(
     return {
         "status": "ready_static" if static_ready else "blocked",
         "decision_session": calendar.session.isoformat(),
+        "market_open_at": calendar.market_open_at.isoformat(),
+        "scheduled_decision_at": scheduled_slot.isoformat(),
         "prior_session": prior_session.isoformat(),
         "current_session": calendar.local_date.isoformat(),
         "scheduled_trigger": scheduled_trigger,

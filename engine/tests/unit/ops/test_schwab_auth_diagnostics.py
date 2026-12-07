@@ -100,8 +100,9 @@ def test_local_readiness_never_claims_remote_authentication(tmp_path, current):
     ("runtime", "ambient_key"),
     [(None, False), ("codex_sdk", False), ("responses", False), ("responses", True)],
 )
+@pytest.mark.parametrize("known_rejected", [False, True])
 def test_readiness_cli_separates_static_success_from_expired_local_auth(
-    tmp_path, monkeypatch, capsys, runtime, ambient_key
+    tmp_path, monkeypatch, capsys, runtime, ambient_key, known_rejected
 ):
     from nexus.ops import agent_paper_readiness as readiness
 
@@ -116,6 +117,14 @@ def test_readiness_cli_separates_static_success_from_expired_local_auth(
     oauth.save_schwab_token(tmp_path, TOKEN)
     token_file = tmp_path / ".secrets/nexus-schwab-local/tokens.json"
     before = token_file.read_bytes()
+    if known_rejected:
+        oauth._save_refresh_rejection(
+            tmp_path,
+            TOKEN,
+            CONFIG,
+            oauth.SchwabOAuthError("SCHWAB_OAUTH_REFRESH_HTTP_400"),
+            now=NOW,
+        )
     if ambient_key:
         monkeypatch.setenv("OPENAI_API_KEY", "unused-fixture-key")
     else:
@@ -132,6 +141,7 @@ def test_readiness_cli_separates_static_success_from_expired_local_auth(
             "NEXUS_AGENT_PAPER_CANDIDATE_BATCH_ID": "00000000-0000-0000-0000-000000000002",
         },
     )
+    monkeypatch.setattr(oauth, "load_schwab_app_config", lambda *args: CONFIG)
 
     async def inspect(settings, **kwargs):
         assert settings.openai_api_key is None
@@ -139,23 +149,55 @@ def test_readiness_cli_separates_static_success_from_expired_local_auth(
             assert settings.agent_runtime_mode == "fixture"
         return {
             "status": "ready_static",
+            "market_open_at": (NOW + timedelta(hours=7)).isoformat(),
+            "scheduled_decision_at": (NOW + timedelta(hours=7, minutes=30)).isoformat(),
             "window_evidence_status": "not_evaluated",
             "external_requests": 0,
         }
 
     monkeypatch.setattr(readiness, "_inspect", inspect)
-    assert readiness.main(["--repo-root", str(tmp_path)]) == 0
+    assert readiness.main(["--repo-root", str(tmp_path)]) == int(known_rejected)
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "ready_static"
     assert result["window_evidence_status"] == "not_evaluated"
     assert result["external_requests"] == 0
-    assert result["authentication"] == {
-        "local_access_token": "refresh_required",
-        "reason_code": "SCHWAB_OAUTH_ACCESS_TOKEN_EXPIRED",
-        "remote_authentication": "not_checked",
-        "market_window_evidence": "not_evaluated",
-    }
+    authentication = result["authentication"]
+    assert authentication["local_access_token"] == "refresh_required"
+    assert authentication["market_window_evidence"] == "not_evaluated"
+    assert authentication["opening_access_token"] == "refresh_required"
+    assert authentication["scheduled_decision_access_token"] == "refresh_required"
+    if known_rejected:
+        assert authentication["remote_authentication"] == "known_rejected"
+        assert authentication["reason_code"] == "SCHWAB_OAUTH_REFRESH_PREVIOUSLY_REJECTED"
+        assert authentication["oauth_error_code"] == "unknown"
+    else:
+        assert authentication["remote_authentication"] == "not_checked"
+        assert authentication["reason_code"] == "SCHWAB_OAUTH_ACCESS_TOKEN_EXPIRED"
     assert token_file.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("open_in_minutes", "expected"),
+    [(24, "current"), (25, "refresh_required"), (30, "refresh_required"), (0, "not_upcoming")],
+)
+def test_readiness_projects_local_access_to_open(tmp_path, open_in_minutes, expected):
+    from nexus.ops.agent_paper_readiness import _schwab_authentication
+
+    expires_at = NOW + timedelta(minutes=30)
+    oauth.save_schwab_token(
+        tmp_path, oauth.SchwabOAuthToken("fake-access", "fake-refresh", NOW, expires_at)
+    )
+    result = _schwab_authentication(
+        tmp_path,
+        {},
+        now=NOW,
+        market_open_at=NOW + timedelta(minutes=open_in_minutes),
+        scheduled_decision_at=NOW + timedelta(minutes=open_in_minutes + 30),
+    )
+    assert result["local_access_token"] == "current"
+    assert result["opening_access_token"] == expected
+    assert result["scheduled_decision_access_token"] == "refresh_required"
+    assert result["remote_authentication"] == "not_checked"
 
 
 @pytest.mark.parametrize(

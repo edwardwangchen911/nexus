@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
@@ -12,6 +13,7 @@ from sqlalchemy import func, select, text
 from nexus.ops.agent_paper_once import _validate_local_database
 from nexus.ops.fosun_local import load_local_environment, local_read_settings
 from nexus.ops.local_stack import LocalStackConfigurationError, _validate_local_env
+from nexus.ops.schwab_market_stream import TOKEN_REFRESH_WINDOW
 from nexus.paper.candidate_batch import inspect_agent_paper_candidate_static_readiness
 from nexus.persistence.session import session_factory
 from nexus.providers.market.schwab_oauth import inspect_schwab_token_readiness
@@ -36,6 +38,32 @@ async def _inspect(
         await factory.kw["bind"].dispose()
 
 
+def _schwab_authentication(
+    root: Path,
+    environment: Mapping[str, str],
+    *,
+    now: datetime,
+    market_open_at: datetime,
+    scheduled_decision_at: datetime,
+) -> dict[str, str | None]:
+    result = inspect_schwab_token_readiness(root, now=now, process_environment=environment)
+    expires_at = result["local_access_expires_at"]
+    expiry = datetime.fromisoformat(expires_at) if expires_at is not None else None
+    for field, target in (
+        ("opening_access_token", market_open_at),
+        ("scheduled_decision_access_token", scheduled_decision_at),
+    ):
+        if now >= target:
+            result[field] = "not_upcoming"
+        elif expiry is None:
+            result[field] = "unknown"
+        elif expiry - target <= TOKEN_REFRESH_WINDOW:
+            result[field] = "refresh_required"
+        else:
+            result[field] = "current"
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="nexus-engine-agent-paper-readiness")
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
@@ -50,7 +78,14 @@ def main(argv: list[str] | None = None) -> int:
         account_id = UUID(environment.get("NEXUS_AGENT_PAPER_ACCOUNT_ID", ""))
         batch_id = UUID(environment.get("NEXUS_AGENT_PAPER_CANDIDATE_BATCH_ID", ""))
         result = asyncio.run(_inspect(settings, account_id=account_id, batch_id=batch_id))
-        result["authentication"] = inspect_schwab_token_readiness(root, now=datetime.now(UTC))
+        authentication = _schwab_authentication(
+            root,
+            environment,
+            now=datetime.now(UTC),
+            market_open_at=datetime.fromisoformat(str(result["market_open_at"])),
+            scheduled_decision_at=datetime.fromisoformat(str(result["scheduled_decision_at"])),
+        )
+        result["authentication"] = authentication
     except (KeyError, TypeError, ValueError, LocalStackConfigurationError):
         print(json.dumps({"status": "blocked", "error_code": "AGENT_PAPER_READINESS_INVALID"}))
         return 1
@@ -58,7 +93,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "blocked", "error_code": "AGENT_PAPER_READINESS_UNAVAILABLE"}))
         return 1
     print(json.dumps(result, sort_keys=True))
-    return 0 if result["status"] == "ready_static" else 1
+    return (
+        0
+        if (
+            result["status"] == "ready_static"
+            and authentication["remote_authentication"] != "known_rejected"
+        )
+        else 1
+    )
 
 
 if __name__ == "__main__":
