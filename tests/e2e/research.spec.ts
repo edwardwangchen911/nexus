@@ -112,7 +112,7 @@ test("restricted SEC discovery stays visible through a later failed collection",
   await page.goto(`/research/${instrumentId}?run_id=${runId}`);
   const region = page.getByRole("region", { name: "长期 SEC 公告发现" });
   await expect(region.getByText(/新公告 · 部分覆盖/)).toBeVisible();
-  await expect(region.getByText("仅记录公告发现，未触发通知或研究。")).toBeVisible();
+  await expect(region.getByText("已记录公告发现，未取得研究处理资格。")).toBeVisible();
   await page.getByRole("button", { name: "重新读取", exact: true }).click();
   await expect(region.getByText(/本轮 SEC 原件采集失败/)).toBeVisible();
   await expect(region.getByRole("heading", { name: "8-K · 0000123456-26-000099" })).toBeVisible();

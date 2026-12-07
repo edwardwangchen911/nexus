@@ -343,7 +343,11 @@ async def _host_send_fence(session: AsyncSession, account_id: UUID) -> None:
 
 
 async def require_bark_sec_host_send(
-    session: AsyncSession, account_id: UUID, *, research_operation_id: str | None = None
+    session: AsyncSession,
+    account_id: UUID,
+    *,
+    research_operation_id: str | None = None,
+    monitor_operation_id: str | None = None,
 ) -> None:
     """Verify host health for a scoped Bark send, optionally pinning a research activation."""
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -353,6 +357,10 @@ async def require_bark_sec_host_send(
         state = await latest_probe_state(session, account_id)
         if research_operation_id is not None and (
             not isinstance(state, ResearchOnlyState) or state.operation_id != research_operation_id
+        ):
+            raise ValueError(PAUSED)
+        if monitor_operation_id is not None and (
+            not isinstance(state, MonitorOnlyState) or state.operation_id != monitor_operation_id
         ):
             raise ValueError(PAUSED)
         if isinstance(state, MonitorOnlyState):

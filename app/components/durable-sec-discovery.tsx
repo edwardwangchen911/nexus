@@ -28,7 +28,7 @@ const noticeStatuses = {
   dead_letter: "发送尝试已结束",
 } satisfies Record<Notice["status"], string>;
 const researchStatuses = {
-  observation_only: "仅记录公告发现，未触发通知或研究。",
+  observation_only: "已记录公告发现，未取得研究处理资格。",
   no_receipt: "暂无逐事件处理回执。",
   bound: "已关联增量材料，暂无逐事件处理回执。",
   increment_failed: "原增量研究失败，暂无逐事件处理回执。",
@@ -179,9 +179,8 @@ export function DurableSecDiscovery({ discovery, dailyProposal }: {
             {formatDisplayTime(event.preparation_rejection.rejected_at)}
           </time></p>
         </> : event.research_status ? <p>{researchStatuses[event.research_status]}</p> : null}
-        {event.research_status !== "observation_only"
-          ? event.notice ? <NoticeReceipt notice={event.notice} /> : <p>暂无可核验通知记录。</p>
-          : null}
+        {event.notice ? <NoticeReceipt notice={event.notice} />
+          : event.research_status !== "observation_only" ? <p>暂无可核验通知记录。</p> : null}
       </article>;
     })}
     <p role="note">公告发现不代表通知已送达或研究已完成。研究有效期、旧事件一次限制、每日增量名额与未知费用仍独立核验；本区不表示可以发起研究或交易，交易保持锁定。</p>

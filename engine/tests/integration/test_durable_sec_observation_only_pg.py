@@ -34,6 +34,13 @@ async def test_observation_only_has_database_fences(migrated_database_url):
     ("source", "hold"),
     [
         ("new", None),
+        ("new", "new_notice"),
+        ("new", "notice_cutoff"),
+        ("new", "permit_only"),
+        ("new", "notice_revoked"),
+        ("new", "notice_timeout"),
+        ("new", "notice_probe_deadline"),
+        ("new", "notice_missing_binding"),
         ("failed", None),
         ("no_proven_cutoff", None),
         ("closed", None),
@@ -79,6 +86,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     from alembic import command
     from alembic.config import Config
     from helpers.durable_test_clock import DisposableClock
+    from integration.test_bark_sec_permits_pg import _append_hold
     from integration.test_monitor_disclosure_refresh_pg import setup
     from nexus.api.durable_sec import read_durable_sec_view
     from nexus.audit.service import append_audit_event
@@ -88,7 +96,10 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     from nexus.monitoring import durable_sec_storage as storage
     from nexus.monitoring.durable_sec_claims import claim_notice
     from nexus.monitoring.durable_sec_daily import freeze_durable_sec_pending
-    from nexus.ops import durable_sec_index_local
+    from nexus.notifications.bark_sec_permits import issue_permit, revoke_permit
+    from nexus.notifications.durable_sec_gate import DurableSecPublisher
+    from nexus.notifications.worker import BarkSecWorkerSettings, run_bark_sec_worker
+    from nexus.ops import bark_sec, durable_sec_index_local
     from nexus.ops import monitor_disclosure_refresh as refresh
     from nexus.ops import monitor_probe_idle as idle
     from nexus.paper import host_probe_state as probe
@@ -104,10 +115,13 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         AuditEvent,
         IdempotencyRecord,
         Job,
+        OutboxDeliveryAttempt,
         OutboxEvent,
         WorkerHeartbeat,
     )
     from nexus.persistence.models.sec_monitor import (
+        BarkSecNoticeBinding,
+        BarkSecObservationNotice,
         SecDiscoveryCheck,
         SecDiscoveryEvent,
         SecNotificationClaim,
@@ -117,6 +131,24 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import SessionTransaction
 
+    notice_case = (
+        hold
+        if hold
+        in {
+            "new_notice",
+            "notice_cutoff",
+            "permit_only",
+            "notice_revoked",
+            "notice_timeout",
+            "notice_probe_deadline",
+            "notice_missing_binding",
+        }
+        else None
+    )
+    should_notify = notice_case in {"new_notice", "notice_revoked", "notice_timeout"}
+    notice_clock = DisposableClock(migrated_database_url) if notice_case else None
+    if notice_case:
+        hold = "committed_pause" if notice_case == "notice_probe_deadline" else None
     real_scalar = AsyncSession.scalar
     ack_clock = (
         DisposableClock(migrated_database_url)
@@ -129,7 +161,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         else None
     )
     refused_clock = DisposableClock(migrated_database_url) if hold == "claim_slot_refused" else None
-    controlled_clock = ack_clock or saturation_clock or refused_clock
+    controlled_clock = ack_clock or saturation_clock or refused_clock or notice_clock
     if controlled_clock is not None:
         migrated_database_url = controlled_clock.uncached_url(migrated_database_url)
     factory, store, captured, pointer, calls, client, invoke = await setup(
@@ -167,6 +199,8 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             if saturation_clock is not None
             else ("SEC_PROBE_COMPATIBLE_READER_ROLLBACK_REQUIRED", "0143_frozen_sol_reserve")
         )
+        if notice_case is not None:
+            code = "BARK_SEC_OBSERVATION_COMPATIBLE_READER_REQUIRED"
         with pytest.raises(DBAPIError, match=code):
             await to_thread(command.downgrade, config, predecessor)
         async with factory() as session:
@@ -197,6 +231,60 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             rule = await storage.enable_rule(
                 session, account_id=pointer.account_id, plan_id=plan.id
             )
+        if notice_clock is not None:
+            sender = BarkSecWorkerSettings.model_validate(
+                {
+                    "DATABASE_URL": migrated_database_url,
+                    "NEXUS_BARK_DEVICE_KEY": "fixture-device",
+                    "NEXUS_BARK_ENCRYPTION_KEY": "0123456789abcdef",
+                    "NEXUS_BARK_SEC_CONSUMER_KEY": "2" * 64,
+                }
+            )
+            identity = sender.identity()
+            async with factory.begin() as session:
+                hold_id = await _append_hold(session, pointer.account_id)
+            async with factory.begin() as session:
+                permit = await issue_permit(
+                    session,
+                    operation_id=uuid4(),
+                    account_id=pointer.account_id,
+                    rule_id=rule.id,
+                    recipient_digest=identity.recipient_digest,
+                    consumer_digest=identity.consumer_digest,
+                    covered_hold_ids=(hold_id,),
+                    expires_at=await storage._time(session) + timedelta(hours=1),
+                )
+            effective_at = notice_clock.now() + timedelta(seconds=45)
+            if notice_case != "permit_only":
+                operator = bark_sec.OperatorSettings.model_validate(
+                    {
+                        "DATABASE_URL": migrated_database_url,
+                        "account_id": pointer.account_id,
+                        "rule_ids": [rule.id],
+                        "recipient_digest": identity.recipient_digest,
+                        "consumer_digest": identity.consumer_digest,
+                    }
+                )
+                for action in ("enable-observations", "observation-status"):
+                    args = bark_sec._parser().parse_args(
+                        [
+                            "--config",
+                            "unused",
+                            action,
+                            "--permit-id",
+                            str(permit.id),
+                            *(
+                                ["--effective-at", effective_at.isoformat()]
+                                if action == "enable-observations"
+                                else []
+                            ),
+                        ]
+                    )
+                    assert (await bark_sec._manage(operator, args))["observation_effective_at"] == (
+                        effective_at.isoformat()
+                    )
+            async with factory.begin() as session:
+                await notice_clock.set(session, effective_at + timedelta(seconds=5), running=False)
         async with factory.begin() as session:
             now = await session.scalar(select(func.clock_timestamp()))
             bucket = refresh._bucket(now)
@@ -451,7 +539,9 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 for key, value in {
                     "accessionNumber": "0000123456-26-000099",
                     "form": "8-K",
-                    "acceptanceDateTime": now.isoformat(),
+                    "acceptanceDateTime": (
+                        effective_at if notice_case == "notice_cutoff" else now
+                    ).isoformat(),
                     "filingDate": now.date().isoformat(),
                     "primaryDocument": "independent-new.htm",
                 }.items():
@@ -461,6 +551,12 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         monkeypatch.setattr(
             refresh, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(serve))
         )
+        if notice_case == "notice_missing_binding":
+
+            async def omit_binding(*_args):
+                return None
+
+            monkeypatch.setattr(storage, "bind_observation_notice", omit_binding)
         if saturation_clock is not None:
             from nexus.jobs.models import QueueName
             from nexus.jobs.repository import upsert_worker_heartbeat
@@ -881,12 +977,17 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 assert await session.scalar(select(SecDiscoveryCheck)) is None
             return
         assert result["status"] == ("blocked" if source == "failed" else "refreshed"), result
-        if source in {"missing_event", "mismatched_event"}:
+        if (
+            source in {"missing_event", "mismatched_event"}
+            or notice_case == "notice_missing_binding"
+        ):
             assert "check_id" not in result["items"][0]
             async with factory() as session:
                 assert await session.scalar(select(SecDiscoveryCheck)) is None
                 assert await session.scalar(select(SecDiscoveryEvent)) is None
                 assert await session.scalar(select(OutboxEvent)) is None
+                assert await session.scalar(select(BarkSecObservationNotice)) is None
+                assert await session.scalar(select(SecNotificationClaim)) is None
                 assert await session.scalar(
                     select(AuditEvent).where(AuditEvent.action == refresh.RESULT)
                 )
@@ -936,8 +1037,12 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     old_result = await session.get(AuditEvent, result_id)
                     assert old_result.payload["provider_requests"] is None
             assert await session.scalar(select(func.count()).select_from(Job)) == job_count
-            assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
-            assert await session.scalar(select(func.count()).select_from(SecNotificationClaim)) == 0
+            assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == int(
+                should_notify
+            )
+            assert await session.scalar(
+                select(func.count()).select_from(SecNotificationClaim)
+            ) == int(should_notify)
             view = await read_durable_sec_view(
                 session,
                 run,
@@ -1020,7 +1125,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             assert event is not None and event.observation_receipt_id == receipt.id
             assert view.event_count == 1
             assert view.events[0].research_status == "observation_only"
-            assert view.events[0].notice is None
+            assert (view.events[0].notice is not None) is should_notify
             assert not await claim_notice(
                 session,
                 account_id=rule.account_id,
@@ -1031,6 +1136,82 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 now=now,
             )
             event_id = event.id
+        if should_notify:
+            async with factory() as session:
+                proof = await session.get(BarkSecObservationNotice, event_id)
+                assert proof.check_id == check.id and proof.permit_id == permit.id
+                binding = await session.get(BarkSecNoticeBinding, proof.outbox_id)
+                assert binding.discovery_id == event_id and binding.permit_id == proof.permit_id
+            posts = []
+
+            def accept(request):
+                posts.append(request.url.path)
+                if notice_case == "notice_timeout":
+                    raise httpx.ReadTimeout("synthetic wait after request", request=request)
+                return httpx.Response(200, json={"code": 200})
+
+            if notice_case == "notice_revoked":
+                send = DurableSecPublisher.__call__
+
+                async def revoke_after_claim(publisher, message):
+                    assert message.event_id == proof.outbox_id and message.delivery is not None
+                    async with factory.begin() as session:
+                        await revoke_permit(session, permit_id=permit.id, operation_id=uuid4())
+                    await send(publisher, message)
+
+                monkeypatch.setattr(DurableSecPublisher, "__call__", revoke_after_claim)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(accept)) as transport:
+                await run_bark_sec_worker(
+                    sender, run_forever=False, client=transport, clock=notice_clock.now
+                )
+                assert (
+                    await run_bark_sec_worker(
+                        sender, run_forever=False, client=transport, clock=notice_clock.now
+                    )
+                    == 0
+                )
+            assert posts == ([] if notice_case == "notice_revoked" else ["/push"])
+            async with factory.begin() as session:
+                outbox = await session.get(OutboxEvent, proof.outbox_id)
+                assert outbox.attempt_count == 1
+                assert (
+                    await session.scalar(select(func.count()).select_from(OutboxDeliveryAttempt))
+                    == 1
+                )
+                view = await read_durable_sec_view(
+                    session,
+                    run,
+                    now=await storage._time(session),
+                    include_notice=True,
+                    include_research=True,
+                )
+                assert view.events[0].research_status == "observation_only"
+                assert view.events[0].notice.status == (
+                    "published" if notice_case == "new_notice" else "dead_letter"
+                )
+                if notice_case == "notice_timeout":
+                    assert view.events[0].notice.failure_reason == "READ_TIMEOUT"
+                    assert view.events[0].notice.server_result == "unconfirmed"
+        if notice_case:
+            # An event already committed cannot be granted a second notice or
+            # given its first one retrospectively even with a real permit.
+            with pytest.raises(IntegrityError, match="BARK_SEC_OBSERVATION_NOTICE_INVALID"):
+                async with factory.begin() as session:
+                    await session.execute(
+                        text("""
+                          INSERT INTO bark_sec_observation_notices
+                            (discovery_id,outbox_id,permit_id,check_id,host_operation_id)
+                          VALUES (:event,:outbox,:permit,:check,:operation)
+                        """),
+                        {
+                            "event": event_id,
+                            "outbox": uuid4(),
+                            "permit": permit.id,
+                            "check": check.id,
+                            "operation": operation,
+                        },
+                    )
         if hold == "denial" or saturation_clock is not None:
             await check_downgrade_is_refused()
             for race in ("newer_hold", "unmarked_event"):
