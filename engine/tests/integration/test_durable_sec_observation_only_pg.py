@@ -40,6 +40,11 @@ async def test_observation_only_has_database_fences(migrated_database_url):
         ("new", "notice_revoked"),
         ("new", "notice_timeout"),
         ("new", "notice_probe_deadline"),
+        ("new", "notice_probe_saturation"),
+        ("new", "notice_pause_unknown"),
+        ("new", "notice_heartbeat_wait"),
+        ("new", "notice_lease_wait"),
+        ("new", "notice_permit_wait"),
         ("new", "notice_missing_binding"),
         ("failed", None),
         ("no_proven_cutoff", None),
@@ -72,7 +77,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     migrated_database_url, monkeypatch, tmp_path, source, hold
 ):
     import json
-    from asyncio import to_thread
+    from asyncio import create_task, sleep, timeout, to_thread
     from contextlib import asynccontextmanager
     from datetime import datetime, timedelta
     from hashlib import sha256
@@ -96,13 +101,19 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     from nexus.monitoring import durable_sec_storage as storage
     from nexus.monitoring.durable_sec_claims import claim_notice
     from nexus.monitoring.durable_sec_daily import freeze_durable_sec_pending
-    from nexus.notifications.bark_sec_permits import issue_permit, revoke_permit
+    from nexus.notifications.bark_sec_permits import (
+        issue_permit,
+        read_active_permit,
+        read_observation_enable,
+        revoke_permit,
+    )
     from nexus.notifications.durable_sec_gate import DurableSecPublisher
     from nexus.notifications.worker import BarkSecWorkerSettings, run_bark_sec_worker
     from nexus.ops import bark_sec, durable_sec_index_local
     from nexus.ops import monitor_disclosure_refresh as refresh
     from nexus.ops import monitor_probe_idle as idle
     from nexus.paper import host_probe_state as probe
+    from nexus.paper.manual_host_exit import record_host_exit
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
     from nexus.persistence.models.agents import AgentResearchRunRecord
     from nexus.persistence.models.backtest import (
@@ -141,14 +152,29 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             "notice_revoked",
             "notice_timeout",
             "notice_probe_deadline",
+            "notice_probe_saturation",
+            "notice_pause_unknown",
+            "notice_heartbeat_wait",
+            "notice_lease_wait",
+            "notice_permit_wait",
             "notice_missing_binding",
         }
         else None
     )
-    should_notify = notice_case in {"new_notice", "notice_revoked", "notice_timeout"}
+    wait_case = notice_case in {"notice_heartbeat_wait", "notice_lease_wait", "notice_permit_wait"}
+    fault_case = notice_case in {
+        "notice_probe_deadline",
+        "notice_probe_saturation",
+        "notice_pause_unknown",
+    }
+    should_notify = notice_case in {"new_notice", "notice_revoked", "notice_timeout"} or wait_case
     notice_clock = DisposableClock(migrated_database_url) if notice_case else None
     if notice_case:
-        hold = "committed_pause" if notice_case == "notice_probe_deadline" else None
+        hold = {
+            "notice_probe_deadline": "committed_pause",
+            "notice_probe_saturation": "saturation",
+            "notice_pause_unknown": "denial",
+        }.get(notice_case)
     real_scalar = AsyncSession.scalar
     ack_clock = (
         DisposableClock(migrated_database_url)
@@ -156,7 +182,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         else None
     )
     saturation_clock = (
-        DisposableClock(migrated_database_url)
+        (notice_clock or DisposableClock(migrated_database_url))
         if hold in {"saturation", "saturation-lost-ack", "saturation-rollback"}
         else None
     )
@@ -177,7 +203,8 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
 
     monkeypatch.setattr(durable_sec_index_local, "collect_durable_index", collect)
     operation = uuid4()
-    worker = f"agent-paper-loop-{operation}:manual:test"
+    worker = f"agent-paper-loop-{operation}:manual:{'a' * 64 if fault_case else 'test'}"
+    host_version = f"nexus-manual-paper-v1+{'b' * 40}" if fault_case else "candidate-test"
     calendar_id = uuid4()
     missing_observation = hold in {
         "observation_ack_unknown",
@@ -252,7 +279,12 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     recipient_digest=identity.recipient_digest,
                     consumer_digest=identity.consumer_digest,
                     covered_hold_ids=(hold_id,),
-                    expires_at=await storage._time(session) + timedelta(hours=1),
+                    expires_at=await storage._time(session)
+                    + (
+                        timedelta(seconds=65)
+                        if notice_case == "notice_permit_wait"
+                        else timedelta(hours=1)
+                    ),
                 )
             effective_at = notice_clock.now() + timedelta(seconds=45)
             if notice_case != "permit_only":
@@ -326,7 +358,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     queue="agent_paper",
                     started_at=now,
                     seen_at=now,
-                    process_version="candidate-test",
+                    process_version=host_version,
                     migration_head=CURRENT_MIGRATION_HEAD,
                 )
             )
@@ -336,7 +368,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             state = probe.MonitorOnlyState(
                 worker=worker,
                 started=now.isoformat(),
-                version="candidate-test",
+                version=host_version,
                 consecutive=1,
                 total=1,
                 reason=probe.MONITOR_REASON,
@@ -354,7 +386,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     **state.model_dump(exclude={"admitting", "reason", "stage"}),
                     clean_stop="a" * 64,
                     source_hold="b" * 64,
-                    sealed_history="c" * 64,
+                    sealed_history=("a" if notice_case else "c") * 64,
                     notifications_allowed=False,
                     stage="independent_proof",
                     reason="READ_PROBE_DEADLINE" if committed else probe.DENY_REASON,
@@ -372,17 +404,18 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                             "pause_outcome": None,
                         }
                     )
-                bark = {"notifications_allowed": False, "seal": proof.sealed_history}
-                session.add(
-                    IdempotencyRecord(
-                        actor_id="synthetic-hold",
-                        route=probe.BARK_HOLD_ROUTE,
-                        idempotency_key=str(operation),
-                        schema_version="host_bark_hold_v1",
-                        request_hash=job_input_hash(bark),
-                        response_payload=bark,
+                if not notice_case:
+                    bark = {"notifications_allowed": False, "seal": proof.sealed_history}
+                    session.add(
+                        IdempotencyRecord(
+                            actor_id="synthetic-hold",
+                            route=probe.BARK_HOLD_ROUTE,
+                            idempotency_key=str(operation),
+                            schema_version="host_bark_hold_v1",
+                            request_hash=job_input_hash(bark),
+                            response_payload=bark,
+                        )
                     )
-                )
                 state = proof
                 expected_probe = proof
                 if hold == "stale_proof":
@@ -567,7 +600,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 account_id=pointer.account_id,
                 worker=worker,
                 started=now,
-                version="candidate-test",
+                version=host_version,
                 proof=proof,
             )
             with pytest.raises(ValueError, match=probe.INVALID):
@@ -660,6 +693,16 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             bucket = next_bucket
         if hold == "committed_pause":
             await check_downgrade_is_refused()
+        if notice_case in {
+            "notice_probe_deadline",
+            "notice_probe_saturation",
+            "notice_pause_unknown",
+        }:
+            async with factory.begin() as session:
+                active = await read_active_permit(session, rule_id=rule.id)
+                enable = await read_observation_enable(session, rule.id)
+                assert active is not None and active.id == permit.id
+                assert enable is not None and enable.permit_id == permit.id
         if missing_observation:
 
             async def missing_observation_acknowledgement(*_, **__):
@@ -1143,6 +1186,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 binding = await session.get(BarkSecNoticeBinding, proof.outbox_id)
                 assert binding.discovery_id == event_id and binding.permit_id == proof.permit_id
             posts = []
+            crossed_boundaries = []
 
             def accept(request):
                 posts.append(request.url.path)
@@ -1161,6 +1205,61 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
 
                 monkeypatch.setattr(DurableSecPublisher, "__call__", revoke_after_claim)
 
+            if wait_case:
+                send = DurableSecPublisher.__call__
+
+                async def cross_expiry_while_waiting(publisher, message):
+                    async with factory.begin() as locker:
+                        original = await locker.scalar(
+                            select(OutboxEvent)
+                            .where(OutboxEvent.id == message.event_id)
+                            .with_for_update()
+                        )
+                        assert original.status == "delivering" and message.delivery is not None
+                        locker_pid = await locker.scalar(text("SELECT pg_backend_pid()"))
+                        sending = create_task(send(publisher, message))
+                        async with timeout(10):
+                            while True:
+                                async with factory() as observer:
+                                    is_blocked = await observer.scalar(
+                                        text("""
+                                        SELECT EXISTS(
+                                          SELECT FROM pg_stat_activity
+                                          WHERE :locker = ANY(pg_blocking_pids(pid)))
+                                    """),
+                                        {"locker": locker_pid},
+                                    )
+                                if is_blocked:
+                                    break
+                                assert not sending.done()
+                                await sleep(0.05)
+                        boundary = {
+                            "notice_heartbeat_wait": now + timedelta(seconds=31),
+                            "notice_lease_wait": message.delivery.expires_at,
+                            "notice_permit_wait": permit.expires_at,
+                        }[notice_case]
+                        async with factory.begin() as advance:
+                            # Remap only the already installed disposable clock's value.
+                            await advance.execute(
+                                text("""
+                                UPDATE fixture_clock.durable_clock_owner SET logical_at=:at
+                                WHERE database_name=current_database() AND token=:owner
+                            """),
+                                {"at": boundary, "owner": notice_clock.token},
+                            )
+                            if notice_case != "notice_heartbeat_wait":
+                                pulse = await advance.scalar(
+                                    select(WorkerHeartbeat).where(
+                                        WorkerHeartbeat.worker_id == worker
+                                    )
+                                )
+                                pulse.seen_at = boundary
+                        notice_clock.logical = boundary
+                        crossed_boundaries.append(boundary)
+                    await sending
+
+                monkeypatch.setattr(DurableSecPublisher, "__call__", cross_expiry_while_waiting)
+
             async with httpx.AsyncClient(transport=httpx.MockTransport(accept)) as transport:
                 await run_bark_sec_worker(
                     sender, run_forever=False, client=transport, clock=notice_clock.now
@@ -1171,7 +1270,9 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     )
                     == 0
                 )
-            assert posts == ([] if notice_case == "notice_revoked" else ["/push"])
+            if wait_case:
+                assert len(crossed_boundaries) == 1
+            assert posts == ([] if notice_case == "notice_revoked" or wait_case else ["/push"])
             async with factory.begin() as session:
                 outbox = await session.get(OutboxEvent, proof.outbox_id)
                 assert outbox.attempt_count == 1
@@ -1193,6 +1294,70 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 if notice_case == "notice_timeout":
                     assert view.events[0].notice.failure_reason == "READ_TIMEOUT"
                     assert view.events[0].notice.server_result == "unconfirmed"
+        if fault_case:
+            resumed_operation = uuid4()
+            resumed_worker = f"agent-paper-loop-{resumed_operation}:manual:{'e' * 64}"
+            await factory.kw["bind"].dispose()
+            async with factory.begin() as session:
+                resumed_at = await notice_clock.set(
+                    session, now + timedelta(seconds=2), running=False
+                )
+                original_beat = await session.scalar(
+                    select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == worker)
+                )
+                await record_host_exit(
+                    session,
+                    worker_id=worker,
+                    started_at=original_beat.started_at,
+                    process_version=original_beat.process_version,
+                )
+                session.add(
+                    WorkerHeartbeat(
+                        worker_id=resumed_worker,
+                        queue="agent_paper",
+                        started_at=resumed_at,
+                        seen_at=resumed_at,
+                        process_version=host_version,
+                        migration_head=CURRENT_MIGRATION_HEAD,
+                    )
+                )
+                recovered = probe.MonitorOnlyState(
+                    worker=resumed_worker,
+                    started=resumed_at.isoformat(),
+                    version=host_version,
+                    consecutive=1,
+                    total=1,
+                    reason=probe.MONITOR_REASON,
+                    stage="monitor_only_startup",
+                    elapsed_ms=0,
+                    stage_ms=0,
+                    operation_id=str(resumed_operation),
+                    recorded_at=resumed_at.isoformat(),
+                    admitting=False,
+                )
+                await probe._store_state(
+                    session,
+                    pointer.account_id,
+                    recovered,
+                    probe.MONITOR_SCHEMA,
+                    same=False,
+                    expected=state,
+                )
+            async with factory.begin() as session:
+                await probe.require_bark_sec_host_send(
+                    session, pointer.account_id, monitor_operation_id=str(resumed_operation)
+                )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _: pytest.fail("a fault observation must not reach transport")
+                )
+            ) as transport:
+                assert (
+                    await run_bark_sec_worker(
+                        sender, run_forever=False, client=transport, clock=notice_clock.now
+                    )
+                    == 0
+                )
         if notice_case:
             # An event already committed cannot be granted a second notice or
             # given its first one retrospectively even with a real permit.

@@ -121,6 +121,33 @@ test("restricted SEC discovery stays visible through a later failed collection",
   expect(methods).toEqual(["GET", "GET"]);
 });
 
+test("a published notice does not turn a read-only SEC observation into research", async ({ page }) => {
+  await installShellFixture(page);
+  await page.route(`**/api/v1/research-runs/${runId}`, (route) => route.fulfill({
+    json: researchEnvelope(researchData({
+      durable_disclosure: {
+        observed_at: decisionTime, rule_id: runId, state: "active", effective_at: decisionTime,
+        forms: ["8-K"], execution_locked: true, latest_check: null, event_count: 1, events: [{
+          event_id: runId, event_key: "sec:0000123456:0000123456-26-000099", form: "8-K",
+          accepted_at: decisionTime, first_seen_at: decisionTime, metadata_status: "recorded",
+          research_status: "observation_only",
+          notice: {
+            outbox_id: runId, attempt_count: 1, status: "published", server_result: "accepted",
+            failure_reason: null, attempted_at: decisionTime, finished_at: decisionTime,
+            device_result: "unknown",
+          },
+        }],
+      },
+    })),
+  }));
+  await page.goto(`/research/${instrumentId}?run_id=${runId}`);
+  const event = page.getByRole("region", { name: "长期 SEC 公告发现" }).getByRole("article");
+  await expect(event.getByText("已记录公告发现，未取得研究处理资格。")).toBeVisible();
+  await expect(event.getByText("已记录响应 · 1 次尝试")).toBeVisible();
+  await expect(event.getByText("Bark 已接受")).toBeVisible();
+  await expect(event.getByText("待核验", { exact: true })).toBeVisible();
+});
+
 test("the SEC page reads a separate human confirmation and preserves Bark's timeout", async ({ page }) => {
   await installShellFixture(page);
   const requests: string[] = [];
