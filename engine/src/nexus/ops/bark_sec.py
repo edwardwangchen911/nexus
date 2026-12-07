@@ -11,7 +11,7 @@ from typing import Literal, Self, overload
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,7 +23,12 @@ from nexus.notifications.bark_diagnostic import (
     read_diagnostic_authority,
     revoke_diagnostic,
 )
-from nexus.notifications.bark_sec_permits import issue_permit, read_active_permit, revoke_permit
+from nexus.notifications.bark_sec_permits import (
+    enable_observation_notices,
+    issue_permit,
+    read_active_permit,
+    revoke_permit,
+)
 from nexus.notifications.handset_receipts import (
     CONFLICT,
     NOT_ELIGIBLE,
@@ -43,6 +48,7 @@ from nexus.persistence.models.runtime import AuditEvent, OutboxDeliveryAttempt, 
 from nexus.persistence.models.sec_monitor import (
     BarkSecNoticePermit,
     BarkSecNoticeRevocation,
+    BarkSecObservationEnable,
     SecDiscoveryEvent,
     SecMonitorRule,
 )
@@ -161,6 +167,13 @@ def _parser() -> argparse.ArgumentParser:
     revoke.add_argument("--permit-id", type=UUID, required=True)
     status = commands.add_parser("status", help="read the original permit and revocation")
     status.add_argument("--permit-id", type=UUID, required=True)
+    enable = commands.add_parser(
+        "enable-observations", help="enable future monitor-only discoveries on an existing permit"
+    )
+    enable.add_argument("--permit-id", type=UUID, required=True)
+    enable.add_argument("--effective-at", type=datetime.fromisoformat, required=True)
+    status = commands.add_parser("observation-status", help="read the original observation enable")
+    status.add_argument("--permit-id", type=UUID, required=True)
     receipt = commands.add_parser("record-receipt", help="append one approved user receipt")
     receipt.add_argument("--operation-id", type=UUID, required=True)
     receipt_status = commands.add_parser("receipt-status", help="read back the original receipt")
@@ -204,7 +217,17 @@ async def _write_operation(
         if permit is None:
             raise ValueError("BARK_SEC_PERMIT_SCOPE_INVALID")
         await _require_rule(session, settings, permit.rule_id)
-        await revoke_permit(session, permit_id=args.permit_id, operation_id=args.operation_id)
+        if args.command == "enable-observations":
+            if (settings.recipient_digest, settings.consumer_digest) != (
+                permit.recipient_digest,
+                permit.consumer_digest,
+            ):
+                raise ValueError("BARK_SEC_PERMIT_SCOPE_INVALID")
+            await enable_observation_notices(
+                session, permit_id=permit.id, effective_at=require_utc(args.effective_at)
+            )
+        else:
+            await revoke_permit(session, permit_id=args.permit_id, operation_id=args.operation_id)
 
 
 async def _read_status(
@@ -214,7 +237,9 @@ async def _read_status(
     permit = await session.get(BarkSecNoticePermit, permit_id)
     if permit is None:
         raise ValueError(
-            RESULT_UNKNOWN if args.command != "status" else "BARK_SEC_PERMIT_NOT_FOUND"
+            "BARK_SEC_PERMIT_NOT_FOUND"
+            if args.command in {"status", "observation-status"}
+            else RESULT_UNKNOWN
         )
     await _require_rule(session, settings, permit.rule_id)
     revoked = await session.scalar(
@@ -246,19 +271,33 @@ async def _read_status(
     if args.command == "revoke" and (revoked is None or revoked.id != args.operation_id):
         raise ValueError(RESULT_UNKNOWN)
     active = await read_active_permit(session, rule_id=permit.rule_id)
-    return {
+    result = {
         "permit_id": str(permit.id),
         "active": active is not None and active.id == permit.id,
         "effective_at": permit.effective_at.isoformat(),
         "expires_at": permit.expires_at.isoformat(),
         "revocation_id": str(revoked.id) if revoked is not None else None,
     }
+    if args.command in {"observation-status", "enable-observations"}:
+        grant = await session.get(BarkSecObservationEnable, permit.id)
+        if args.command == "enable-observations" and (
+            grant is None or grant.effective_at != require_utc(args.effective_at)
+        ):
+            raise ValueError(RESULT_UNKNOWN)
+        result["observation_effective_at"] = grant.effective_at.isoformat() if grant else None
+        result["observation_enabled"] = (
+            grant is not None
+            and result["active"] is True
+            and await session.scalar(select(func.pg_catalog.clock_timestamp() > grant.effective_at))
+            is True
+        )
+    return result
 
 
 async def _manage(settings: OperatorSettings, args: argparse.Namespace) -> dict[str, object]:
     factory = session_factory(EngineSettings(database_url=settings.database_url.get_secret_value()))
     try:
-        if args.command != "status":
+        if args.command not in {"status", "observation-status"}:
             try:
                 async with asyncio.timeout(8), factory.begin() as session:
                     await session.execute(text("SET LOCAL statement_timeout='4s'"))
