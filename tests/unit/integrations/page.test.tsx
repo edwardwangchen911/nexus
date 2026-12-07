@@ -80,6 +80,26 @@ describe("integrations vertical slice", () => {
     expect(screen.getByText("数据源：显示上次数据")).toBeVisible();
     expect(screen.getByText("数据源证据已过期；页面仍可展示已存快照，不代表当前决策条件已满足。")).toBeVisible();
   });
+  it.each([["stale", "显示上次数据"], ["error", "加载失败"]] as const)(
+    "keeps compact evidence closed by default for %s and opens it on request",
+    (state, label) => {
+      const onRefresh = vi.fn();
+      render(<GlobalSystemStatusView compact state={state} integrations={[fosunFixture]} refreshing={false} onRefresh={onRefresh} />);
+      const status = within(screen.getByRole("status", { name: "全局系统状态" }));
+      const summary = status.getByText("数据源证据", { exact: true }).closest("summary")!;
+      expect(within(summary).getByText(label, { exact: true })).toBeVisible();
+      expect(status.getByText("权限到期")).not.toBeVisible();
+      expect(status.getByRole("button", { name: "刷新状态" })).not.toBeVisible();
+
+      fireEvent.click(summary);
+      expect(status.getByText("权限到期")).toBeVisible();
+      expect(status.getByText("复星 · 演示数据")).toBeVisible();
+      fireEvent.click(status.getByRole("button", { name: "刷新状态" }));
+      expect(onRefresh).toHaveBeenCalledOnce();
+      fireEvent.click(summary);
+      expect(status.getByText("权限到期")).not.toBeVisible();
+    },
+  );
   it("uses the same next-step wording in the shared system evidence", () => {
     render(<GlobalSystemStatusView state="ready" integrations={[fosunFixture]} refreshing={false} onRefresh={vi.fn()} />);
     fireEvent.click(screen.getByText("查看系统证据"));
