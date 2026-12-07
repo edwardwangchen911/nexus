@@ -1,4 +1,4 @@
-import { ArrowRight, ChevronDown, CircleAlert, CircleCheck, CircleMinus } from "lucide-react";
+import { ArrowRight, ChevronDown, CircleAlert, CircleCheck, CircleMinus, ClipboardList, Layers3, ScanSearch, Wallet } from "lucide-react";
 import { formatDisplayTime } from "../../lib/display-format";
 import { cycleDecisionPresentation, executionPresentation } from "../../lib/product-status";
 import type { components } from "../../lib/generated/schema";
@@ -66,31 +66,48 @@ export function PortfolioDecisionDetail({ detail, paperHref }: { detail: Detail;
   const execution = executionPresentation(detail.cycle, detail.orders);
   const executionLabel = execution.key === "unknown" ? "结果未知" : execution.label;
   const orderLabel = activation?.target_version_id && activation.result_code === "NO_ORDER_REQUIRED" ? "本轮无需下单"
-    : activation?.result_code === "TARGET_ACTIVATION_BLOCKED" ? "本轮未建立调整计划"
+    : activation?.result_code === "TARGET_ACTIVATION_BLOCKED" ? "未建立调整计划"
     : detail.historical_source ? "归档记录，仅供回看" : executionLabel;
   const planLink = detail.blocking_plan ? "查看前序调整计划" : "查看调整计划";
+  const proposalState = !proposal ? "未形成"
+    : activation?.target_version_id ? "已关联目标"
+    : activation?.result_code === "TARGET_ACTIVATION_BLOCKED" || detail.blocker?.category === "resource_occupied" ? "未生效" : "已记录";
+  const choices = synthesis?.choices ?? [];
+  const cashRationale = synthesis?.cash_rationale;
 
   return (
-    <div className="portfolio-decision pm-stack">
+    <div className="portfolio-decision portfolio-report">
       <section className="portfolio-decision__outcome" data-tone={outcome.tone} role="note" aria-label="目标生效结论">
         <div className="portfolio-decision__headline">
-          <OutcomeIcon aria-hidden="true" size={24} />
+          <span className="portfolio-decision__signal"><OutcomeIcon aria-hidden="true" size={25} /></span>
           <div>
             <h2>{outcome.title}</h2>
             {outcome.detail ? <p>{outcome.detail}</p> : null}
           </div>
         </div>
         <dl className="portfolio-decision__facts">
-          <div><dt>当前生效目标</dt><dd>{active ? `目标 V${active.version_seq}` : "尚未建立目标"}</dd></div>
-          <div><dt>本轮模拟执行</dt><dd>{orderLabel}</dd></div>
-          <div><dt>决策记录时间</dt><dd className="numeric-data">{formatDisplayTime(detail.cycle.decision_time)}</dd></div>
-        </dl>
-        {plan ? (
-          <div className="portfolio-decision__plan">
-            <span>{detail.blocking_plan ? "前序计划" : "关联计划"} · {plan.occupation_state === "occupied" ? "资源仍占用" : plan.occupation_state === "released" ? "资源已释放" : "资源状态待核对"}</span>
-            <a className="button button--quiet" href={paperHref ?? `/paper?plan=${encodeURIComponent(plan.batch_id)}`}>{planLink}<ArrowRight aria-hidden="true" size={16} /></a>
+          <div>
+            <dt><Layers3 aria-hidden="true" size={16} />当前生效目标</dt>
+            <dd data-version={Boolean(active)}>{active ? `目标 V${active.version_seq}` : "尚未建立目标"}</dd>
           </div>
-        ) : null}
+          <div>
+            <dt><ClipboardList aria-hidden="true" size={16} />本轮提案</dt>
+            <dd>{proposalState}</dd>
+          </div>
+          <div>
+            <dt><ScanSearch aria-hidden="true" size={16} />本轮模拟执行</dt>
+            <dd>{orderLabel}</dd>
+          </div>
+        </dl>
+        <footer className="portfolio-decision__context">
+          <span>决策时间 <time dateTime={detail.cycle.decision_time}>{formatDisplayTime(detail.cycle.decision_time)}</time></span>
+          {plan ? (
+            <span className="portfolio-decision__plan">
+              <span>{plan.occupation_state === "occupied" ? "计划仍有占用" : plan.occupation_state === "released" ? "计划占用已释放" : "计划占用待核对"}</span>
+              <a className="portfolio-report__link" href={paperHref ?? `/paper?plan=${encodeURIComponent(plan.batch_id)}`}>{planLink}<ArrowRight aria-hidden="true" size={15} /></a>
+            </span>
+          ) : null}
+        </footer>
       </section>
 
       {detail.synthesis_usage_disposition ? (
@@ -113,38 +130,57 @@ export function PortfolioDecisionDetail({ detail, paperHref }: { detail: Detail;
         </aside>
       ) : null}
 
-      <section className="pm-panel" aria-label="本轮投资判断">
-        <header className="pm-panel__heading"><h2>本轮投资判断</h2></header>
-        {synthesis ? (
-          <>
-            {synthesis.choices.map((choice) => (
-              <details className="decision-disclosure portfolio-choice" key={choice.instrument_id}>
-                <summary>
-                  <strong>{instrumentLabel(detail, choice.instrument_id)}</strong>
-                  <Badge variant="secondary">{actions[choice.action]}</Badge>
-                  <ChevronDown aria-hidden="true" size={16} />
-                </summary>
-                <dl className="portfolio-choice__evidence">
-                  <div><dt>为什么这样判断</dt><dd>{choice.thesis}</dd></div>
-                  <div><dt>有哪些反面证据</dt><dd>{choice.counter_thesis}</dd></div>
-                  <div><dt>什么情况需要重看</dt><dd>{choice.invalidation}</dd></div>
-                  {choice.replaces_instrument_id ? <div><dt>拟替换</dt><dd>{instrumentLabel(detail, choice.replaces_instrument_id)}</dd></div> : null}
-                  {choice.depends_on_instrument_ids.length ? <div><dt>依赖其他标的的判断</dt><dd>{choice.depends_on_instrument_ids.map((id) => instrumentLabel(detail, id)).join("、")}</dd></div> : null}
-                </dl>
-              </details>
+      <section className="portfolio-judgment" aria-label="本轮投资判断">
+        <h2>本轮投资判断</h2>
+        {choices.length ? (
+          <ul>
+            {choices.map((choice) => (
+              <li key={choice.instrument_id}>
+                <strong>{instrumentLabel(detail, choice.instrument_id)}</strong>
+                <Badge variant="secondary">{actions[choice.action]}</Badge>
+              </li>
             ))}
-            {synthesis.choices.length === 0 ? <p className="pm-panel__body">本轮未记录逐只标的的判断。</p> : null}
-            {synthesis.cash_rationale ? (
-              <details className="decision-disclosure portfolio-choice">
-                <summary><strong>现金安排</strong><ChevronDown aria-hidden="true" size={16} /></summary>
-                <p className="portfolio-choice__evidence">{synthesis.cash_rationale}</p>
-              </details>
-            ) : null}
-          </>
-        ) : <p className="pm-panel__body">本轮没有可展示的组合层面研究判断。</p>}
+          </ul>
+        ) : <p>{synthesis ? "本轮未记录逐只标的的判断。" : "本轮没有可展示的组合层面研究判断。"}</p>}
       </section>
 
       {active || proposal ? <TargetComparison detail={detail} /> : null}
+
+      {choices.length || cashRationale ? (
+        <section className="portfolio-report__panel portfolio-evidence" aria-label="投资依据与风险">
+          <header className="portfolio-report__heading">
+            <ScanSearch aria-hidden="true" size={19} />
+            <h2>投资依据与风险</h2>
+          </header>
+          {choices.map((choice) => (
+            <article className="portfolio-evidence__item" key={choice.instrument_id}>
+              <header>
+                <h3>{instrumentLabel(detail, choice.instrument_id)}</h3>
+                <Badge variant="secondary">{actions[choice.action]}</Badge>
+              </header>
+              <dl className="portfolio-evidence__facts">
+                <div className="portfolio-evidence__reason">
+                  <dt>判断依据</dt><dd>{choice.thesis}</dd>
+                </div>
+                <div className="portfolio-evidence__risk">
+                  <dt>反面证据</dt><dd>{choice.counter_thesis}</dd>
+                </div>
+                <div className="portfolio-evidence__review">
+                  <dt>何时需要复核</dt><dd>{choice.invalidation}</dd>
+                </div>
+                {choice.replaces_instrument_id ? <div><dt>拟替换</dt><dd>{instrumentLabel(detail, choice.replaces_instrument_id)}</dd></div> : null}
+                {choice.depends_on_instrument_ids.length ? <div><dt>依赖的其他标的</dt><dd>{choice.depends_on_instrument_ids.map((id) => instrumentLabel(detail, id)).join("、")}</dd></div> : null}
+              </dl>
+            </article>
+          ))}
+          {cashRationale ? (
+            <div className="portfolio-evidence__cash">
+              <Wallet aria-hidden="true" size={17} />
+              <div><h3>现金安排</h3><p>{cashRationale}</p></div>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
 
       <details className="pm-panel decision-disclosure portfolio-decision__record">
         <summary>查看政策版本与原始记录<ChevronDown aria-hidden="true" size={16} /></summary>

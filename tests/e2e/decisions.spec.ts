@@ -36,11 +36,17 @@ for (const [status, label] of [
 }
 
 for (const viewport of [{ width: 1280, height: 910 }, { width: 390, height: 844 }]) {
-  test(`portfolio proposal authority fits ${viewport.width} and disclosures work by keyboard`, async ({ page }) => {
+  test(`portfolio decision report fits ${viewport.width} with visible evidence and a keyboard-accessible audit disclosure`, async ({ page }) => {
     await page.setViewportSize(viewport);
     await page.emulateMedia({ reducedMotion: "reduce" });
     await installFixtures(page, []);
-    await page.route(`**/api/v1/paper/management/cycles/${agentPaperCycle.cycle_id}`, (route) => route.fulfill({ json: { data: managementDetail, meta: meta() } }));
+    const report = structuredClone(managementDetail);
+    const choice = report.synthesis!.choices[0];
+    report.cycle.candidates.push({ ...report.cycle.candidates[0], instrument_id: choice.instrument_id, symbol: "MSFT" });
+    choice.thesis = "企业云业务续约支撑现金流，提议将其纳入组合。";
+    choice.counter_thesis = "估值可能回落。";
+    choice.invalidation = "云业务增速低于研究假设时，重新评估配置。";
+    await page.route(`**/api/v1/paper/management/cycles/${agentPaperCycle.cycle_id}`, (route) => route.fulfill({ json: { data: report, meta: meta() } }));
     if (viewport.width === 1280) {
       await page.goto("/workspace");
       const latest = page.getByRole("region", { name: "最新决策" });
@@ -59,19 +65,18 @@ for (const viewport of [{ width: 1280, height: 910 }, { width: 390, height: 844 
     await expect(conclusion).toContainText("目标 V7");
     await expect(conclusion.getByRole("link", { name: "查看前序调整计划" })).toHaveAttribute("href", /\/paper\?plan=/);
     const table = page.getByRole("table", { name: "确定性目标对照" });
-    await expect(table).toContainText("标的 …0009");
-    await expect(table.getByRole("row", { name: /标的 .*0009/ })).toContainText("提案新增配置");
+    await expect(table.getByRole("row", { name: /MSFT/ })).toContainText("提案新增配置");
+    const mix = page.getByRole("group", { name: "标的与现金配置" });
+    await expect(mix.getByText("75%", { exact: true })).toBeVisible();
+    await expect(table.getByRole("row", { name: /现金/ }).getByText("−5 个百分点")).toBeVisible();
     expect((await conclusion.boundingBox())!.y).toBeLessThan((await table.boundingBox())!.y);
     await expect(table).toContainText("不更新研究有效期");
     await expect(table.getByRole("columnheader", { name: "当前目标 V7" })).toBeAttached();
 
-    const choice = page.locator(".portfolio-choice summary").filter({ hasText: "拟纳入" });
-    await expect(page.getByText("估值可能回落。")).toBeHidden();
-    await choice.focus();
-    await page.keyboard.press("Enter");
-    await expect(page.getByText("估值可能回落。")).toBeVisible();
-    await page.keyboard.press("Enter");
-    await expect(page.getByText("估值可能回落。")).toBeHidden();
+    const evidence = page.getByRole("region", { name: "投资依据与风险" });
+    await expect(evidence.getByText(choice.thesis)).toBeVisible();
+    await expect(evidence.getByText(choice.counter_thesis)).toBeVisible();
+    await expect(evidence.getByText(choice.invalidation)).toBeVisible();
 
     const disclosure = page.getByText("查看政策版本与原始记录", { exact: true });
     await expect(page.getByText("提案有效期", { exact: true })).toBeHidden();
@@ -81,6 +86,7 @@ for (const viewport of [{ width: 1280, height: 910 }, { width: 390, height: 844 
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await assertReleaseAccessibility(page);
     await disclosure.click();
+    await disclosure.blur();
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({ path: `test-results/task12-decisions-${viewport.width}.png` });
     const focused = await page.locator(".portfolio-decision").boundingBox();
