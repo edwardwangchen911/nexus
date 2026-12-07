@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 
 import type { components } from "../../app/lib/generated/schema";
-import { agentPaperCycle, meta, paperPortfolio } from "../unit/paper/fixtures";
+import { agentPaperCycle, cancellableOrder, meta, paperPortfolio } from "../unit/paper/fixtures";
 import { assertReleaseAccessibility } from "./helpers/accessibility";
 import { managementSummary } from "../unit/paper/management-fixtures";
 
@@ -112,6 +112,46 @@ for (const viewport of [{ name: "desktop", width: 1440, height: 1000 }, { name: 
     await page.screenshot({ path: `test-results/workbench-${viewport.name}.png` });
   });
 }
+
+test("home shows the last saved trading day and confirms execution from the exact history record", async ({ page }) => {
+  const payload = readyWorkbench();
+  payload.data.latest_cycle = null;
+  payload.data.readiness = { stage: "data", blocker: "data_missing", reason_code: "SCHWAB_L1_INCOMPLETE", previous_cycle_id: null, changes: [] };
+  const prior = {
+    ...agentPaperCycle, decision_session: "2026-08-25", decision_time: "2026-08-25T19:30:00Z",
+    status: "completed", result_code: "PAPER_CYCLE_COMPLETED", order_ids: [cancellableOrder.order_id],
+  };
+  const filled = { ...cancellableOrder, status: "filled", filled_quantity: cancellableOrder.quantity, remaining_quantity: "0" };
+  const reads: string[] = [];
+  await installFixtures(page, payload, reads);
+  await page.route("**/api/v1/paper/cycles/latest", (route) => {
+    reads.push(`${route.request().method()} latest`);
+    return route.fulfill({ json: { data: prior, meta: meta() } });
+  });
+  await page.route(`**/api/v1/paper/cycles/${prior.cycle_id}`, (route) => {
+    reads.push(`${route.request().method()} cycle`);
+    return route.fulfill({ json: { data: { cycle: prior, orders: [filled] }, meta: meta() } });
+  });
+  await page.goto("/workspace");
+  const decision = page.getByRole("region", { name: "最新决策" });
+  await expect(decision.getByText("历史记录", { exact: true })).toBeVisible();
+  await expect(decision.getByText("交易日 2026-08-25", { exact: true })).toBeVisible();
+  await expect(decision.getByText("已成交", { exact: true })).toBeInViewport({ ratio: 1 });
+  await expect(decision.getByRole("link", { name: "查看完整决策" })).toHaveAttribute("href", `/decisions/${prior.cycle_id}`);
+  await expect(page.getByRole("region", { name: "运行就绪与阻断" })).toContainText("2026-08-26 交易日");
+  await expect(page.getByText(/自动启动时行情准备失败/)).toBeVisible();
+  expect(reads).toEqual(["GET", "GET latest", "GET cycle"]);
+
+  await page.route(`**/api/v1/paper/cycles/${prior.cycle_id}`, (route) => {
+    reads.push(`${route.request().method()} cycle`);
+    return route.fulfill({ json: { data: { cycle: prior, orders: [] }, meta: meta() } });
+  });
+  await page.getByRole("button", { name: "刷新工作台" }).click();
+  await expect(decision.getByText("暂不可核对", { exact: true })).toBeVisible();
+  await expect(decision.getByText("交易日 2026-08-25", { exact: true })).toBeVisible();
+  await expect(decision.getByText("已成交", { exact: true })).toHaveCount(0);
+  expect(reads).toEqual(["GET", "GET latest", "GET cycle", "GET", "GET latest", "GET cycle"]);
+});
 
 test("workbench presents offline and unknown results as distinct safe states", async ({ page }) => {
   const payload = readyWorkbench();

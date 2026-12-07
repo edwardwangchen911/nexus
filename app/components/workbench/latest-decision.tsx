@@ -7,12 +7,17 @@ import type { components } from "../../lib/generated/schema";
 type Cycle = components["schemas"]["AgentPaperCycleResponse"];
 type Order = components["schemas"]["PaperOrderResponse"];
 
-export function LatestDecision({ cycle, orders }: { cycle: Cycle | null; orders: Order[] }): React.ReactElement {
+export function LatestDecision({ cycle, orders, historical = false, emptyLabel = "尚无已保存的决策记录" }: {
+  cycle: Cycle | null;
+  orders: Order[] | null;
+  historical?: boolean;
+  emptyLabel?: string;
+}): React.ReactElement {
   if (!cycle) {
     return <section className="workbench-panel workbench-decision workbench-panel--empty" aria-label="最新决策">
       <header className="workbench-panel__heading"><h2>最新决策</h2></header>
       <div className="workbench-decision__empty">
-        <span>当前暂无决策</span>
+        <span>{emptyLabel}</span>
         {/* vinext routes use native anchors to avoid duplicate React instances. */}
         {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
         <a className="portfolio-report__link" href="/decisions">查看历史决策<ArrowRight aria-hidden="true" size={15} /></a>
@@ -21,24 +26,30 @@ export function LatestDecision({ cycle, orders }: { cycle: Cycle | null; orders:
   }
   const decision = cycleDecisionPresentation(cycle);
   const risk = riskPresentation(cycle);
-  const linkedOrders = orders.filter((order) => cycle.order_ids.includes(order.order_id));
-  const execution = executionPresentation(cycle, linkedOrders);
+  const execution = orders ? executionPresentation(cycle, orders.filter((order) => cycle.order_ids.includes(order.order_id))) : null;
+  const tradeDay = /^\d{4}-\d{2}-\d{2}$/.test(cycle.decision_session) ? cycle.decision_session : "未核对";
   return (
     <section className="workbench-panel workbench-decision" aria-label="最新决策">
       <header className="workbench-panel__heading">
-        <div><h2>最新决策</h2></div>
-        <time className="numeric-data" dateTime={cycle.decision_time}>{formatDisplayTime(cycle.decision_time)}</time>
+        <div className="workbench-decision__heading">
+          <h2>最新决策</h2>
+          {historical ? <span className="mode-badge">历史记录</span> : null}
+        </div>
+        <div className="workbench-decision__when">
+          <span className="numeric-data">{`交易日 ${tradeDay}`}</span>
+          <time className="numeric-data" dateTime={cycle.decision_time}>决策时间 {formatDisplayTime(cycle.decision_time)}</time>
+        </div>
       </header>
+      <div className="workbench-decision__gates">
+        <div data-tone={risk.tone}><ShieldCheck aria-hidden="true" size={18} /><span><small>风控检查</small><strong>{risk.label}</strong></span></div>
+        <div data-tone={execution?.tone ?? "warning"}><ArrowRight aria-hidden="true" size={18} /><span><small>执行结果</small><strong>{execution?.label ?? "暂不可核对"}</strong></span></div>
+      </div>
       {decision.summary.key === "decision_recorded" ? null : (
         <div className="workbench-decision__summary">
           <Bot aria-hidden="true" size={24} />
           <div><strong>{decision.summary.label}</strong><p>{decision.summary.detail}</p></div>
         </div>
       )}
-      <div className="workbench-decision__gates">
-        <div data-tone={risk.tone}><ShieldCheck aria-hidden="true" size={18} /><span><small>风控检查</small><strong>{risk.label}</strong></span></div>
-        <div data-tone={execution.tone}><ArrowRight aria-hidden="true" size={18} /><span><small>执行结果</small><strong>{execution.label}</strong></span></div>
-      </div>
       {decision.candidates.length > 0 ? (
         <ul className="workbench-candidates" aria-label="决策候选">
           {decision.candidates.map((candidate) => (

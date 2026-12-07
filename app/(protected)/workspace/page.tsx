@@ -12,6 +12,7 @@ import { AccountSummary } from "../../components/workbench/account-summary";
 import { ManagementSummaryCard } from "../../components/paper/management-summary";
 import { AttentionList } from "../../components/workbench/attention-list";
 import { LatestDecision } from "../../components/workbench/latest-decision";
+import { LatestSavedDecision } from "../../components/workbench/latest-saved-decision";
 import { ModeStrip } from "../../components/workbench/mode-strip";
 import { ReadinessSummary } from "../../components/workbench/readiness-summary";
 import { OrderSummary } from "../../components/workbench/order-summary";
@@ -122,7 +123,9 @@ export function WorkbenchPanel({
         <ModeStrip workbench={payload.data} />
         <ReadinessSummary workbench={payload.data} />
         <div className="workbench-primary-grid">
-          <LatestDecision cycle={payload.data.latest_cycle} orders={payload.data.active_orders} />
+          {payload.data.latest_cycle
+            ? <LatestDecision cycle={payload.data.latest_cycle} orders={payload.data.active_orders} />
+            : <LatestSavedDecision readVersion={payload} currentSession={payload.data.session.decision_session} />}
           <div className="workbench-primary-grid__side">
             <AttentionList items={payload.data.attention} />
             <ManagementSummaryCard compact />
