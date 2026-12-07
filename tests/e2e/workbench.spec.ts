@@ -59,6 +59,22 @@ for (const viewport of [{ name: "desktop", width: 1440, height: 1000 }, { name: 
     await expect(page.getByRole("heading", { name: "交易工作台" })).toBeVisible();
     await expect(page.getByText("内部模拟", { exact: true })).toBeVisible();
     await expect(page.getByText("实盘锁定")).toBeVisible();
+    const source = page.getByRole("status", { name: "全局系统状态" });
+    const sourceDetails = source.locator("summary").filter({ hasText: "数据源证据" });
+    await expect(sourceDetails.getByText("显示上次数据", { exact: true })).toBeVisible();
+    await expect(source.getByText("权限到期")).toBeHidden();
+    const compactBox = await source.boundingBox();
+    expect(compactBox!.height).toBeLessThanOrEqual(48);
+    const execution = page.getByRole("region", { name: "最新决策" }).getByText("无需下单", { exact: true });
+    await expect(execution).toBeInViewport({ ratio: 1 });
+
+    await sourceDetails.focus();
+    await page.keyboard.press("Enter");
+    await expect(source.getByText("样例时间", { exact: true })).toBeVisible();
+    await expect(source.getByText(/数据源证据已过期/)).toBeVisible();
+    await page.keyboard.press("Enter");
+    await expect(source.getByText("样例时间", { exact: true })).toBeHidden();
+
     const readiness = page.getByRole("region", { name: "运行就绪与阻断" });
     await expect(readiness.getByText("本周期已完成", { exact: true })).toBeVisible();
     await expect(readiness).toContainText("下一定时启动区间");

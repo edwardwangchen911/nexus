@@ -172,6 +172,21 @@ main > * { max-inline-size: 96rem; margin-inline: auto; }
 .global-status__facts div, .integration-card__facts div { min-inline-size: 0; }
 .global-status__facts dt, .integration-card__facts dt { color: var(--color-text-muted); font-size: 0.75rem; }
 .global-status__facts dd, .integration-card__facts dd { overflow-wrap: anywhere; margin: var(--space-1) 0 0; }
+.global-status--compact { border-radius: var(--radius-md); }
+.global-status--compact .global-status__details { border-block-start: 0; }
+.global-status--compact .global-status__details > summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: var(--space-2);
+  border-radius: var(--radius-md);
+  padding-block: 4px;
+  color: var(--color-text);
+  font: 600 0.8125rem/1.4 var(--font-geist-sans), "PingFang SC", system-ui, sans-serif;
+  letter-spacing: normal;
+  text-transform: none;
+}
+.global-status--compact .global-status__details > summary > svg { color: var(--color-text-muted); }
+.global-status--compact .global-status__scope { padding: var(--space-2) 0 0; }
 .global-status__next { margin-block-end: 0; color: var(--color-info); }
 .integration-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
 .integration-card { display: grid; align-content: start; min-inline-size: 0; border: 1px solid var(--color-border); background: var(--color-surface); padding: var(--space-4); }
