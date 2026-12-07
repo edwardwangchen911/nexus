@@ -7,10 +7,10 @@ import type { components } from "../../lib/generated/schema";
 type Cycle = components["schemas"]["AgentPaperCycleResponse"];
 type Order = components["schemas"]["PaperOrderResponse"];
 
-export function LatestDecision({ cycle, orders, historical = false, emptyLabel = "尚无已保存的决策记录" }: {
+export function LatestDecision({ cycle, orders, recordLabel, emptyLabel = "尚无已保存的决策记录" }: {
   cycle: Cycle | null;
   orders: Order[] | null;
-  historical?: boolean;
+  recordLabel?: "历史记录" | "已保存记录";
   emptyLabel?: string;
 }): React.ReactElement {
   if (!cycle) {
@@ -35,7 +35,7 @@ export function LatestDecision({ cycle, orders, historical = false, emptyLabel =
       <header className="workbench-panel__heading">
         <div className="workbench-decision__heading">
           <h2>最新决策</h2>
-          {historical ? <span className="mode-badge">历史记录</span> : null}
+          {recordLabel ? <span className="mode-badge">{recordLabel}</span> : null}
         </div>
         <div className="workbench-decision__when">
           <span className="numeric-data">{`交易日 ${tradeDay}`}</span>

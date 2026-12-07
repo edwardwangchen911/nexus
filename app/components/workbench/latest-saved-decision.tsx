@@ -7,6 +7,7 @@ import type { components } from "../../lib/generated/schema";
 import { LatestDecision } from "./latest-decision";
 
 type Order = components["schemas"]["PaperOrderResponse"];
+type ReadVersion = object | "error" | "partial";
 type SavedDecision =
   | { status: "empty" | "unavailable" }
   | { status: "ready"; cycle: DecisionCycle; orders: Order[] | null };
@@ -49,10 +50,10 @@ async function readSavedDecision(signal: AbortSignal): Promise<SavedDecision> {
 }
 
 export function LatestSavedDecision({ readVersion, currentSession }: {
-  readVersion: object;
+  readVersion: ReadVersion;
   currentSession: string | null;
 }): React.ReactElement {
-  const [read, setRead] = useState<{ version: object; result: SavedDecision } | null>(null);
+  const [read, setRead] = useState<{ version: ReadVersion; result: SavedDecision } | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
@@ -65,7 +66,9 @@ export function LatestSavedDecision({ readVersion, currentSession }: {
 
   const result = read?.version === readVersion ? read.result : null;
   if (result?.status === "ready") {
-    return <LatestDecision cycle={result.cycle} orders={result.orders} historical={result.cycle.decision_session !== currentSession} />;
+    const recordLabel = currentSession === null ? "已保存记录"
+      : result.cycle.decision_session !== currentSession ? "历史记录" : undefined;
+    return <LatestDecision cycle={result.cycle} orders={result.orders} recordLabel={recordLabel} />;
   }
 
   const emptyLabel = !result ? "正在读取最近的已保存决策"
