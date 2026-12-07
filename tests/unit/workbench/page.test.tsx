@@ -181,6 +181,26 @@ describe("decision-first trading workbench", () => {
     expect(decision.queryByRole("list", { name: "决策候选" })).not.toBeInTheDocument();
   });
 
+  it("reads saved history when the overview fails without masking its error", async () => {
+    const saved = {
+      ...agentPaperCycle, decision_session: "2026-08-25", status: "completed",
+      result_code: "PORTFOLIO_ASSESSMENT_DEFERRED", order_ids: [],
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/v1/workbench"
+      ? new Response(null, { status: 500 })
+      : String(input) === "/api/v1/paper/cycles/latest"
+      ? Response.json({ data: saved, meta: meta() })
+      : new Response(null, { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<WorkspacePage />);
+    const decision = within(await screen.findByRole("region", { name: "最新决策" }));
+    expect(await decision.findByText("交易日 2026-08-25")).toBeVisible();
+    expect(decision.getByText("未生成模拟订单")).toBeVisible();
+    expect(decision.getByText("已保存记录")).toBeVisible();
+    expect(screen.getByRole("status", { name: "工作台状态" })).toHaveTextContent("工作台加载失败");
+    expect(screen.queryByRole("region", { name: "运行就绪与阻断" })).not.toBeInTheDocument();
+  });
+
   it.each([[404, "尚无已保存的决策记录"], [503, "最近决策暂不可读取"]] as const)(
     "distinguishes the archive response %s from a saved outcome",
     async (status, message) => {

@@ -131,7 +131,10 @@ export function WorkbenchPanel({
             <ManagementSummaryCard compact />
           </div>
         </div>
-      </> : <DataState state={state} title={copy.title} detail={copy.detail} announce={false} />}
+      </> : <>
+        {state === "error" || state === "partial" ? <LatestSavedDecision readVersion={state} currentSession={null} /> : null}
+        <DataState state={state} title={copy.title} detail={copy.detail} announce={false} />
+      </>}
 
       {state !== "forbidden" && state !== "loading" && <ManualPaperStart />}
 
