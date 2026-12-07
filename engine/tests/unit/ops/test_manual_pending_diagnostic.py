@@ -64,6 +64,51 @@ async def test_pending_probe_reuses_cover_syntax_and_rechecks_identity(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_pending_probe_reads_current_stage_catalog_once_per_transaction(monkeypatch):
+    from nexus.agents.research_stages.catalog import uses_current_stage_schema
+
+    transaction = SimpleNamespace(is_active=True)
+    session = SimpleNamespace(
+        execute=AsyncMock(),
+        scalar=AsyncMock(side_effect=[True, False]),
+        info={},
+        is_active=True,
+        in_nested_transaction=lambda: False,
+        sync_session=SimpleNamespace(get_transaction=lambda: transaction),
+    )
+
+    @asynccontextmanager
+    async def begin():
+        yield session
+
+    factory = SimpleNamespace(begin=begin, kw={"bind": SimpleNamespace(dispose=AsyncMock())})
+    monkeypatch.setattr(host, "session_factory", lambda _: factory)
+    monkeypatch.setattr(host, "artifact_read_scope", lambda _: nullcontext())
+    monkeypatch.setattr(host, "evidence_read_scope", lambda _: nullcontext())
+    monkeypatch.setattr(formal_intraday_intent, "due_intent", AsyncMock(return_value=None))
+
+    capabilities = []
+
+    async def peek(session, **kwargs):
+        first = await uses_current_stage_schema(session)
+        capabilities.append(first)
+        assert await uses_current_stage_schema(session) is first
+
+    monkeypatch.setattr(host, "peek_manual_request", peek)
+    account = uuid4()
+    settings = EngineSettings.for_test().model_copy(
+        update={"agent_paper_manual_enabled": True, "agent_paper_account_id": account}
+    )
+
+    assert not await host.manual_work_pending(settings, account_id=account)
+    assert session.scalar.await_count == 1
+    assert not await host.manual_work_pending(settings, account_id=account)
+    assert session.scalar.await_count == 2
+
+    assert capabilities == [True, False]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "phase",
     [

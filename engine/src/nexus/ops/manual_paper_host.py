@@ -13,6 +13,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.agents.research_stages.catalog import stage_catalog_scope
 from nexus.market.current_identity import identity_parse_scope
 from nexus.ops.pending_probe import ReadProbeSaturation, probe_stage, trace
 from nexus.paper.agent_cycle_authority import select_agent_paper_service_calendar_authority
@@ -476,6 +477,7 @@ async def manual_work_pending(settings: EngineSettings, *, account_id: UUID) -> 
                 from nexus.paper.formal_intraday_intent import due_intent
 
                 with (
+                    stage_catalog_scope(session),
                     identity_parse_scope(reuse_cover_parses=True),
                     identity_source_parse_scope(),
                     artifact_read_scope(session),
