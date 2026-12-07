@@ -200,6 +200,36 @@ def test_readiness_projects_local_access_to_open(tmp_path, open_in_minutes, expe
     assert result["remote_authentication"] == "not_checked"
 
 
+def test_readiness_projects_next_session_after_current_decision(tmp_path):
+    from nexus.ops.agent_paper_readiness import _schwab_authentication
+
+    oauth.save_schwab_token(
+        tmp_path,
+        oauth.SchwabOAuthToken("fake-access", "fake-refresh", NOW, NOW + timedelta(minutes=30)),
+    )
+    current_open = NOW - timedelta(hours=1)
+    current_slot = NOW - timedelta(minutes=30)
+    next_open = current_open + timedelta(days=1)
+    next_slot = current_slot + timedelta(days=1)
+    result = _schwab_authentication(
+        tmp_path,
+        {},
+        now=NOW,
+        market_open_at=current_open,
+        scheduled_decision_at=current_slot,
+        next_market_open_at=next_open,
+        next_scheduled_decision_at=next_slot,
+    )
+    assert result["target_market_open_at"] == next_open.isoformat()
+    assert result["target_scheduled_decision_at"] == next_slot.isoformat()
+    assert (
+        result["opening_access_token"]
+        == result["scheduled_decision_access_token"]
+        == "refresh_required"
+    )
+    assert result["remote_authentication"] == "not_checked"
+
+
 @pytest.mark.parametrize(
     "invalid", [{"AGENT_RUNTIME_MODE": "invalid-route"}, {"AGENT_DAILY_BUDGET_USD": "0"}]
 )

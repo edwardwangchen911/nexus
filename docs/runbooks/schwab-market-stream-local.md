@@ -46,7 +46,7 @@ uv run --package nexus-engine nexus-engine-schwab-market-stream schwab \
 
 OAuth 非成功响应保留原固定 HTTP 错误码，并仅在响应结构合格时提取 RFC 6749 白名单 `error` 类别，随正式失败诊断写入可选 `oauth_error_code`；不保存原始响应、描述或凭据。HTTP 400 本身不能区分 `invalid_grant`、`invalid_client` 等原因，旧记录缺少分类时保持未知，不为取回原因重放刷新。工作台无周期时只读取同账户、当前显示交易日的精确自然认领；不合格或未完成回执保持结果未知，不推断为成功或确定失败。
 
-需要提前验证嘉信报价链路时，对该批次的实际标的各提供一条现有 Instrument 绑定，并使用全新私有目录：
+原定时点过去后，`authentication.target_market_open_at` 和 `target_scheduled_decision_at` 切到日历中的下一交易日。静态资料和原定批次的状态仍对应 `decision_session`。需要提前验证嘉信报价链路时，对该批次的实际标的各提供一条现有 Instrument 绑定，并使用全新私有目录：
 
 ```sh
 uv run --project engine nexus-engine-schwab-market-stream paper-probe \

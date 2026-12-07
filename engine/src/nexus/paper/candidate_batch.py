@@ -343,6 +343,11 @@ async def inspect_agent_paper_candidate_static_readiness(
         PORTFOLIO_ALLOCATION_V1.decision_local_time,
         tzinfo=ZoneInfo(PORTFOLIO_ALLOCATION_V1.decision_timezone),
     ).astimezone(UTC)
+    next_scheduled_slot = datetime.combine(
+        calendar.next_session,
+        PORTFOLIO_ALLOCATION_V1.decision_local_time,
+        tzinfo=ZoneInfo(PORTFOLIO_ALLOCATION_V1.decision_timezone),
+    ).astimezone(UTC)
     target_decision_slot = datetime.combine(
         calendar.session,
         PORTFOLIO_ALLOCATION_V1.decision_local_time,
@@ -614,6 +619,12 @@ async def inspect_agent_paper_candidate_static_readiness(
         "decision_session": calendar.session.isoformat(),
         "market_open_at": calendar.market_open_at.isoformat(),
         "scheduled_decision_at": scheduled_slot.isoformat(),
+        "next_market_open_at": (
+            calendar.next_market_open_at.isoformat()
+            if calendar.next_market_open_at is not None
+            else None
+        ),
+        "next_scheduled_decision_at": next_scheduled_slot.isoformat(),
         "prior_session": prior_session.isoformat(),
         "current_session": calendar.local_date.isoformat(),
         "scheduled_trigger": scheduled_trigger,

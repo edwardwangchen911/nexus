@@ -45,8 +45,19 @@ def _schwab_authentication(
     now: datetime,
     market_open_at: datetime,
     scheduled_decision_at: datetime,
+    next_market_open_at: datetime | None = None,
+    next_scheduled_decision_at: datetime | None = None,
 ) -> dict[str, str | None]:
     result = inspect_schwab_token_readiness(root, now=now, process_environment=environment)
+    if (
+        now >= scheduled_decision_at
+        and next_market_open_at is not None
+        and next_scheduled_decision_at is not None
+    ):
+        market_open_at = next_market_open_at
+        scheduled_decision_at = next_scheduled_decision_at
+    result["target_market_open_at"] = market_open_at.isoformat()
+    result["target_scheduled_decision_at"] = scheduled_decision_at.isoformat()
     expires_at = result["local_access_expires_at"]
     expiry = datetime.fromisoformat(expires_at) if expires_at is not None else None
     for field, target in (
@@ -78,12 +89,20 @@ def main(argv: list[str] | None = None) -> int:
         account_id = UUID(environment.get("NEXUS_AGENT_PAPER_ACCOUNT_ID", ""))
         batch_id = UUID(environment.get("NEXUS_AGENT_PAPER_CANDIDATE_BATCH_ID", ""))
         result = asyncio.run(_inspect(settings, account_id=account_id, batch_id=batch_id))
+        next_open = result.get("next_market_open_at")
+        next_decision = result.get("next_scheduled_decision_at")
         authentication = _schwab_authentication(
             root,
             environment,
             now=datetime.now(UTC),
             market_open_at=datetime.fromisoformat(str(result["market_open_at"])),
             scheduled_decision_at=datetime.fromisoformat(str(result["scheduled_decision_at"])),
+            next_market_open_at=datetime.fromisoformat(next_open)
+            if isinstance(next_open, str)
+            else None,
+            next_scheduled_decision_at=(
+                datetime.fromisoformat(next_decision) if isinstance(next_decision, str) else None
+            ),
         )
         result["authentication"] = authentication
     except (KeyError, TypeError, ValueError, LocalStackConfigurationError):
