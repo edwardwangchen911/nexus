@@ -1,6 +1,7 @@
 """Archive and revalidate durable SEC metadata without discarding independent rows."""
 
 import json
+from collections.abc import Callable
 from datetime import datetime
 from hashlib import sha256
 from typing import Literal
@@ -37,6 +38,27 @@ SOURCE = "sec_durable_disclosure_index"
 SCHEMA: Literal["sec_durable_index_v1"] = "sec_durable_index_v1"
 DIRECTORY_URL = "https://www.sec.gov/files/company_tickers_exchange.json"
 
+SecIndexPhase = Literal[
+    "client_open",
+    "source_identity",
+    "archive_sources",
+    "import_identity",
+    "read_archive",
+    "validate_index",
+    "issuer_lock",
+    "capture_lock",
+    "archive_objects",
+    "save_snapshot",
+    "import_commit",
+    "import_cleanup",
+    "collector_cleanup",
+    "client_close",
+]
+
+
+def ignore_sec_index_phase(_phase: SecIndexPhase) -> None:
+    pass
+
 
 class DurableIndexCapture(DurableIndexEvidence):
     schema_version: Literal["sec_durable_index_v1"] = SCHEMA
@@ -58,7 +80,9 @@ async def persist_durable_index_archive(
     directory: tuple[bytes, bytes],
     submissions: tuple[bytes, bytes],
     now: datetime,
+    on_phase: Callable[[SecIndexPhase], None] = ignore_sec_index_phase,
 ) -> tuple[DataSnapshot, bool]:
+    on_phase("validate_index")
     now = require_utc(now)
     identity = await _read_identity(session, store, snapshot_id=identity_snapshot_id, as_of=now)
     received = _receipt(*directory, source_url=DIRECTORY_URL, now=now)
@@ -79,14 +103,17 @@ async def persist_durable_index_archive(
     if document.index.received_at > now:
         raise ValueError("SEC_INDEX_ARCHIVE_INVALID")
     capture_key = f"{identity.instrument_id}:{sha256(submissions[1]).hexdigest()}"
+    on_phase("issuer_lock")
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
         {"key": f"sec-index-current:{identity.instrument_id}"},
     )
+    on_phase("capture_lock")
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
         {"key": f"sec-durable-index:{capture_key}"},
     )
+    on_phase("archive_objects")
     originals = []
     for pair, captured in ((directory, received), (submissions, document.index.received_at)):
         for position, raw in enumerate(pair):
@@ -95,6 +122,7 @@ async def persist_durable_index_archive(
                     session, store, raw, now=now, received=captured, receipt=position == 1
                 )
             )
+    on_phase("save_snapshot")
     published_at = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
     if not isinstance(published_at, datetime) or published_at < now:
         raise ValueError("SEC_INDEX_CLOCK_UNAVAILABLE")
