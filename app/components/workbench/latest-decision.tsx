@@ -10,8 +10,13 @@ type Order = components["schemas"]["PaperOrderResponse"];
 export function LatestDecision({ cycle, orders }: { cycle: Cycle | null; orders: Order[] }): React.ReactElement {
   if (!cycle) {
     return <section className="workbench-panel workbench-decision workbench-panel--empty" aria-label="最新决策">
-      <header><div><h2>最新决策</h2></div></header>
-      <p>尚无已保存的 Agent 决策。页面刷新不会自动运行决策。</p>
+      <header className="workbench-panel__heading"><h2>最新决策</h2></header>
+      <div className="workbench-decision__empty">
+        <span>当前暂无决策</span>
+        {/* vinext routes use native anchors to avoid duplicate React instances. */}
+        {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
+        <a className="portfolio-report__link" href="/decisions">查看历史决策<ArrowRight aria-hidden="true" size={15} /></a>
+      </div>
     </section>;
   }
   const decision = cycleDecisionPresentation(cycle);
@@ -24,9 +29,15 @@ export function LatestDecision({ cycle, orders }: { cycle: Cycle | null; orders:
         <div><h2>最新决策</h2></div>
         <time className="numeric-data" dateTime={cycle.decision_time}>{formatDisplayTime(cycle.decision_time)}</time>
       </header>
-      <div className="workbench-decision__summary">
-        <Bot aria-hidden="true" size={24} />
-        <div><strong>{decision.summary.label}</strong><p>{decision.summary.detail}</p></div>
+      {decision.summary.key === "decision_recorded" ? null : (
+        <div className="workbench-decision__summary">
+          <Bot aria-hidden="true" size={24} />
+          <div><strong>{decision.summary.label}</strong><p>{decision.summary.detail}</p></div>
+        </div>
+      )}
+      <div className="workbench-decision__gates">
+        <div data-tone={risk.tone}><ShieldCheck aria-hidden="true" size={18} /><span><small>风控检查</small><strong>{risk.label}</strong></span></div>
+        <div data-tone={execution.tone}><ArrowRight aria-hidden="true" size={18} /><span><small>执行结果</small><strong>{execution.label}</strong></span></div>
       </div>
       {decision.candidates.length > 0 ? (
         <ul className="workbench-candidates" aria-label="决策候选">
@@ -44,10 +55,6 @@ export function LatestDecision({ cycle, orders }: { cycle: Cycle | null; orders:
           ))}
         </ul>
       ) : null}
-      <div className="workbench-decision__gates">
-        <div data-tone={risk.tone}><ShieldCheck aria-hidden="true" size={18} /><span><small>风控检查</small><strong>{risk.label}</strong></span></div>
-        <div data-tone={execution.tone}><ArrowRight aria-hidden="true" size={18} /><span><small>执行结果</small><strong>{execution.label}</strong></span></div>
-      </div>
       <footer>
         <a className="button button--primary" href={`/decisions/${cycle.cycle_id}`}>查看完整决策<ArrowRight aria-hidden="true" size={17} /></a>
       </footer>

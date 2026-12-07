@@ -121,6 +121,20 @@ describe("decision-first trading workbench", () => {
     expect(screen.queryByRole("button", { name: /运行|停止|批准/ })).not.toBeInTheDocument();
   });
 
+  it("places the current outcome before manual start and historical research details", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 404 })));
+    render(<WorkbenchPanel state="ready" payload={readyPayload()} refreshing={false} onRefresh={vi.fn()} />);
+    const readiness = screen.getByRole("region", { name: "运行就绪与阻断" });
+    const decision = screen.getByRole("region", { name: "最新决策" });
+    const start = screen.getByRole("region", { name: "开始研究与内部模拟" });
+    const activity = screen.getByRole("region", { name: "本轮运行与研究限制" });
+
+    expect(readiness.compareDocumentPosition(decision) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(decision.compareDocumentPosition(start) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(decision.compareDocumentPosition(activity) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await screen.findByText("内部模拟目标与计划摘要暂不可用");
+  });
+
   it("distinguishes offline, unknown, no-order, and result-unknown states", () => {
     const offline = readyPayload();
     offline.data.loop.status = "offline";
@@ -359,7 +373,7 @@ it("explains the saved precycle quote failure without inventing an OAuth cause o
   };
   render(<WorkbenchPanel state="ready" payload={payload} refreshing={false} onRefresh={vi.fn()} />);
   const readiness = screen.getByRole("region", { name: "运行就绪与阻断" });
-  expect(readiness).toHaveTextContent("自然启动已记录行情准备失败");
+  expect(within(readiness).getByText(/自动启动时行情准备失败，本轮未创建研究周期/)).toBeVisible();
   expect(readiness).toHaveTextContent("不能据此推断授权过期或行情源的具体原因");
   expect(within(readiness).queryByRole("button")).not.toBeInTheDocument();
   expect(readiness).not.toHaveTextContent("invalid_grant");

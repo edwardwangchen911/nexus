@@ -52,6 +52,7 @@ for (const viewport of [{ name: "desktop", width: 1440, height: 1000 }, { name: 
     await page.emulateMedia({ reducedMotion: "reduce" });
     const methods: string[] = [];
     await installFixtures(page, readyWorkbench(), methods);
+    await page.route("**/api/v1/paper/management/portfolio", (route) => route.fulfill({ json: { data: managementSummary, meta: meta() } }));
     await page.goto("/workspace");
 
     await expect(page.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", "ready", { timeout: 15_000 });
@@ -67,11 +68,17 @@ for (const viewport of [{ name: "desktop", width: 1440, height: 1000 }, { name: 
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     const decision = page.getByRole("region", { name: "最新决策" });
     const attention = page.getByRole("region", { name: "需要处理" });
+    await expect(page.getByRole("region", { name: "内部模拟目标与计划摘要" })).toContainText("目标 V7");
     await expect(decision.getByText("AAPL")).toBeVisible();
     await expect(decision.getByRole("link", { name: "查看完整决策" })).toHaveAttribute("href", `/decisions/${agentPaperCycle.cycle_id}`);
     await expect(page.getByRole("button", { name: /运行|停止|批准/ })).toHaveCount(0);
 
+    await page.evaluate(() => window.scrollTo(0, 0));
     const decisionBox = await decision.boundingBox();
+    const manualStartBox = await page.getByRole("region", { name: "开始研究与内部模拟" }).boundingBox();
+    const readinessBox = await readiness.getByText("本周期已完成", { exact: true }).boundingBox();
+    expect(readinessBox!.y + readinessBox!.height).toBeLessThan(viewport.height);
+    expect(decisionBox!.y).toBeLessThan(manualStartBox!.y);
     const attentionBox = await attention.boundingBox();
     if (viewport.name === "desktop") {
       expect(decisionBox!.x).toBeLessThan(attentionBox!.x);
@@ -85,7 +92,8 @@ for (const viewport of [{ name: "desktop", width: 1440, height: 1000 }, { name: 
     expect(methods.length).toBeGreaterThanOrEqual(2);
     expect(methods.every((method) => method === "GET")).toBe(true);
     await assertReleaseAccessibility(page);
-    await page.screenshot({ path: `test-results/workbench-${viewport.name}.png`, fullPage: true });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: `test-results/workbench-${viewport.name}.png` });
   });
 }
 
@@ -385,7 +393,8 @@ for (const width of [390, 1440]) {
     await installFixtures(page, payload, methods);
     await page.goto("/workspace");
     const region = page.getByRole("region", { name: "运行就绪与阻断" });
-    await expect(region).toContainText("自然启动已记录行情准备失败");
+    const quoteFailure = region.getByText(/自动启动时行情准备失败，本轮未创建研究周期/);
+    await expect(quoteFailure).toBeInViewport();
     await expect(region).toContainText("不能据此推断授权过期或行情源的具体原因");
     await expect(region.getByRole("button")).toHaveCount(0);
     await expect(page.getByText("实盘锁定", { exact: true })).toBeVisible();
