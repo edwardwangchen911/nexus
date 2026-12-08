@@ -536,6 +536,7 @@ class _TerminalCycleRuns:
     synthesis: Sequence[AgentPortfolioSynthesisRunRecord]
     jobs: Sequence[Job]
     live_leases: list[JobLease]
+    stage_jobs: Sequence[tuple[Job, bool]] | None
 
 
 _RESEARCH_JOB_TYPES = ("agent.research", "agent.paper.research", "agent.portfolio_synthesis")
@@ -566,13 +567,27 @@ async def _load_terminal_cycle_runs(
         synthesis[row.cycle_id].append(row)
     all_run_ids = research_ids | {row.id for rows in synthesis.values() for row in rows}
     jobs: dict[str, list[Job]] = defaultdict(list)
-    for job in await session.scalars(
-        select(Job).where(
-            Job.job_type.in_(_RESEARCH_JOB_TYPES),
-            Job.payload["run_id"].as_string().in_([str(run_id) for run_id in all_run_ids]),
-        )
-    ):
-        jobs[str(job.payload.get("run_id"))].append(job)
+    from nexus.agents.research_stages.catalog import uses_current_stage_schema
+    from nexus.agents.research_stages.public import _terminal_job_without_stage
+
+    stage_jobs: dict[str, list[tuple[Job, bool]]] | None = None
+    query = select(Job).where(
+        Job.payload["run_id"].astext.in_([str(run_id) for run_id in all_run_ids])
+    )
+    if await uses_current_stage_schema(session):
+        # The stage reader checks every job with this run ID, including any
+        # unexpected type. Only the legacy occupancy list filters by type.
+        stage_jobs = defaultdict(list)
+        for job, unselected in await session.execute(
+            query.add_columns(_terminal_job_without_stage())
+        ):
+            key = str(job.payload.get("run_id"))
+            stage_jobs[key].append((job, unselected))
+            if job.job_type in _RESEARCH_JOB_TYPES:
+                jobs[key].append(job)
+    else:
+        for job in await session.scalars(query.where(Job.job_type.in_(_RESEARCH_JOB_TYPES))):
+            jobs[str(job.payload.get("run_id"))].append(job)
     leases: dict[UUID, list[JobLease]] = defaultdict(list)
     for lease in await session.scalars(
         select(JobLease).where(
@@ -592,6 +607,11 @@ async def _load_terminal_cycle_runs(
             synthesis[cycle_id],
             related,
             [lease for job in related for lease in leases[job.id]],
+            (
+                [entry for run_id in identities for entry in stage_jobs[str(run_id)]]
+                if stage_jobs is not None
+                else None
+            ),
         )
     return result
 
@@ -638,7 +658,7 @@ async def require_settled_account_cycle_history(
                 )
                 for cycle_id, fact_ids in facts:
                     terminal_facts[cycle_id].append(fact_ids)
-                if read_only and _monitor_synthesis_run is not None:
+                if read_only and _terminal_holds is not None:
                     terminal_runs = await _load_terminal_cycle_runs(
                         session, closed, terminal_facts, now
                     )
@@ -699,7 +719,7 @@ async def inspect_recovery_terminal_holds(
             _monitor_synthesis_run=_monitor_synthesis_run,
         )
         await require_acknowledged_native_claims(
-            session, account_id=account_id, now=now, excluding_request_id=None
+            session, account_id=account_id, now=now, excluding_request_id=None, read_only=read_only
         )
     return tuple(holds)
 
