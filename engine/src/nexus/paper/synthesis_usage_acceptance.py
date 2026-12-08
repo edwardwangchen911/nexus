@@ -20,7 +20,12 @@ from nexus.domain.time import require_utc
 from nexus.jobs.models import JobKeyV1, JobType, canonical_job_key, job_input_hash
 from nexus.paper.agent_cycle_models import CycleStatus, canonical_cycle_event_hash
 from nexus.paper.history_seal import _row_hash as _legacy_row_hash
-from nexus.paper.manual_preparation_close import require_preparation_producers_stopped
+from nexus.paper.manual_preparation_close import (
+    require_preparation_host_stopped,
+    require_preparation_processes_quiescent,
+    require_preparation_producers_stopped,
+    require_synthesis_archive_sources,
+)
 from nexus.paper.target_service import lock_portfolio_account
 from nexus.persistence.base import Base
 from nexus.persistence.models.agents import (
@@ -47,6 +52,7 @@ from nexus.persistence.models.runtime import (
     JobAttempt,
     JobLease,
 )
+from nexus.settings import EngineSettings
 
 ACTION = "paper.synthesis.unknown_usage_accepted"
 SCHEMA = "synthesis_usage_acceptance_v1"
@@ -699,6 +705,89 @@ async def _eligibility(
     return proof
 
 
+async def _native_maintenance_source(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    cycle_id: UUID,
+    run_id: UUID,
+    settings: EngineSettings,
+    repo_root: Path,
+    env_file: Path,
+) -> tuple[dict[str, object], str, datetime, dict[str, object]] | None:
+    from nexus.agents.platform_native import native_runtime_matches
+    from nexus.agents.platform_profile import sol_business_model_matches
+    from nexus.ops.agent_paper_loop import agent_paper_host_identity
+    from nexus.ops.agent_paper_recovery import resolve_monitor_synthesis_ancestry
+    from nexus.paper.host_probe_state import (
+        inspect_monitor_synthesis_successor,
+        monitor_only_origin_hash,
+    )
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+
+    if settings.agent_paper_account_id != account_id or not native_runtime_matches(settings):
+        raise ValueError(BLOCKED)
+    run = await session.get(AgentPortfolioSynthesisRunRecord, run_id)
+    model = None if run is None else await session.get(AgentModelConfigRecord, run.model_config_id)
+    if run is None or run.cycle_id != cycle_id or model is None:
+        raise ValueError(BLOCKED)
+    if model.platform_profile is None:
+        return None
+    if not sol_business_model_matches(model):
+        raise ValueError(BLOCKED)
+    source = _read_native_maintenance_source(repo_root, env_file, settings.release_revision)
+    if source is None:
+        return None
+    attempt, _, exited_at, raw_ancestry = source
+    attempt_id = UUID(str(attempt["id"]))
+    worker, version = agent_paper_host_identity(
+        settings.model_copy(update={"release_revision": attempt["revision"]}),
+        worker_id=f"agent-paper-loop-{attempt_id}",
+        account_id=account_id,
+    )
+    ancestry = resolve_monitor_synthesis_ancestry(settings, account_id, raw_ancestry)
+    origin = await monitor_only_origin_hash(
+        session,
+        account_id=account_id,
+        operation_id=attempt_id,
+        worker=worker,
+        version=version,
+        exited_at=exited_at,
+        source_schema=CURRENT_MIGRATION_HEAD,
+    )
+    _, _, hold = await inspect_monitor_synthesis_successor(
+        session,
+        account_id=account_id,
+        worker=worker,
+        attempt=attempt_id,
+        source_schema=CURRENT_MIGRATION_HEAD,
+        ancestry=ancestry,
+        direct_origin=origin,
+        exited_at=exited_at,
+    )
+    if (hold.cycle_id, hold.run_id) != (cycle_id, run_id):
+        raise ValueError(BLOCKED)
+    return source
+
+
+def _read_native_maintenance_source(
+    repo_root: Path,
+    env_file: Path,
+    revision: str | None,
+) -> tuple[dict[str, object], str, datetime, dict[str, object]] | None:
+    from nexus.ops.managed_exit_reconciliation import archived_synthesis_maintenance_source
+
+    require_synthesis_archive_sources(repo_root, revision)
+    try:
+        source = archived_synthesis_maintenance_source(repo_root, env_file)
+    except (OSError, ValueError, TypeError, KeyError):
+        raise SynthesisUsageDiagnosticError(
+            "synthesis_recovery_target", "SOURCE_CONFIGURATION_CHANGED"
+        ) from None
+    require_synthesis_archive_sources(repo_root, revision)
+    return source
+
+
 async def check_failed_synthesis_usage(
     session: AsyncSession,
     *,
@@ -710,18 +799,41 @@ async def check_failed_synthesis_usage(
     env_file: Path,
     inspector_repo_root: Path | None = None,
     inspector_revision: str | None = None,
+    native_maintenance_settings: EngineSettings | None = None,
 ) -> SynthesisUsageReceipt:
     cycle = await session.get(AgentPaperCycleRecord, cycle_id)
     if cycle is None or cycle.account_id != account_id:
         raise ValueError(BLOCKED)
     accepted = await synthesis_usage_accepted(session, cycle_id=cycle_id, run_id=run_id, now=now)
     if not accepted:
-        require_preparation_producers_stopped(
-            repo_root,
-            env_file,
-            inspector_repo_root=inspector_repo_root,
-            inspector_revision=inspector_revision,
-        )
+        if native_maintenance_settings is None:
+            require_preparation_producers_stopped(
+                repo_root,
+                env_file,
+                inspector_repo_root=inspector_repo_root,
+                inspector_revision=inspector_revision,
+            )
+        else:
+            require_preparation_host_stopped(
+                repo_root,
+                env_file,
+                inspector_repo_root=inspector_repo_root,
+                inspector_revision=inspector_revision,
+            )
+            source = await _native_maintenance_source(
+                session,
+                account_id=account_id,
+                cycle_id=cycle_id,
+                run_id=run_id,
+                settings=native_maintenance_settings,
+                repo_root=repo_root,
+                env_file=env_file,
+            )
+            require_preparation_processes_quiescent(
+                native_synthesis_settings=native_maintenance_settings
+                if source is not None
+                else None,
+            )
         await _eligibility(
             session, account_id=account_id, cycle_id=cycle_id, run_id=run_id, now=now
         )
@@ -746,6 +858,7 @@ async def accept_failed_synthesis_usage(
     accept_unknown_usage: bool,
     inspector_repo_root: Path | None = None,
     inspector_revision: str | None = None,
+    native_maintenance_settings: EngineSettings | None = None,
 ) -> SynthesisUsageReceipt:
     if accept_unknown_usage is not True:
         raise ValueError("MANUAL_REQUEST_INVALID")
@@ -757,7 +870,12 @@ async def accept_failed_synthesis_usage(
         return SynthesisUsageReceipt(
             cycle_id=cycle_id, run_id=run_id, status="accepted_usage_unknown", replayed=True
         )
-    require_preparation_producers_stopped(
+    check_host = (
+        require_preparation_producers_stopped
+        if native_maintenance_settings is None
+        else require_preparation_host_stopped
+    )
+    check_host(
         repo_root,
         env_file,
         inspector_repo_root=inspector_repo_root,
@@ -783,6 +901,22 @@ async def accept_failed_synthesis_usage(
         if getattr(error.orig, "sqlstate", None) == "55P03":
             raise SynthesisUsageDiagnosticError("synthesis_fence", "WRITER_BUSY") from None
         raise
+    selected = None
+    if native_maintenance_settings is not None:
+        # Keep the same routing decision across the write. An accepted run no
+        # longer appears in the unaccepted archive query.
+        selected = await _native_maintenance_source(
+            session,
+            account_id=account_id,
+            cycle_id=cycle_id,
+            run_id=run_id,
+            settings=native_maintenance_settings,
+            repo_root=repo_root,
+            env_file=env_file,
+        )
+        require_preparation_processes_quiescent(
+            native_synthesis_settings=native_maintenance_settings if selected is not None else None,
+        )
     proof = await _eligibility(
         session, account_id=account_id, cycle_id=cycle_id, run_id=run_id, now=now
     )
@@ -797,10 +931,24 @@ async def accept_failed_synthesis_usage(
     from nexus.paper.manual_request import require_manual_account_available
 
     await require_manual_account_available(session, account_id=account_id, now=now)
-    require_preparation_producers_stopped(
+    check_host(
         repo_root,
         env_file,
         inspector_repo_root=inspector_repo_root,
         inspector_revision=inspector_revision,
     )
+    if native_maintenance_settings is not None:
+        if (
+            selected is not None
+            and _read_native_maintenance_source(
+                repo_root, env_file, native_maintenance_settings.release_revision
+            )
+            != selected
+        ):
+            raise SynthesisUsageDiagnosticError(
+                "synthesis_recovery_target", "SOURCE_CONFIGURATION_CHANGED"
+            )
+        require_preparation_processes_quiescent(
+            native_synthesis_settings=native_maintenance_settings if selected is not None else None,
+        )
     return SynthesisUsageReceipt(cycle_id=cycle_id, run_id=run_id, status="accepted_usage_unknown")

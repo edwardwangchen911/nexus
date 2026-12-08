@@ -172,6 +172,37 @@ def _require_independent_bark_container(docker: str, target: dict[str, Any]) -> 
         raise ValueError("AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED")
 
 
+def resolve_monitor_synthesis_ancestry(
+    settings: EngineSettings,
+    account: UUID,
+    synthesis_ancestry: dict[str, object],
+) -> MonitorSynthesisAncestry:
+    from nexus.ops.agent_paper_loop import agent_paper_host_identity
+
+    original = synthesis_ancestry["root_attempt"]
+    root_at = synthesis_ancestry["root_exited_at"]
+    if not isinstance(original, dict) or type(root_at) is not float:
+        raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+    root_id = UUID(str(original["id"]))
+    root_worker, root_version = agent_paper_host_identity(
+        settings.model_copy(update={"release_revision": original["revision"]}),
+        worker_id=f"agent-paper-loop-{root_id}",
+        account_id=account,
+    )
+    return MonitorSynthesisAncestry(
+        root_id,
+        root_worker,
+        root_version,
+        datetime.fromtimestamp(root_at, tz=UTC),
+        str(synthesis_ancestry["root_digest"]),
+        str(synthesis_ancestry["root_origin"]),
+        UUID(str(synthesis_ancestry["first_activation"])),
+        str(synthesis_ancestry["parent_digest"]),
+        str(synthesis_ancestry["parent_origin"]),
+        UUID(str(synthesis_ancestry["parent_source"])),
+    )
+
+
 async def inspect_monitor_replacement(
     settings: EngineSettings,
     old_attempt: dict[str, object],
@@ -224,30 +255,11 @@ async def inspect_monitor_replacement(
     factory = session_factory(settings)
     sealed = None
     synthesis = None
-    ancestry = None
-    if synthesis_ancestry is not None:
-        original = synthesis_ancestry["root_attempt"]
-        root_at = synthesis_ancestry["root_exited_at"]
-        if not isinstance(original, dict) or type(root_at) is not float:
-            raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
-        root_id = UUID(str(original["id"]))
-        root_worker, root_version = agent_paper_host_identity(
-            settings.model_copy(update={"release_revision": original["revision"]}),
-            worker_id=f"agent-paper-loop-{root_id}",
-            account_id=account,
-        )
-        ancestry = MonitorSynthesisAncestry(
-            root_id,
-            root_worker,
-            root_version,
-            datetime.fromtimestamp(root_at, tz=UTC),
-            str(synthesis_ancestry["root_digest"]),
-            str(synthesis_ancestry["root_origin"]),
-            UUID(str(synthesis_ancestry["first_activation"])),
-            str(synthesis_ancestry["parent_digest"]),
-            str(synthesis_ancestry["parent_origin"]),
-            UUID(str(synthesis_ancestry["parent_source"])),
-        )
+    ancestry = (
+        resolve_monitor_synthesis_ancestry(settings, account, synthesis_ancestry)
+        if synthesis_ancestry is not None
+        else None
+    )
     try:
         async with asyncio.timeout(5), factory.begin() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
