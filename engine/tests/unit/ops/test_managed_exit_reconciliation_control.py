@@ -6,7 +6,9 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -142,6 +144,103 @@ def test_synthesis_successor_proof_cannot_be_downgraded_or_enable_paid_work(wron
         proof["observed_readiness"]["paid_dispatch_ready"] = True
     with pytest.raises(ValueError, match="PROOF_INVALID"):
         helper["_target"](proof)
+
+
+@pytest.mark.parametrize("version", [5, 99])
+def test_reconcile_rejects_unsupported_archived_successor(tmp_path, monkeypatch, version):
+    from nexus.ops import managed_exit_reconciliation as command
+    from nexus.settings import AgentRuntimeMode
+
+    source = Path(__file__).resolve().parents[4]
+    script = runpy.run_path(str(source / "scripts/macos/agent-paper-reconciliation.py"))
+    directory = tmp_path / ".secrets/nexus-agent-paper"
+    directory.mkdir(parents=True, mode=0o700)
+    predecessor = str(UUID(int=1))
+    attempt_id = str(UUID(int=2))
+    archive_path = script["_proof_path"](tmp_path, predecessor)
+    script["_publish"](
+        archive_path,
+        {
+            "version": version,
+            "historical_effects": "not_determined",
+            "business_disposition": "unchanged",
+            "execution_locked": True,
+            "replay_authorized": False,
+            "monitor_synthesis_successor": {},
+            "capture": {
+                "producer": {
+                    "active_attempt": {"runtime_mode": "monitor_only"},
+                    "schema": CURRENT_MIGRATION_HEAD,
+                },
+                "exit_code": 1,
+                "reconciliation_revision": "a" * 40,
+            },
+            "observed_readiness": {
+                "status": "monitor_only",
+                "paid_dispatch_ready": False,
+                "migration_head": CURRENT_MIGRATION_HEAD,
+                "blocking_codes": [],
+                "execution_locked": True,
+                "external_requests": 0,
+            },
+            "monitor_only_origin": "b" * 64,
+        },
+    )
+    _, digest = script["_read"](archive_path)
+    attempt = {
+        "id": attempt_id,
+        "runtime_mode": "monitor_only",
+        "exit_reconciliation_sha256": digest,
+    }
+    receipt_path = directory / f"recovery-activation-{attempt_id}.json"
+    script["_publish"](receipt_path, {"phase": "exited", "reason": "unclassified"})
+    _, receipt_sha = script["_read"](receipt_path)
+    state = {
+        "active_attempt": attempt,
+        "boot": str(UUID(int=3)),
+        "exit_reconciliation_history": [
+            {"attempt_id": predecessor, "consumed_by": attempt_id, "evidence_sha256": digest}
+        ],
+    }
+    capture = {
+        "producer": {
+            "active_attempt": attempt,
+            "schema": CURRENT_MIGRATION_HEAD,
+            "receipt_sha256": receipt_sha,
+        },
+        "exit_code": 1,
+        "reconciliation_revision": "a" * 40,
+    }
+    helper = SimpleNamespace(
+        capture_exit=lambda *_: capture,
+        monitor_replacement_exited_at=script["monitor_replacement_exited_at"],
+        synthesis_successor=script["synthesis_successor"],
+        SAFE_CODES=script["SAFE_CODES"],
+    )
+    service = SimpleNamespace(
+        _reconciliation_module=lambda: helper,
+        _recovery_module=lambda: SimpleNamespace(read=lambda _: state),
+        _service_control_lock=nullcontext,
+    )
+    monkeypatch.setattr(command, "_load_service", lambda _: service)
+    monkeypatch.setattr(command, "acquire_agent_paper_lock", nullcontext)
+
+    def reached_business_gate(*_args, **_kwargs):
+        pytest.fail("invalid archive reached ordinary recovery")
+
+    monkeypatch.setattr(
+        command.recovery, "require_monitor_replacement_process_quiescence", reached_business_gate
+    )
+    result = command.reconcile_managed_exit(
+        SimpleNamespace(agent_runtime_mode=AgentRuntimeMode.RESPONSES, release_revision="a" * 40),
+        repo_root=tmp_path,
+        env_file=tmp_path / "unused",
+        project="nexus-fosun-live",
+        check_only=True,
+    )
+    assert result["blocking_codes"] == ["AGENT_PAPER_EXIT_RECONCILIATION_PROOF_INVALID"]
+    assert result["external_requests"] == 0
+    assert not script["_proof_path"](tmp_path, attempt_id).exists()
 
 
 def test_apply_is_immutable_and_explicit_enable_consumes_once(tmp_path):

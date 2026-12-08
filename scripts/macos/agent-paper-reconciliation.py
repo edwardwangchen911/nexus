@@ -1060,6 +1060,7 @@ def _archived_monitor_proof(root, state, attempt, current_boot):
     evidence, observed_digest = _read(_proof_path(root, pointer["attempt_id"]))
     if observed_digest != digest or pointer.get("evidence_sha256") != digest:
         _reject("BINDING_CHANGED")
+    _target(evidence)
     if evidence["version"] not in {6, 7}:
         return None
     capture = evidence["capture"]
