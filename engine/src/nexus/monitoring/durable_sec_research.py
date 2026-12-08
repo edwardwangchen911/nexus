@@ -323,6 +323,7 @@ async def prepare_durable_sec_research_batch(
         )
     )
     from nexus.monitoring.durable_sec_refreeze import batch_unsubmitted
+    from nexus.ops.filing_collection_once import automatic_filing_blocks_binding
     from nexus.persistence.models.sec_refreeze import SecResearchBatchSupersession
 
     # Shared receipt/identity freshness is not a per-event defect or an empty queue.
@@ -385,6 +386,15 @@ async def prepare_durable_sec_research_batch(
         try:
             entry = verify_event_evidence(event, capture, now=now)
         except ValueError:
+            continue
+        if not prior and await automatic_filing_blocks_binding(
+            session,
+            account_id=account_id,
+            event_id=event.id,
+            instrument_id=rule.instrument_id,
+            issuer_cik=rule.issuer_cik,
+            entry=entry,
+        ):
             continue
         selected.append((event, entry))
     if partial_refresh is not None:
