@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -18,12 +18,16 @@ from nexus.paper.manual_host_exit import valid_host_exit
 from nexus.paper.target_service import lock_portfolio_account
 from nexus.persistence.models.runtime import IdempotencyRecord, WorkerHeartbeat
 
+if TYPE_CHECKING:
+    from nexus.paper.synthesis_usage_acceptance import MonitorSynthesisHold
+
 ROUTE = "agent-paper-host-read-probe-v1"
 SCHEMA = "host_read_probe_v1"
 DENY_SCHEMA = "host_read_probe_deny_v1"
 MONITOR_SCHEMA = "host_monitor_only_v1"
 RESEARCH_SCHEMA = "host_research_only_v1"
 BARK_HOLD_ROUTE = "agent-paper-bark-hold-v1"
+_SYNTHESIS_MONITOR_AUDIT = "paper.host.monitor_only_closed_synthesis"
 MONITOR_REASON: Literal["RESEARCH_SETTLEMENT_HOLD"] = "RESEARCH_SETTLEMENT_HOLD"
 DENY_REASON: Literal["READ_PROBE_PAUSE_UNCONFIRMED"] = "READ_PROBE_PAUSE_UNCONFIRMED"
 SATURATION_REASON = "READ_PROBE_OBJECT_SATURATED"
@@ -106,6 +110,7 @@ class MonitorReplacement(NamedTuple):
     sealed_history: str | None = None
     clean_stop: str | None = None
     source_is_research: bool = False
+    synthesis_hold: "MonitorSynthesisHold | None" = None
 
 
 def _actor(account_id: UUID) -> str:
@@ -301,6 +306,34 @@ async def monitor_only_origin_hash(
     )
 
 
+async def inspect_research_exit_synthesis_hold(
+    session: AsyncSession, *, account_id: UUID, worker: str, exited_at: datetime
+) -> "MonitorSynthesisHold | None":
+    from nexus.paper.synthesis_usage_acceptance import inspect_monitor_synthesis_hold
+
+    source_started = await session.scalar(
+        select(WorkerHeartbeat.started_at).where(
+            WorkerHeartbeat.queue == "agent_paper", WorkerHeartbeat.worker_id == worker
+        )
+    )
+    now = await session.scalar(select(func.clock_timestamp()))
+    if (
+        source_started is None
+        or not isinstance(now, datetime)
+        or not source_started <= exited_at <= now
+    ):
+        raise ValueError(INVALID)
+    return await inspect_monitor_synthesis_hold(
+        session, account_id=account_id, source_started=source_started, exited_at=exited_at, now=now
+    )
+
+
+def bind_monitor_synthesis_origin(origin: str, hold: "MonitorSynthesisHold | None") -> str:
+    if hold is None:
+        return origin
+    return job_input_hash({"monitor_origin": origin, "closed_synthesis": hold.payload()})
+
+
 async def require_host_admitting(session: AsyncSession, account_id: UUID) -> None:
     """Caller holds the same account lock as publication, or is a read-only projection."""
     isolation, readonly = (
@@ -364,6 +397,8 @@ async def require_bark_sec_host_send(
         ):
             raise ValueError(PAUSED)
         if isinstance(state, MonitorOnlyState):
+            if await monitor_activation_bark_hold(session, account_id, state) is not None:
+                raise ValueError(PAUSED)
             await verify_monitor_only_binding(session, state)
         elif isinstance(state, ResearchOnlyState) and not state.consecutive:
             await verify_research_only_binding(session, state)
@@ -581,9 +616,29 @@ async def publish_monitor_only_start(
     await lock_portfolio_account(session, account_id)
     now = await _verified_host(session, worker=worker, started=started, version=version)
     await require_held_disclosure_closed(session, account_id)
-    if (
-        replacement is not None
-        and await monitor_only_origin_hash(
+    synthesis = replacement.synthesis_hold if replacement is not None else None
+    if synthesis is not None:
+        if (
+            replacement is None
+            or not replacement.source_is_research
+            or replacement.clean_stop is not None
+            or replacement.sealed_history is None
+            or replacement.exited_at is None
+            or replacement.attempt == operation_id
+        ):
+            raise ValueError(INVALID)
+        await _require_bark_publication_fence(session)
+        for scope, seed in ((_SEND_SCOPE + str(account_id), 0), ("nexus:audit-chain", 2020)):
+            if (
+                await session.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope, :seed))"),
+                    {"scope": scope, "seed": seed},
+                )
+                is not True
+            ):
+                raise ValueError(INVALID)
+    if replacement is not None:
+        origin = await monitor_only_origin_hash(
             session,
             account_id=account_id,
             operation_id=replacement.attempt,
@@ -594,9 +649,19 @@ async def publish_monitor_only_start(
             source_is_research=replacement.source_is_research,
             source_seal=replacement.sealed_history,
         )
-        != replacement.digest
-    ):
-        raise ValueError(INVALID)
+        if replacement.source_is_research and replacement.clean_stop is None:
+            if replacement.exited_at is None:
+                raise ValueError(INVALID)
+            observed = await inspect_research_exit_synthesis_hold(
+                session,
+                account_id=account_id,
+                worker=replacement.worker,
+                exited_at=replacement.exited_at,
+            )
+            if observed != synthesis:
+                raise ValueError(INVALID)
+        if bind_monitor_synthesis_origin(origin, synthesis) != replacement.digest:
+            raise ValueError(INVALID)
     prior = await latest_probe_state(session, account_id)
     if prior is not None and (
         datetime.fromisoformat(prior.started) >= started
@@ -605,7 +670,11 @@ async def publish_monitor_only_start(
         raise ValueError(INVALID)
     with terminal_proof_read_scope(session), account_history_evidence_scope(session):
         holds = await inspect_recovery_terminal_holds(
-            session, account_id=account_id, now=now, read_only=False
+            session,
+            account_id=account_id,
+            now=now,
+            read_only=False,
+            **({"_monitor_synthesis_run": synthesis.run_id} if synthesis is not None else {}),
         )
         if replacement is not None and replacement.sealed_history is not None:
             seal = await read_aapl_monitor_seal(
@@ -615,6 +684,10 @@ async def publish_monitor_only_start(
                 raise ValueError(INVALID)
         elif not holds:
             raise ValueError(INVALID)
+    if synthesis is not None:
+        from nexus.paper.synthesis_usage_acceptance import require_synthesis_execution_quiescent
+
+        await require_synthesis_execution_quiescent(session, now=now)
     await require_research_accounting_clear(session)
     state = MonitorOnlyState(
         **_identity(worker, started, version),
@@ -629,7 +702,81 @@ async def publish_monitor_only_start(
         admitting=False,
     )
     await _store_state(session, account_id, state, MONITOR_SCHEMA, same=False, expected=prior)
+    if synthesis is not None:
+        assert replacement is not None and replacement.sealed_history is not None
+        _append_bark_hold(session, account_id, operation_id, replacement.sealed_history)
+        await append_audit_event(
+            session,
+            actor_id=_actor(account_id),
+            action=_SYNTHESIS_MONITOR_AUDIT,
+            schema_version=MONITOR_SCHEMA,
+            occurred_at=now,
+            payload={
+                **synthesis.payload(),
+                "origin": replacement.digest,
+                "source_attempt": str(replacement.attempt),
+                "sealed_history": replacement.sealed_history,
+                "activation": str(operation_id),
+                "paid_dispatch_allowed": False,
+                "notifications_allowed": False,
+            },
+        )
     return state
+
+
+async def _require_bark_publication_fence(session: AsyncSession) -> None:
+    if (
+        await session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope, 0))"),
+            {"scope": BARK_SEND_SCOPE},
+        )
+        is not True
+        or await session.scalar(
+            text(
+                "SELECT EXISTS (SELECT FROM outbox_delivery_attempts WHERE outcome = 'delivering')"
+            )
+        )
+        is not False
+    ):
+        raise ValueError(INVALID)
+
+
+def _append_bark_hold(
+    session: AsyncSession, account_id: UUID, operation_id: UUID, seal: str
+) -> None:
+    notification_hold = {
+        "account_id": str(account_id),
+        "attempt_id": str(operation_id),
+        "seal": seal,
+        "notifications_allowed": False,
+    }
+    session.add(
+        IdempotencyRecord(
+            actor_id=_actor(account_id),
+            route=BARK_HOLD_ROUTE,
+            idempotency_key=str(operation_id),
+            request_hash=job_input_hash(notification_hold),
+            schema_version="host_bark_hold_v1",
+            response_payload=notification_hold,
+        )
+    )
+
+
+async def monitor_activation_bark_hold(
+    session: AsyncSession, account_id: UUID, state: MonitorOnlyState
+) -> IdempotencyRecord | None:
+    from nexus.notifications.bark_sec_permits import _valid_hold
+
+    hold = await session.scalar(
+        select(IdempotencyRecord).where(
+            IdempotencyRecord.actor_id == _actor(account_id),
+            IdempotencyRecord.route == BARK_HOLD_ROUTE,
+            IdempotencyRecord.idempotency_key == state.operation_id,
+        )
+    )
+    if hold is not None and not _valid_hold(hold, account_id):
+        raise ValueError(INVALID)
+    return hold
 
 
 async def publish_research_only_start(
@@ -694,40 +841,12 @@ async def publish_research_only_start(
             raise ValueError(INVALID)
     await require_research_accounting_clear(session)
     await require_sol_paid_price(session, model_id=model_id, now=now)
-    if (
-        await session.scalar(
-            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope, 0))"),
-            {"scope": BARK_SEND_SCOPE},
-        )
-        is not True
-        or await session.scalar(
-            text(
-                "SELECT EXISTS (SELECT FROM outbox_delivery_attempts WHERE outcome = 'delivering')"
-            )
-        )
-        is not False
-    ):
-        raise ValueError(INVALID)
+    await _require_bark_publication_fence(session)
     if (
         await session.scalar(select(bark_hold_exists(sealed_history=source.sealed_history)))
         is not True
     ):
-        notification_hold = {
-            "account_id": str(account_id),
-            "attempt_id": str(operation_id),
-            "seal": source.sealed_history,
-            "notifications_allowed": False,
-        }
-        session.add(
-            IdempotencyRecord(
-                actor_id=_actor(account_id),
-                route=BARK_HOLD_ROUTE,
-                idempotency_key=str(operation_id),
-                request_hash=job_input_hash(notification_hold),
-                schema_version="host_bark_hold_v1",
-                response_payload=notification_hold,
-            )
-        )
+        _append_bark_hold(session, account_id, operation_id, source.sealed_history)
     state = ResearchOnlyState(
         **_identity(worker, started, version),
         consecutive=0,

@@ -21,6 +21,7 @@ from nexus.ops.preparation_diagnostics import exception_code
 from nexus.paper.host_probe_state import (
     MonitorReplacement,
     latest_probe_state,
+    monitor_activation_bark_hold,
     publish_monitor_only_start,
 )
 from nexus.paper.manual_entry import manual_host_scope
@@ -175,6 +176,12 @@ async def run_monitor_only(
                 or heartbeat.seen_at != first_seen_at
                 or heartbeat.process_version != version
                 or heartbeat.migration_head != CURRENT_MIGRATION_HEAD
+            ):
+                raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+            if (
+                replacement is not None
+                and replacement.synthesis_hold is not None
+                and await monitor_activation_bark_hold(db, account_id, expected) is None
             ):
                 raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
     finally:
