@@ -3117,6 +3117,7 @@ async def run_local_agent_paper_loop(
 
             if runtime_mode == "monitor_only":
                 attempt = getattr(recovery_guard, "attempt_id", None)
+                replacement = getattr(recovery_guard, "monitor_replacement", None)
                 return await run_monitor_only(
                     settings,
                     account_id=account_id,
@@ -3125,10 +3126,14 @@ async def run_local_agent_paper_loop(
                     env_file=env_file,
                     operation_id=UUID(attempt) if isinstance(attempt, str) else None,
                     verify_activation=getattr(recovery_guard, "verify_monitor_runtime", None),
+                    **({"replacement": replacement} if replacement is not None else {}),
                     **(
-                        {"replacement": replacement}
-                        if (replacement := getattr(recovery_guard, "monitor_replacement", None))
-                        is not None
+                        {
+                            "verify_synthesis_ancestry": getattr(
+                                recovery_guard, "verify_monitor_synthesis_ancestry", None
+                            )
+                        }
+                        if replacement is not None and replacement.synthesis_ancestry is not None
                         else {}
                     ),
                     started_at=started_at,
@@ -5929,7 +5934,7 @@ def main(argv: list[str] | None = None) -> int:
                     elif origin is None:
                         require_recovery_process_quiescence()
                     else:
-                        if len(origin) == 3:
+                        if len(origin) > 2:
                             failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
                             require_research_bark_disabled(env_file)
                             failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
@@ -5943,7 +5948,7 @@ def main(argv: list[str] | None = None) -> int:
                             recovery_settings,
                             sealed_monitor=(
                                 published_replacement
-                                if origin is not None and len(origin) == 3
+                                if origin is not None and len(origin) > 2
                                 else clean_replacement
                                 if clean_replacement and clean_replacement.sealed_history
                                 else None
@@ -5952,7 +5957,7 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     )
                     if origin is not None:
-                        if len(origin) == 3 and result.get("status") == "monitor_only":
+                        if len(origin) > 2 and result.get("status") == "monitor_only":
                             failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
                             require_research_bark_disabled(env_file)
                             failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"

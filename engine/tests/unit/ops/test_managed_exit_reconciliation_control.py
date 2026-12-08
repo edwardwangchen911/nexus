@@ -1,11 +1,13 @@
 """Explicit exit reconciliation never changes an old activation or starts work."""
 
 import json
+import runpy
 import shutil
 import subprocess
 import sys
 import sysconfig
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -91,6 +93,55 @@ def test_reconciliation_check_does_not_rewrite_old_activation_or_start(tmp_path)
     assert receipt_path.read_bytes() == original_activation
     assert not list(receipt_path.parent.glob("recovery-reconciliation-*.json"))
     assert starts(root) == []
+
+
+@pytest.mark.parametrize(
+    "wrong", ["old_version", "missing_root", "duplicate_identity", "paid_ready"]
+)
+def test_synthesis_successor_proof_cannot_be_downgraded_or_enable_paid_work(wrong):
+    source = Path(__file__).resolve().parents[4]
+    helper = runpy.run_path(str(source / "scripts/macos/agent-paper-reconciliation.py"))
+    proof = {
+        "version": 7,
+        "historical_effects": "not_determined",
+        "business_disposition": "unchanged",
+        "execution_locked": True,
+        "replay_authorized": False,
+        "capture": {
+            "producer": {
+                "active_attempt": {"runtime_mode": "monitor_only"},
+                "schema": CURRENT_MIGRATION_HEAD,
+            },
+            "exit_code": 1,
+            "reconciliation_revision": "a" * 40,
+        },
+        "observed_readiness": {
+            "status": "monitor_only",
+            "paid_dispatch_ready": False,
+            "migration_head": CURRENT_MIGRATION_HEAD,
+            "blocking_codes": [],
+            "execution_locked": True,
+            "external_requests": 0,
+        },
+        "monitor_only_origin": "b" * 64,
+        "monitor_synthesis_successor": {
+            "exit_at": 1700000000.0,
+            "first_activation": str(UUID(int=1)),
+            "root_attempt": str(UUID(int=2)),
+            "root_digest": "c" * 64,
+        },
+    }
+    assert helper["_target"](proof) is None
+    if wrong == "old_version":
+        proof["version"] = 5
+    elif wrong == "missing_root":
+        del proof["monitor_synthesis_successor"]
+    elif wrong == "duplicate_identity":
+        proof["monitor_synthesis_successor"]["root_attempt"] = str(UUID(int=1))
+    else:
+        proof["observed_readiness"]["paid_dispatch_ready"] = True
+    with pytest.raises(ValueError, match="PROOF_INVALID"):
+        helper["_target"](proof)
 
 
 def test_apply_is_immutable_and_explicit_enable_consumes_once(tmp_path):

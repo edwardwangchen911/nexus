@@ -93,11 +93,19 @@ class RecoveryActivation:
             tuple[str, dict[str, object], str, datetime, str, str | None] | None
         ) = None
         self.monitor_replacement: MonitorReplacement | None = None
+        self._monitor_synthesis_origin: PublishedMonitorOrigin | None = None
         self._research_only = False
 
     def verify_monitor_runtime(self) -> None:
         """Keep the running restricted process bound to its exact managed activation."""
         self._verify_runtime("monitor_only")
+
+    def verify_monitor_synthesis_ancestry(self) -> None:
+        if (
+            self._monitor_synthesis_origin is None
+            or self._validate(self.settings) != self._monitor_synthesis_origin
+        ):
+            raise ValueError(_BLOCKED)
 
     def verify_research_runtime(self) -> None:
         self._verify_runtime("research_only")
@@ -338,7 +346,7 @@ class RecoveryActivation:
             origin = self._validate(effective)
             clean_stop = self._checked_clean_stop
             research_only = self._research_only
-            research_exit = origin is not None and len(origin) == 3
+            restricted_synthesis = origin is not None and len(origin) > 2
             require_process_quiet = (
                 partial(require_research_intake_processes_quiescent, effective)
                 if research_only
@@ -367,7 +375,7 @@ class RecoveryActivation:
                 os.fsync(stream.fileno())
             started = monotonic_ns()
             try:
-                if research_only or research_exit:
+                if research_only or restricted_synthesis:
                     require_research_bark_disabled(self.env_file)
                 require_process_quiet()
             except (OSError, RuntimeError, ValueError):
@@ -375,7 +383,7 @@ class RecoveryActivation:
                 raise ValueError(_BLOCKED) from None
             check_started = monotonic_ns()
             replacement = None
-            if research_exit:
+            if restricted_synthesis:
                 assert origin is not None
                 replacement = await inspect_published_monitor_replacement(effective, origin)
                 result = await inspect_recovery_readiness(effective, sealed_monitor=replacement)
@@ -422,7 +430,7 @@ class RecoveryActivation:
                     )
             started = monotonic_ns()
             try:
-                if research_only or research_exit:
+                if research_only or restricted_synthesis:
                     require_research_bark_disabled(self.env_file)
                 require_process_quiet()
             except (OSError, RuntimeError, ValueError):
@@ -446,6 +454,8 @@ class RecoveryActivation:
                     stage, started = "activation_receipt", monotonic_ns()
                     self._save("activated", "READY")
                     self.monitor_replacement = replacement
+                    if origin is not None and len(origin) == 4:
+                        self._monitor_synthesis_origin = origin
                     stage, started = "control_unlock", monotonic_ns()
             except (OSError, RuntimeError, ValueError) as error:
                 code = {
