@@ -43,6 +43,8 @@ def parser() -> argparse.ArgumentParser:
         "enable-auto-increment-limit",
         help="Register stock-session limits without research permission",
     )
+    commands.add_parser("enable-sec-filing-auto", help="Register forward-only SEC filing custody")
+    commands.add_parser("pause-sec-filing-auto", help="Stop automatic SEC filing custody")
     durable = commands.add_parser("enable-sec-monitor-rule", help="Register durable SEC discovery")
     durable.add_argument("--plan-id", type=UUID, required=True)
     foundation = commands.add_parser(
@@ -245,6 +247,11 @@ def _candidate_deadline(preparation: float, bucket: float, now: float) -> float 
     return deadline if deadline > now else None
 
 
+def _filing_deadline(preparation: float, bucket: float, daily: float | None) -> float:
+    # The last provider call still owns 90s, with 5s closeout and the 8s scan.
+    return min(preparation, bucket, daily if daily is not None else bucket) - 103
+
+
 async def refresh_configured_observations(
     settings: EngineSettings,
     *,
@@ -258,7 +265,8 @@ async def refresh_configured_observations(
     from nexus.paper.agent_cycle_authority import load_agent_paper_service_calendar_authority
 
     loop = asyncio.get_running_loop()
-    preparation = preparation_deadline.get() or (loop.time() + 240)
+    owned_preparation = preparation_deadline.get()
+    preparation = owned_preparation or (loop.time() + 240)
     fixed: dict[str, object] = {"model_requests": 0, "job_created": False, "execution_locked": True}
     if (
         not settings.agent_paper_cycle_enabled
@@ -358,6 +366,7 @@ async def refresh_configured_observations(
         if isinstance(item, dict) and item.get("instrument_id") and item.get("candidate_hints"):
             candidate_hints[UUID(str(item["instrument_id"]))] = tuple(item["candidate_hints"])
     results: dict[str, dict[str, object]] = {}
+    filing: dict[str, object] | None = None
     bridge_incomplete = False
     # SEC first; the final L1 capture keeps quotes fresh for the independent scan.
     for source, refresh in (
@@ -401,8 +410,33 @@ async def refresh_configured_observations(
                     "status": "unknown",
                     "reason": "SEC_RESEARCH_BRIDGE_UNCONFIRMED",
                 }
+            if not bridge_incomplete and owned_preparation is not None:
+                from nexus.ops.unbound_sec_content import (
+                    COLLECTION_SECONDS,
+                    prepare_unbound_content,
+                )
+                from nexus.paper.single_sol_obligations import original_slot
+
+                slot = original_slot(calendar.session)
+                daily = sampled + (slot - now).total_seconds() if now < slot else None
+                deadline = _filing_deadline(preparation, bucket_deadline, daily)
+                if deadline - loop.time() >= COLLECTION_SECONDS:
+                    try:
+                        filing = await prepare_unbound_content(
+                            settings,
+                            calendar_id=calendar_authority_id,
+                            bucket=bucket,
+                            repo_root=repo_root,
+                            contact=environment.get("SEC_CONTACT", ""),
+                            deadline=deadline,
+                        )
+                    except Exception:
+                        # A supplemental filing must not displace the last price read.
+                        filing = {"status": "deferred", "provider_requests": None}
     request_counts = [value.get("provider_requests") for value in results.values()]
     request_counts.append(candidates.get("provider_requests"))
+    if filing is not None:
+        request_counts.append(filing.get("provider_requests"))
     known_requests = all(type(value) is int and value >= 0 for value in request_counts)
     ready_statuses = {
         "refreshed",
@@ -425,6 +459,7 @@ async def refresh_configured_observations(
         "reconciliation": reconciled,
         "official_candidates": candidates,
         "sources": results,
+        **({"unbound_filing_content": filing} if filing is not None else {}),
         "incomplete_sources": incomplete_sources,
         "provider_requests": sum(value for value in request_counts if isinstance(value, int))
         if known_requests
@@ -587,7 +622,14 @@ async def run(settings: EngineSettings, args: argparse.Namespace) -> dict[str, o
     # Mixed admission holds the same account lock as the background observation
     # refresh. Take its host turn before opening SQL, including commit cleanup.
     if (
-        args.action not in {"scan", "reconcile", "admit-batch"}
+        args.action
+        not in {
+            "scan",
+            "reconcile",
+            "admit-batch",
+            "enable-sec-filing-auto",
+            "pause-sec-filing-auto",
+        }
         or settings.agent_paper_account_id is None
     ):
         return await _run(settings, args)
@@ -696,6 +738,16 @@ async def _run(
             now = await session.scalar(select(func.clock_timestamp()))
             if not isinstance(now, datetime):
                 raise ValueError("MONITOR_CLOCK_UNAVAILABLE")
+            if args.action in {"enable-sec-filing-auto", "pause-sec-filing-auto"}:
+                from nexus.ops.unbound_sec_content import configure
+
+                return await configure(
+                    session,
+                    settings,
+                    account=settings.agent_paper_account_id,
+                    now=now,
+                    pause=args.action == "pause-sec-filing-auto",
+                )
             if (
                 expected_bucket is not None
                 and now.replace(minute=now.minute // 5 * 5, second=0, microsecond=0)
@@ -1533,11 +1585,15 @@ async def run_configured(
     }:
         args = argparse.Namespace(**vars(args), _sec_contact=environment.get("SEC_CONTACT"))
 
-    if args.action in {"admit", "admit-batch"}:
+    if args.action in {"admit", "admit-batch", "enable-sec-filing-auto"}:
         from nexus.ops.formal_budget_protection import bind_runtime_environment
 
         bound, calendar = await bind_runtime_environment(settings, environment)
-        if calendar is not None and UUID(calendar) != args.calendar_authority_id:
+        if (
+            calendar is not None
+            and args.action != "enable-sec-filing-auto"
+            and UUID(calendar) != args.calendar_authority_id
+        ):
             raise ValueError("MONITOR_HOST_SCOPE_CHANGED")
         settings = _FileEngineSettings.model_validate(bound)
         if not settings.agent_paper_cycle_enabled:
@@ -1569,6 +1625,7 @@ def main(argv: list[str] | None = None) -> int:
             "RESEARCH_OUTPUT_NOT_ACTIONABLE",
             "SEC_MONITOR_ARCHIVE_INVALID",
             "SEC_MONITOR_REVIEW_MATERIAL_INVALID",
+            "SEC_UNBOUND_CONTENT_NOT_ELIGIBLE",
             "SEC_MONITOR_ARCHIVE_UNAVAILABLE",
             "SEC_MONITOR_ARTIFACT_INVALID",
             "SEC_MONITOR_ENTRY_UNAVAILABLE",
@@ -1586,6 +1643,11 @@ def main(argv: list[str] | None = None) -> int:
             "SEC_MONITOR_ENTRY_INVALID",
             "SEC_MONITOR_COLLECTION_DIRECTORY_INVALID",
             "SEC_MONITOR_COLLECTION_FAILED",
+            "SEC_MONITOR_CONTENT_CLAIM_INVALID",
+            "SEC_MONITOR_CONTENT_EXISTING_ARCHIVES",
+            "SEC_MONITOR_CONTENT_IDENTITY_CONFLICT",
+            "SEC_MONITOR_CONTENT_REQUEST_FAILED",
+            "SEC_MONITOR_CONTENT_REQUEST_UNCONFIRMED",
             "SEC_DAY_INDEX_EVIDENCE_INVALID",
             "SEC_DAY_INDEX_FETCH_FAILED",
             "SEC_DAY_INDEX_NOT_PUBLISHED",

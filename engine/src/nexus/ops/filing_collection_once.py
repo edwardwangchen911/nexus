@@ -1,7 +1,7 @@
 """One durable outbound collection owner for an official SEC filing."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -32,6 +32,14 @@ class FilingCollectionHeld(ValueError):
 class FilingCollectionClaim:
     id: UUID
     provider_key: str
+
+
+@dataclass(frozen=True)
+class AutomaticFilingOrigin:
+    account_id: UUID
+    event_id: UUID
+    session: date
+    bucket: datetime
 
 
 async def _read_record(session: AsyncSession, route: str, key: str) -> IdempotencyRecord | None:
@@ -121,6 +129,7 @@ async def claim_filing_collection(
     index_snapshot_id: UUID,
     archive_dir: Path,
     now: datetime,
+    automatic: AutomaticFilingOrigin | None = None,
 ) -> FilingCollectionClaim | dict[str, object]:
     key = f"{issuer_cik}:{entry.accession_number}"
     identity = {
@@ -157,6 +166,18 @@ async def claim_filing_collection(
                 **identity,
                 "index_snapshot_id": str(index_snapshot_id),
                 "archive_dir": str(archive_dir.absolute()),
+                **(
+                    {
+                        "automatic": {
+                            "account_id": str(automatic.account_id),
+                            "event_id": str(automatic.event_id),
+                            "session": automatic.session.isoformat(),
+                            "bucket": automatic.bucket.isoformat(),
+                        }
+                    }
+                    if automatic is not None
+                    else {}
+                ),
             },
         )
         owner = await session.scalar(

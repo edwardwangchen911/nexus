@@ -8,7 +8,8 @@ down_revision = "0150_sec_synthesis_timeout_hold"
 branch_labels = None
 depends_on = None
 
-_ROUTES = "('research-monitor-sec-filing-collection', 'research-monitor-sec-filing-result')"
+_ROUTES = """('research-monitor-sec-filing-collection', 'research-monitor-sec-filing-result',
+               'research-monitor-sec-filing-auto-policy', 'research-monitor-sec-filing-auto-stop')"""
 
 
 def upgrade() -> None:

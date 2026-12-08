@@ -55,7 +55,16 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 
 async def collect_fixture_filing(
-    settings, store, capture_id, event, tmp_path, monkeypatch, *, verify_transport_reuse=False
+    settings,
+    store,
+    capture_id,
+    event,
+    tmp_path,
+    monkeypatch,
+    *,
+    verify_transport_reuse=False,
+    automatic_at=None,
+    pause_after_request=None,
 ):
     import asyncio
 
@@ -76,7 +85,9 @@ async def collect_fixture_filing(
         receipt = json.loads((originals / f"{name}.receipt.json").read_bytes())
         assert request.method == "GET" and str(request.url) == receipt["source_url"]
         requested.append(name)
-        if verify_transport_reuse and len(requested) == 1:
+        if pause_after_request == len(requested):
+            await run(settings, parser().parse_args(["pause-sec-filing-auto"]))
+        elif (verify_transport_reuse or automatic_at is not None) and len(requested) == 1:
             started.set()
             await finish.wait()
         return httpx.Response(200, content=(originals / name).read_bytes())
@@ -96,6 +107,98 @@ async def collect_fixture_filing(
             ]
         )
         args._sec_contact = "fixture@example.invalid"
+        if automatic_at is not None:
+            from nexus.monitoring.filing_archive import SOURCE
+            from nexus.ops import unbound_sec_content
+            from nexus.ops.filing_collection_once import CLAIM, _read_record
+            from nexus.persistence.models.data import DataSnapshot
+            from nexus.persistence.session import session_factory
+
+            async def ordinary_fixture_activation(*_):
+                return None
+
+            capture_scope.setattr(unbound_sec_content, "_host", ordinary_fixture_activation)
+            capture_scope.setattr(unbound_sec_content, "configured_exhibit_store", lambda _: store)
+            inputs = dict(
+                calendar_id=CALENDAR_ID,
+                bucket=automatic_at,
+                repo_root=tmp_path,
+                contact="fixture@example.invalid",
+                deadline=asyncio.get_running_loop().time() + 75,
+            )
+            if pause_after_request is not None:
+                # The test revokes through the normal CLI while the outbound
+                # request is with the isolated SEC transport.
+                finish.set()
+                result = await unbound_sec_content.prepare_unbound_content(settings, **inputs)
+                assert result == {"status": "deferred", "provider_requests": None}
+                assert len(requested) == pause_after_request
+                assert (await unbound_sec_content.prepare_unbound_content(settings, **inputs)) == {
+                    "status": "disabled",
+                    "provider_requests": 0,
+                }
+                with pytest.raises(
+                    FilingCollectionHeld,
+                    match="SEC_MONITOR_CONTENT_REQUEST_UNCONFIRMED|SEC_MONITOR_CONTENT_REQUEST_FAILED",
+                ):
+                    await run(settings, args)
+                factory = session_factory(settings)
+                try:
+                    async with factory() as db:
+                        key = event.event_key.removeprefix("sec:")
+                        claim = await _read_record(db, CLAIM, key)
+                        assert claim is not None
+                        assert (
+                            await db.scalar(
+                                select(DataSnapshot.id).where(
+                                    DataSnapshot.source == SOURCE,
+                                    DataSnapshot.provider_object_id == key,
+                                )
+                            )
+                            is None
+                        )
+                finally:
+                    await factory.kw["bind"].dispose()
+                assert len(requested) == pause_after_request
+                return None
+            operation = asyncio.create_task(
+                unbound_sec_content.prepare_unbound_content(settings, **inputs)
+            )
+            try:
+                await asyncio.wait_for(started.wait(), timeout=10)
+                with pytest.raises(
+                    FilingCollectionHeld, match="SEC_MONITOR_CONTENT_REQUEST_UNCONFIRMED"
+                ):
+                    await run(settings, args)
+                assert requested == [f"{accession}-index.html"]
+            finally:
+                finish.set()
+                result = await asyncio.wait_for(operation, timeout=15)
+            assert result == {"status": "created", "provider_requests": 3}
+            existing = await run(settings, args)
+            assert existing["status"] == "existing" and existing["provider_requests"] == 0
+            assert requested == [
+                f"{accession}-index.html",
+                event.entry["primary_document"],
+                "ex99.htm",
+            ]
+            result = await unbound_sec_content.prepare_unbound_content(settings, **inputs)
+            assert result["provider_requests"] == 0 and len(requested) == 3
+            factory = session_factory(settings)
+            try:
+                async with factory() as db:
+                    stored = (
+                        await db.scalars(
+                            select(DataSnapshot).where(
+                                DataSnapshot.source == SOURCE,
+                                DataSnapshot.provider_object_id
+                                == event.event_key.removeprefix("sec:"),
+                            )
+                        )
+                    ).one()
+                    return {"snapshot_id": str(stored.id)}
+            finally:
+                await factory.kw["bind"].dispose()
         if verify_transport_reuse:
             other = argparse.Namespace(
                 **(vars(args) | {"archive_dir": private / "separate-operation"})
@@ -139,7 +242,7 @@ async def collect_fixture_filing(
     return result
 
 
-async def accept_fixture_notices(database_url, day, event_ids):
+async def accept_fixture_notices(database_url, day, event_ids, *, event_at):
     from integration.test_bark_outbox_pg import _decrypted_bark_notification
     from integration.test_research_monitor_notification_pg import settings as bark_settings
     from nexus.notifications.worker import run_bark_worker
@@ -150,7 +253,7 @@ async def accept_fixture_notices(database_url, day, event_ids):
         delivered.append(_decrypted_bark_notification(request)["id"])
         return httpx.Response(200, json={"code": 200})
 
-    settings = bark_settings(database_url).model_copy(update={"activated_at": day})
+    settings = bark_settings(database_url).model_copy(update={"activated_at": event_at})
     async with httpx.AsyncClient(transport=httpx.MockTransport(accept)) as client:
         for expected in (1, 1, 0):
             assert (
@@ -175,6 +278,9 @@ async def accept_fixture_notices(database_url, day, event_ids):
         "issue",
         "adopted_graphic",
         "collected",
+        "automatic",
+        "automatic_pause_after_claim",
+        "automatic_pause_before_import",
         "newer_failed_run",
         "newer_failed_run_after_claim",
         "current_daily_run_after_claim",
@@ -195,7 +301,12 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
         "current_daily_run_after_claim",
     }
     newer_failed_run = resolution in {"newer_failed_run", "newer_failed_run_after_claim"}
-    collected = resolution == "collected" or competing_event_claim or newer_failed_run
+    automatic = resolution.startswith("automatic")
+    pause_after_request = {
+        "automatic_pause_after_claim": 1,
+        "automatic_pause_before_import": 3,
+    }.get(resolution)
+    collected = resolution == "collected" or automatic or competing_event_claim or newer_failed_run
     missing_index = resolution == "missing_index"
     late_content = resolution == "late_content"
     legacy_batch_gap = resolution == "legacy_batch_gap"
@@ -372,18 +483,42 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 "agent_paper_cycle_enabled": True,
             }
         )
+        event_at = day - timedelta(minutes=4, seconds=50) if automatic else day
+        if automatic:
+            from nexus.ops.filing_collection_once import _record_values
+            from nexus.ops.unbound_sec_content import POLICY
+            from nexus.persistence.models.runtime import IdempotencyRecord
+
+            async with factory.begin() as db:
+                await controller.set(db, event_at, running=False, refresh_defaults=True)
+                # The ordinary production CLI verifies all three known issuer rules.
+                # The fixture only publishes one rule, since the other shares must
+                # retain their existing daily input and have no new source action.
+                db.add(
+                    IdempotencyRecord(
+                        **_record_values(
+                            POLICY,
+                            str(pointer.account_id),
+                            {
+                                "batch_id": str(candidate_scope.batch_id),
+                                "rules": [str(rule.id), str(uuid4()), str(uuid4())],
+                            },
+                        ),
+                        created_at=event_at - timedelta(seconds=1),
+                    )
+                )
         entry = dict(
             accession_number="0000123456-26-000097",
             form="8-K",
-            accepted_at=day.isoformat(),
-            filed_at=day.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
+            accepted_at=event_at.isoformat(),
+            filed_at=event_at.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
             primary_document="foundation.htm",
         )
         document = json.loads((tmp_path / "baseline/AAPL-submissions.json").read_bytes())
         document["filings"]["recent"] = {
             "accessionNumber": [entry["accession_number"]],
             "form": ["8-K"],
-            "acceptanceDateTime": [day.isoformat()],
+            "acceptanceDateTime": [event_at.isoformat()],
             "filingDate": [day.date().isoformat()],
             "primaryDocument": ["foundation.htm"],
         }
@@ -392,7 +527,7 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
             for key, value in {
                 "accessionNumber": "0000123456-26-000098",
                 "form": "8-K",
-                "acceptanceDateTime": day.isoformat(),
+                "acceptanceDateTime": event_at.isoformat(),
                 "filingDate": day.date().isoformat(),
                 "primaryDocument": "second.htm" if collected else "unavailable.htm",
             }.items():
@@ -404,7 +539,7 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
             return json.dumps(
                 dict(
                     source_url=url,
-                    received_at=day.isoformat(),
+                    received_at=event_at.isoformat(),
                     sha256=sha256(body).hexdigest(),
                     byte_length=len(body),
                     http_status=200,
@@ -424,7 +559,7 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                     raw,
                     receipt(raw, f"https://data.sec.gov/submissions/CIK{rule.issuer_cik}.json"),
                 ),
-                now=day,
+                now=event_at,
             )
         async with factory.begin() as db:
             discovered = await durable.record_discovery(
@@ -432,7 +567,9 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 account_id=pointer.account_id,
                 rule_id=rule.id,
                 capture_id=capture.id,
-                scheduled_at=day.replace(minute=day.minute // 5 * 5),
+                scheduled_at=event_at.replace(
+                    minute=event_at.minute // 5 * 5, second=0, microsecond=0
+                ),
             )
             assert discovered.result == "true", discovered.reason
             event = await db.scalar(
@@ -453,6 +590,9 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 if collected
                 else None
             )
+        if automatic:
+            async with factory.begin() as db:
+                await controller.set(db, day, running=False, refresh_defaults=True)
         if resolution == "addressed":
             # Rejected before FK/audit completion; no fake receipt is persisted.
             insert_attempt = text("""INSERT INTO sec_durable_daily_event_receipts
@@ -499,12 +639,17 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 event,
                 tmp_path,
                 monkeypatch,
-                verify_transport_reuse=True,
+                verify_transport_reuse=not automatic,
+                automatic_at=day if automatic else None,
+                pause_after_request=pause_after_request,
             )
+            if pause_after_request is not None:
+                assert imported is None
+                return
             await collect_fixture_filing(
                 settings, store, capture.id, second_event, tmp_path, monkeypatch
             )
-            await accept_fixture_notices(url, day, (event.id, second_event.id))
+            await accept_fixture_notices(url, day, (event.id, second_event.id), event_at=event_at)
         elif adopted_graphic:
             from helpers.filing_relations import assert_relation_cli
 

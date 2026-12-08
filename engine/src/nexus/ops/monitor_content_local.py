@@ -13,6 +13,7 @@ from uuid import UUID
 
 import httpx
 from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.domain.time import require_utc
 from nexus.monitoring.filing_archive import import_filing_content
@@ -25,6 +26,7 @@ from nexus.monitoring.filing_content import (
 )
 from nexus.monitoring.sec_index_reader import read_monitor_index
 from nexus.ops.filing_collection_once import (
+    AutomaticFilingOrigin,
     claim_filing_collection,
     record_filing_collection,
     record_filing_collection_failure,
@@ -138,6 +140,7 @@ async def _collect_documents(
     contact: str,
     http_client: httpx.AsyncClient | None = None,
     received_clock: Callable[[], Awaitable[datetime]] | None = None,
+    before_request: Callable[[], Awaitable[None]] | None = None,
 ) -> int:
     _contact(contact)
     root = filing_root(issuer_cik, entry.accession_number)
@@ -161,6 +164,8 @@ async def _collect_documents(
             nonlocal requests, total_bytes
             if requests >= MAX_DOCUMENTS + 1:
                 raise ValueError("SEC_MONITOR_CONTENT_CAPACITY")
+            if before_request is not None:
+                await before_request()
             requests += 1
             raw = await fixed.get_bytes(parts + (name,), (), (("User-Agent", f"NEXUS {contact}"),))
             total_bytes += len(raw)
@@ -224,9 +229,15 @@ async def collect_filing_content(
     contact: str,
     http_client: httpx.AsyncClient | None = None,
     store: ExhibitStore | None = None,
+    authorize_automatic: Callable[[AsyncSession], Awaitable[AutomaticFilingOrigin]] | None = None,
+    before_request: Callable[[], Awaitable[None]] | None = None,
+    before_import: Callable[[AsyncSession], Awaitable[None]] | None = None,
 ) -> dict[str, object]:
     """Collect only the specified immutable index entry, then use the normal importer."""
     _contact(contact)
+    automatic_guards = (authorize_automatic, before_request, before_import)
+    if any(automatic_guards) and not all(automatic_guards):
+        raise ValueError("SEC_UNBOUND_CONTENT_NOT_ELIGIBLE")
     if re.fullmatch(r"[0-9]{10}-[0-9]{2}-[0-9]{6}", accession) is None:
         raise ValueError("SEC_MONITOR_ENTRY_INVALID")
     archive_store = _store(settings, store)
@@ -254,6 +265,9 @@ async def collect_filing_content(
                 raise ValueError("SEC_MONITOR_ENTRY_INVALID")
             require_html_entry(matches[0])
             session.info["sec_exhibit_store"] = archive_store
+            automatic = (
+                await authorize_automatic(session) if authorize_automatic is not None else None
+            )
             claim = await claim_filing_collection(
                 session,
                 instrument_id=index.instrument_id,
@@ -262,6 +276,7 @@ async def collect_filing_content(
                 index_snapshot_id=index_snapshot_id,
                 archive_dir=archive_dir,
                 now=now,
+                automatic=automatic,
             )
         if isinstance(claim, dict):
             return claim
@@ -284,6 +299,7 @@ async def collect_filing_content(
                 contact=contact,
                 http_client=http_client,
                 received_clock=received_clock,
+                before_request=before_request,
             )
         except _DocumentCollectionFailed as error:
             async with factory.begin() as session:
@@ -294,6 +310,8 @@ async def collect_filing_content(
         try:
             async with factory() as session, session.begin():
                 session.info["sec_exhibit_store"] = archive_store
+                if before_import is not None:
+                    await before_import(session)
                 now = await session.scalar(select(func.clock_timestamp()))
                 if not isinstance(now, datetime):
                     raise ValueError("SEC_MONITOR_CLOCK_UNAVAILABLE")
