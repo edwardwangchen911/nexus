@@ -259,7 +259,19 @@ async def issue_permit(
     expires_at: datetime,
 ) -> BarkSecNoticePermit:
     """Append one scoped permission. The caller must confirm it after commit."""
+    from nexus.paper.host_probe_state import (
+        MonitorOnlyState,
+        latest_probe_state,
+        monitor_activation_bark_hold,
+    )
+
     await _fence_change(session)
+    host = await latest_probe_state(session, account_id)
+    if (
+        isinstance(host, MonitorOnlyState)
+        and await monitor_activation_bark_hold(session, account_id, host) is not None
+    ):
+        raise ValueError(SCOPE_INVALID)
     rule = await session.get(SecMonitorRule, rule_id)
     if (
         rule is None

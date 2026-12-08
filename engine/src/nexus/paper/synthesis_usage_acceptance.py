@@ -1,6 +1,8 @@
 """Accept one failed synthesis scheduling hold; never settle usage or replay it."""
 
 import json
+import re
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, cast
@@ -38,7 +40,13 @@ from nexus.persistence.models.paper import (
     AgentPaperCycleRecord,
     StrategyDecisionRecord,
 )
-from nexus.persistence.models.runtime import AuditEvent, Job, JobAttempt, JobLease
+from nexus.persistence.models.runtime import (
+    AuditEvent,
+    IdempotencyRecord,
+    Job,
+    JobAttempt,
+    JobLease,
+)
 
 ACTION = "paper.synthesis.unknown_usage_accepted"
 SCHEMA = "synthesis_usage_acceptance_v1"
@@ -129,7 +137,12 @@ async def require_synthesis_not_accepted(session: AsyncSession, run_id: UUID) ->
 
 
 async def _collect_proof(
-    session: AsyncSession, *, cycle_id: UUID, run_id: UUID, now: datetime
+    session: AsyncSession,
+    *,
+    cycle_id: UUID,
+    run_id: UUID,
+    now: datetime,
+    monitor_exit_at: datetime | None = None,
 ) -> dict[str, object]:
     from nexus.agents.persistence import load_actionable_research_output
     from nexus.paper.historical_assessment import source_for_cycle
@@ -403,7 +416,14 @@ async def _collect_proof(
         if synthesis and model.platform_profile is not None:
             from nexus.agents.platform_portfolio import native_unknown_receipts
 
-            rows.extend(await native_unknown_receipts(session, job, attempt, now))
+            receipts = await native_unknown_receipts(session, job, attempt, now)
+            if monitor_exit_at is not None:
+                await _require_closed_native_timeout(
+                    session, job, receipts, exited_at=monitor_exit_at
+                )
+            rows.extend(receipts)
+        elif synthesis and monitor_exit_at is not None:
+            raise ValueError(BLOCKED)
         rows.extend([job, attempt, lease])
     if any(getattr(row, "created_at", now) > now for row in rows):
         raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
@@ -416,6 +436,125 @@ async def _collect_proof(
         "disposition": "scheduling_hold_accepted_without_usage_settlement",
         "fact_hash": job_input_hash({"rows": [_row_hash(row) for row in rows]}),
     }
+
+
+async def _require_closed_native_timeout(
+    session: AsyncSession, job: Job, receipts: list[AuditEvent], *, exited_at: datetime
+) -> None:
+    from nexus.agents.http_failure import HttpFailureFacts
+
+    # Every event for this native actor must belong to the one authorized wire.
+    observed = tuple(
+        await session.scalars(
+            select(AuditEvent.id)
+            .where(AuditEvent.actor_id == f"sol-portfolio:{job.id}")
+            .order_by(AuditEvent.event_seq)
+        )
+    )
+    if (
+        len(receipts) != 3
+        or observed != tuple(row.id for row in receipts)
+        or not receipts[0].occurred_at <= receipts[1].occurred_at <= receipts[2].occurred_at
+        or job.finished_at is None
+        or not receipts[2].occurred_at <= job.finished_at <= exited_at
+        or (job.status, job.last_error_code) != ("failed", "PORTFOLIO_SYNTHESIS_CALL_UNCERTAIN")
+        or not re.fullmatch(r"[a-f0-9]{64}", str(receipts[0].payload.get("body_hash")))
+    ):
+        raise ValueError(BLOCKED)
+    close = receipts[2].payload
+    failure = HttpFailureFacts.model_validate(close.get("failure_facts"))
+    if (
+        any(close.get(key) is not True for key in ("sent", "failed", "terminal_write_confirmed"))
+        or close.get("pre_send_rejected") is not False
+        or failure.phase != "stream"
+        or failure.error_kind != "timeout"
+        or failure.protocol_code != "RESPONSES_WORK_DEADLINE"
+        or failure.http_status != 200
+        or failure.terminal_seen is not False
+        or not failure.cleanup_confirmed
+        or failure.cleanup_error_kind is not None
+        or failure.proof_error_phase is not None
+    ):
+        raise ValueError(BLOCKED)
+
+
+@dataclass(frozen=True)
+class MonitorSynthesisHold:
+    cycle_id: UUID
+    run_id: UUID
+    fact_hash: str
+
+    def payload(self) -> dict[str, str]:
+        return {
+            "cycle_id": str(self.cycle_id),
+            "run_id": str(self.run_id),
+            "fact_hash": self.fact_hash,
+        }
+
+
+async def inspect_monitor_synthesis_hold(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    source_started: datetime,
+    exited_at: datetime,
+    now: datetime,
+) -> MonitorSynthesisHold | None:
+    """Prove a stopped scheduled attempt for monitoring; grant no scheduling disposition."""
+    rows = (
+        await session.execute(
+            select(AgentPaperCycleRecord, AgentPortfolioSynthesisRunRecord)
+            .join(
+                AgentPortfolioSynthesisRunRecord,
+                AgentPortfolioSynthesisRunRecord.cycle_id == AgentPaperCycleRecord.id,
+            )
+            .where(
+                AgentPaperCycleRecord.account_id == account_id,
+                AgentPaperCycleRecord.decision_slot_at >= source_started,
+                AgentPaperCycleRecord.decision_slot_at <= exited_at,
+                AgentPortfolioSynthesisRunRecord.status == "failed",
+                AgentPortfolioSynthesisRunRecord.settled_cost_usd.is_(None),
+            )
+        )
+    ).all()
+    unaccepted = [
+        (cycle, run)
+        for cycle, run in rows
+        if not await synthesis_usage_accepted(session, cycle_id=cycle.id, run_id=run.id, now=now)
+    ]
+    if not unaccepted:
+        return None
+    if len(unaccepted) != 1:
+        raise ValueError(BLOCKED)
+    cycle, run = unaccepted[0]
+    claim = (
+        await session.scalars(
+            select(IdempotencyRecord).where(
+                IdempotencyRecord.actor_id == f"local-agent-paper-schwab:{account_id}",
+                IdempotencyRecord.route == "agent-paper-schwab-trigger-v2",
+                IdempotencyRecord.idempotency_key == cycle.decision_slot_at.isoformat(),
+            )
+        )
+    ).one_or_none()
+    if (
+        claim is None
+        or claim.schema_version != "agent_paper_schwab_trigger_v2"
+        or claim.created_at > exited_at
+        or claim.formal_budget_binding_id != cycle.formal_budget_binding_id
+        or claim.response_payload.get("outcome") != "completed"
+        or not isinstance(result := claim.response_payload.get("result"), dict)
+        or result.get("cycle_id") != str(cycle.id)
+    ):
+        raise ValueError(BLOCKED)
+    try:
+        proof = await _collect_proof(
+            session, cycle_id=cycle.id, run_id=run.id, now=now, monitor_exit_at=exited_at
+        )
+    except ValueError:
+        raise ValueError(BLOCKED) from None
+    return MonitorSynthesisHold(
+        cycle.id, run.id, job_input_hash({"facts": proof["fact_hash"], "once": _row_hash(claim)})
+    )
 
 
 async def _proof(
@@ -487,10 +626,35 @@ async def read_synthesis_usage_disposition(
     return SynthesisUsageDisposition(status="accepted" if accepted else "not_accepted")
 
 
+async def require_synthesis_execution_quiescent(session: AsyncSession, *, now: datetime) -> None:
+    from nexus.paper.current_preparation_acceptance import require_no_live_research_runs
+
+    kinds = ("agent.research", "agent.paper.research", "agent.portfolio_synthesis")
+    if (
+        await session.scalar(
+            select(Job.id)
+            .where(Job.job_type.in_(kinds), Job.status.in_(["queued", "running"]))
+            .limit(1)
+        )
+        is not None
+    ):
+        raise SynthesisUsageDiagnosticError("synthesis_occupancy", "ACCOUNT_NOT_IDLE")
+    if (
+        await session.scalar(
+            select(JobLease.job_id)
+            .join(Job, Job.id == JobLease.job_id)
+            .where(Job.job_type.in_(kinds), JobLease.expires_at > now)
+            .limit(1)
+        )
+        is not None
+    ):
+        raise SynthesisUsageDiagnosticError("synthesis_occupancy", "ACCOUNT_NOT_IDLE")
+    await require_no_live_research_runs(session, now=now)
+
+
 async def _eligibility(
     session: AsyncSession, *, account_id: UUID, cycle_id: UUID, run_id: UUID, now: datetime
 ) -> dict[str, object]:
-    from nexus.paper.current_preparation_acceptance import require_no_live_research_runs
     from nexus.paper.manual_request import (
         _require_cycle_jobs_settled,
         require_manual_request_history,
@@ -526,27 +690,7 @@ async def _eligibility(
         await _require_cycle_jobs_settled(
             session, cycle_id=cycle.id, now=now, allow_accepted_synthesis=True
         )
-    kinds = ("agent.research", "agent.paper.research", "agent.portfolio_synthesis")
-    if (
-        await session.scalar(
-            select(Job.id)
-            .where(Job.job_type.in_(kinds), Job.status.in_(["queued", "running"]))
-            .limit(1)
-        )
-        is not None
-    ):
-        raise SynthesisUsageDiagnosticError("synthesis_occupancy", "ACCOUNT_NOT_IDLE")
-    if (
-        await session.scalar(
-            select(JobLease.job_id)
-            .join(Job, Job.id == JobLease.job_id)
-            .where(Job.job_type.in_(kinds), JobLease.expires_at > now)
-            .limit(1)
-        )
-        is not None
-    ):
-        raise SynthesisUsageDiagnosticError("synthesis_occupancy", "ACCOUNT_NOT_IDLE")
-    await require_no_live_research_runs(session, now=now)
+    await require_synthesis_execution_quiescent(session, now=now)
     projection = await load_paper_projection(session, account_id=account_id, as_of=now)
     await require_no_unknown_cancel_requests(session, account_id=account_id, as_of=now)
     await require_activation_projection_unoccupied(

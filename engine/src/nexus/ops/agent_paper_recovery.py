@@ -21,7 +21,12 @@ from nexus.agents.sol_price_authority import PRICE_ERRORS, require_sol_paid_pric
 from nexus.ops.agent_paper_once import _validate_local_database
 from nexus.ops.monitor_probe_idle import require_held_disclosure_closed
 from nexus.paper.candidate_batch import load_agent_paper_candidate_batch
-from nexus.paper.host_probe_state import MonitorReplacement, monitor_only_origin_hash
+from nexus.paper.host_probe_state import (
+    MonitorReplacement,
+    bind_monitor_synthesis_origin,
+    inspect_research_exit_synthesis_hold,
+    monitor_only_origin_hash,
+)
 from nexus.paper.manual_entry import manual_host_scope
 from nexus.paper.manual_host_exit import valid_host_exit
 from nexus.paper.manual_request import (
@@ -206,6 +211,7 @@ async def inspect_monitor_replacement(
     )
     factory = session_factory(settings)
     sealed = None
+    synthesis = None
     try:
         async with asyncio.timeout(5), factory.begin() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
@@ -238,8 +244,13 @@ async def inspect_monitor_replacement(
                     or old_attempt.get("clean_monitor_seal") == seal.event_hash
                 ):
                     sealed = seal.event_hash
-            if research_exit and sealed is None:
-                raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+            if research_exit:
+                if sealed is None or exited_at is None:
+                    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                synthesis = await inspect_research_exit_synthesis_hold(
+                    session, account_id=account, worker=worker, exited_at=exited_at
+                )
+                digest = bind_monitor_synthesis_origin(digest, synthesis)
         if expected is not None and digest != expected:
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
         return MonitorReplacement(
@@ -252,6 +263,7 @@ async def inspect_monitor_replacement(
             sealed,
             clean_stop if sealed is not None else None,
             source_is_research,
+            synthesis,
         )
     finally:
         await factory.kw["bind"].dispose()
@@ -327,6 +339,7 @@ async def inspect_recovery_readiness(
         deadline = asyncio.timeout(10)
         async with deadline:
             async with factory() as session, session.begin():
+                synthesis = sealed_monitor.synthesis_hold if sealed_monitor is not None else None
                 await session.execute(text("SET TRANSACTION READ ONLY"))
                 await session.execute(text("SET LOCAL statement_timeout='5s'"))
                 await session.execute(text("SET LOCAL lock_timeout='1s'"))
@@ -387,6 +400,20 @@ async def inspect_recovery_readiness(
                     terminal_proof_read_scope,
                 )
 
+                if synthesis is not None:
+                    from nexus.paper.synthesis_usage_acceptance import (
+                        require_synthesis_execution_quiescent,
+                    )
+
+                    if (
+                        sealed_monitor is None
+                        or not sealed_monitor.source_is_research
+                        or sealed_monitor.clean_stop is not None
+                        or sealed_monitor.exited_at is None
+                        or research_only
+                    ):
+                        raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                    await require_synthesis_execution_quiescent(session, now=now)
                 with terminal_proof_read_scope(session), account_history_evidence_scope(session):
                     monitor_only = bool(
                         await inspect_recovery_terminal_holds(
@@ -394,6 +421,11 @@ async def inspect_recovery_readiness(
                             account_id=account.id,
                             now=now,
                             read_only=True,
+                            **(
+                                {"_monitor_synthesis_run": synthesis.run_id}
+                                if synthesis is not None
+                                else {}
+                            ),
                         )
                     )
                     if sealed_monitor is not None:
