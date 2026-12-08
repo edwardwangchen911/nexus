@@ -12,7 +12,7 @@ from pathlib import Path
 from uuid import UUID
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from nexus.domain.time import require_utc
 from nexus.monitoring.filing_archive import import_filing_content
@@ -24,8 +24,14 @@ from nexus.monitoring.filing_content import (
     require_html_entry,
 )
 from nexus.monitoring.sec_index_reader import read_monitor_index
+from nexus.ops.filing_collection_once import (
+    claim_filing_collection,
+    record_filing_collection,
+    record_filing_collection_failure,
+)
 from nexus.ops.local_recovery import write_private
 from nexus.ops.sec_index_local import _store
+from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD, SCHEMA_ADMISSION_LOCK_KEY
 from nexus.persistence.session import session_factory
 from nexus.providers.http import (
     AllowedOrigin,
@@ -64,6 +70,13 @@ class _Exact200Client(FixedOriginHttpClient):
         return await super()._read_bounded(response)
 
 
+class _DocumentCollectionFailed(ValueError):
+    def __init__(self, code: str, *, stage: str, requests: int) -> None:
+        super().__init__(code)
+        self.stage = stage
+        self.requests = requests
+
+
 def _contact(contact: str) -> None:
     if (
         not contact
@@ -75,7 +88,7 @@ def _contact(contact: str) -> None:
         raise ValueError("SEC_MONITOR_CONTACT_REQUIRED")
 
 
-def _private_directory(path: Path) -> None:
+def _require_private_destination(path: Path) -> None:
     parent = path.parent
     if (
         parent.is_symlink()
@@ -86,6 +99,10 @@ def _private_directory(path: Path) -> None:
         or path.is_symlink()
     ):
         raise ValueError("SEC_MONITOR_COLLECTION_DIRECTORY_INVALID")
+
+
+def _private_directory(path: Path) -> None:
+    _require_private_destination(path)
     path.mkdir(mode=0o700)
 
 
@@ -192,7 +209,7 @@ async def _collect_documents(
             raise
         except Exception as error:
             code = _failure(archive_dir, error=error, requests=requests, stage=stage)
-            raise ValueError(code) from None
+            raise _DocumentCollectionFailed(code, stage=stage, requests=requests) from None
     finally:
         if owned:
             await client.aclose()
@@ -215,7 +232,17 @@ async def collect_filing_content(
     archive_store = _store(settings, store)
     factory = session_factory(settings)
     try:
+        _require_private_destination(archive_dir)
         async with factory() as session, session.begin():
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:key,0))"),
+                {"key": SCHEMA_ADMISSION_LOCK_KEY},
+            )
+            if (
+                await session.scalar(text("SELECT version_num FROM alembic_version"))
+                != CURRENT_MIGRATION_HEAD
+            ):
+                raise ValueError("MONITOR_SCHEMA_UNAVAILABLE")
             now = await session.scalar(select(func.clock_timestamp()))
             if not isinstance(now, datetime):
                 raise ValueError("SEC_MONITOR_CLOCK_UNAVAILABLE")
@@ -225,6 +252,19 @@ async def collect_filing_content(
             matches = [entry for entry in index.entries if entry.accession_number == accession]
             if len(matches) != 1:
                 raise ValueError("SEC_MONITOR_ENTRY_INVALID")
+            require_html_entry(matches[0])
+            session.info["sec_exhibit_store"] = archive_store
+            claim = await claim_filing_collection(
+                session,
+                instrument_id=index.instrument_id,
+                issuer_cik=index.issuer_cik,
+                entry=matches[0],
+                index_snapshot_id=index_snapshot_id,
+                archive_dir=archive_dir,
+                now=now,
+            )
+        if isinstance(claim, dict):
+            return claim
 
         async def received_clock() -> datetime:
             # Record only after bytes have arrived, on the same authority used by
@@ -236,14 +276,21 @@ async def collect_filing_content(
                 raise ValueError("SEC_MONITOR_CLOCK_UNAVAILABLE")
             return require_utc(recorded)
 
-        requests = await _collect_documents(
-            entry=matches[0],
-            issuer_cik=index.issuer_cik,
-            archive_dir=archive_dir,
-            contact=contact,
-            http_client=http_client,
-            received_clock=received_clock,
-        )
+        try:
+            requests = await _collect_documents(
+                entry=matches[0],
+                issuer_cik=index.issuer_cik,
+                archive_dir=archive_dir,
+                contact=contact,
+                http_client=http_client,
+                received_clock=received_clock,
+            )
+        except _DocumentCollectionFailed as error:
+            async with factory.begin() as session:
+                await record_filing_collection_failure(
+                    session, claim, stage=error.stage, requests=error.requests
+                )
+            raise
         try:
             async with factory() as session, session.begin():
                 session.info["sec_exhibit_store"] = archive_store
@@ -290,18 +337,24 @@ async def collect_filing_content(
                         archive_dir=archive_dir,
                         now=now,
                     )
-            if verified is not None:
-                result = {
-                    "status": "created" if created else "existing",
-                    "snapshot_id": str(verified.snapshot_id),
-                    "evidence_ref_id": str(verified.evidence_ref_id),
-                    "canonical_hash": verified.canonical_hash,
-                    "provider_requests": requests,
-                    "model_requests": 0,
-                    "job_created": False,
-                    "execution_locked": True,
-                    "impact_review": "not_performed",
-                }
+                if verified is not None:
+                    result = {
+                        "status": "created" if created else "existing",
+                        "snapshot_id": str(verified.snapshot_id),
+                        "evidence_ref_id": str(verified.evidence_ref_id),
+                        "canonical_hash": verified.canonical_hash,
+                        "provider_requests": requests,
+                        "model_requests": 0,
+                        "job_created": False,
+                        "execution_locked": True,
+                        "impact_review": "not_performed",
+                    }
+                await record_filing_collection(
+                    session,
+                    claim,
+                    snapshot_id=str(result["snapshot_id"]),
+                    canonical_hash=str(result["canonical_hash"]),
+                )
         except asyncio.CancelledError as error:
             _failure(archive_dir, error=error, requests=requests, stage="import")
             raise

@@ -54,8 +54,13 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 
-async def collect_fixture_filing(settings, store, capture_id, event, tmp_path, monkeypatch):
+async def collect_fixture_filing(
+    settings, store, capture_id, event, tmp_path, monkeypatch, *, verify_transport_reuse=False
+):
+    import asyncio
+
     from nexus.ops import monitor_content_local
+    from nexus.ops.filing_collection_once import FilingCollectionHeld
     from nexus.ops.research_monitor import parser
 
     accession = event.entry["accession_number"]
@@ -63,12 +68,17 @@ async def collect_fixture_filing(settings, store, capture_id, event, tmp_path, m
     private = tmp_path / f"collection-{accession}"
     private.mkdir(mode=0o700)
     requested = []
+    started = asyncio.Event()
+    finish = asyncio.Event()
 
     async def sec_transport(_transport, request):
         name = request.url.path.rsplit("/", 1)[-1]
         receipt = json.loads((originals / f"{name}.receipt.json").read_bytes())
         assert request.method == "GET" and str(request.url) == receipt["source_url"]
         requested.append(name)
+        if verify_transport_reuse and len(requested) == 1:
+            started.set()
+            await finish.wait()
         return httpx.Response(200, content=(originals / name).read_bytes())
 
     with monkeypatch.context() as capture_scope:
@@ -86,7 +96,43 @@ async def collect_fixture_filing(settings, store, capture_id, event, tmp_path, m
             ]
         )
         args._sec_contact = "fixture@example.invalid"
-        result = await run(settings, args)
+        if verify_transport_reuse:
+            other = argparse.Namespace(
+                **(vars(args) | {"archive_dir": private / "separate-operation"})
+            )
+            original = asyncio.create_task(run(settings, args))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=10)
+                with pytest.raises(
+                    FilingCollectionHeld, match="SEC_MONITOR_CONTENT_REQUEST_UNCONFIRMED"
+                ):
+                    await run(settings, other)
+                assert len(requested) == 1
+            finally:
+                finish.set()
+                result = await asyncio.wait_for(original, timeout=15)
+            repeated = await run(settings, other)
+            assert repeated["status"] == "existing"
+            assert repeated["snapshot_id"] == result["snapshot_id"]
+            assert repeated["provider_requests"] == 0
+            assert not other.archive_dir.exists()
+            from nexus.ops.filing_collection_once import CLAIM, RESULT
+            from nexus.persistence.session import session_factory
+
+            factory = session_factory(settings)
+            try:
+                async with factory.begin() as db:
+                    for route in (CLAIM, RESULT):
+                        with pytest.raises(DBAPIError, match="SEC_FILING_COLLECTION_IMMUTABLE"):
+                            async with db.begin_nested():
+                                await db.execute(
+                                    text("DELETE FROM idempotency_records WHERE route=:route"),
+                                    {"route": route},
+                                )
+            finally:
+                await factory.kw["bind"].dispose()
+        else:
+            result = await run(settings, args)
     assert requested == [f"{accession}-index.html", event.entry["primary_document"], "ex99.htm"]
     assert result["status"] == "created" and result["provider_requests"] == 3
     assert result["model_requests"] == 0 and result["job_created"] is False
@@ -447,7 +493,13 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 )
             assert second_event is not None
             imported = await collect_fixture_filing(
-                settings, store, capture.id, event, tmp_path, monkeypatch
+                settings,
+                store,
+                capture.id,
+                event,
+                tmp_path,
+                monkeypatch,
+                verify_transport_reuse=True,
             )
             await collect_fixture_filing(
                 settings, store, capture.id, second_event, tmp_path, monkeypatch
