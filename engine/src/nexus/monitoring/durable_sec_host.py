@@ -12,7 +12,7 @@ from nexus.audit.service import append_audit_event
 from nexus.market.current_identity import SOURCE as IDENTITY_SOURCE
 from nexus.market.current_identity import identity_parse_scope
 from nexus.market.current_listing_revision import SOURCE as LISTING_SOURCE
-from nexus.market.object_store import ProviderObjectIOUnavailable
+from nexus.market.object_store import ObjectIOSlotUnavailable, ProviderObjectIOUnavailable
 from nexus.monitoring.durable_sec_contracts import SecRefreshProof
 from nexus.monitoring.durable_sec_storage import (
     _lock,
@@ -182,7 +182,8 @@ async def claim_refresh(
                 # A new bucket may collect new originals through the normal once gate.
                 pass
     except ProviderObjectIOUnavailable as error:
-        if restricted_scope is not None:
+        # A slot rejection starts no object reader. A deadline can leave one running.
+        if restricted_scope is not None and not isinstance(error, ObjectIOSlotUnavailable):
             raise
         # The issuer's read failed before this transaction could claim a collect.
         _report_refresh_failure(scheduled, "claim", error)

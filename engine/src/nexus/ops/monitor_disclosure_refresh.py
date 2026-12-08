@@ -4,9 +4,11 @@ import asyncio
 import json
 import sys
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
+from time import monotonic_ns
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -46,6 +48,7 @@ from nexus.settings import EngineSettings
 
 if TYPE_CHECKING:
     from nexus.paper.host_probe_state import ResearchOnlyState
+    from nexus.research.durable_sec_index_storage import SecIndexPhase
 
 CLAIM = "research.monitor.disclosure_refresh_claimed"
 RESULT = "research.monitor.disclosure_refresh_result"
@@ -139,12 +142,23 @@ async def _refresh_transaction[T](
     # The enclosing refresh deadline still applies. Only a confirmed pre-write
     # lock miss can wait; errors from executing or committing a claim propagate.
     while True:
+        operation_rejection: ValueError | None = None
         try:
             async with account_transaction_turn(settings), factory() as session, session.begin():
-                return await operation(session)
+                try:
+                    return await operation(session)
+                except ValueError as error:
+                    operation_rejection = error
+                    raise
         except _RefreshAccountLockBusy:
             # Release both the database transaction and the local scheduling turn.
             await asyncio.sleep(1)
+        except ValueError as error:
+            # Only validation from the operation is local to this issuer. A
+            # different failure from the transaction boundary blocks the batch.
+            if error is not operation_rejection:
+                raise RuntimeError("SEC_REFRESH_TRANSACTION_UNCONFIRMED") from error
+            raise
 
 
 async def _claim(
@@ -359,9 +373,25 @@ _RefreshPoint = Literal[
 ]
 
 
-def _report_refresh_failure(scheduled_at: datetime, point: _RefreshPoint, error: Exception) -> None:
+@dataclass
+class _CollectionTiming:
+    started_ns: int = field(default_factory=monotonic_ns)
+    phase: "SecIndexPhase" = "client_open"
+    phase_started_ns: int | None = None
+
+    def enter(self, phase: "SecIndexPhase") -> None:
+        self.phase = phase
+        self.phase_started_ns = monotonic_ns()
+
+
+def _report_refresh_failure(
+    scheduled_at: datetime,
+    point: _RefreshPoint,
+    error: Exception,
+    collection: _CollectionTiming | None = None,
+) -> None:
     try:
-        payload = {
+        payload: dict[str, str | int] = {
             "event": "research.monitor.disclosure_refresh_failed",
             "scheduled_at": scheduled_at.isoformat(),
             "failure_point": point,
@@ -371,6 +401,12 @@ def _report_refresh_failure(scheduled_at: datetime, point: _RefreshPoint, error:
                 else exception_code(error)
             ),
         }
+        if point == "collect" and collection is not None:
+            now = monotonic_ns()
+            phase_started = collection.phase_started_ns or collection.started_ns
+            payload["collection_phase"] = collection.phase
+            payload["collection_phase_elapsed_ms"] = (now - phase_started) // 1_000_000
+            payload["collection_elapsed_ms"] = (now - collection.started_ns) // 1_000_000
         if isinstance(error, IdentityCollectionFailure):
             payload["sec_failure_code"] = error.failure_code
             payload["sec_stage"] = error.stage
@@ -429,6 +465,7 @@ async def refresh_disclosure_observations(
     requests: int | None = 0
     in_flight = False
     point: _RefreshPoint = "scope"
+    collection: _CollectionTiming | None = None
     try:
         async with asyncio.timeout(TOTAL_TIMEOUT_SECONDS):
             _, instruments = await _refresh_transaction(
@@ -486,9 +523,10 @@ async def refresh_disclosure_observations(
                 in_flight = True
                 result_ready = False
                 point = "collect"
+                collection = _CollectionTiming() if claim.get("durable_sec") is True else None
                 try:
                     async with _client() as client:
-                        if claim.get("durable_sec") is True:
+                        if collection is not None:
                             from nexus.ops.durable_sec_index_local import collect_durable_index
 
                             collected = await collect_durable_index(
@@ -498,7 +536,9 @@ async def refresh_disclosure_observations(
                                 contact=contact or "",
                                 client=client,
                                 directory_in_bucket=directory_in_bucket,
+                                on_phase=collection.enter,
                             )
+                            collection.enter("client_close")
                         else:
                             collected = await collect_index(
                                 settings,
@@ -586,7 +626,7 @@ async def refresh_disclosure_observations(
                     # acknowledgement even when the driver does not wrap it.
                     if result_ready:
                         raise
-                    _report_refresh_failure(scheduled_at, point, error)
+                    _report_refresh_failure(scheduled_at, point, error, collection)
                     point = "failure_receipt"
                     # A terminal identity failure cannot have reached the later
                     # listed-history collector. Its own receipt already has the full count.
@@ -666,7 +706,7 @@ async def refresh_disclosure_observations(
                         if not isinstance(error, ValueError | OSError | SQLAlchemyError):
                             raise
     except TimeoutError as error:
-        _report_refresh_failure(scheduled_at, point, error)
+        _report_refresh_failure(scheduled_at, point, error, collection)
         return _result(
             "unknown",
             reason=OBSERVATION_WRITE_UNCONFIRMED
@@ -680,7 +720,7 @@ async def refresh_disclosure_observations(
             isinstance(error, ValueError) and str(error) == "MONITOR_REFRESH_BUCKET_UNAVAILABLE"
         )
         if not missed:
-            _report_refresh_failure(scheduled_at, point, error)
+            _report_refresh_failure(scheduled_at, point, error, collection)
         return _result(
             "missed_bucket" if missed else "unknown",
             reason="MONITOR_REFRESH_BUCKET_UNAVAILABLE"
