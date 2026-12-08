@@ -14,7 +14,6 @@ from uuid import UUID
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from nexus.jobs.models import job_input_hash
 from nexus.ops.agent_paper_loop import (
     _FileEngineSettings,
     acquire_agent_paper_lock,
@@ -151,7 +150,9 @@ def _clean_stop(
         != clean
     ):
         raise ValueError(BLOCKED)
-    return digest, attempt, exited_at, job_input_hash({"activation_exit": exit_proof})
+    # Match the existing clean-stop encoding and retain nanosecond file identity.
+    activation_bytes = json.dumps(exit_proof, sort_keys=True).encode("utf-8")
+    return digest, attempt, exited_at, hashlib.sha256(activation_bytes).hexdigest()
 
 
 async def _source(
