@@ -2607,6 +2607,21 @@ export interface components {
             /** Truncated */
             truncated: boolean;
         };
+        /** DailyDeferredBatch */
+        DailyDeferredBatch: {
+            /**
+             * Batch Id
+             * Format: uuid
+             */
+            batch_id: string;
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "MONITOR_CONTENT_MISSING" | "MONITOR_ORIGINAL_REVIEW_UNAVAILABLE";
+            /** Trigger Ids */
+            trigger_ids: string[];
+        };
         /** DailyEventGap */
         DailyEventGap: {
             /**
@@ -2639,6 +2654,20 @@ export interface components {
              * @constant
              */
             scope: "whole_stock_typed_v2";
+        };
+        /** DailyMonitoringPartitionView */
+        DailyMonitoringPartitionView: {
+            /** Consumed Trigger Ids */
+            consumed_trigger_ids: string[];
+            /** Deferred */
+            deferred: components["schemas"]["DailyDeferredBatch"][];
+            /** Included Trigger Ids */
+            included_trigger_ids: string[];
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
         };
         /** DailyPendingItem */
         DailyPendingItem: {
@@ -2704,6 +2733,30 @@ export interface components {
              * @enum {string}
              */
             reason: "DURABLE_SEC_EVENT_CONFLICT" | "DURABLE_SEC_EVENT_EVIDENCE_UNAVAILABLE";
+        };
+        /** DailySecReviewItem */
+        DailySecReviewItem: {
+            /**
+             * Event Id
+             * Format: uuid
+             */
+            event_id: string;
+            /** Event Key */
+            event_key: string;
+            /**
+             * Judgment
+             * @enum {string}
+             */
+            judgment: "addressed" | "unresolved";
+            /** Rationale */
+            rationale: string;
+            /** Receipt At */
+            receipt_at: string | null;
+            /**
+             * Receipt Status
+             * @enum {string}
+             */
+            receipt_status: "recorded" | "not_recorded" | "unverified";
         };
         /** @enum {string} */
         DecisionReadiness: "DECISION_READY" | "NOT_READY" | "RECONCILIATION_PENDING" | "DATA_STALE" | "RECONCILIATION_REQUIRED";
@@ -2969,7 +3022,8 @@ export interface components {
             attempt_count: 0 | 1;
             /** Attempted At */
             attempted_at: string | null;
-            closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | null;
+            /** Closeout Reason */
+            closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | "permit_expired" | null;
             /**
              * Device Result
              * @default unknown
@@ -7924,7 +7978,10 @@ export interface components {
             /** Budget Reason */
             budget_reason: "budget_exhausted" | null;
             daily_monitoring_gap?: components["schemas"]["DailyEventGap"] | null;
+            daily_monitoring_partition?: components["schemas"]["DailyMonitoringPartitionView"] | null;
             daily_sec_input_gap?: components["schemas"]["DailySecInputGap"] | null;
+            /** Daily Sec Reviews */
+            daily_sec_reviews?: components["schemas"]["DailySecReviewItem"][] | null;
             /**
              * Data Snapshot Id
              * Format: uuid
@@ -9193,7 +9250,7 @@ export interface components {
             /** Last Seen At */
             last_seen_at: string | null;
             /** Reason Code */
-            reason_code: ("HEARTBEAT_MISSING" | "HEARTBEAT_STALE" | "HEARTBEAT_INCOMPATIBLE" | "HEARTBEAT_INVALID" | "READ_PROBE_DEADLINE" | "READ_PROBE_PAUSE_UNCONFIRMED" | "RESEARCH_SETTLEMENT_HOLD") | null;
+            reason_code: ("HEARTBEAT_MISSING" | "HEARTBEAT_STALE" | "HEARTBEAT_INCOMPATIBLE" | "HEARTBEAT_INVALID" | "READ_PROBE_DEADLINE" | "READ_PROBE_PAUSE_UNCONFIRMED" | "READ_PROBE_OBJECT_SATURATED" | "RESEARCH_SETTLEMENT_HOLD" | "SYNTHESIS_TIMEOUT_WAITING" | "SYNTHESIS_TIMEOUT_SEC_ONLY" | "SYNTHESIS_TIMEOUT_STOPPED") | null;
             /**
              * Stale After Seconds
              * @constant
@@ -9948,8 +10005,10 @@ export interface operations {
                 as_of: string;
             };
             header?: {
+                "X-Nexus-Daily-Monitoring-Partition-View"?: string | null;
                 "X-Nexus-Daily-Monitoring-View"?: string | null;
                 "X-Nexus-Daily-SEC-Input-View"?: string | null;
+                "X-Nexus-Daily-SEC-Review-View"?: string | null;
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;
@@ -12445,8 +12504,10 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                "X-Nexus-Daily-Monitoring-Partition-View"?: string | null;
                 "X-Nexus-Daily-Monitoring-View"?: string | null;
                 "X-Nexus-Daily-SEC-Input-View"?: string | null;
+                "X-Nexus-Daily-SEC-Review-View"?: string | null;
                 "X-Nexus-Monitor-View"?: string | null;
                 "X-Nexus-SEC-Collection-View"?: string | null;
                 "X-Nexus-SEC-Event-Id-View"?: string | null;

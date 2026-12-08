@@ -3525,6 +3525,41 @@ export const runtimeContractSchemas = {
     "title": "DailyBriefResponse",
     "type": "object"
   },
+  "DailyDeferredBatch": {
+    "additionalProperties": false,
+    "properties": {
+      "batch_id": {
+        "format": "uuid",
+        "title": "Batch Id",
+        "type": "string"
+      },
+      "reason": {
+        "enum": [
+          "MONITOR_CONTENT_MISSING",
+          "MONITOR_ORIGINAL_REVIEW_UNAVAILABLE"
+        ],
+        "title": "Reason",
+        "type": "string"
+      },
+      "trigger_ids": {
+        "items": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "title": "Trigger Ids",
+        "type": "array"
+      }
+    },
+    "required": [
+      "batch_id",
+      "trigger_ids",
+      "reason"
+    ],
+    "title": "DailyDeferredBatch",
+    "type": "object"
+  },
   "DailyEventGap": {
     "additionalProperties": false,
     "properties": {
@@ -3574,6 +3609,52 @@ export const runtimeContractSchemas = {
       "reason"
     ],
     "title": "DailyEventGap",
+    "type": "object"
+  },
+  "DailyMonitoringPartitionView": {
+    "additionalProperties": false,
+    "properties": {
+      "consumed_trigger_ids": {
+        "items": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "maxItems": 32,
+        "title": "Consumed Trigger Ids",
+        "type": "array"
+      },
+      "deferred": {
+        "items": {
+          "$ref": "#/components/schemas/DailyDeferredBatch"
+        },
+        "maxItems": 31,
+        "minItems": 1,
+        "title": "Deferred",
+        "type": "array"
+      },
+      "included_trigger_ids": {
+        "items": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "title": "Included Trigger Ids",
+        "type": "array"
+      },
+      "observed_at": {
+        "format": "date-time",
+        "title": "Observed At",
+        "type": "string"
+      }
+    },
+    "required": [
+      "observed_at",
+      "included_trigger_ids",
+      "consumed_trigger_ids",
+      "deferred"
+    ],
+    "title": "DailyMonitoringPartitionView",
     "type": "object"
   },
   "DailyPendingItem": {
@@ -3704,6 +3785,63 @@ export const runtimeContractSchemas = {
       "reason"
     ],
     "title": "DailySecInputIssue",
+    "type": "object"
+  },
+  "DailySecReviewItem": {
+    "additionalProperties": false,
+    "properties": {
+      "event_id": {
+        "format": "uuid",
+        "title": "Event Id",
+        "type": "string"
+      },
+      "event_key": {
+        "title": "Event Key",
+        "type": "string"
+      },
+      "judgment": {
+        "enum": [
+          "addressed",
+          "unresolved"
+        ],
+        "title": "Judgment",
+        "type": "string"
+      },
+      "rationale": {
+        "title": "Rationale",
+        "type": "string"
+      },
+      "receipt_at": {
+        "anyOf": [
+          {
+            "format": "date-time",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Receipt At"
+      },
+      "receipt_status": {
+        "enum": [
+          "recorded",
+          "not_recorded",
+          "unverified"
+        ],
+        "title": "Receipt Status",
+        "type": "string"
+      }
+    },
+    "required": [
+      "event_id",
+      "event_key",
+      "judgment",
+      "rationale",
+      "receipt_status",
+      "receipt_at"
+    ],
+    "title": "DailySecReviewItem",
     "type": "object"
   },
   "DecisionReadiness": {
@@ -4418,9 +4556,14 @@ export const runtimeContractSchemas = {
             "$ref": "#/components/schemas/NoticeCloseoutReason"
           },
           {
+            "const": "permit_expired",
+            "type": "string"
+          },
+          {
             "type": "null"
           }
-        ]
+        ],
+        "title": "Closeout Reason"
       },
       "device_result": {
         "const": "unknown",
@@ -16046,6 +16189,16 @@ export const runtimeContractSchemas = {
           }
         ]
       },
+      "daily_monitoring_partition": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/DailyMonitoringPartitionView"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "daily_sec_input_gap": {
         "anyOf": [
           {
@@ -16055,6 +16208,21 @@ export const runtimeContractSchemas = {
             "type": "null"
           }
         ]
+      },
+      "daily_sec_reviews": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/components/schemas/DailySecReviewItem"
+            },
+            "maxItems": 32,
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Daily Sec Reviews"
       },
       "data_snapshot_id": {
         "format": "uuid",
@@ -19546,7 +19714,11 @@ export const runtimeContractSchemas = {
               "HEARTBEAT_INVALID",
               "READ_PROBE_DEADLINE",
               "READ_PROBE_PAUSE_UNCONFIRMED",
-              "RESEARCH_SETTLEMENT_HOLD"
+              "READ_PROBE_OBJECT_SATURATED",
+              "RESEARCH_SETTLEMENT_HOLD",
+              "SYNTHESIS_TIMEOUT_WAITING",
+              "SYNTHESIS_TIMEOUT_SEC_ONLY",
+              "SYNTHESIS_TIMEOUT_STOPPED"
             ],
             "type": "string"
           },
