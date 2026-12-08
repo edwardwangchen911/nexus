@@ -192,12 +192,13 @@ async def _claim(
     )
     from nexus.paper.host_probe_state import (
         SaturatedResearchOnlyState,
+        SynthesisTimeoutResearchHold,
         require_host_admitting,
         require_monitor_only_capture,
     )
 
     if isinstance(
-        expected_probe, SaturatedResearchOnlyState
+        expected_probe, SaturatedResearchOnlyState | SynthesisTimeoutResearchHold
     ) and scheduled <= datetime.fromisoformat(expected_probe.recorded_at):
         raise ValueError("MONITOR_REFRESH_BUCKET_UNAVAILABLE")
     if restricted_worker is None:
@@ -209,13 +210,25 @@ async def _claim(
     reviewed_closure = None
     if expected_probe is None:
         await require_held_disclosure_closed(session, account_id)
+    elif isinstance(expected_probe, SynthesisTimeoutResearchHold):
+        if instrument_id not in instruments:
+            return None
+        # Keep the account → security → audit lock order used by publication.
+        await lock_security(session, account_id=account_id, instrument_id=instrument_id)
+        reviewed_closure = await require_monitor_probe_idle(
+            session,
+            account_id,
+            continuation_repo_root=repo_root,
+            accept_historical_capture_close=True,
+        )
     else:
         reviewed_closure = await require_monitor_probe_idle(
             session, account_id, continuation_repo_root=repo_root
         )
     if instrument_id not in instruments:
         return None
-    await lock_security(session, account_id=account_id, instrument_id=instrument_id)
+    if not isinstance(expected_probe, SynthesisTimeoutResearchHold):
+        await lock_security(session, account_id=account_id, instrument_id=instrument_id)
     from nexus.monitoring.durable_sec_host import claim_refresh, registered_rule
 
     rule = await registered_rule(session, account_id, instrument_id)

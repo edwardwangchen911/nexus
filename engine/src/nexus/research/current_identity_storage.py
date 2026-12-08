@@ -24,7 +24,7 @@ from nexus.market.current_identity_storage import (
 from nexus.persistence.models.agents import AgentDataSnapshotEvidenceRecord
 from nexus.persistence.models.data import DataArtifact, DataSnapshot
 from nexus.persistence.models.research import ResearchEvidenceRef
-from nexus.research.artifact_read_scope import ArtifactRegistration, read_artifact
+from nexus.research.artifact_read_scope import ArtifactRegistration, read_artifact, read_artifacts
 from nexus.research.current_identity_archive import (
     POLICY_HASH,
     load_identity_source_archive,
@@ -117,14 +117,7 @@ async def _base(
     bindings = proof.artifacts + (
         proof.taxonomy_artifacts if isinstance(proof, CustomMemberIdentityProof) else ()
     )
-    artifacts = {
-        artifact.sha256: artifact
-        for artifact in await session.scalars(
-            select(DataArtifact).where(
-                DataArtifact.sha256.in_(binding.sha256 for binding in bindings)
-            )
-        )
-    }
+    artifacts = await read_artifacts(session, (binding.sha256 for binding in bindings))
     for binding in bindings:
         artifact = artifacts.get(binding.sha256)
         if (
@@ -390,8 +383,12 @@ async def read_identity_bindings(
             or document.available_at > cutoff
         ):
             raise ValueError
+        originals = await read_artifacts(
+            session, (item.sha256 for item in document.source_artifacts)
+        )
         raw = [
-            await _read_artifact(session, store, item, cutoff) for item in document.source_artifacts
+            await _read_registered_artifact(store, originals.get(item.sha256), item, cutoff)
+            for item in document.source_artifacts
         ]
         sources = validate_identity_source_originals(
             contents=(raw[0], raw[1], raw[2], raw[3]),
@@ -414,7 +411,9 @@ async def read_identity_bindings(
             or canonical.uri != evidence.location
             or canonical.source != SOURCE
             or canonical.schema_version != SCHEMA
-            or await _read_artifact(session, store, _binding(canonical), cutoff, canonical=True)
+            or await _read_registered_artifact(
+                store, canonical, _binding(canonical), cutoff, canonical=True
+            )
             != content
             or snapshot.revision != digest
             or evidence.revision != digest
