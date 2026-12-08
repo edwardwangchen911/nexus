@@ -1129,13 +1129,25 @@ def _verify_monitor_activation_instance(root, attempt, instance):
 
 def synthesis_successor(root, state, attempt, exit_at):
     """Read the predecessor's successful activation and its separately anchored v6 root."""
-    active = state["active_attempt"]
-    if active != attempt:
+    if state["active_attempt"] != attempt:
         _reject("BINDING_CHANGED")
-    archived = _archived_monitor_proof(root, state, attempt, state["boot"])
-    if archived is None:
+    ancestry = archived_synthesis_ancestry(root, state, attempt)
+    if ancestry is None:
         return None, None
     _verify_monitor_activation_instance(root, attempt, state.get("instance"))
+    return {
+        "exit_at": exit_at,
+        "first_activation": ancestry["first_activation"],
+        "root_attempt": ancestry["root_attempt"]["id"],
+        "root_digest": ancestry["root_digest"],
+    }, ancestry
+
+
+def archived_synthesis_ancestry(root, state, attempt):
+    """Read historical ancestry only. The caller must independently verify its active instance."""
+    archived = _archived_monitor_proof(root, state, attempt, state["boot"])
+    if archived is None:
+        return None
     parent, parent_digest = archived
     if parent["version"] == 6:
         root_proof, root_digest = parent, parent_digest
@@ -1171,11 +1183,6 @@ def synthesis_successor(root, state, attempt, exit_at):
             _reject("BINDING_CHANGED")
     original = root_proof["capture"]["producer"]["active_attempt"]
     return {
-        "exit_at": exit_at,
-        "first_activation": first_activation,
-        "root_attempt": original["id"],
-        "root_digest": root_digest,
-    }, {
         "root_attempt": original,
         "root_digest": root_digest,
         "root_origin": root_proof["monitor_only_origin"],

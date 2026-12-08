@@ -86,6 +86,41 @@ def published_monitor_replacement(
     return cast("recovery.PublishedMonitorOrigin", origin)
 
 
+def archived_synthesis_maintenance_source(
+    repo_root: Path,
+    env_file: Path,
+) -> tuple[dict[str, object], str, datetime, dict[str, object]] | None:
+    """Read a stopped monitor's exact historical synthesis source under the service lock."""
+    service = _load_service(repo_root)
+    manager = service._recovery_module()
+    state = manager.read(repo_root)
+    if state is None or not isinstance(attempt := state.get("active_attempt"), dict):
+        return None
+    if attempt.get("runtime_mode") != "monitor_only" or not attempt.get(
+        "exit_reconciliation_sha256"
+    ):
+        return None
+    ancestry = service._reconciliation_module().archived_synthesis_ancestry(
+        repo_root,
+        state,
+        attempt,
+    )
+    if ancestry is None:
+        return None
+    if (
+        state.get("root") != str(repo_root)
+        or state.get("env_file") != str(env_file)
+        or state.get("boot") != manager.boot_id()
+        or state.get("project") != "nexus-fosun-live"
+        or state.get("schema") != CURRENT_MIGRATION_HEAD
+        or state.get("config_hash") != hashlib.sha256(env_file.read_bytes()).hexdigest()
+        or state.get("desired") not in {"disabled", "maintenance"}
+        or (stop := manager.clean_monitor_stop(repo_root, state)) is None
+    ):
+        raise ValueError(_PREFIX + "SCOPE_INVALID")
+    return attempt, stop[0], datetime.fromtimestamp(stop[1] / 1_000_000_000, tz=UTC), ancestry
+
+
 def _same_config_or_bark_disabled(
     contents: bytes, old_digest: object, *, clean_stopped: bool
 ) -> bool:

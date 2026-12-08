@@ -654,6 +654,8 @@ async def run(
                     _require_maintenance_code(args.repo_root, settings.release_revision)
                     return scheduled_receipt
                 if args.action in {"check-synthesis-acceptance", "accept-failed-synthesis-usage"}:
+                    from nexus.agents.platform_native import native_runtime_matches
+
                     recovery = load_recovery_producer(settings, args)
                     if recovery is not None:
                         await recovery.verify(session)
@@ -667,6 +669,8 @@ async def run(
                         inspector_repo_root=args.repo_root if recovery else None,
                         inspector_revision=settings.release_revision if recovery else None,
                     )
+                    if recovery is None and native_runtime_matches(settings):
+                        options["native_maintenance_settings"] = settings
                     if args.action == "check-synthesis-acceptance":
                         synthesis_receipt = await check_failed_synthesis_usage(session, **options)
                     else:
