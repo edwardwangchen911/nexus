@@ -63,8 +63,8 @@ _CLASSIFY_WITH_HOLD = f""" synthesis_held :=
    OR synthesis_waiting.occurred_at>=synthesis_ready.occurred_at
    OR synthesis_ready.occurred_at IS DISTINCT FROM
        (state.response_payload->>'recorded_at')::timestamptz
-   OR synthesis_ready.occurred_at<
-       (state.response_payload->>'lease_expires_at')::timestamptz
+   OR (synthesis_ready.occurred_at>=
+       (state.response_payload->>'lease_expires_at')::timestamptz) IS NOT TRUE
    OR synthesis_ready.payload IS DISTINCT FROM jsonb_build_object('state',state.response_payload)
    OR synthesis_waiting.payload IS DISTINCT FROM jsonb_build_object(
        'state',state.response_payload||jsonb_build_object(

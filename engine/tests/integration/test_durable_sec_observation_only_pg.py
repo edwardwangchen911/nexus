@@ -1538,7 +1538,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             await check_downgrade_is_refused()
             races = ["newer_hold", "unmarked_event"]
             if hold == "synthesis-timeout":
-                races.extend(("wrong_schema", "unknown_phase"))
+                races.extend(("wrong_schema", "unknown_phase", "lease_missing", "lease_null"))
             for race in races:
                 with pytest.raises(IntegrityError, match="SEC_OBSERVATION_ORIGIN_INVALID"):
                     async with factory.begin() as session:
@@ -1575,6 +1575,49 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                                     "route": probe.ROUTE,
                                     "worker": worker,
                                     "race": race,
+                                },
+                            )
+                        elif race in {"lease_missing", "lease_null"}:
+                            # On this disposable database, construct two
+                            # agreeing malformed audit payloads to test the
+                            # origin trigger's own rejection. The surrounding
+                            # transaction rolls back the complete fixture.
+                            await session.execute(
+                                text("""
+                                ALTER TABLE audit_events
+                                DISABLE TRIGGER trg_audit_events_immutable
+                            """)
+                            )
+                            await session.execute(
+                                text("""
+                                    UPDATE audit_events SET payload=CASE WHEN :missing
+                                      THEN payload#-'{state,lease_expires_at}'
+                                      ELSE jsonb_set(payload,
+                                          '{state,lease_expires_at}','null'::jsonb) END
+                                    WHERE action IN ('paper.host.synthesis_timeout_hold',
+                                                     'paper.host.synthesis_timeout_sec_ready')
+                                      AND payload#>>'{state,worker}'=:worker
+                                """),
+                                {"missing": race == "lease_missing", "worker": worker},
+                            )
+                            await session.execute(
+                                text("""
+                                ALTER TABLE audit_events
+                                ENABLE TRIGGER trg_audit_events_immutable
+                            """)
+                            )
+                            await session.execute(
+                                text("""
+                                    UPDATE idempotency_records SET response_payload=CASE
+                                      WHEN :missing THEN response_payload-'lease_expires_at'
+                                      ELSE jsonb_set(response_payload,
+                                          '{lease_expires_at}','null'::jsonb) END
+                                    WHERE route=:route AND idempotency_key=:worker
+                                """),
+                                {
+                                    "missing": race == "lease_missing",
+                                    "worker": worker,
+                                    "route": probe.ROUTE,
                                 },
                             )
                         await session.execute(

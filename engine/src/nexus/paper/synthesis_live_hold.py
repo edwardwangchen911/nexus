@@ -131,11 +131,15 @@ async def _confirm(
     expected: SynthesisTimeoutResearchHold,
 ) -> SynthesisTimeoutResearchHold:
     async with factory.begin() as reader:
-        await reader.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        await reader.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY"))
         if await latest_probe_state(reader, account_id) != expected:
             raise ValueError(INVALID)
         await verify_research_only_binding(reader, expected)
         await require_synthesis_hold_audit(reader, account_id, expected)
+        if expected.phase == "sec_ready":
+            from nexus.paper.sec_capture_close import read_approved_capture_close
+
+            await read_approved_capture_close(reader, account_id, writing=False)
     return expected
 
 
@@ -227,7 +231,12 @@ async def publish_synthesis_sec_ready(
                 now=now,
             )
             await require_synthesis_execution_quiescent(session, now=now)
-            await require_monitor_probe_idle(session, account_id, continuation_repo_root=repo_root)
+            await require_monitor_probe_idle(
+                session,
+                account_id,
+                continuation_repo_root=repo_root,
+                accept_historical_capture_close=True,
+            )
             recorded_at = await _verified_at(session, waiting)
             expected = SynthesisTimeoutResearchHold.model_validate(
                 {
