@@ -12,7 +12,17 @@ _ROUTES = """('research-monitor-sec-filing-collection', 'research-monitor-sec-fi
                'research-monitor-sec-filing-auto-policy', 'research-monitor-sec-filing-auto-stop')"""
 
 
+def _lock_schema_admission() -> None:
+    # Hold through Alembic's version write so old-head writers must recheck.
+    op.execute("SET LOCAL lock_timeout='5s'")
+    op.execute(
+        "SELECT pg_catalog.pg_advisory_xact_lock("
+        "pg_catalog.hashtextextended('nexus:intraday-schema-admission:v1', 0))"
+    )
+
+
 def upgrade() -> None:
+    _lock_schema_admission()
     op.execute(f"""
         CREATE FUNCTION public.nexus_protect_sec_filing_collection()
         RETURNS trigger LANGUAGE plpgsql AS $$
@@ -36,6 +46,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    _lock_schema_admission()
+    if op.get_bind().scalar(text("SHOW transaction_isolation")) != "read committed":
+        raise RuntimeError("SEC_FILING_COLLECTION_DOWNGRADE_REFUSED")
     if op.get_bind().scalar(
         text(f"""
         SELECT EXISTS (

@@ -79,3 +79,96 @@ async def test_failed_or_unconfirmed_original_cannot_claim_again_with_a_new_inde
             )
     finally:
         await verification_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["writer_first", "downgrade_first"])
+async def test_downgrade_orders_against_actual_schema_admission(migrated_database_url, order):
+    from nexus.ops.filing_collection_once import _record_values
+    from nexus.ops.research_monitor import parser, run
+    from nexus.ops.unbound_sec_content import POLICY
+    from nexus.persistence.migrations import SCHEMA_ADMISSION_LOCK_KEY
+    from nexus.persistence.models.runtime import IdempotencyRecord
+    from nexus.settings import EngineSettings
+
+    engine = create_async_engine(migrated_database_url)
+    factory = async_sessionmaker(engine)
+    config = Config(str(Path(__file__).parents[2] / "alembic.ini"))
+    old = "0150_sec_synthesis_timeout_hold"
+    new = "0151_sec_filing_collection_once"
+    lock_args = {"key": SCHEMA_ADMISSION_LOCK_KEY}
+
+    async def lock_seen(mode, granted):
+        # Separate snapshot from the write and migration. Wait for the exact
+        # advisory lock state, without timing the critical section with sleeps.
+        async with engine.connect() as probe:
+            async with asyncio.timeout(4):
+                while not await probe.scalar(
+                    text("""
+                        SELECT EXISTS (
+                            SELECT FROM pg_locks
+                            WHERE locktype = 'advisory' AND mode = :mode AND granted = :granted
+                              AND database = (
+                                  SELECT oid FROM pg_database WHERE datname=current_database()
+                              )
+                              AND classid::bigint = ((hashtextextended(:key,0) >> 32) & 4294967295)
+                              AND objid::bigint = (hashtextextended(:key,0) & 4294967295)
+                        )
+                    """),
+                    {**lock_args, "mode": mode, "granted": granted},
+                ):
+                    await asyncio.sleep(0.01)
+
+    def downgrade():
+        return asyncio.create_task(asyncio.to_thread(command.downgrade, config, old))
+
+    try:
+        if order == "writer_first":
+            async with factory.begin() as db:
+                await db.execute(
+                    text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:key,0))"),
+                    lock_args,
+                )
+                upgrade_or_rollback = downgrade()
+                await lock_seen("ExclusiveLock", False)
+                db.add(IdempotencyRecord(**_record_values(POLICY, str(uuid4()), {"fixture": True})))
+            with pytest.raises(RuntimeError, match="SEC_FILING_COLLECTION_DOWNGRADE_REFUSED"):
+                await upgrade_or_rollback
+        else:
+            async with factory.begin() as blocker:
+                # Allow the migration's emptiness query, and hold the DDL until
+                # the normal CLI is confirmed waiting on the shared schema lock.
+                await blocker.execute(text("LOCK TABLE idempotency_records IN ACCESS SHARE MODE"))
+                upgrade_or_rollback = downgrade()
+                await lock_seen("ExclusiveLock", True)
+                writer = asyncio.create_task(
+                    run(
+                        EngineSettings(
+                            database_url=migrated_database_url,
+                            agent_paper_account_id=uuid4(),
+                        ),
+                        parser().parse_args(["pause-sec-filing-auto"]),
+                    )
+                )
+                await lock_seen("ShareLock", False)
+            await upgrade_or_rollback
+            with pytest.raises(ValueError, match="MONITOR_SCHEMA_UNAVAILABLE"):
+                await writer
+        async with engine.connect() as observed:
+            assert await observed.scalar(text("SELECT version_num FROM alembic_version")) == (
+                new if order == "writer_first" else old
+            )
+            assert bool(
+                await observed.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT FROM pg_trigger "
+                        "WHERE tgname='nexus_protect_sec_filing_collection')"
+                    )
+                )
+            ) is (order == "writer_first")
+            assert await observed.scalar(
+                text("SELECT count(*) FROM idempotency_records WHERE route=:route"),
+                {"route": POLICY},
+            ) == (1 if order == "writer_first" else 0)
+    finally:
+        await engine.dispose()

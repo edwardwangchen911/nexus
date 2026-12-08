@@ -189,7 +189,30 @@ async def claim_filing_collection(
         if owner is not None:
             return FilingCollectionClaim(owner, key)
         previous = await _read_record(session, CLAIM, key)
-    if previous is None or any(previous.response_payload.get(k) != v for k, v in identity.items()):
+    if previous is None:
+        raise FilingCollectionHeld("SEC_MONITOR_CONTENT_IDENTITY_CONFLICT")
+    return await _read_original_claim(
+        session,
+        previous,
+        key=key,
+        identity=identity,
+        instrument_id=instrument_id,
+        issuer_cik=issuer_cik,
+        entry=entry,
+    )
+
+
+async def _read_original_claim(
+    session: AsyncSession,
+    previous: IdempotencyRecord,
+    *,
+    key: str,
+    identity: dict[str, str],
+    instrument_id: UUID,
+    issuer_cik: str,
+    entry: SecIndexEntry,
+) -> dict[str, object]:
+    if any(previous.response_payload.get(name) != value for name, value in identity.items()):
         raise FilingCollectionHeld("SEC_MONITOR_CONTENT_IDENTITY_CONFLICT")
     result = await _read_record(session, RESULT, str(previous.id))
     if result is None:
@@ -221,6 +244,45 @@ async def claim_filing_collection(
         entry=entry,
         now=confirmed_at,
     )
+
+
+async def automatic_filing_blocks_binding(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    event_id: UUID,
+    instrument_id: UUID,
+    issuer_cik: str,
+    entry: SecIndexEntry,
+) -> bool:
+    """The rule lock orders new binding against the original automatic owner."""
+    key = f"{issuer_cik}:{entry.accession_number}"
+    try:
+        claim = await _read_record(session, CLAIM, key)
+        if claim is None or "automatic" not in claim.response_payload:
+            return False
+        origin = claim.response_payload["automatic"]
+        if not isinstance(origin, dict) or (origin.get("account_id"), origin.get("event_id")) != (
+            str(account_id),
+            str(event_id),
+        ):
+            return True
+        await _read_original_claim(
+            session,
+            claim,
+            key=key,
+            identity={
+                "instrument": str(instrument_id),
+                "entry": job_input_hash(entry.model_dump(mode="json")),
+            },
+            instrument_id=instrument_id,
+            issuer_cik=issuer_cik,
+            entry=entry,
+        )
+    except ValueError:
+        # An unfinished, failed, or conflicting original stays on its exact key.
+        return True
+    return False
 
 
 async def record_filing_collection(
