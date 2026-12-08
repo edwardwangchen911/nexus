@@ -718,6 +718,13 @@ async def refresh_disclosure_observations(
                             )
                         if not isinstance(error, ValueError | OSError | SQLAlchemyError):
                             raise
+                        item["check_status"] = "unknown"
+                        item["check_reason"] = (
+                            "MONITOR_REFRESH_BUCKET_UNAVAILABLE"
+                            if isinstance(error, ValueError)
+                            and error.args == ("MONITOR_REFRESH_BUCKET_UNAVAILABLE",)
+                            else "SEC_OBSERVATION_CHECK_UNAVAILABLE"
+                        )
     except TimeoutError as error:
         _report_refresh_failure(scheduled_at, point, error, collection)
         return _result(
@@ -749,7 +756,9 @@ async def refresh_disclosure_observations(
             _report_refresh_failure(scheduled_at, "cleanup", error)
             raise
     statuses = {item["status"] for item in items}
-    if "already_claimed" in statuses or "unknown" in statuses:
+    if statuses & {"already_claimed", "unknown"} or any(
+        item.get("check_status") == "unknown" for item in items
+    ):
         status = "unknown"
     elif statuses & {"failed", "blocked"}:
         status = "partial" if "refreshed" in statuses else "blocked"
