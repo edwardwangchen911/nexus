@@ -655,6 +655,8 @@ async def run(
                     return scheduled_receipt
                 if args.action in {"check-synthesis-acceptance", "accept-failed-synthesis-usage"}:
                     from nexus.agents.platform_native import native_runtime_matches
+                    from nexus.market.current_identity import identity_parse_scope
+                    from nexus.research.artifact_read_scope import artifact_read_scope
 
                     recovery = load_recovery_producer(settings, args)
                     if recovery is not None:
@@ -671,12 +673,17 @@ async def run(
                     )
                     if recovery is None and native_runtime_matches(settings):
                         options["native_maintenance_settings"] = settings
-                    if args.action == "check-synthesis-acceptance":
-                        synthesis_receipt = await check_failed_synthesis_usage(session, **options)
-                    else:
-                        synthesis_receipt = await accept_failed_synthesis_usage(
-                            session, **options, accept_unknown_usage=args.accept_unknown_usage
-                        )
+                    # Multiple original histories can refer to the same frozen
+                    # bytes. Keep qualification and ownership checks live.
+                    with identity_parse_scope(reuse_active=True), artifact_read_scope(session):
+                        if args.action == "check-synthesis-acceptance":
+                            synthesis_receipt = await check_failed_synthesis_usage(
+                                session, **options
+                            )
+                        else:
+                            synthesis_receipt = await accept_failed_synthesis_usage(
+                                session, **options, accept_unknown_usage=args.accept_unknown_usage
+                            )
                     _require_maintenance_code(args.repo_root, settings.release_revision)
                     if recovery is not None:
                         require_preparation_inspector_source(

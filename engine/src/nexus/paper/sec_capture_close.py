@@ -13,6 +13,7 @@ from nexus.jobs.models import job_input_hash
 from nexus.persistence.models.runtime import AuditEvent, WorkerHeartbeat
 
 CLAIM_HASH = "e89feef7b4f04c24fba3fcfa9d65d5b78d39078c6e4c1ad86a060b155d40e47a"
+ACCEPTED_CLOSURE_HASH = "89f266a64e39d7dde0dd8b90ee0dbda9f7b3476efaf8775439339960b544d57d"
 CLAIM_ACTION = "research.monitor.disclosure_refresh_claimed"
 RESULT_ACTION = "research.monitor.disclosure_refresh_result"
 ACTION = "research.monitor.capture_quiesced_outcome_unknown"
@@ -314,3 +315,57 @@ async def append_capture_close(
             },
             occurred_at=now,
         )
+
+
+async def read_approved_capture_close(
+    session: AsyncSession, account: UUID, *, writing: bool
+) -> AuditEvent | None:
+    """Consume only the original signed-off closure, without signing a new one."""
+    claim = await session.scalar(select(AuditEvent).where(AuditEvent.event_hash == CLAIM_HASH))
+    event = await session.scalar(
+        select(AuditEvent).where(AuditEvent.event_hash == ACCEPTED_CLOSURE_HASH)
+    )
+    belongs = any(
+        row is not None and row.payload.get("account_id") == str(account) for row in (claim, event)
+    )
+    if not belongs:
+        return None
+    if (
+        claim is None
+        or event is None
+        or event.action != ACTION
+        or claim.payload.get("account_id") != str(account)
+    ):
+        raise ValueError(BLOCKED)
+    if writing and (
+        await session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended('nexus:audit-chain',2020))")
+        )
+        is not True
+    ):
+        raise ValueError(BLOCKED)
+    try:
+        heartbeat = await session.get(WorkerHeartbeat, UUID(str(event.payload["heartbeat_id"])))
+        attempt = UUID(str(event.payload["old_attempt"]))
+        exit_at = datetime.fromisoformat(str(event.payload["exited_at"]))
+        stop_hash = event.payload["clean_stop"]
+    except (TypeError, KeyError, ValueError):
+        raise ValueError(BLOCKED) from None
+    if (
+        heartbeat is None
+        or not isinstance(stop_hash, str)
+        or re.fullmatch(r"[a-f0-9]{64}", stop_hash) is None
+        or heartbeat.queue != "agent_paper"
+        or not heartbeat.worker_id.startswith(f"agent-paper-loop-{attempt}:manual:")
+        or await exact_claim(session, account, heartbeat) != claim
+    ):
+        raise ValueError(BLOCKED)
+    now = await session.scalar(text("SELECT clock_timestamp()"))
+    if not isinstance(now, datetime):
+        raise ValueError(BLOCKED)
+    verified = await read_capture_close(
+        session, claim, heartbeat, attempt, exit_at, stop_hash, now=now
+    )
+    if verified is None or verified.event_hash != ACCEPTED_CLOSURE_HASH:
+        raise ValueError(BLOCKED)
+    return claim
