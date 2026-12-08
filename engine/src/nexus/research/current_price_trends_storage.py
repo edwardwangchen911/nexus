@@ -1,5 +1,8 @@
 """Receipt-bound supplementary trends; never writes the market-price authority tables."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from decimal import InvalidOperation
 from hashlib import sha256
@@ -18,6 +21,7 @@ from nexus.persistence.models.diagnostics import DiagnosticPolicy
 from nexus.persistence.models.market import Instrument, InstrumentAlias
 from nexus.persistence.models.research import ResearchEvidenceRef
 from nexus.research.alpaca_prices_archive import ValidatedPriceArchive, validate_price_originals
+from nexus.research.artifact_read_scope import read_artifacts
 from nexus.research.current_price_trends import (
     PURPOSE_POLICY_ID,
     SCHEMA,
@@ -26,6 +30,29 @@ from nexus.research.current_price_trends import (
     build_current_price_trend,
     purpose_policy_input,
 )
+
+
+class _TrendBuilds:
+    def __init__(self) -> None:
+        self.results: dict[tuple[UUID, str, datetime, str, str, bool], bytes] = {}
+        self.size = 0
+        self.active = True
+
+
+_trend_builds: ContextVar[_TrendBuilds | None] = ContextVar("trend_builds", default=None)
+
+
+@contextmanager
+def trend_build_read_scope() -> Iterator[None]:
+    """Reuse pure document construction, never current identity or qualification."""
+    scope = _TrendBuilds()
+    token = _trend_builds.set(scope)
+    try:
+        yield
+    finally:
+        scope.active = False
+        scope.results.clear()
+        _trend_builds.reset(token)
 
 
 def _object_id(archive: ValidatedPriceArchive) -> str:
@@ -80,19 +107,40 @@ async def _build(
     archive: ValidatedPriceArchive,
     materialized_at: datetime,
     include_liquidity_observation: bool = False,
+    *,
+    readback: bool = False,
 ) -> CurrentPriceTrend:
     await _identity(session, archive)
     calendar = await load_xnys_calendar_adoption(session, materialized_at)
     purpose = purpose_policy_input(
         await session.get(DiagnosticPolicy, PURPOSE_POLICY_ID), materialized_at
     )
-    return await build_current_price_trend(
+    builds = _trend_builds.get() if readback else None
+    # The already validated manifest lists the exact SHA-256 of every original.
+    # Calendar and purpose hashes come from their freshly verified authority rows.
+    key = (
+        archive.request.instrument_id,
+        archive.manifest_content_hash,
+        materialized_at,
+        calendar.content_hash,
+        purpose.content_hash,
+        include_liquidity_observation,
+    )
+    if builds is not None and builds.active and key in builds.results:
+        return CurrentPriceTrend.model_validate_json(builds.results[key])
+    result = await build_current_price_trend(
         archive,
         calendar=calendar,
         purpose_policy=purpose,
         materialized_at=materialized_at,
         include_liquidity_observation=include_liquidity_observation,
     )
+    if builds is not None and builds.active and len(builds.results) < 64:
+        content = result.canonical_bytes()
+        if builds.size + len(content) <= 8 * 1024 * 1024:
+            builds.results[key] = content
+            builds.size += len(content)
+    return result
 
 
 async def _artifact(
@@ -154,14 +202,7 @@ async def _artifacts_valid(
         (item.content_hash, item.byte_length, _original_schema(item.name), item.received_at)
         for item in document.originals
     )
-    rows = {
-        row.sha256: row
-        for row in await session.scalars(
-            select(DataArtifact).where(
-                DataArtifact.sha256.in_([item[0] for item in expected]),
-            )
-        )
-    }
+    rows = await read_artifacts(session, [item[0] for item in expected])
     return all(
         (row := rows.get(digest)) is not None
         and row.created_at <= as_of
@@ -196,7 +237,11 @@ async def _read_one(
         originals, instrument_id=instrument_id, now=document.materialized_at
     )
     rebuilt = await _build(
-        session, archive, document.materialized_at, document.liquidity_observation is not None
+        session,
+        archive,
+        document.materialized_at,
+        document.liquidity_observation is not None,
+        readback=True,
     )
     content = document.canonical_bytes()
     if (

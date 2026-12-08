@@ -414,6 +414,7 @@ def account_history_evidence_scope(session: AsyncSession) -> Iterator[None]:
     from nexus.agents.research_stages.catalog import stage_catalog_scope
     from nexus.backtest.universe import universe_definition_parse_scope
     from nexus.research.artifact_read_scope import artifact_read_scope
+    from nexus.research.current_price_trends_storage import trend_build_read_scope
     from nexus.research.durable_sec_index import durable_sec_row_parse_scope
     from nexus.research.identity_sources import identity_source_parse_scope
     from nexus.workbench.evidence_read_scope import evidence_read_scope
@@ -429,6 +430,7 @@ def account_history_evidence_scope(session: AsyncSession) -> Iterator[None]:
         artifact_read_scope(session),
         evidence_read_scope(session),
         universe_definition_parse_scope(),
+        trend_build_read_scope(),
     ):
         session.info[_HISTORY_EVIDENCE_SCOPE] = True
         try:
