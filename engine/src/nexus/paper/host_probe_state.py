@@ -227,6 +227,7 @@ async def monitor_only_origin_hash(
     source_schema: str | None = None,
     source_is_research: bool = False,
     source_seal: str | None = None,
+    clean_stop_hash: str | None = None,
 ) -> str:
     """Read the old monitoring denial and its last heartbeat without granting recovery."""
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -265,23 +266,19 @@ async def monitor_only_origin_hash(
         and heartbeat.seen_at > exited_at
     ):
         raise ValueError(INVALID)
-    outstanding_capture = await session.scalar(
-        text("""
-            SELECT EXISTS (
-                SELECT FROM audit_events claim
-                WHERE claim.action = 'research.monitor.disclosure_refresh_claimed'
-                  AND claim.payload->>'account_id' = :account
-                  AND claim.occurred_at >= :started
-                  AND NOT EXISTS (
-                      SELECT FROM audit_events result
-                      WHERE result.action = 'research.monitor.disclosure_refresh_result'
-                        AND result.payload->>'account_id' = :account
-                        AND result.payload->>'operation_id' = claim.payload->>'operation_id'
-                        AND result.occurred_at >= claim.occurred_at
-                  )
-            )
-            """),
-        {"account": str(account_id), "started": heartbeat.started_at},
+    from nexus.paper.sec_capture_close import exact_claim, has_pending_capture, read_capture_close
+
+    claim = await exact_claim(session, account_id, heartbeat)
+    closed_capture = None
+    if claim is not None:
+        closed_capture = await read_capture_close(
+            session, claim, heartbeat, operation_id, exited_at, clean_stop_hash, now=now
+        )
+    outstanding_capture = await has_pending_capture(
+        session,
+        account_id,
+        heartbeat.started_at,
+        excluding=claim.event_hash if closed_capture is not None and claim else None,
     )
     if (
         outstanding_capture is not False
@@ -297,6 +294,18 @@ async def monitor_only_origin_hash(
         {
             "denial": state.model_dump(mode="json"),
             "last_heartbeat": heartbeat.seen_at.astimezone(UTC).isoformat(),
+            **(
+                {
+                    "capture_close": {
+                        "id": str(closed_capture.id),
+                        "hash": closed_capture.event_hash,
+                        "claim": closed_capture.payload["claim_hash"],
+                        "clean_stop": clean_stop_hash,
+                    }
+                }
+                if closed_capture is not None
+                else {}
+            ),
         }
     )
 
@@ -579,6 +588,7 @@ async def publish_monitor_only_start(
             exited_at=replacement.exited_at,
             source_is_research=replacement.source_is_research,
             source_seal=replacement.sealed_history,
+            clean_stop_hash=replacement.clean_stop,
         )
         != replacement.digest
     ):
@@ -659,6 +669,7 @@ async def publish_research_only_start(
             source_schema=source.source_schema,
             source_is_research=source.source_is_research,
             source_seal=source.sealed_history,
+            clean_stop_hash=source.clean_stop,
         )
         != source.digest
     ):

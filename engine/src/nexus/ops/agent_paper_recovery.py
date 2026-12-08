@@ -29,6 +29,7 @@ from nexus.paper.manual_request import (
     inspect_recovery_terminal_holds,
 )
 from nexus.paper.read_service import PaperReadService
+from nexus.paper.sec_capture_close import BLOCKED as SEC_CAPTURE_CLOSE_BLOCKED
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.persistence.models.runtime import WorkerHeartbeat
@@ -50,6 +51,7 @@ _KNOWN_CODES = frozenset(
         "SINGLE_SOL_SERVICE_SCOPE_MISMATCH",
         "SINGLE_SOL_FROZEN_MODEL_CONFLICT",
         "SINGLE_SOL_BUDGET_SCOPE_INVALID",
+        SEC_CAPTURE_CLOSE_BLOCKED,
         *PRICE_ERRORS,
     }
 )
@@ -215,6 +217,7 @@ async def inspect_monitor_replacement(
                 version=version,
                 exited_at=exited_at,
                 source_schema=source_schema,
+                clean_stop_hash=clean_stop,
                 source_is_research=source_is_research,
                 source_seal=str(old_attempt.get("clean_monitor_seal"))
                 if source_is_research
