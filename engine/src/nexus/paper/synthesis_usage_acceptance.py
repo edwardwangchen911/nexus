@@ -5,11 +5,11 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select, text
+from sqlalchemy import String, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -53,6 +53,9 @@ from nexus.persistence.models.runtime import (
     JobLease,
 )
 from nexus.settings import EngineSettings
+
+if TYPE_CHECKING:
+    from nexus.paper.host_probe_state import SynthesisTimeoutResearchHold
 
 ACTION = "paper.synthesis.unknown_usage_accepted"
 SCHEMA = "synthesis_usage_acceptance_v1"
@@ -369,29 +372,7 @@ async def _collect_proof(
             not in ({"agent.portfolio_synthesis"} if synthesis else {"agent.paper.research"})
         ):
             raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
-        if synthesis and (
-            job.retry_policy != "never"
-            or job.input_hash != run.input_hash
-            or job.scope_kind != "portfolio"
-            or job.scope_id != str(cycle.portfolio_id)
-            or job.schema_version not in SYNTHESIS_JOB_VERSIONS
-            or job.effective_at != run.decision_time
-            or (job.status, job.last_error_code)
-            not in {
-                ("failed", "PORTFOLIO_SYNTHESIS_CALL_UNCERTAIN"),
-                ("dead_letter", "LEASE_EXPIRED"),
-            }
-            or job.job_key
-            != canonical_job_key(
-                JobKeyV1(
-                    job_type=JobType.AGENT_PORTFOLIO_SYNTHESIS,
-                    scope_kind="portfolio",
-                    scope_id=str(cycle.portfolio_id),
-                    effective_at=run.decision_time,
-                    input_hash=run.input_hash,
-                )
-            )
-        ):
+        if synthesis and not _synthesis_job_matches(job, run, cycle):
             raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
         attempts = list(
             await session.scalars(select(JobAttempt).where(JobAttempt.job_id == job.id))
@@ -444,6 +425,31 @@ async def _collect_proof(
     }
 
 
+def _synthesis_job_matches(
+    job: Job, run: AgentPortfolioSynthesisRunRecord, cycle: AgentPaperCycleRecord
+) -> bool:
+    return (
+        job.retry_policy == "never"
+        and job.input_hash == run.input_hash
+        and job.scope_kind == "portfolio"
+        and job.scope_id == str(cycle.portfolio_id)
+        and job.schema_version in SYNTHESIS_JOB_VERSIONS
+        and job.effective_at == run.decision_time
+        and (job.status, job.last_error_code)
+        in {("failed", "PORTFOLIO_SYNTHESIS_CALL_UNCERTAIN"), ("dead_letter", "LEASE_EXPIRED")}
+        and job.job_key
+        == canonical_job_key(
+            JobKeyV1(
+                job_type=JobType.AGENT_PORTFOLIO_SYNTHESIS,
+                scope_kind="portfolio",
+                scope_id=str(cycle.portfolio_id),
+                effective_at=run.decision_time,
+                input_hash=run.input_hash,
+            )
+        )
+    )
+
+
 async def _require_closed_native_timeout(
     session: AsyncSession, job: Job, receipts: list[AuditEvent], *, exited_at: datetime
 ) -> None:
@@ -480,6 +486,29 @@ async def _require_closed_native_timeout(
         or not failure.cleanup_confirmed
         or failure.cleanup_error_kind is not None
         or failure.proof_error_phase is not None
+    ):
+        raise ValueError(BLOCKED)
+
+
+async def _require_canonical_audit_event(session: AsyncSession, event: AuditEvent) -> None:
+    canonical = canonical_audit_event(
+        AuditChainInput(
+            event_seq=event.event_seq,
+            occurred_at=event.occurred_at,
+            actor_id=event.actor_id,
+            action=event.action,
+            schema_version=event.schema_version,
+            payload=event.payload,
+        )
+    )
+    previous = await session.scalar(
+        select(AuditEvent.event_hash).where(AuditEvent.event_seq == event.event_seq - 1)
+    )
+    if (
+        event.chain_version != "audit_jcs_sha256_v1"
+        or event.canonical_event != canonical
+        or event.previous_hash != ("0" * 64 if event.event_seq == 1 else previous)
+        or event.event_hash != audit_event_hash(event.previous_hash, canonical)
     ):
         raise ValueError(BLOCKED)
 
@@ -533,25 +562,7 @@ async def inspect_monitor_synthesis_hold(
     if len(unaccepted) != 1:
         raise ValueError(BLOCKED)
     cycle, run = unaccepted[0]
-    claim = (
-        await session.scalars(
-            select(IdempotencyRecord).where(
-                IdempotencyRecord.actor_id == f"local-agent-paper-schwab:{account_id}",
-                IdempotencyRecord.route == "agent-paper-schwab-trigger-v2",
-                IdempotencyRecord.idempotency_key == cycle.decision_slot_at.isoformat(),
-            )
-        )
-    ).one_or_none()
-    if (
-        claim is None
-        or claim.schema_version != "agent_paper_schwab_trigger_v2"
-        or claim.created_at > exited_at
-        or claim.formal_budget_binding_id != cycle.formal_budget_binding_id
-        or claim.response_payload.get("outcome") != "completed"
-        or not isinstance(result := claim.response_payload.get("result"), dict)
-        or result.get("cycle_id") != str(cycle.id)
-    ):
-        raise ValueError(BLOCKED)
+    claim = await _require_original_scheduled_claim(session, cycle, until=exited_at)
     try:
         proof = await _collect_proof(
             session, cycle_id=cycle.id, run_id=run.id, now=now, monitor_exit_at=exited_at
@@ -560,6 +571,196 @@ async def inspect_monitor_synthesis_hold(
         raise ValueError(BLOCKED) from None
     return MonitorSynthesisHold(
         cycle.id, run.id, job_input_hash({"facts": proof["fact_hash"], "once": _row_hash(claim)})
+    )
+
+
+async def _require_original_scheduled_claim(
+    session: AsyncSession, cycle: AgentPaperCycleRecord, *, until: datetime
+) -> IdempotencyRecord:
+    claim = (
+        await session.scalars(
+            select(IdempotencyRecord).where(
+                IdempotencyRecord.actor_id == f"local-agent-paper-schwab:{cycle.account_id}",
+                IdempotencyRecord.route == "agent-paper-schwab-trigger-v2",
+                IdempotencyRecord.idempotency_key == cycle.decision_slot_at.isoformat(),
+            )
+        )
+    ).one_or_none()
+    if (
+        claim is None
+        or claim.schema_version != "agent_paper_schwab_trigger_v2"
+        or claim.created_at > until
+        or claim.formal_budget_binding_id != cycle.formal_budget_binding_id
+        or claim.response_payload.get("outcome") != "completed"
+        or not isinstance(result := claim.response_payload.get("result"), dict)
+        or result.get("cycle_id") != str(cycle.id)
+    ):
+        raise ValueError(BLOCKED)
+    return claim
+
+
+@dataclass(frozen=True)
+class LiveSynthesisTimeout:
+    cycle_id: UUID
+    run_id: UUID
+    job_id: UUID
+    finished_at: datetime
+    lease_expires_at: datetime
+    fact_hash: str
+
+
+async def inspect_live_synthesis_timeout(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    cycle_id: UUID,
+    source_started: datetime,
+    now: datetime,
+) -> LiveSynthesisTimeout:
+    """Prove only enough to deny dispatch while the original leases remain."""
+    from nexus.agents.platform_portfolio import native_unknown_receipts
+
+    require_utc(now)
+    require_utc(source_started)
+    cycle = await session.get(AgentPaperCycleRecord, cycle_id, populate_existing=True)
+    if (
+        cycle is None
+        or cycle.account_id != account_id
+        or not cycle.execution_locked
+        or not source_started <= cycle.decision_slot_at <= now
+    ):
+        raise ValueError(BLOCKED)
+    claim = await _require_original_scheduled_claim(session, cycle, until=now)
+    terminal = await session.scalar(
+        select(AgentPaperCycleEventRecord)
+        .where(AgentPaperCycleEventRecord.cycle_id == cycle_id)
+        .order_by(AgentPaperCycleEventRecord.sequence.desc())
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        terminal is None
+        or terminal.to_status not in {"unavailable", "failed"}
+        or terminal.result_code != "PORTFOLIO_SYNTHESIS_UNAVAILABLE"
+        or terminal.occurred_at > now
+        or terminal.created_at > now
+        or terminal.event_hash
+        != canonical_cycle_event_hash(
+            cycle_id=cycle_id,
+            sequence=terminal.sequence,
+            from_status=cast(CycleStatus | None, terminal.from_status),
+            to_status=cast(CycleStatus, terminal.to_status),
+            result_code=terminal.result_code,
+            fact_ids=terminal.fact_ids,
+            occurred_at=terminal.occurred_at,
+        )
+    ):
+        raise ValueError(BLOCKED)
+    owners = (
+        await session.execute(
+            select(AgentPortfolioSynthesisRunRecord, Job, JobAttempt, JobLease)
+            .join(
+                Job,
+                Job.payload["run_id"].astext == AgentPortfolioSynthesisRunRecord.id.cast(String),
+            )
+            .join(JobAttempt, JobAttempt.job_id == Job.id)
+            .join(JobLease, JobLease.job_id == Job.id)
+            .where(AgentPortfolioSynthesisRunRecord.cycle_id == cycle_id)
+            .limit(2)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    if len(owners) != 1:
+        raise ValueError(BLOCKED)
+    run, job, attempt, lease = owners[0]
+    if (
+        run.status != "failed"
+        or run.completed_at is None
+        or run.completed_at > now
+        or run.input_tokens is not None
+        or run.output_tokens is not None
+        or run.settled_cost_usd is not None
+        or await _audits(session, run.id)
+        or job.job_type != "agent.portfolio_synthesis"
+        or job.payload != {"run_id": str(run.id)}
+        or job.attempt_count != 1
+        or job.max_attempts != 1
+        or job.manual_retry_count != 0
+        or job.finished_at is None
+        or job.finished_at > terminal.created_at
+        or not _synthesis_job_matches(job, run, cycle)
+        or attempt.attempt_no != 1
+        or attempt.outcome != "failed"
+        or attempt.error_code != job.last_error_code
+        or attempt.started_at != job.started_at
+        or attempt.finished_at != job.finished_at
+        or attempt.worker_id != lease.worker_id
+        or attempt.lease_token != lease.lease_token
+        or attempt.fence_token != lease.fence_token
+    ):
+        raise ValueError(BLOCKED)
+    receipts = await native_unknown_receipts(session, job, attempt, now)
+    await _require_closed_native_timeout(session, job, receipts, exited_at=now)
+    for receipt in receipts:
+        await _require_canonical_audit_event(session, receipt)
+    reserve = await session.scalar(
+        select(AgentPortfolioSynthesisBudgetReservationRecord)
+        .where(AgentPortfolioSynthesisBudgetReservationRecord.run_id == run.id)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        reserve is None
+        or reserve.state != "reserved"
+        or reserve.settled_usd is not None
+        or reserve.pricing_version != run.pricing_version
+    ):
+        raise ValueError(BLOCKED)
+    return LiveSynthesisTimeout(
+        cycle_id,
+        run.id,
+        job.id,
+        job.finished_at,
+        lease.expires_at,
+        job_input_hash(
+            {
+                "facts": [
+                    _row_hash(row)
+                    for row in (
+                        cycle,
+                        claim,
+                        terminal,
+                        run,
+                        reserve,
+                        job,
+                        attempt,
+                        lease,
+                        *receipts,
+                    )
+                ]
+            }
+        ),
+    )
+
+
+async def confirm_live_synthesis_timeout(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    cycle_id: UUID,
+    source_started: datetime,
+    expected: LiveSynthesisTimeout,
+    now: datetime,
+) -> None:
+    """Recheck the original owner after its unmodified lease has elapsed."""
+    if now < expected.lease_expires_at or expected.cycle_id != cycle_id:
+        raise ValueError(BLOCKED)
+    actual = await inspect_live_synthesis_timeout(
+        session, account_id=account_id, cycle_id=cycle_id, source_started=source_started, now=now
+    )
+    if expected != actual:
+        raise ValueError(BLOCKED)
+    await _collect_proof(
+        session, cycle_id=cycle_id, run_id=expected.run_id, now=now, monitor_exit_at=now
     )
 
 
@@ -705,6 +906,65 @@ async def _eligibility(
     return proof
 
 
+@dataclass(frozen=True)
+class StoppedResearchSynthesisHold:
+    clean_stop: str
+    attempt: dict[str, object]
+    source_schema: str
+    exited_at: datetime
+    state: "SynthesisTimeoutResearchHold"
+    origin: str
+
+
+async def _stopped_research_source(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    state: "SynthesisTimeoutResearchHold",
+    repo_root: Path,
+    env_file: Path,
+    settings: EngineSettings,
+) -> StoppedResearchSynthesisHold:
+    from nexus.ops.agent_paper_loop import agent_paper_host_identity
+    from nexus.ops.managed_exit_reconciliation import read_clean_monitor_stop
+    from nexus.paper.host_probe_state import latest_probe_state, monitor_only_origin_hash
+
+    require_synthesis_archive_sources(repo_root, settings.release_revision)
+    source = read_clean_monitor_stop(repo_root, env_file, same_boot=True)
+    if source is None:
+        raise ValueError(BLOCKED)
+    clean_stop, attempt, schema, exited_at = source
+    if (
+        attempt.get("runtime_mode") != "research_only"
+        or attempt.get("id") != state.operation_id
+        or not isinstance(source_revision := attempt.get("revision"), str)
+        or attempt.get("clean_monitor_seal") != state.sealed_history
+        or datetime.fromisoformat(state.recorded_at) > exited_at
+        or await latest_probe_state(session, account_id) != state
+    ):
+        raise ValueError(BLOCKED)
+    worker, version = agent_paper_host_identity(
+        settings.model_copy(update={"release_revision": source_revision}),
+        worker_id=f"agent-paper-loop-{state.operation_id}",
+        account_id=account_id,
+    )
+    origin = await monitor_only_origin_hash(
+        session,
+        account_id=account_id,
+        operation_id=UUID(state.operation_id),
+        worker=worker,
+        version=version,
+        exited_at=exited_at,
+        source_schema=schema,
+        source_is_research=True,
+        source_seal=state.sealed_history,
+    )
+    require_synthesis_archive_sources(repo_root, settings.release_revision)
+    if read_clean_monitor_stop(repo_root, env_file, same_boot=True) != source:
+        raise ValueError(BLOCKED)
+    return StoppedResearchSynthesisHold(clean_stop, attempt, schema, exited_at, state, origin)
+
+
 async def _native_maintenance_source(
     session: AsyncSession,
     *,
@@ -714,15 +974,23 @@ async def _native_maintenance_source(
     settings: EngineSettings,
     repo_root: Path,
     env_file: Path,
-) -> tuple[dict[str, object], str, datetime, dict[str, object]] | None:
+    now: datetime,
+) -> (
+    tuple[dict[str, object], str, datetime, dict[str, object]] | StoppedResearchSynthesisHold | None
+):
     from nexus.agents.platform_native import native_runtime_matches
     from nexus.agents.platform_profile import sol_business_model_matches
     from nexus.ops.agent_paper_loop import agent_paper_host_identity
     from nexus.ops.agent_paper_recovery import resolve_monitor_synthesis_ancestry
     from nexus.paper.host_probe_state import (
+        SynthesisTimeoutResearchHold,
+        _actor,
         inspect_monitor_synthesis_successor,
+        latest_probe_state,
         monitor_only_origin_hash,
     )
+    from nexus.paper.synthesis_live_hold import HOLD_ACTION, READY_ACTION
+    from nexus.paper.synthesis_live_hold import _proof as hold_proof
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 
     if settings.agent_paper_account_id != account_id or not native_runtime_matches(settings):
@@ -734,6 +1002,42 @@ async def _native_maintenance_source(
     if model.platform_profile is None:
         return None
     if not sol_business_model_matches(model):
+        raise ValueError(BLOCKED)
+    state = await latest_probe_state(session, account_id)
+    if isinstance(state, SynthesisTimeoutResearchHold):
+        proof = hold_proof(state)
+        if (proof.cycle_id, proof.run_id) != (cycle_id, run_id):
+            raise ValueError(BLOCKED)
+        stopped = await _stopped_research_source(
+            session,
+            account_id=account_id,
+            state=state,
+            repo_root=repo_root,
+            env_file=env_file,
+            settings=settings,
+        )
+        await confirm_live_synthesis_timeout(
+            session,
+            account_id=account_id,
+            cycle_id=cycle_id,
+            source_started=datetime.fromisoformat(state.started),
+            expected=proof,
+            now=now,
+        )
+        return stopped
+    if (
+        await session.scalar(
+            select(AuditEvent.id)
+            .where(
+                AuditEvent.actor_id == _actor(account_id),
+                AuditEvent.action.in_((HOLD_ACTION, READY_ACTION)),
+                (AuditEvent.payload["state"]["worker"].astext == (state.worker if state else ""))
+                | (AuditEvent.payload["state"]["run_id"].astext == str(run_id)),
+            )
+            .limit(1)
+        )
+        is not None
+    ):
         raise ValueError(BLOCKED)
     source = _read_native_maintenance_source(repo_root, env_file, settings.release_revision)
     if source is None:
@@ -828,6 +1132,7 @@ async def check_failed_synthesis_usage(
                 settings=native_maintenance_settings,
                 repo_root=repo_root,
                 env_file=env_file,
+                now=now,
             )
             require_preparation_processes_quiescent(
                 native_synthesis_settings=native_maintenance_settings
@@ -913,6 +1218,7 @@ async def accept_failed_synthesis_usage(
             settings=native_maintenance_settings,
             repo_root=repo_root,
             env_file=env_file,
+            now=now,
         )
         require_preparation_processes_quiescent(
             native_synthesis_settings=native_maintenance_settings if selected is not None else None,
@@ -938,13 +1244,25 @@ async def accept_failed_synthesis_usage(
         inspector_revision=inspector_revision,
     )
     if native_maintenance_settings is not None:
-        if (
-            selected is not None
-            and _read_native_maintenance_source(
+        checked: (
+            tuple[dict[str, object], str, datetime, dict[str, object]]
+            | StoppedResearchSynthesisHold
+            | None
+        ) = None
+        if isinstance(selected, StoppedResearchSynthesisHold):
+            checked = await _stopped_research_source(
+                session,
+                account_id=account_id,
+                state=selected.state,
+                repo_root=repo_root,
+                env_file=env_file,
+                settings=native_maintenance_settings,
+            )
+        elif selected is not None:
+            checked = _read_native_maintenance_source(
                 repo_root, env_file, native_maintenance_settings.release_revision
             )
-            != selected
-        ):
+        if checked != selected:
             raise SynthesisUsageDiagnosticError(
                 "synthesis_recovery_target", "SOURCE_CONFIGURATION_CHANGED"
             )

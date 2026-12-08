@@ -192,12 +192,13 @@ async def _claim(
     )
     from nexus.paper.host_probe_state import (
         SaturatedResearchOnlyState,
+        SynthesisTimeoutResearchHold,
         require_host_admitting,
         require_monitor_only_capture,
     )
 
     if isinstance(
-        expected_probe, SaturatedResearchOnlyState
+        expected_probe, SaturatedResearchOnlyState | SynthesisTimeoutResearchHold
     ) and scheduled <= datetime.fromisoformat(expected_probe.recorded_at):
         raise ValueError("MONITOR_REFRESH_BUCKET_UNAVAILABLE")
     if restricted_worker is None:
