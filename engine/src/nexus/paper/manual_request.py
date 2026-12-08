@@ -1,8 +1,9 @@
 """Normal manual request admission. No provider/model calls or execution in GET/POST."""
 
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
@@ -445,6 +446,7 @@ async def _require_account_state(
     allow_scheduled_completion: bool,
     read_only: bool,
     terminal_holds: list[UUID] | None = None,
+    _monitor_synthesis_run: UUID | None = None,
 ) -> None:
     await lock_portfolio_account(session, account_id)
     from nexus.monitoring.admission import require_monitor_account_available
@@ -461,6 +463,7 @@ async def _require_account_state(
             allow_scheduled_completion=allow_scheduled_completion,
             read_only=read_only,
             _terminal_holds=terminal_holds,
+            _monitor_synthesis_run=_monitor_synthesis_run,
         )
     projection = await load_paper_projection(session, account_id=account_id, as_of=now)
     await require_no_unknown_cancel_requests(session, account_id=account_id, as_of=now)
@@ -513,6 +516,86 @@ async def require_manual_request_history(
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
 
 
+def _cycle_research_ids(facts: list[dict[str, object]]) -> set[UUID]:
+    run_ids: set[UUID] = set()
+    try:
+        for fact_ids in facts:
+            raw = fact_ids.get("research_run_ids", [])
+            if not isinstance(raw, list):
+                raise ValueError
+            run_ids.update(UUID(str(value)) for value in raw)
+    except (ValueError, TypeError):
+        raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN") from None
+    return run_ids
+
+
+@dataclass(frozen=True)
+class _TerminalCycleRuns:
+    research_ids: set[UUID]
+    research: Sequence[AgentResearchRunRecord]
+    synthesis: Sequence[AgentPortfolioSynthesisRunRecord]
+    jobs: Sequence[Job]
+    live_leases: list[JobLease]
+
+
+_RESEARCH_JOB_TYPES = ("agent.research", "agent.paper.research", "agent.portfolio_synthesis")
+
+
+async def _load_terminal_cycle_runs(
+    session: AsyncSession,
+    cycle_ids: list[UUID],
+    facts: dict[UUID, list[dict[str, object]]],
+    now: datetime,
+) -> dict[UUID, _TerminalCycleRuns]:
+    # The read-only preflight holds the account lock. Activation rechecks
+    # these rows inside the writable transaction without the preloaded batch.
+    requested = {cycle_id: _cycle_research_ids(facts[cycle_id]) for cycle_id in cycle_ids}
+    research_ids = set().union(*requested.values())
+    research = {
+        row.id: row
+        for row in await session.scalars(
+            select(AgentResearchRunRecord).where(AgentResearchRunRecord.id.in_(research_ids))
+        )
+    }
+    synthesis: dict[UUID, list[AgentPortfolioSynthesisRunRecord]] = defaultdict(list)
+    for row in await session.scalars(
+        select(AgentPortfolioSynthesisRunRecord).where(
+            AgentPortfolioSynthesisRunRecord.cycle_id.in_(cycle_ids)
+        )
+    ):
+        synthesis[row.cycle_id].append(row)
+    all_run_ids = research_ids | {row.id for rows in synthesis.values() for row in rows}
+    jobs: dict[str, list[Job]] = defaultdict(list)
+    for job in await session.scalars(
+        select(Job).where(
+            Job.job_type.in_(_RESEARCH_JOB_TYPES),
+            Job.payload["run_id"].as_string().in_([str(run_id) for run_id in all_run_ids]),
+        )
+    ):
+        jobs[str(job.payload.get("run_id"))].append(job)
+    leases: dict[UUID, list[JobLease]] = defaultdict(list)
+    for lease in await session.scalars(
+        select(JobLease).where(
+            JobLease.job_id.in_([job.id for group in jobs.values() for job in group]),
+            JobLease.expires_at > now,
+        )
+    ):
+        leases[lease.job_id].append(lease)
+    result = {}
+    for cycle_id, identities in requested.items():
+        members = [research[run_id] for run_id in identities if run_id in research]
+        related_run_ids = [row.id for row in members] + [row.id for row in synthesis[cycle_id]]
+        related = [job for run_id in related_run_ids for job in jobs[str(run_id)]]
+        result[cycle_id] = _TerminalCycleRuns(
+            identities,
+            members,
+            synthesis[cycle_id],
+            related,
+            [lease for job in related for lease in leases[job.id]],
+        )
+    return result
+
+
 async def require_settled_account_cycle_history(
     session: AsyncSession,
     *,
@@ -521,6 +604,7 @@ async def require_settled_account_cycle_history(
     allow_scheduled_completion: bool = False,
     read_only: bool = False,
     _terminal_holds: list[UUID] | None = None,
+    _monitor_synthesis_run: UUID | None = None,
 ) -> None:
     """Share historical research safety without changing entry scheduling priority."""
     await lock_portfolio_account(session, account_id)
@@ -541,6 +625,7 @@ async def require_settled_account_cycle_history(
     terminal_statuses = {"completed", "unavailable", "failed"}
     for page in cycles.partitions(64):
         terminal_facts: dict[UUID, list[dict[str, object]]] = defaultdict(list)
+        terminal_runs: dict[UUID, _TerminalCycleRuns] = {}
         if not (session.new or session.dirty or session.deleted):
             closed = [cycle_id for cycle_id, status in page if status in terminal_statuses]
             if closed:
@@ -553,6 +638,10 @@ async def require_settled_account_cycle_history(
                 )
                 for cycle_id, fact_ids in facts:
                     terminal_facts[cycle_id].append(fact_ids)
+                if read_only and _monitor_synthesis_run is not None:
+                    terminal_runs = await _load_terminal_cycle_runs(
+                        session, closed, terminal_facts, now
+                    )
         for cycle_id, status in page:
             if status not in terminal_statuses:
                 # Scheduled execution has no manual finalization event. Preserve
@@ -580,12 +669,19 @@ async def require_settled_account_cycle_history(
                 allow_accepted_synthesis=True,
                 read_only=read_only,
                 terminal_holds=_terminal_holds,
+                _monitor_synthesis_run=_monitor_synthesis_run,
                 _terminal_event_facts=terminal_facts.get(cycle_id),
+                _terminal_runs=terminal_runs.get(cycle_id),
             )
 
 
 async def inspect_recovery_terminal_holds(
-    session: AsyncSession, *, account_id: UUID, now: datetime, read_only: bool
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    now: datetime,
+    read_only: bool,
+    _monitor_synthesis_run: UUID | None = None,
 ) -> tuple[UUID, ...]:
     """Classify only a stopped natural execution. This grants no paid permission."""
     from nexus.paper.preparation_unknown_ack import require_acknowledged_native_claims
@@ -600,6 +696,7 @@ async def inspect_recovery_terminal_holds(
             allow_scheduled_completion=True,
             read_only=read_only,
             terminal_holds=holds,
+            _monitor_synthesis_run=_monitor_synthesis_run,
         )
         await require_acknowledged_native_claims(
             session, account_id=account_id, now=now, excluding_request_id=None
@@ -848,43 +945,42 @@ async def _legacy_require_cycle_jobs_settled(
     allow_accepted_synthesis: bool = False,
     read_only: bool = False,
     terminal_holds: list[UUID] | None = None,
+    _monitor_synthesis_run: UUID | None = None,
     _terminal_event_facts: list[dict[str, object]] | None = None,
+    _terminal_runs: _TerminalCycleRuns | None = None,
 ) -> set[UUID]:
     """A terminal cycle cannot hide a queued job, lease, or unknown model usage."""
-    facts = _terminal_event_facts
-    if facts is None:
-        facts = list(
-            await session.scalars(
-                select(AgentPaperCycleEventRecord.fact_ids).where(
-                    AgentPaperCycleEventRecord.cycle_id == cycle_id
+    if _terminal_runs is not None:
+        run_ids = _terminal_runs.research_ids
+        research = _terminal_runs.research
+        synthesis = _terminal_runs.synthesis
+    else:
+        facts = _terminal_event_facts
+        if facts is None:
+            facts = list(
+                await session.scalars(
+                    select(AgentPaperCycleEventRecord.fact_ids).where(
+                        AgentPaperCycleEventRecord.cycle_id == cycle_id
+                    )
                 )
             )
+        run_ids = _cycle_research_ids(facts)
+        research = (
+            (
+                await session.scalars(
+                    select(AgentResearchRunRecord).where(AgentResearchRunRecord.id.in_(run_ids))
+                )
+            ).all()
+            if run_ids
+            else []
         )
-    run_ids: set[UUID] = set()
-    try:
-        for fact_ids in facts:
-            raw = fact_ids.get("research_run_ids", [])
-            if not isinstance(raw, list):
-                raise ValueError
-            run_ids.update(UUID(str(value)) for value in raw)
-    except (ValueError, TypeError):
-        raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN") from None
-    research = (
-        (
+        synthesis = (
             await session.scalars(
-                select(AgentResearchRunRecord).where(AgentResearchRunRecord.id.in_(run_ids))
+                select(AgentPortfolioSynthesisRunRecord).where(
+                    AgentPortfolioSynthesisRunRecord.cycle_id == cycle_id
+                )
             )
         ).all()
-        if run_ids
-        else []
-    )
-    synthesis = (
-        await session.scalars(
-            select(AgentPortfolioSynthesisRunRecord).where(
-                AgentPortfolioSynthesisRunRecord.cycle_id == cycle_id
-            )
-        )
-    ).all()
     runs: list[AgentResearchRunRecord | AgentPortfolioSynthesisRunRecord] = [*research, *synthesis]
     if len(research) != len(run_ids):
         raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
@@ -908,6 +1004,10 @@ async def _legacy_require_cycle_jobs_settled(
         from nexus.paper.history_seal import legacy_research_sealed
 
         if isinstance(candidate_run, AgentPortfolioSynthesisRunRecord):
+            # Only recovery supplies this exact, independently revalidated run.
+            # Keep going through the ordinary job/lease/stage checks below.
+            if terminal_holds is not None and candidate_run.id == _monitor_synthesis_run:
+                continue
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
         if not await legacy_research_sealed(
             session, cycle_id=cycle_id, run_id=candidate_run.id, now=now, read_only=read_only
@@ -927,16 +1027,17 @@ async def _legacy_require_cycle_jobs_settled(
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
     if not runs:
         return run_ids
-    jobs = (
-        await session.scalars(
-            select(Job).where(
-                Job.job_type.in_(
-                    ("agent.research", "agent.paper.research", "agent.portfolio_synthesis")
-                ),
-                Job.payload["run_id"].as_string().in_([str(run.id) for run in runs]),
+    if _terminal_runs is not None:
+        jobs = _terminal_runs.jobs
+    else:
+        jobs = (
+            await session.scalars(
+                select(Job).where(
+                    Job.job_type.in_(_RESEARCH_JOB_TYPES),
+                    Job.payload["run_id"].as_string().in_([str(run.id) for run in runs]),
+                )
             )
-        )
-    ).all()
+        ).all()
     if len(jobs) != len(runs) or any(
         job.status not in {"succeeded", "failed", "skipped", "dead_letter"} for job in jobs
     ):
@@ -959,10 +1060,14 @@ async def _legacy_require_cycle_jobs_settled(
     if require_no_live_lease:
         from nexus.jobs.repository import job_lease_consumed
 
-        leases = tuple(
-            await session.scalars(
-                select(JobLease).where(
-                    JobLease.job_id.in_([job.id for job in jobs]), JobLease.expires_at > now
+        leases = (
+            _terminal_runs.live_leases
+            if _terminal_runs is not None
+            else list(
+                await session.scalars(
+                    select(JobLease).where(
+                        JobLease.job_id.in_([job.id for job in jobs]), JobLease.expires_at > now
+                    )
                 )
             )
         )
@@ -1340,7 +1445,9 @@ async def _require_cycle_jobs_settled(
     allow_accepted_synthesis: bool = False,
     read_only: bool = False,
     terminal_holds: list[UUID] | None = None,
+    _monitor_synthesis_run: UUID | None = None,
     _terminal_event_facts: list[dict[str, object]] | None = None,
+    _terminal_runs: _TerminalCycleRuns | None = None,
 ) -> None:
     from nexus.agents.research_stages.public import _cycle_settled
 
@@ -1352,5 +1459,11 @@ async def _require_cycle_jobs_settled(
         allow_accepted_synthesis=allow_accepted_synthesis,
         read_only=read_only,
         _terminal_event_facts=_terminal_event_facts,
+        **({"_terminal_runs": _terminal_runs} if _terminal_runs is not None else {}),
         **({"terminal_holds": terminal_holds} if terminal_holds is not None else {}),
+        **(
+            {"_monitor_synthesis_run": _monitor_synthesis_run}
+            if _monitor_synthesis_run is not None
+            else {}
+        ),
     )

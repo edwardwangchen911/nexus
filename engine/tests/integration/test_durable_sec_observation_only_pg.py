@@ -38,6 +38,7 @@ async def test_observation_only_has_database_fences(migrated_database_url):
         ("new", "notice_cutoff"),
         ("new", "permit_only"),
         ("new", "notice_revoked"),
+        ("new", "notice_synthesis_recovery_hold"),
         ("new", "notice_timeout"),
         ("new", "notice_probe_deadline"),
         ("new", "notice_probe_saturation"),
@@ -150,6 +151,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             "notice_cutoff",
             "permit_only",
             "notice_revoked",
+            "notice_synthesis_recovery_hold",
             "notice_timeout",
             "notice_probe_deadline",
             "notice_probe_saturation",
@@ -167,7 +169,11 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         "notice_probe_saturation",
         "notice_pause_unknown",
     }
-    should_notify = notice_case in {"new_notice", "notice_revoked", "notice_timeout"} or wait_case
+    should_notify = (
+        notice_case
+        in {"new_notice", "notice_revoked", "notice_timeout", "notice_synthesis_recovery_hold"}
+        or wait_case
+    )
     notice_clock = DisposableClock(migrated_database_url) if notice_case else None
     if notice_case:
         hold = {
@@ -1185,6 +1191,31 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 assert proof.check_id == check.id and proof.permit_id == permit.id
                 binding = await session.get(BarkSecNoticeBinding, proof.outbox_id)
                 assert binding.discovery_id == event_id and binding.permit_id == proof.permit_id
+            if notice_case == "notice_synthesis_recovery_hold":
+                async with factory.begin() as session:
+                    await probe._require_bark_publication_fence(session)
+                    probe._append_bark_hold(session, pointer.account_id, operation, "a" * 64)
+                async with factory.begin() as session:
+                    assert await read_active_permit(session, rule_id=rule.id) is None
+                    with pytest.raises(probe.HostSendBlocked, match=probe.PAUSED):
+                        await probe.require_bark_sec_host_send(
+                            session, pointer.account_id, monitor_operation_id=str(operation)
+                        )
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda _: pytest.fail("the restricted recovery must deny transport")
+                    )
+                ) as transport:
+                    assert (
+                        await run_bark_sec_worker(
+                            sender, run_forever=False, client=transport, clock=notice_clock.now
+                        )
+                        == 0
+                    )
+                async with factory.begin() as session:
+                    outbox = await session.get(OutboxEvent, proof.outbox_id)
+                    assert outbox.status == "queued" and outbox.attempt_count == 0
+                return
             posts = []
             crossed_boundaries = []
 
