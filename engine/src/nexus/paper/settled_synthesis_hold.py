@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.audit.service import append_audit_event
 from nexus.paper.host_probe_state import (
+    _SEND_SCOPE,
     INVALID,
     RESEARCH_SCHEMA,
     ROUTE,
@@ -136,6 +137,19 @@ async def require_settled_synthesis_release(
     await _require_canonical_audit_event(session, event)
 
 
+async def _lock_settled_transition(session: AsyncSession, account_id: UUID) -> None:
+    await lock_portfolio_account(session, account_id)
+    # Share both locks with the normal final-send and audit writers. The
+    # receipt set is read only after the second lock has been acquired.
+    for scope, seed in ((_SEND_SCOPE + str(account_id), 0), ("nexus:audit-chain", 2020)):
+        held = await session.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope, :seed))"),
+            {"scope": scope, "seed": seed},
+        )
+        if held is not True:
+            raise ValueError(INVALID)
+
+
 async def _verified_at(session: AsyncSession, state: ResearchOnlyState) -> datetime:
     return await _verified_host(
         session,
@@ -168,7 +182,7 @@ async def publish_settled_synthesis_wait(
     expected = None
     try:
         async with asyncio.timeout(5), factory.begin() as session:
-            await lock_portfolio_account(session, account_id)
+            await _lock_settled_transition(session, account_id)
             old = await latest_probe_state(session, account_id)
             if (
                 type(old) is not ResearchOnlyState
@@ -184,6 +198,7 @@ async def publish_settled_synthesis_wait(
                 account_id=account_id,
                 cycle_id=proof.cycle_id,
                 now=await _verified_at(session, old),
+                stabilize=True,
             )
             if (
                 current.fact_hash != proof.fact_hash
@@ -239,7 +254,7 @@ async def release_settled_synthesis_wait(
     expected = None
     try:
         async with asyncio.timeout(5), factory.begin() as session:
-            await lock_portfolio_account(session, account_id)
+            await _lock_settled_transition(session, account_id)
             if await latest_probe_state(session, account_id) != waiting:
                 raise ValueError(INVALID)
             await verify_research_only_binding(session, waiting)
@@ -253,6 +268,7 @@ async def release_settled_synthesis_wait(
                 account_id=account_id,
                 cycle_id=UUID(waiting.cycle_id),
                 now=now,
+                stabilize=True,
             )
             if (
                 proof.fact_hash != waiting.proof_hash
