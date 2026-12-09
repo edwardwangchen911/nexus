@@ -402,6 +402,8 @@ def _report_refresh_failure(
     point: _RefreshPoint,
     error: Exception,
     collection: _CollectionTiming | None = None,
+    *,
+    operation_id: str | None = None,
 ) -> None:
     try:
         payload: dict[str, str | int] = {
@@ -414,6 +416,8 @@ def _report_refresh_failure(
                 else exception_code(error)
             ),
         }
+        if operation_id is not None:
+            payload["operation_id"] = operation_id
         if point == "collect" and collection is not None:
             now = monotonic_ns()
             phase_started = collection.phase_started_ns or collection.started_ns
@@ -427,6 +431,33 @@ def _report_refresh_failure(
         print(json.dumps(payload, sort_keys=True), file=sys.stderr, flush=True)
     except Exception:
         # Logging must never change the source outcome or transaction cleanup.
+        pass
+
+
+def _report_failure_receipt_committed(
+    scheduled_at: datetime,
+    operation_id: str,
+    waiting_at_ns: int,
+    acquired_at_ns: int,
+    committed_at_ns: int,
+) -> None:
+    try:
+        print(
+            json.dumps(
+                {
+                    "event": "research.monitor.disclosure_failure_receipt_committed",
+                    "scheduled_at": scheduled_at.isoformat(),
+                    "operation_id": operation_id,
+                    "account_turn_wait_ms": (acquired_at_ns - waiting_at_ns) // 1_000_000,
+                    "receipt_transaction_ms": (committed_at_ns - acquired_at_ns) // 1_000_000,
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception:
+        # The receipt was already committed. Diagnostics do not change its outcome.
         pass
 
 
@@ -638,7 +669,11 @@ async def refresh_disclosure_observations(
                     # acknowledgement even when the driver does not wrap it.
                     if result_ready:
                         raise
-                    _report_refresh_failure(scheduled_at, point, error, collection)
+                    operation = claim.get("operation_id")
+                    operation_id = operation if isinstance(operation, str) else None
+                    _report_refresh_failure(
+                        scheduled_at, point, error, collection, operation_id=operation_id
+                    )
                     point = "failure_receipt"
                     # A terminal identity failure cannot have reached the later
                     # listed-history collector. Its own receipt already has the full count.
@@ -654,21 +689,29 @@ async def refresh_disclosure_observations(
                         "reason": "SEC_INDEX_REFRESH_FAILED",
                         "provider_requests": count,
                     }
-                    async with (
-                        account_transaction_turn(settings),
-                        factory() as session,
-                        session.begin(),
-                    ):
-                        now = await session.scalar(select(func.clock_timestamp()))
-                        if not isinstance(now, datetime):
-                            raise ValueError("MONITOR_CLOCK_UNAVAILABLE")
-                        await append_audit_event(
-                            session,
-                            actor_id="research-monitor",
-                            action=RESULT,
-                            schema_version=SCHEMA,
-                            occurred_at=now,
-                            payload={**claim, **item},
+                    waiting_at_ns = monotonic_ns()
+                    async with account_transaction_turn(settings):
+                        acquired_at_ns = monotonic_ns()
+                        async with factory() as session, session.begin():
+                            now = await session.scalar(select(func.clock_timestamp()))
+                            if not isinstance(now, datetime):
+                                raise ValueError("MONITOR_CLOCK_UNAVAILABLE")
+                            await append_audit_event(
+                                session,
+                                actor_id="research-monitor",
+                                action=RESULT,
+                                schema_version=SCHEMA,
+                                occurred_at=now,
+                                payload={**claim, **item},
+                            )
+                        committed_at_ns = monotonic_ns()
+                    if operation_id is not None:
+                        _report_failure_receipt_committed(
+                            scheduled_at,
+                            operation_id,
+                            waiting_at_ns,
+                            acquired_at_ns,
+                            committed_at_ns,
                         )
                 observed_count = item["provider_requests"]
                 requests = (
