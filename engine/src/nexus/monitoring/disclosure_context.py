@@ -1,6 +1,6 @@
 """Freeze a verified SEC index baseline at research T0, without collecting anything."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Literal, Self
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -24,6 +24,13 @@ from nexus.research.sec_index_storage import SOURCE, IndexCapture
 DISCLOSURE_REVIEW_TARGET = "disclosure_review_target"
 
 
+def opening_event_next_bucket(opening_at: datetime) -> datetime:
+    opening = require_utc(opening_at)
+    return opening.replace(
+        minute=opening.minute - opening.minute % 5, second=0, microsecond=0
+    ) + timedelta(minutes=5)
+
+
 class DisclosureReviewTarget(BaseModel):
     """Advisory next-open target, frozen apart from the existing SEC baseline."""
 
@@ -32,6 +39,7 @@ class DisclosureReviewTarget(BaseModel):
     calendar_authority_id: UUID
     next_session: date
     next_market_open_at: datetime
+    opening_event_next_bucket_at: datetime | None = None
 
     @model_validator(mode="after")
     def _open_matches_session(self) -> Self:
@@ -39,6 +47,10 @@ class DisclosureReviewTarget(BaseModel):
             require_utc(self.next_market_open_at).astimezone(ZoneInfo("America/New_York")).date()
             != self.next_session
         ):
+            raise ValueError("DISCLOSURE_REVIEW_TARGET_INVALID")
+        if self.opening_event_next_bucket_at is not None and require_utc(
+            self.opening_event_next_bucket_at
+        ) != opening_event_next_bucket(self.next_market_open_at):
             raise ValueError("DISCLOSURE_REVIEW_TARGET_INVALID")
         return self
 

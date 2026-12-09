@@ -579,6 +579,9 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                     "calendar_authority_id": str(CALENDAR_ID),
                     "next_session": following_open.date().isoformat(),
                     "next_market_open_at": following_open.isoformat().replace("+00:00", "Z"),
+                    "opening_event_next_bucket_at": (following_open + timedelta(minutes=5))
+                    .isoformat()
+                    .replace("+00:00", "Z"),
                 }
                 assert "disclosure_review_target" not in paper
             assert paper.get("pending_monitoring_v2") is None
@@ -677,6 +680,7 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                         payload["frozen_inputs"]["security_snapshot"]["disclosure_review_target"]
                         == review_target
                     )
+                    assert "opening_event_next_bucket_at" in payload["instructions"]
             for role in body.get("roles", ()):
                 role["vote"] = "support"
             reference = next(
