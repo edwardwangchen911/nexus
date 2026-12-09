@@ -38,7 +38,7 @@ from sqlalchemy import select, text
     ],
 )
 async def test_formal_responses_portfolio(
-    migrated_database_url, monkeypatch, tmp_path, portfolio_case
+    migrated_database_url, monkeypatch, tmp_path, portfolio_case, caplog
 ):
     await normal_research(
         migrated_database_url,
@@ -47,6 +47,17 @@ async def test_formal_responses_portfolio(
         portfolio_case,
         None if portfolio_case == "prepared_orphan" else _run_native_portfolio_http,
     )
+    rejected = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "nexus.agents.portfolio_responses"
+    ]
+    if portfolio_case == "invalid_output":
+        (message,) = rejected
+        assert message.startswith("portfolio_output_rejected run_id=")
+        assert message.endswith(" validation_step=synthesis_intent")
+    elif portfolio_case == "complete":
+        assert rejected == []
 
 
 async def _run_native_portfolio_http(
