@@ -1341,3 +1341,160 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
     else:
         assert not starts(root)
         assert after["attempt"] == state["attempt"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "known",
+        "version_update",
+        "lost_start_confirmation",
+        "changed_generation",
+        "unknown",
+        "other_boot",
+        "other_config",
+        "live_pid",
+        "paid",
+    ),
+)
+def test_unpublished_monitor_reapplies_original_stop(tmp_path, case):
+    import hashlib
+    import time
+    from uuid import uuid4
+
+    root, env = recovery_root(tmp_path)
+    registry, original = prior_boot_maintenance(root, env, tmp_path)
+    state = json.loads(registry.read_text())
+    state["active_attempt"]["runtime_mode"] = "monitor_only"
+    state["attempts"][-1] = state["active_attempt"]
+    failed = {
+        "id": str(uuid4()),
+        "at": time.time() - 180,
+        "boot": state["boot"],
+        "generation": state["generation"],
+        "revision": state["revision"],
+        "old_instance": state["instance"],
+        "old_exit": None,
+        "runtime_mode": "monitor_only",
+        "clean_monitor_stop_hold": "b" * 64,
+        "clean_monitor_seal": "d" * 64,
+    }
+    stopped = json.loads(original.read_text())
+    stopped.update(phase="exited", reason="stop_requested")
+    original.write_text(json.dumps(stopped))
+    stop = {
+        "boot": state["boot"],
+        "instance": state["instance"],
+        "generation": state["generation"],
+        "exit": 0,
+    }
+    stat = original.stat()
+    original_identity = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+    digest = hashlib.sha256(
+        json.dumps(
+            [state["active_attempt"], stop, stopped, original_identity, state["boot"]],
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    failed["clean_monitor_stop"] = digest
+    state.update(
+        project="nexus-fosun-live",
+        desired="enabled",
+        stopped_confirmed=False,
+        stop_proof=stop,
+        attempt=failed,
+        reason="START_RESULT_UNKNOWN",
+        next_start_at=0,
+    )
+    state["attempts"].append(failed)
+    registry.write_text(json.dumps(state))
+    receipt = original.with_name(f"recovery-activation-{failed['id']}.json")
+    receipt.write_text(
+        json.dumps(
+            {key: failed[key] for key in ("boot", "generation", "revision")}
+            | {
+                "version": 1,
+                "attempt_id": failed["id"],
+                "phase": "checking" if case == "unknown" else "rejected",
+                "reason": "PRE_ACTIVATION_REJECTED",
+                "failed_stage": "process_before_check",
+                "safe_code": "PROCESS_QUIESCENCE_UNCONFIRMED",
+                "pid": os.getpid() if case == "live_pid" else 917213,
+                "process_started": "test rejected activation",
+            }
+        )
+    )
+    receipt.chmod(0o600)
+    original_bytes, rejected_bytes = original.read_bytes(), receipt.read_bytes()
+    if case != "other_boot":
+        _executable(tmp_path / "bin/sysctl", f"print({state['boot']!r})\n")
+    if case in {"version_update", "lost_start_confirmation", "changed_generation"}:
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "repair",
+            ],
+            check=True,
+        )
+    if case == "changed_generation":
+        engine = root / ".venv/bin/nexus-engine-agent-paper-loop"
+        gate = "if {'--service-recovery-check','--service-research-only-check'} & set(sys.argv):"
+        engine.write_text(
+            engine.read_text().replace(
+                gate,
+                gate
+                + "\n    registry = "
+                + f"Path({str(registry)!r})"
+                + "\n    saved = json.loads(registry.read_text())"
+                + "\n    saved['generation'] = '11111111-1111-1111-1111-111111111111'"
+                + "\n    registry.write_text(json.dumps(saved))",
+            )
+        )
+    if case == "other_config":
+        with (root / "infra/.env.test").open("a") as configuration:
+            configuration.write("\nNEXUS_TEST_CHANGED=yes\n")
+    registered = _register(root, state="inactive", exit_code=1)
+    registered["ProgramArguments"][-1] = "nexus-fosun-live"
+    (tmp_path / "state").write_text(json.dumps(registered))
+    options(
+        root,
+        recovery_status="ready" if case == "paid" else "monitor_only",
+        paid_dispatch_ready=case == "paid",
+        clean_monitor_stop=digest,
+        clean_monitor_stop_hold="b" * 64,
+        clean_monitor_seal="d" * 64,
+    )
+    action = (
+        "recover" if case in {"known", "unknown", "other_boot", "live_pid", "paid"} else "start"
+    )
+    result = _invoke(root, env, action, "--project-name", "nexus-fosun-live")
+    after = json.loads(registry.read_text())
+    assert original.read_bytes() == original_bytes and receipt.read_bytes() == rejected_bytes
+    assert after["stop_proof"] == stop
+    if case in {"known", "version_update", "lost_start_confirmation"}:
+        assert len(starts(root)) == 1, result.stdout + result.stderr
+        assert after["attempt"]["runtime_mode"] == "monitor_only"
+        assert after["attempt"]["clean_monitor_stop"] == digest
+        assert after["attempt"]["revision"] == after["revision"]
+        assert after["last_resolved_attempt"] == failed
+        assert after["attempts"][-3:] == [state["active_attempt"], failed, after["attempt"]]
+        if case == "lost_start_confirmation":
+            assert (
+                json.loads(result.stdout)["error_code"] == "AGENT_PAPER_RECOVERY_START_UNCONFIRMED"
+            )
+            _invoke(root, env, "start", "--project-name", "nexus-fosun-live")
+            assert len(starts(root)) == 1
+            assert json.loads(registry.read_text())["attempt"] == after["attempt"]
+    else:
+        assert not starts(root)
+        assert after["attempt"] == failed
+        assert after["revision"] == state["revision"]

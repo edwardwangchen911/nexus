@@ -11,7 +11,7 @@ from time import monotonic_ns
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import DBAPIError
 
 from nexus.agents.platform_native import native_runtime_matches
@@ -21,6 +21,9 @@ from nexus.agents.sol_price_authority import PRICE_ERRORS, require_sol_paid_pric
 from nexus.ops.agent_paper_once import _validate_local_database
 from nexus.ops.monitor_probe_idle import require_held_disclosure_closed
 from nexus.paper.candidate_batch import load_agent_paper_candidate_batch
+from nexus.paper.host_probe_state import (
+    ROUTE as HOST_PROBE_ROUTE,
+)
 from nexus.paper.host_probe_state import (
     MonitorReplacement,
     MonitorSynthesisAncestry,
@@ -39,7 +42,7 @@ from nexus.paper.read_service import PaperReadService
 from nexus.paper.sec_capture_close import BLOCKED as SEC_CAPTURE_CLOSE_BLOCKED
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 from nexus.persistence.models.agents import AgentModelConfigRecord
-from nexus.persistence.models.runtime import WorkerHeartbeat
+from nexus.persistence.models.runtime import IdempotencyRecord, WorkerHeartbeat
 from nexus.persistence.session import session_factory
 from nexus.settings import AgentRuntimeMode, EngineSettings
 
@@ -265,6 +268,24 @@ async def inspect_monitor_replacement(
     try:
         async with asyncio.timeout(5), factory.begin() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
+            if rejected_attempt := old_attempt.get("unpublished_monitor_attempt"):
+                rejected_worker = f"agent-paper-loop-{UUID(str(rejected_attempt))}"
+                heartbeat = select(WorkerHeartbeat.id).where(
+                    WorkerHeartbeat.queue == "agent_paper",
+                    or_(
+                        WorkerHeartbeat.worker_id == rejected_worker,
+                        WorkerHeartbeat.worker_id.startswith(f"{rejected_worker}:manual:"),
+                    ),
+                )
+                published = select(IdempotencyRecord.id).where(
+                    IdempotencyRecord.route == HOST_PROBE_ROUTE,
+                    or_(
+                        IdempotencyRecord.idempotency_key == rejected_worker,
+                        IdempotencyRecord.idempotency_key.startswith(f"{rejected_worker}:manual:"),
+                    ),
+                )
+                if await session.scalar(select(or_(heartbeat.exists(), published.exists()))):
+                    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
             digest = await monitor_only_origin_hash(
                 session,
                 account_id=account,

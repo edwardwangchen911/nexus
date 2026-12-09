@@ -202,6 +202,7 @@ def read_clean_monitor_stop(
     ):
         return None
     stopped_same_boot = False
+    rejected_monitor = None
     if pending is None:
         status, last_exit = service._launchctl_inspection(
             "launchctl", repo_root, env_file, "nexus-fosun-live"
@@ -210,8 +211,22 @@ def read_clean_monitor_stop(
         stopped_same_boot = proof is not None and state.get("boot") == manager.boot_id()
         if proof is None and not same_boot:
             proof = manager.unpublished_research_stop(repo_root, state, status, last_exit)
+            if proof is None:
+                proof = manager.unpublished_monitor_stop(repo_root, state, status, last_exit)
+                if proof is not None:
+                    rejected_monitor = state["attempt"]["id"]
     else:
         proof = manager.clean_monitor_stop(repo_root, state, pending=pending)
+        history = state["attempts"]
+        if (
+            proof is not None
+            and len(history) >= 3
+            and history[-3] == state["active_attempt"]
+            and manager.monitor_attempt_never_published(
+                repo_root, state, history[-2], manager.boot_id()
+            )
+        ):
+            rejected_monitor = history[-2]["id"]
     if proof is None:
         return None
     contents = env_file.read_bytes()
@@ -256,6 +271,8 @@ def read_clean_monitor_stop(
         )
         if seal is not None:
             attempt = {**attempt, "clean_monitor_seal": seal}
+    if rejected_monitor is not None:
+        attempt = {**attempt, "unpublished_monitor_attempt": rejected_monitor}
     revision = attempt["revision"]
     if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         raise ValueError(_PREFIX + "SCOPE_INVALID")
