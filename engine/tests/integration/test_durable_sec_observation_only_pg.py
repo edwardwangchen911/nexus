@@ -578,13 +578,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     dumped["events"].append(wrong)
                 else:
                     prior["entry"] = wrong_entry
-                return SimpleNamespace(
-                    model_dump=lambda **_: dumped,
-                    events=original.events,
-                    result=original.result,
-                    coverage=original.coverage,
-                    reason=original.reason,
-                )
+                return SimpleNamespace(**dict(original), model_dump=lambda **_: dumped)
 
             monkeypatch.setattr(storage, "evaluate_discovery", wrong_check_events)
 
