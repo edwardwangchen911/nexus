@@ -39,6 +39,7 @@ async def test_observation_only_has_database_fences(migrated_database_url):
         ("new", "notice_cutoff"),
         ("new", "permit_only"),
         ("new", "notice_revoked"),
+        ("new", "notice_revoked_before_claim"),
         ("new", "notice_synthesis_recovery_hold"),
         ("new", "notice_timeout"),
         ("new", "notice_probe_deadline"),
@@ -153,6 +154,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             "notice_cutoff",
             "permit_only",
             "notice_revoked",
+            "notice_revoked_before_claim",
             "notice_synthesis_recovery_hold",
             "notice_timeout",
             "notice_probe_deadline",
@@ -173,7 +175,13 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     }
     should_notify = (
         notice_case
-        in {"new_notice", "notice_revoked", "notice_timeout", "notice_synthesis_recovery_hold"}
+        in {
+            "new_notice",
+            "notice_revoked",
+            "notice_revoked_before_claim",
+            "notice_timeout",
+            "notice_synthesis_recovery_hold",
+        }
         or wait_case
     )
     notice_clock = DisposableClock(migrated_database_url) if notice_case else None
@@ -1374,6 +1382,41 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 assert proof.check_id == check.id and proof.permit_id == permit.id
                 binding = await session.get(BarkSecNoticeBinding, proof.outbox_id)
                 assert binding.discovery_id == event_id and binding.permit_id == proof.permit_id
+            if notice_case == "notice_revoked_before_claim":
+                notice = view.events[0].notice
+                assert notice is not None
+                assert notice.attempt_count == 0 and notice.closeout_reason is None
+                async with factory.begin() as session:
+                    await revoke_permit(session, permit_id=permit.id, operation_id=uuid4())
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda _: pytest.fail("a revoked unclaimed notice must never send")
+                    )
+                ) as transport:
+                    assert (
+                        await run_bark_sec_worker(
+                            sender, run_forever=False, client=transport, clock=notice_clock.now
+                        )
+                        == 0
+                    )
+                async with factory() as session:
+                    view = await read_durable_sec_view(
+                        session, run, now=await storage._time(session), include_notice=True
+                    )
+                    assert view.events[0].notice is not None
+                    notice = view.events[0].notice
+                    assert (notice.status, notice.attempt_count, notice.closeout_reason) == (
+                        "queued",
+                        0,
+                        "permit_revoked",
+                    )
+                    assert (
+                        await session.scalar(
+                            select(func.count()).select_from(OutboxDeliveryAttempt)
+                        )
+                        == 0
+                    )
+                return
             if notice_case == "notice_synthesis_recovery_hold":
                 async with factory.begin() as session:
                     await probe._require_bark_publication_fence(session)

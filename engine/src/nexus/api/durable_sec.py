@@ -48,6 +48,7 @@ from nexus.persistence.models.sec_daily import SecDurableDailyEventReceipt
 from nexus.persistence.models.sec_monitor import (
     BarkSecNoticeBinding,
     BarkSecNoticePermit,
+    BarkSecNoticeRevocation,
     BarkSecObservationNotice,
     SecDiscoveryCheck,
     SecDiscoveryEvent,
@@ -363,22 +364,43 @@ async def _read_notice(
     ):
         return None
     if outbox.status == "queued" and outbox.attempt_count == 0 and attempt is None:
-        original_permit_expired = await session.scalar(
-            select(BarkSecNoticePermit.id)
-            .join(BarkSecNoticeBinding, BarkSecNoticeBinding.permit_id == BarkSecNoticePermit.id)
-            .where(
-                BarkSecNoticeBinding.outbox_id == outbox.id,
-                BarkSecNoticeBinding.discovery_id == event.id,
-                BarkSecNoticeBinding.created_at <= now,
-                BarkSecNoticePermit.rule_id == event.rule_id,
-                BarkSecNoticePermit.expires_at <= now,
+        original_permit = (
+            await session.execute(
+                select(
+                    BarkSecNoticePermit.expires_at,
+                    BarkSecNoticeRevocation.created_at.label("revoked_at"),
+                )
+                .join(
+                    BarkSecNoticeBinding, BarkSecNoticeBinding.permit_id == BarkSecNoticePermit.id
+                )
+                .outerjoin(
+                    BarkSecNoticeRevocation,
+                    and_(
+                        BarkSecNoticeRevocation.permit_id == BarkSecNoticePermit.id,
+                        BarkSecNoticeRevocation.created_at <= now,
+                    ),
+                )
+                .where(
+                    BarkSecNoticeBinding.outbox_id == outbox.id,
+                    BarkSecNoticeBinding.discovery_id == event.id,
+                    BarkSecNoticeBinding.created_at <= now,
+                    BarkSecNoticePermit.rule_id == event.rule_id,
+                )
             )
+        ).one_or_none()
+        permit_revoked = (
+            original_permit is not None
+            and original_permit.revoked_at is not None
+            and original_permit.revoked_at < original_permit.expires_at
         )
+        permit_expired = original_permit is not None and original_permit.expires_at <= now
         return DurableSecNoticeView(
             outbox_id=outbox.id,
             status="queued",
             attempt_count=0,
-            closeout_reason="permit_expired" if original_permit_expired is not None else None,
+            closeout_reason=(
+                "permit_revoked" if permit_revoked else "permit_expired" if permit_expired else None
+            ),
         )
     if (
         outbox.attempt_count != 1

@@ -3043,7 +3043,7 @@ export interface components {
             /** Attempted At */
             attempted_at: string | null;
             /** Closeout Reason */
-            closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | "permit_expired" | null;
+            closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | ("permit_expired" | "permit_revoked") | null;
             /**
              * Device Result
              * @default unknown

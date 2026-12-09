@@ -4556,7 +4556,10 @@ export const runtimeContractSchemas = {
             "$ref": "#/components/schemas/NoticeCloseoutReason"
           },
           {
-            "const": "permit_expired",
+            "enum": [
+              "permit_expired",
+              "permit_revoked"
+            ],
             "type": "string"
           },
           {
