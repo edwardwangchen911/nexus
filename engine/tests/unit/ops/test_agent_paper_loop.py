@@ -3337,6 +3337,63 @@ async def test_settled_synthesis_keeps_same_heartbeat_without_dispatch(failed_st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stall", ["no_heartbeat", "clock_frozen", "release_busy"])
+async def test_settled_synthesis_wait_cannot_outlive_its_supervision(stall):
+    proof = settled_output_proof(NOW + timedelta(seconds=40))
+    monotonic = 0.0
+    ordinary, restrictions, releases = [], [], []
+
+    def clock():
+        return NOW if stall == "clock_frozen" else NOW + timedelta(seconds=monotonic)
+
+    async def inspect():
+        return snapshot(
+            now=clock(),
+            cycle_id=proof.cycle_id,
+            cycle_status="researching",
+            research_job_status="succeeded",
+        )
+
+    async def execute(action, _before):
+        assert action == A.RESUME
+        raise loop.SettledSynthesisLeasePending(proof)
+
+    async def heartbeat(at):
+        if stall == "no_heartbeat" and at > NOW:
+            raise TimeoutError
+
+    async def sleep(seconds):
+        nonlocal monotonic
+        monotonic += seconds
+        assert monotonic <= 60
+
+    async def release():
+        releases.append(clock())
+        return False
+
+    result = await loop.run_foreground_loop(
+        inspect=inspect,
+        execute=execute,
+        sleep=sleep,
+        heartbeat=heartbeat,
+        clock=clock,
+        monotonic=lambda: monotonic,
+        kick_monitor=ordinary.append,
+        kick_restricted_monitor=restrictions.append,
+        record_settled_synthesis_hold=lambda _: asyncio.sleep(0, result=True),
+        release_settled_synthesis_hold=release,
+    )
+
+    assert result == A.STOP_RESULT_UNKNOWN
+    assert ordinary == [NOW] and restrictions == []
+    if stall == "release_busy":
+        assert releases[0] == proof.lease_expires_at
+        assert monotonic <= 55
+    else:
+        assert not releases
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("confirmed", [True, False])
 async def test_closed_synthesis_timeout_holds_dispatch_before_waiting_for_sec(confirmed):
     cycle_id = UUID(int=41)
