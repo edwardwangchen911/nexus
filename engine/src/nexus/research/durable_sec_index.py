@@ -5,12 +5,12 @@ archive originals. This parser cannot by itself grant notification or research.
 """
 
 import re
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
-from functools import lru_cache
 from hashlib import sha256
 from typing import Literal
 from uuid import UUID
@@ -72,6 +72,8 @@ class _ParsedRows:
     entries: tuple[SecIndexEntry, ...]
     issues: tuple[SecRowIssue, ...]
     history_complete: bool
+    received_from: datetime | None
+    received_before: datetime | None
 
 
 _ROW_PARSER: ContextVar[Callable[[bytes, str, datetime], _ParsedRows] | None] = ContextVar(
@@ -81,21 +83,33 @@ _ROW_PARSER: ContextVar[Callable[[bytes, str, datetime], _ParsedRows] | None] = 
 
 @contextmanager
 def durable_sec_row_parse_scope() -> Iterator[None]:
-    """Reuse parsed rows while each call checks its own receipt and capture binding."""
-    memo = lru_cache(maxsize=24)(_parse_durable_rows)
+    """Reuse parsed rows only while every row has the same receipt-time eligibility."""
+    memo: OrderedDict[tuple[bytes, str], _ParsedRows] = OrderedDict()
     active = True
 
     def parse(raw: bytes, issuer_cik: str, received: datetime) -> _ParsedRows:
-        if active and type(raw) is bytes and len(raw) <= 512 * 1024:
-            return memo(raw, issuer_cik, received)
-        return _parse_durable_rows(raw, issuer_cik, received)
+        if not active or type(raw) is not bytes or len(raw) > 512 * 1024:
+            return _parse_durable_rows(raw, issuer_cik, received)
+        key = (raw, issuer_cik)
+        rows = memo.get(key)
+        if (
+            rows is None
+            or (rows.received_from is not None and received < rows.received_from)
+            or (rows.received_before is not None and received >= rows.received_before)
+        ):
+            rows = _parse_durable_rows(raw, issuer_cik, received)
+            memo[key] = rows
+        memo.move_to_end(key)
+        if len(memo) > 24:
+            memo.popitem(last=False)
+        return rows
 
     token = _ROW_PARSER.set(parse)
     try:
         yield
     finally:
         active = False
-        memo.cache_clear()
+        memo.clear()
         _ROW_PARSER.reset(token)
 
 
@@ -163,6 +177,8 @@ def _parse_durable_rows(raw: bytes, issuer_cik: str, received: datetime) -> _Par
     facts: dict[str, SecMetadataFact] = {}
     ambiguous: set[str] = set()
     issues: list[SecRowIssue] = []
+    received_from: datetime | None = None
+    received_before: datetime | None = None
     for number in range(next(iter(lengths))):
         accession = recent["accessionNumber"][number]
         key = (
@@ -189,8 +205,15 @@ def _parse_durable_rows(raw: bytes, issuer_cik: str, received: datetime) -> _Par
                 ),
                 primary_document=recent["primaryDocument"][number],
             )
-            if max(fact.accepted_at, fact.filed_at) > received:
+            row_at = max(fact.accepted_at, fact.filed_at)
+            # Include duplicates in both bounds. Crossing a future row can
+            # change its issue and the disposition of another row with that key.
+            if row_at > received:
+                if received_before is None or row_at < received_before:
+                    received_before = row_at
                 raise ValueError("SEC_DURABLE_ROW_INVALID")
+            if received_from is None or row_at > received_from:
+                received_from = row_at
         except (ValueError, TypeError):
             issues.append(
                 SecRowIssue(
@@ -231,4 +254,6 @@ def _parse_durable_rows(raw: bytes, issuer_cik: str, received: datetime) -> _Par
         entries=tuple(entries),
         issues=tuple(issues),
         history_complete=filings.get("files") == [] and not issues,
+        received_from=received_from,
+        received_before=received_before,
     )
