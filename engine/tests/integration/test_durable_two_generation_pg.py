@@ -38,6 +38,7 @@ from nexus.persistence.models.monitoring import (
     MonitorCoverageReceipt,
     MonitorIncrement,
     MonitorMixedEventReceipt,
+    MonitorObservationBatch,
     MonitorPlan,
 )
 from nexus.persistence.models.runtime import Job, OutboxEvent
@@ -631,10 +632,41 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 event_ids.append(event.id)
                 notices = await db.scalar(select(func.count()).select_from(OutboxEvent))
                 claims = await db.scalar(select(func.count()).select_from(SecNotificationClaim))
-                if not partial_bridge:
-                    batch = await bridge.prepare_durable_sec_research_batch(
-                        db, account_id=pointer.account_id, rule_id=rule.id
-                    )
+            scheduled_batch_id = None
+            if budget_pressure is False:
+                from nexus.monitoring.durable_sec_host import prepare_registered_research
+
+                assert event.first_seen_at >= check.scheduled_at
+                if index:
+                    async with factory() as db:
+                        assert (
+                            await db.scalar(
+                                select(SecEventConsumptionReceipt.id).where(
+                                    SecEventConsumptionReceipt.event_id == event_ids[index - 1]
+                                )
+                            )
+                            is not None
+                        )
+                scheduled = await prepare_registered_research(
+                    settings,
+                    account_id=pointer.account_id,
+                    calendar_authority_id=CALENDAR_ID,
+                    scheduled_at=check.scheduled_at,
+                )
+                if index:
+                    (item,) = scheduled["items"]
+                    assert item["status"] == "sealed", scheduled
+                    scheduled_batch_id = UUID(item["batch_id"])
+                else:
+                    assert scheduled["items"] == []
+            if not partial_bridge:
+                async with factory() as db, db.begin():
+                    if scheduled_batch_id is None:
+                        batch = await bridge.prepare_durable_sec_research_batch(
+                            db, account_id=pointer.account_id, rule_id=rule.id
+                        )
+                    else:
+                        batch = await db.get(MonitorObservationBatch, scheduled_batch_id)
                     assert batch is not None
                     binding = await db.scalar(
                         select(SecEventResearchBinding).where(
