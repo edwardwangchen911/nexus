@@ -260,7 +260,9 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
     )
     worker = f"agent-paper-loop-{attempt}"
     seal = "c" * 64
-    monkeypatch.setattr(history_seal, "require_research_intake_processes_quiescent", lambda: None)
+    monkeypatch.setattr(
+        history_seal, "require_research_intake_processes_quiescent", lambda _settings: None
+    )
     monkeypatch.setattr(
         history_seal,
         "read_aapl_monitor_seal",
