@@ -532,22 +532,36 @@ async def test_normal_management_api_reads_disposition_without_mutating_failed_f
                 assert detail is not None
                 assert detail.synthesis.status == "failed" and detail.cycle.status == "unavailable"
                 assert detail.synthesis_usage_disposition.status == expected
+                held = await session.scalar(
+                    select(AgentPortfolioSynthesisBudgetReservationRecord).where(
+                        AgentPortfolioSynthesisBudgetReservationRecord.run_id == scope["run_id"]
+                    )
+                )
+                assert held is not None and held.state == "reserved" and held.settled_usd is None
+                reservation = dict(reserved_usd=held.reserved_usd, business_date=held.business_date)
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app(migrated_database_url, now=scope["now"])),
                 base_url="http://testserver",
             ) as client:
-                response = await client.get(
-                    f"/internal/v1/paper/management/cycles/{scope['cycle_id']}",
-                    headers=headers(
-                        "GET", f"/internal/v1/paper/management/cycles/{scope['cycle_id']}"
-                    ),
-                )
+                path = f"/internal/v1/paper/management/cycles/{scope['cycle_id']}"
+                response = await client.get(path, headers=headers("GET", path))
                 assert response.status_code == 200
                 data = response.json()["data"]
                 assert data["synthesis"]["status"] == "failed"
                 assert data["synthesis_usage_disposition"] == dict(
                     status=expected, usage="unknown", budget_preserved=True, execution_allowed=False
                 )
+                opted_in = await client.get(
+                    path,
+                    headers={**headers("GET", path), "X-Nexus-Synthesis-Reservation-View": "1"},
+                )
+                assert opted_in.status_code == 200
+                disposition = opted_in.json()["data"]["synthesis_usage_disposition"]
+                if expected == "accepted":
+                    original = disposition.pop("reservation")
+                    assert Decimal(original["reserved_usd"]) == reservation["reserved_usd"]
+                    assert original["business_date"] == reservation["business_date"].isoformat()
+                assert disposition == data["synthesis_usage_disposition"]
             async with sessions() as session:
                 assert await _facts(session) == before
                 assert await _audit_count(session) == audit_count

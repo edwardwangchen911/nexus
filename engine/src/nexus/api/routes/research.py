@@ -189,6 +189,7 @@ def _research_wire(
     status: int = 200,
     headers: dict[str, str] | None = None,
     include_sec_notices: bool = False,
+    include_sec_notice_permit: bool = False,
     include_sec_handset: bool = False,
     include_sec_notice_closeout: bool = False,
     include_sec_research: bool = False,
@@ -222,6 +223,8 @@ def _research_wire(
             trigger.pop("notification_closeout_reason", None)
     discovery = content["data"].get("durable_disclosure")
     if discovery is not None:
+        if not include_sec_notice_permit:
+            discovery.pop("notice_permit", None)
         if not include_sec_collection:
             discovery.pop("latest_collection", None)
         for event in discovery["events"]:
@@ -328,6 +331,9 @@ async def get_research_run(
     run_id: UUID,
     monitor_view: Annotated[str | None, Header(alias="X-Nexus-Monitor-View")] = None,
     sec_notice_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Notice-View")] = None,
+    sec_notice_permit_view: Annotated[
+        str | None, Header(alias="X-Nexus-SEC-Notice-Permit-View")
+    ] = None,
     sec_notice_closeout_view: Annotated[
         str | None, Header(alias="X-Nexus-SEC-Notice-Closeout-View")
     ] = None,
@@ -366,6 +372,7 @@ async def get_research_run(
                 output,
                 window_summary=monitor_view == "1",
                 include_sec_notices=sec_notice_view == "1",
+                include_sec_notice_permit=sec_notice_permit_view == "1",
                 include_sec_handset=sec_handset_view == "1",
                 include_sec_research=sec_research_view == "1",
                 include_sec_collection=sec_collection_view == "1",
@@ -379,6 +386,7 @@ async def get_research_run(
         ),
         monitor_view,
         include_sec_notices=sec_notice_view == "1",
+        include_sec_notice_permit=sec_notice_permit_view == "1",
         include_sec_handset=sec_handset_view == "1",
         include_sec_notice_closeout=sec_notice_closeout_view == "1",
         include_sec_research=sec_research_view == "1",
@@ -454,6 +462,9 @@ async def get_instrument_research(
     as_of: Annotated[datetime, Query()],
     monitor_view: Annotated[str | None, Header(alias="X-Nexus-Monitor-View")] = None,
     sec_notice_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Notice-View")] = None,
+    sec_notice_permit_view: Annotated[
+        str | None, Header(alias="X-Nexus-SEC-Notice-Permit-View")
+    ] = None,
     sec_notice_closeout_view: Annotated[
         str | None, Header(alias="X-Nexus-SEC-Notice-Closeout-View")
     ] = None,
@@ -515,6 +526,7 @@ async def get_instrument_research(
                 output,
                 window_summary=monitor_view == "1",
                 include_sec_notices=sec_notice_view == "1",
+                include_sec_notice_permit=sec_notice_permit_view == "1",
                 include_sec_handset=sec_handset_view == "1",
                 include_sec_research=sec_research_view == "1",
                 include_sec_collection=sec_collection_view == "1",
@@ -528,6 +540,7 @@ async def get_instrument_research(
         ),
         monitor_view,
         include_sec_notices=sec_notice_view == "1",
+        include_sec_notice_permit=sec_notice_permit_view == "1",
         include_sec_handset=sec_handset_view == "1",
         include_sec_notice_closeout=sec_notice_closeout_view == "1",
         include_sec_research=sec_research_view == "1",
@@ -569,6 +582,7 @@ async def _hydrate_response(
     observation_reader: ObservationReadback | None = None,
     window_summary: bool = False,
     include_sec_notices: bool = False,
+    include_sec_notice_permit: bool = False,
     include_sec_handset: bool = False,
     include_sec_research: bool = False,
     include_sec_collection: bool = False,
@@ -739,6 +753,7 @@ async def _hydrate_response(
                     run,
                     now=reader.read_at,
                     include_notice=include_sec_notices,
+                    include_notice_permit=include_sec_notice_permit,
                     include_handset=include_sec_handset,
                     include_research=include_sec_research,
                     include_collection=include_sec_collection,
