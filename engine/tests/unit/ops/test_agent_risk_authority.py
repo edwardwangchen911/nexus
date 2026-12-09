@@ -443,6 +443,9 @@ def test_batch_preserves_provider_rejection_without_retry(
     tmp_path, monkeypatch, failed_path, status, stage, timeout_phase
 ):
     requested = []
+    published = datetime.now(UTC) - timedelta(seconds=5)
+    decision_session = published.astimezone(ZoneInfo("America/New_York")).date()
+    _, _, listing = _responses(published)
 
     async def respond(request):
         requested.append(request.url.path)
@@ -450,7 +453,7 @@ def test_batch_preserves_provider_rejection_without_retry(
             if status is None:
                 raise httpx.ReadTimeout("untrusted provider exception", request=request)
             return httpx.Response(status, text="untrusted provider body")
-        return httpx.Response(200, content=b"listing fixture")
+        return httpx.Response(200, content=listing)
 
     client = httpx.AsyncClient
     monkeypatch.setattr(
@@ -463,7 +466,7 @@ def test_batch_preserves_provider_rejection_without_retry(
         asyncio.run(
             cli.collect_source_proofs_batch(
                 candidates=(cli.RiskCandidate("AAPL", UUID(int=1)),),
-                decision_session=date(2026, 11, 30),
+                decision_session=decision_session,
                 key_id=SecretStr("synthetic-key"),
                 secret=SecretStr("synthetic-secret"),
                 output_dir=output,
@@ -548,6 +551,67 @@ def test_batch_fetches_shared_nasdaq_once_and_actions_once_per_instrument(tmp_pa
     assert sorted(
         r.url.params["symbols"] for r in requested if r.url.host == "data.alpaca.markets"
     ) == ["AAPL", "MSFT"]
+
+
+@pytest.mark.parametrize("invalid", ["listing", "halt", "cutoff"])
+def test_batch_validates_nasdaq_before_any_alpaca_request(tmp_path, monkeypatch, invalid):
+    observed = datetime(2026, 12, 7, 15, tzinfo=UTC)
+    action, halt, directory = _responses(
+        observed - timedelta(seconds=5),
+        directory_session=date(2026, 12, 4) if invalid == "listing" else observed.date(),
+    )
+    if invalid == "halt":
+        _, halt, _ = _responses(observed - timedelta(minutes=3))
+    requested = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return observed.astimezone(tz)
+
+    async def respond(request):
+        requested.append(request)
+        if request.url.host == "data.alpaca.markets":
+            return httpx.Response(200, content=action)
+        return httpx.Response(200, content=halt if request.url.path == "/rss.aspx" else directory)
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(cli, "datetime", Clock)
+    monkeypatch.setattr(
+        cli.httpx,
+        "AsyncClient",
+        lambda **kwargs: original(**kwargs, transport=httpx.MockTransport(respond)),
+    )
+    output = tmp_path / "batch"
+    error = (
+        "AGENT_RISK_COLLECTION_WINDOW_INVALID"
+        if invalid == "cutoff"
+        else "AGENT_RISK_SOURCE_COLLECTION_FAILED"
+    )
+    with pytest.raises(ValueError, match=f"^{error}$"):
+        asyncio.run(
+            cli.collect_source_proofs_batch(
+                candidates=(cli.RiskCandidate("AAPL", UUID(int=1)),),
+                decision_session=observed.date(),
+                key_id=SecretStr("synthetic-key"),
+                secret=SecretStr("synthetic-secret"),
+                output_dir=output,
+                cutoff_at=observed - timedelta(seconds=1) if invalid == "cutoff" else None,
+            )
+        )
+
+    expected_paths = ["/dynamic/SymDir/nasdaqlisted.txt"]
+    if invalid == "halt":
+        expected_paths.append("/rss.aspx")
+        assert (output / "tradehalts.xml").read_bytes() == halt
+    assert all(request.url.host == "www.nasdaqtrader.com" for request in requested)
+    assert [request.url.path for request in requested] == expected_paths
+    assert (output / "nasdaqlisted.txt").read_bytes() == directory
+    failure = json.loads((output / "risk-source-failure.json").read_bytes())
+    assert failure["stage"] == (
+        "nasdaq_cutoff" if invalid == "cutoff" else f"nasdaq_{invalid}_validate"
+    )
+    assert failure["failure_code"] == "VALIDATION_REJECTED"
 
 
 @pytest.mark.parametrize("max_instruments", [5, 10, 30])
