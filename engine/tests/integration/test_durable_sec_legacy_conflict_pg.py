@@ -7,7 +7,9 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from helpers.durable_test_clock import DisposableClock
 from integration.test_monitor_disclosure_refresh_pg import settings_for_import, setup
+from nexus.monitoring import durable_sec_host as host
 from nexus.monitoring import durable_sec_storage as durable
 from nexus.monitoring.batches import scan_stock_batch
 from nexus.notifications.durable_sec_gate import DurableSecPublisher, notice_claim_condition
@@ -22,11 +24,13 @@ from sqlalchemy import select, text
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["queued", "claimed", "sending"])
+@pytest.mark.parametrize("mode", ["queued", "claimed", "sending", "stale"])
 async def test_normal_legacy_only_key_conflict_blocks_original_notice(
     migrated_database_url, monkeypatch, tmp_path, mode
 ):
-    preclaimed = mode != "queued"
+    preclaimed = mode in {"claimed", "sending"}
+    if mode == "stale":
+        migrated_database_url = DisposableClock.uncached_url(migrated_database_url)
     factory, store, captured, pointer, calls, client, invoke = await setup(
         migrated_database_url, monkeypatch, tmp_path
     )
@@ -110,6 +114,31 @@ async def test_normal_legacy_only_key_conflict_blocks_original_notice(
             archive_dir=archive,
             store=store,
         )
+        if mode == "stale":
+            clock = DisposableClock(migrated_database_url)
+            async with factory.begin() as session:
+                await clock.set(session, received + timedelta(seconds=301))
+            await factory.kw["bind"].dispose()
+            monkeypatch.setattr(host, "configured_exhibit_store", lambda session: store)
+            async with factory.begin() as session:
+                now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+                check, notices = await host.scan_registered(session, rule, now)
+                assert check is not None
+                assert (check.result, check.coverage) == ("unknown", "unknown")
+                assert check.reason == "DURABLE_SEC_SOURCE_STALE"
+                assert check.capture_id == UUID(imported["snapshot_id"])
+                assert not check.observation["events"] and notices == 0
+                check_id = check.id
+            async with factory.begin() as session:
+                repeated, notices = await host.scan_registered(session, rule, now)
+                assert repeated is not None and repeated.id == check_id and notices == 0
+                assert await session.scalar(select(SecDiscoveryEvent.id).limit(1)) is None
+                assert await session.scalar(select(SecDisclosureKeyConflict.id).limit(1)) is None
+                saved = await session.get(OutboxEvent, original.id)
+                assert saved.status == "queued" and saved.attempt_count == 0
+                assert saved.payload == original_payload
+            assert not calls
+            return
         # A correct source conflict without its exact audit cannot commit.
         from nexus.persistence.models.data import DataSnapshot
         from nexus.research.durable_sec_index import SecMetadataFact
