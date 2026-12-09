@@ -86,6 +86,41 @@ def published_monitor_replacement(
     return cast("recovery.PublishedMonitorOrigin", origin)
 
 
+def archived_synthesis_maintenance_source(
+    repo_root: Path,
+    env_file: Path,
+) -> tuple[dict[str, object], str, datetime, dict[str, object]] | None:
+    """Read a stopped monitor's exact historical synthesis source under the service lock."""
+    service = _load_service(repo_root)
+    manager = service._recovery_module()
+    state = manager.read(repo_root)
+    if state is None or not isinstance(attempt := state.get("active_attempt"), dict):
+        return None
+    if attempt.get("runtime_mode") != "monitor_only" or not attempt.get(
+        "exit_reconciliation_sha256"
+    ):
+        return None
+    ancestry = service._reconciliation_module().archived_synthesis_ancestry(
+        repo_root,
+        state,
+        attempt,
+    )
+    if ancestry is None:
+        return None
+    if (
+        state.get("root") != str(repo_root)
+        or state.get("env_file") != str(env_file)
+        or state.get("boot") != manager.boot_id()
+        or state.get("project") != "nexus-fosun-live"
+        or state.get("schema") != CURRENT_MIGRATION_HEAD
+        or state.get("config_hash") != hashlib.sha256(env_file.read_bytes()).hexdigest()
+        or state.get("desired") not in {"disabled", "maintenance"}
+        or (stop := manager.clean_monitor_stop(repo_root, state)) is None
+    ):
+        raise ValueError(_PREFIX + "SCOPE_INVALID")
+    return attempt, stop[0], datetime.fromtimestamp(stop[1] / 1_000_000_000, tz=UTC), ancestry
+
+
 def _same_config_or_bark_disabled(
     contents: bytes, old_digest: object, *, clean_stopped: bool
 ) -> bool:
@@ -313,6 +348,8 @@ def reconcile_managed_exit(
             origin_digest = None
             exited_at = None
             research_exit_at = None
+            successor = None
+            ancestry = None
             sealed_monitor = None
             if (
                 project == "nexus-fosun-live"
@@ -366,13 +403,35 @@ def reconcile_managed_exit(
                     )
                     origin_digest = sealed_monitor.digest
                 else:
-                    origin_digest = asyncio.run(
-                        recovery.inspect_monitor_replacement(
-                            settings, old_attempt, exited_at=exited_at
-                        )
-                    ).digest
+                    successor, ancestry = helper.synthesis_successor(
+                        repo_root,
+                        state,
+                        old_attempt,
+                        source_exit_at,
+                    )
                     failure = _PREFIX + "PROCESS_UNCONFIRMED"
+                    if ancestry is not None:
+                        recovery.require_research_bark_disabled(env_file)
                     recovery.require_monitor_replacement_process_quiescence()
+                    failure = _PREFIX + "BUSINESS_BLOCKED"
+                    replacement = asyncio.run(
+                        recovery.inspect_monitor_replacement(
+                            settings,
+                            old_attempt,
+                            exited_at=exited_at,
+                            **(
+                                {
+                                    "source_schema": CURRENT_MIGRATION_HEAD,
+                                    "synthesis_ancestry": ancestry,
+                                }
+                                if ancestry is not None
+                                else {}
+                            ),
+                        )
+                    )
+                    origin_digest = replacement.digest
+                    if ancestry is not None:
+                        sealed_monitor = replacement
             if record_original_nvda_proof is not None:
                 from nexus.ops.manual_paper import _require_maintenance_code
                 from nexus.ops.monitor_occupancy_local import record_for_managed_exit
@@ -455,9 +514,16 @@ def reconcile_managed_exit(
             if old_attempt is None:
                 recovery.require_recovery_process_quiescence()
             else:
-                if research_exit:
+                if research_exit or ancestry is not None:
                     recovery.require_research_bark_disabled(env_file)
                 recovery.require_monitor_replacement_process_quiescence()
+                if ancestry is not None and helper.synthesis_successor(
+                    repo_root,
+                    manager.read(repo_root),
+                    old_attempt,
+                    source_exit_at,
+                ) != (successor, ancestry):
+                    raise ValueError(_PREFIX + "SCOPE_INVALID")
                 asyncio.run(
                     recovery.inspect_monitor_replacement(
                         settings,
@@ -465,7 +531,10 @@ def reconcile_managed_exit(
                         expected=origin_digest,
                         exited_at=exited_at,
                         research_exit=research_exit,
-                        source_schema=CURRENT_MIGRATION_HEAD if research_exit else None,
+                        source_schema=CURRENT_MIGRATION_HEAD
+                        if research_exit or ancestry is not None
+                        else None,
+                        **({"synthesis_ancestry": ancestry} if ancestry is not None else {}),
                     )
                 )
             failure = _PREFIX + "UNAVAILABLE"
@@ -479,6 +548,7 @@ def reconcile_managed_exit(
                 readiness=readiness,
                 check_only=check_only,
                 **({"monitor_only_origin": origin_digest} if origin_digest is not None else {}),
+                **({"monitor_synthesis_successor": successor} if successor is not None else {}),
                 **(
                     {"monitor_research_exit_at": research_exit_at}
                     if research_exit_at is not None

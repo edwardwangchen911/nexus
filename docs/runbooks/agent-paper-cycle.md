@@ -1145,6 +1145,10 @@ uv run --project engine nexus-engine-manual-paper --repo-root <仓库> --env-fil
 uv run --project engine nexus-engine-manual-paper --repo-root <仓库> --env-file infra/.env.local accept-failed-synthesis-usage --cycle-id <UUID> --run-id <UUID> --accept-unknown-usage
 ```
 
+两个命令在首次处理前都核验正式宿主已停止。已干净停止的只读宿主若经正式归档接续自同一笔原生
+Responses 定时组合，命令重验原研究退出、调度认领、请求和清理证明后，复用原生研究的进程核验。
+首次接受在提交前再次检查相同停止和进程身份。此操作保持付费与 Bark 的现行宿主状态。
+
 隔离原生数据库快照验收时，可在这两个命令显式成对附加
 `--recovery-producer-repo-root <原宿主仓库>` 与
 `--recovery-producer-env-file <原宿主受保护配置>`。命令自身的 `--repo-root` 与

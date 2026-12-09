@@ -9250,7 +9250,7 @@ export interface components {
             /** Last Seen At */
             last_seen_at: string | null;
             /** Reason Code */
-            reason_code: ("HEARTBEAT_MISSING" | "HEARTBEAT_STALE" | "HEARTBEAT_INCOMPATIBLE" | "HEARTBEAT_INVALID" | "READ_PROBE_DEADLINE" | "READ_PROBE_PAUSE_UNCONFIRMED" | "READ_PROBE_OBJECT_SATURATED" | "RESEARCH_SETTLEMENT_HOLD") | null;
+            reason_code: ("HEARTBEAT_MISSING" | "HEARTBEAT_STALE" | "HEARTBEAT_INCOMPATIBLE" | "HEARTBEAT_INVALID" | "READ_PROBE_DEADLINE" | "READ_PROBE_PAUSE_UNCONFIRMED" | "READ_PROBE_OBJECT_SATURATED" | "RESEARCH_SETTLEMENT_HOLD" | "SYNTHESIS_TIMEOUT_WAITING" | "SYNTHESIS_TIMEOUT_SEC_ONLY" | "SYNTHESIS_TIMEOUT_STOPPED") | null;
             /**
              * Stale After Seconds
              * @constant

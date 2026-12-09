@@ -19718,7 +19718,10 @@ export const runtimeContractSchemas = {
               "READ_PROBE_DEADLINE",
               "READ_PROBE_PAUSE_UNCONFIRMED",
               "READ_PROBE_OBJECT_SATURATED",
-              "RESEARCH_SETTLEMENT_HOLD"
+              "RESEARCH_SETTLEMENT_HOLD",
+              "SYNTHESIS_TIMEOUT_WAITING",
+              "SYNTHESIS_TIMEOUT_SEC_ONLY",
+              "SYNTHESIS_TIMEOUT_STOPPED"
             ],
             "type": "string"
           },

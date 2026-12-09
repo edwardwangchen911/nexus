@@ -49,6 +49,7 @@ from nexus.persistence.models.sec_monitor import (
     BarkSecNoticeBinding,
     BarkSecNoticePermit,
     BarkSecNoticeRevocation,
+    BarkSecObservationNotice,
     SecDiscoveryCheck,
     SecDiscoveryEvent,
     SecDiscoveryEventRevision,
@@ -311,6 +312,12 @@ def project_event(
 async def _read_notice(
     session: AsyncSession, event: SecDiscoveryEvent, now: datetime, *, include_handset: bool = False
 ) -> DurableSecNoticeView | None:
+    exact_outbox_id = None
+    if event.observation_receipt_id is not None:
+        proof = await session.get(BarkSecObservationNotice, event.id)
+        if proof is None or proof.created_at > now:
+            return None
+        exact_outbox_id = proof.outbox_id
     rows = (
         await session.execute(
             select(SecNotificationClaim, OutboxEvent, OutboxDeliveryAttempt)
@@ -330,6 +337,7 @@ async def _read_notice(
                 OutboxEvent.schema_version == DURABLE_SEC_EVENT[1],
                 OutboxEvent.aggregate_id == event.id,
                 OutboxEvent.max_attempts == 1,
+                *([OutboxEvent.id == exact_outbox_id] if exact_outbox_id is not None else []),
             )
             .limit(2)
         )
@@ -903,8 +911,8 @@ async def read_durable_sec_view(
                     research_status, rejection = await _read_event_research(
                         session, row, now, include_preparation=include_preparation
                     )
-                if include_notice:
-                    notice = await _read_notice(session, row, now, include_handset=include_handset)
+            if include_notice:
+                notice = await _read_notice(session, row, now, include_handset=include_handset)
             events.append(
                 project_event(
                     row,

@@ -348,7 +348,12 @@ def inspect_health(service, root, env_file):
         and heartbeat.get("intake_hold_current") is True
         and heartbeat.get("dispatch_ready") is False
         and heartbeat.get("dispatch_reason")
-        in {"READ_PROBE_DEADLINE", "READ_PROBE_PAUSE_UNCONFIRMED", "RESEARCH_SETTLEMENT_HOLD"}
+        in {
+            "READ_PROBE_DEADLINE",
+            "READ_PROBE_PAUSE_UNCONFIRMED",
+            "RESEARCH_SETTLEMENT_HOLD",
+            "PORTFOLIO_SYNTHESIS_CLOSED_TIMEOUT",
+        }
     )
     if preflight.get("status") != "ready" and not denied_but_live:
         return None, "HEALTH_PREFLIGHT_BLOCKED"
