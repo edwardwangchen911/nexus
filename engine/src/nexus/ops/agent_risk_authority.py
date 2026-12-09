@@ -76,6 +76,8 @@ class _SharedNasdaqSources:
     halt: bytes
     halt_received: datetime
     transport: str
+    listing_proof: RiskSourceProof
+    halt_proof: RiskSourceProof
 
 
 def _nasdaq_proxy(port: str | None) -> str | None:
@@ -94,6 +96,20 @@ def _nasdaq_proxy(port: str | None) -> str | None:
 
 def _nasdaq_http(proxy: str | None) -> httpx.AsyncClient:
     return httpx.AsyncClient(follow_redirects=False, timeout=30, trust_env=False, proxy=proxy)
+
+
+def _listing_proof(
+    raw: bytes, *, symbol: str, decision_session: date, received: datetime
+) -> RiskSourceProof:
+    listing = parse_nasdaq_listing_directory(
+        raw, symbol=symbol, decision_session=decision_session, fetched_at=received
+    )
+    return RiskSourceProof("delisting", listing.blocked, sha256(raw).hexdigest(), received)
+
+
+def _halt_proof(raw: bytes, *, symbol: str, received: datetime) -> RiskSourceProof:
+    halt = parse_nasdaq_halt_feed(raw, symbol=symbol, fetched_at=received)
+    return RiskSourceProof("suspension", halt.blocked, sha256(raw).hexdigest(), halt.published_at)
 
 
 def _record_batch_failure(output_dir: Path, stage: str, error: BaseException) -> None:
@@ -164,6 +180,19 @@ async def collect_source_proofs_batch(
                     transport=transport,
                 ),
             )
+            if cutoff_at is not None and listing_received > cutoff_at:
+                stage = "nasdaq_cutoff"
+                raise ValueError("AGENT_RISK_COLLECTION_WINDOW_INVALID")
+            stage = "nasdaq_listing_validate"
+            listing_proofs = {
+                candidate.instrument_id: _listing_proof(
+                    listing,
+                    symbol=candidate.symbol,
+                    decision_session=decision_session,
+                    received=listing_received,
+                )
+                for candidate in candidates
+            }
             stage = "nasdaq_halt_fetch"
             halt = await client.get_bytes(("rss.aspx",), (("feed", "tradehalts"),), ())
             halt_received = datetime.now(UTC)
@@ -180,12 +209,27 @@ async def collect_source_proofs_batch(
                 ),
             )
         stage = "nasdaq_cutoff"
-        if cutoff_at is not None and max(listing_received, halt_received) > cutoff_at:
+        if cutoff_at is not None and halt_received > cutoff_at:
             raise ValueError("AGENT_RISK_COLLECTION_WINDOW_INVALID")
-        shared = _SharedNasdaqSources(listing, listing_received, halt, halt_received, transport)
+        stage = "nasdaq_halt_validate"
+        halt_proofs = {
+            candidate.instrument_id: _halt_proof(
+                halt, symbol=candidate.symbol, received=halt_received
+            )
+            for candidate in candidates
+        }
         result = {}
         stage = "instrument_risk_proofs"
         for candidate in sorted(candidates, key=lambda c: c.instrument_id.int):
+            shared = _SharedNasdaqSources(
+                listing,
+                listing_received,
+                halt,
+                halt_received,
+                transport,
+                listing_proofs[candidate.instrument_id],
+                halt_proofs[candidate.instrument_id],
+            )
             result[candidate.instrument_id] = await collect_source_proofs(
                 symbol=candidate.symbol,
                 instrument_id=candidate.instrument_id,
@@ -328,18 +372,14 @@ async def collect_source_proofs(
                     transport=transport,
                 ),
             )
-            listing = parse_nasdaq_listing_directory(
-                listing_raw,
-                symbol=symbol,
-                decision_session=decision_session,
-                fetched_at=listing_received,
-            )
             proofs.append(
-                RiskSourceProof(
-                    "delisting",
-                    listing.blocked,
-                    sha256(listing_raw).hexdigest(),
-                    listing_received,
+                _shared_sources.listing_proof
+                if _shared_sources is not None
+                else _listing_proof(
+                    listing_raw,
+                    symbol=symbol,
+                    decision_session=decision_session,
+                    received=listing_received,
                 )
             )
 
@@ -364,14 +404,10 @@ async def collect_source_proofs(
             )
             if cutoff_at is not None and halt_received > cutoff_at:
                 raise ValueError("AGENT_RISK_COLLECTION_WINDOW_INVALID")
-            halt = parse_nasdaq_halt_feed(halt_raw, symbol=symbol, fetched_at=halt_received)
             proofs.append(
-                RiskSourceProof(
-                    "suspension",
-                    halt.blocked,
-                    sha256(halt_raw).hexdigest(),
-                    halt.published_at,
-                )
+                _shared_sources.halt_proof
+                if _shared_sources is not None
+                else _halt_proof(halt_raw, symbol=symbol, received=halt_received)
             )
         ordered = tuple(sorted(proofs, key=lambda proof: proof.kind))
         write_private(
