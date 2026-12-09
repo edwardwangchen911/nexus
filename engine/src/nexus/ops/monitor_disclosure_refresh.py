@@ -423,8 +423,7 @@ def _report_refresh_failure(
         if isinstance(error, IdentityCollectionFailure):
             payload["sec_failure_code"] = error.failure_code
             payload["sec_stage"] = error.stage
-            if error.http_timeout_phase is not None:
-                payload["http_timeout_phase"] = error.http_timeout_phase
+            payload.update(error.http_timeout_diagnostics)
         print(json.dumps(payload, sort_keys=True), file=sys.stderr, flush=True)
     except Exception:
         # Logging must never change the source outcome or transaction cleanup.
