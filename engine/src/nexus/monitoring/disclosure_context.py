@@ -15,11 +15,10 @@ from nexus.domain.time import require_utc
 from nexus.market.object_store import ObjectIOSlotUnavailable, ProviderObjectIOUnavailable
 from nexus.monitoring.sec_index_reader import read_monitor_index
 from nexus.ops.pending_probe import probe_terminal_proof_step, record_baseline_slot_refusal
-from nexus.persistence.models.data import DataArtifact, DataSnapshot
+from nexus.persistence.models.data import DataSnapshot
 from nexus.research.durable_sec_index_storage import SOURCE as DURABLE_SOURCE
-from nexus.research.durable_sec_index_storage import DurableIndexCapture
 from nexus.research.sec_exhibit_storage import configured_exhibit_store
-from nexus.research.sec_index_storage import SOURCE, IndexCapture
+from nexus.research.sec_index_storage import SOURCE
 
 DISCLOSURE_REVIEW_TARGET = "disclosure_review_target"
 
@@ -110,33 +109,14 @@ async def _exact_baseline(
     session: AsyncSession, *, snapshot_id: UUID, instrument_id: UUID, as_of: datetime
 ) -> FrozenDisclosureBaseline:
     row, index = await read_monitor_index(
-        session, configured_exhibit_store(session), snapshot_id=snapshot_id, as_of=as_of
+        session,
+        configured_exhibit_store(session),
+        snapshot_id=snapshot_id,
+        as_of=as_of,
+        for_frozen_baseline=True,
     )
     if index.instrument_id != instrument_id:
         raise ValueError("SEC_BASELINE_INVALID")
-    # The shared reader verifies hashes, original receipts, issuer mapping and
-    # local custody. Include original observation time in this T0 boundary too.
-    capture = (
-        DurableIndexCapture.model_validate(row.payload)
-        if row.source == DURABLE_SOURCE
-        else IndexCapture.model_validate(row.payload)
-    )
-    original_ids = {binding.artifact_id for binding in capture.originals}
-    if original_ids:
-        artifacts = (
-            await session.scalars(select(DataArtifact).where(DataArtifact.id.in_(original_ids)))
-        ).all()
-        if len(artifacts) != len(original_ids) or any(
-            max(
-                artifact.observed_at,
-                artifact.available_at,
-                artifact.received_at,
-                artifact.created_at,
-            )
-            > as_of
-            for artifact in artifacts
-        ):
-            raise ValueError("SEC_BASELINE_INVALID")
     return FrozenDisclosureBaseline(
         instrument_id=instrument_id,
         snapshot_id=row.id,

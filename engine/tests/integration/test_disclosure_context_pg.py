@@ -12,12 +12,13 @@ from nexus.monitoring.disclosure_context import (
     validate_disclosure_baseline,
 )
 from nexus.ops.sec_index_local import import_index
-from nexus.persistence.models.data import DataSnapshot
+from nexus.persistence.models.data import DataArtifact, DataSnapshot
 from nexus.persistence.models.market import Instrument, InstrumentAlias
 from nexus.persistence.models.runtime import Job, OutboxEvent
 from nexus.persistence.session import session_factory
+from nexus.research.durable_sec_index_storage import persist_durable_index_archive
 from nexus.settings import EngineSettings
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 
 
 async def fixture(database_url, tmp_path):
@@ -121,6 +122,64 @@ async def test_normal_import_freezes_old_baseline_reimport_and_later_arrival_do_
         assert await session.scalar(select(func.count()).select_from(Job)) == 0
         assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
     await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("durable", [False, True])
+async def test_baseline_checks_original_observation_in_one_registration_read(
+    migrated_database_url, tmp_path, durable
+):
+    settings, store, identity, first = await fixture(migrated_database_url, tmp_path)
+    factory = session_factory(settings)
+    engine = factory.kw["bind"]
+    snapshot_id = UUID(first["snapshot_id"])
+    if durable:
+        archive = tmp_path / "first"
+        async with factory() as session, session.begin():
+            capture, _ = await persist_durable_index_archive(
+                session,
+                store,
+                identity_snapshot_id=identity.snapshot_id,
+                directory=(
+                    (archive / "directory.json").read_bytes(),
+                    (archive / "directory-receipt.json").read_bytes(),
+                ),
+                submissions=(
+                    (archive / "AAPL-submissions.json").read_bytes(),
+                    (archive / "AAPL-submissions-receipt.json").read_bytes(),
+                ),
+                now=datetime.now(UTC),
+            )
+            snapshot_id = capture.id
+
+    registration_reads = 0
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def count_registrations(connection, cursor, statement, parameters, context, executemany):
+        nonlocal registration_reads
+        if "WHERE data_artifacts.id IN (" in statement:
+            registration_reads += 1
+
+    try:
+        async with factory() as session:
+            session.info["sec_exhibit_store"] = store
+            cutoff = datetime.now(UTC)
+            frozen = await freeze_disclosure_baseline(
+                session, instrument_id=identity.instrument_id, as_of=cutoff
+            )
+            assert frozen.ready and frozen.baseline.snapshot_id == snapshot_id
+            assert registration_reads == 1
+
+            snapshot = await session.get(DataSnapshot, snapshot_id)
+            artifact_id = UUID(snapshot.payload["originals"][0]["artifact_id"])
+            artifact = await session.get(DataArtifact, artifact_id)
+            artifact.observed_at = cutoff + timedelta(days=1)
+            # Prove the observed-time gate on an in-memory pending change. The
+            # immutable archive remains untouched, including during rollback.
+            with session.no_autoflush:
+                assert not await validate_disclosure_baseline(session, frozen)
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
