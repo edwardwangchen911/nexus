@@ -874,7 +874,12 @@ class SettledSynthesisOutputFailure:
 
 
 async def inspect_settled_synthesis_output_failure(
-    session: AsyncSession, *, account_id: UUID, cycle_id: UUID, now: datetime
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    cycle_id: UUID,
+    now: datetime,
+    stabilize: bool = False,
 ) -> SettledSynthesisOutputFailure:
     """Verify original settlement separately from the natural end of its exact leases."""
     from nexus.agents.platform_portfolio import require_portfolio_settlement_read
@@ -923,20 +928,21 @@ async def inspect_settled_synthesis_output_failure(
     ):
         raise ValueError(BLOCKED)
 
-    record = (
-        await session.execute(
-            select(AgentPortfolioSynthesisRunRecord, AgentPortfolioSynthesisOutputRecord, Job)
-            .join(
-                AgentPortfolioSynthesisOutputRecord,
-                AgentPortfolioSynthesisOutputRecord.run_id == AgentPortfolioSynthesisRunRecord.id,
-            )
-            .join(
-                Job,
-                Job.payload["run_id"].astext == AgentPortfolioSynthesisRunRecord.id.cast(String),
-            )
-            .where(AgentPortfolioSynthesisRunRecord.cycle_id == cycle_id)
+    settlement_query = (
+        select(AgentPortfolioSynthesisRunRecord, AgentPortfolioSynthesisOutputRecord, Job)
+        .join(
+            AgentPortfolioSynthesisOutputRecord,
+            AgentPortfolioSynthesisOutputRecord.run_id == AgentPortfolioSynthesisRunRecord.id,
         )
-    ).one_or_none()
+        .join(
+            Job,
+            Job.payload["run_id"].astext == AgentPortfolioSynthesisRunRecord.id.cast(String),
+        )
+        .where(AgentPortfolioSynthesisRunRecord.cycle_id == cycle_id)
+    )
+    if stabilize:
+        settlement_query = settlement_query.with_for_update(nowait=True)
+    record = (await session.execute(settlement_query)).one_or_none()
     if record is None:
         raise ValueError(BLOCKED)
     run, output, job = record
@@ -1028,6 +1034,7 @@ async def inspect_settled_synthesis_output_failure(
         run=run,
         combination_job=job,
         members=members,
+        stabilize=stabilize,
         settlement_hash=job_input_hash(
             {
                 "claim": _row_hash(claim),
@@ -1048,6 +1055,7 @@ async def _settled_synthesis_lease_boundary(
     run: AgentPortfolioSynthesisRunRecord,
     combination_job: Job,
     members: tuple[UUID, ...],
+    stabilize: bool,
     settlement_hash: str,
 ) -> SettledSynthesisOutputFailure:
     from nexus.agents.synthesis_lifecycle import SYNTHESIS_LEASE_SECONDS
@@ -1066,15 +1074,18 @@ async def _settled_synthesis_lease_boundary(
     await require_no_live_research_runs(session, now=now)
 
     owners = {str(member) for member in (*members, run.id)}
-    rows = (
-        await session.execute(
-            select(Job, JobAttempt, JobLease)
-            .join(JobAttempt, JobAttempt.job_id == Job.id)
-            .join(JobLease, JobLease.job_id == Job.id)
-            .where(Job.payload["run_id"].astext.in_(owners))
-            .order_by(Job.id)
+    lease_query = (
+        select(Job, JobAttempt, JobLease)
+        .join(JobAttempt, JobAttempt.job_id == Job.id)
+        .join(JobLease, JobLease.job_id == Job.id)
+        .where(Job.payload["run_id"].astext.in_(owners))
+        .order_by(Job.id)
+    )
+    if stabilize:
+        lease_query = lease_query.with_for_update(nowait=True).execution_options(
+            populate_existing=True
         )
-    ).all()
+    rows = (await session.execute(lease_query)).all()
     if len(rows) != len(owners) or {job.payload.get("run_id") for job, _, _ in rows} != owners:
         raise ValueError(BLOCKED)
     for job, attempt, lease in rows:

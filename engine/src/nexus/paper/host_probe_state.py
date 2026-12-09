@@ -344,6 +344,10 @@ async def monitor_only_origin_hash(
         from nexus.paper.settled_synthesis_hold import require_settled_synthesis_wait
 
         await require_settled_synthesis_wait(session, account_id, state)
+    if isinstance(state, ResearchOnlyState) and state.stage == SETTLED_SYNTHESIS_RELEASED_STAGE:
+        from nexus.paper.settled_synthesis_hold import require_settled_synthesis_release
+
+        await require_settled_synthesis_release(session, state)
     heartbeat = await session.scalar(
         select(WorkerHeartbeat).where(
             WorkerHeartbeat.queue == "agent_paper",

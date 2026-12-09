@@ -584,7 +584,14 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "commit_fault",
-    ["none", "wait_lost_ack", "wait_rollback", "release_lost_ack", "release_rollback"],
+    [
+        "none",
+        "wait_lost_ack",
+        "wait_rollback",
+        "release_lost_ack",
+        "release_rollback",
+        "release_readback_failure",
+    ],
 )
 async def test_settled_synthesis_lease_hold_fences_all_dispatch_on_same_host(
     migrated_database_url,
@@ -597,6 +604,7 @@ async def test_settled_synthesis_lease_hold_fences_all_dispatch_on_same_host(
     from datetime import datetime
     from unittest.mock import AsyncMock
 
+    from nexus.audit.service import append_audit_event
     from nexus.paper import settled_synthesis_hold as settled
     from nexus.paper.host_probe_state import (
         RESEARCH_SCHEMA,
@@ -663,6 +671,8 @@ async def test_settled_synthesis_lease_hold_fences_all_dispatch_on_same_host(
             @asynccontextmanager
             async def begin(self):
                 injecting, self.first = self.first, False
+                if not injecting and self.failure == "readback_failure":
+                    raise OSError("synthetic independent readback failure")
                 async with factory.begin() as session:
                     yield session
                     if injecting and self.failure == "rollback":
@@ -689,6 +699,18 @@ async def test_settled_synthesis_lease_hold_fences_all_dispatch_on_same_host(
                 return observed
 
             fault.setattr(settled, "_verified_at", verified_time)
+            if commit_fault == "none":
+                async with factory.begin() as sending:
+                    await require_host_send(sending, account, native_research=True)
+                    with pytest.raises(ValueError, match="HOST_READ_PROBE"):
+                        await settled.publish_settled_synthesis_wait(
+                            factory,
+                            account_id=account,
+                            operation_id=attempt,
+                            worker=worker,
+                            proof=proof,
+                        )
+                    proof_reader.assert_not_awaited()
             publish = settled.publish_settled_synthesis_wait(
                 FaultedWrite("wait"),
                 account_id=account,
@@ -746,6 +768,25 @@ async def test_settled_synthesis_lease_hold_fences_all_dispatch_on_same_host(
                     repo_root=tmp_path,
                 )
             proof_reader.return_value = replace(proof, observed_at=observed)
+            if commit_fault == "none":
+                async with factory.begin() as writing_receipt:
+                    await append_audit_event(
+                        writing_receipt,
+                        actor_id="integration-test",
+                        action="test.late_audit",
+                        schema_version="synthetic_test_v1",
+                        payload={},
+                        occurred_at=observed,
+                    )
+                    proof_reader.reset_mock()
+                    with pytest.raises(ValueError, match="HOST_READ_PROBE"):
+                        await settled.release_settled_synthesis_wait(
+                            factory,
+                            account_id=account,
+                            waiting=waiting,
+                            repo_root=tmp_path,
+                        )
+                    proof_reader.assert_not_awaited()
             release = settled.release_settled_synthesis_wait(
                 FaultedWrite("release"),
                 account_id=account,
@@ -760,7 +801,11 @@ async def test_settled_synthesis_lease_hold_fences_all_dispatch_on_same_host(
                     with pytest.raises(HostSendBlocked):
                         await require_host_send(session, account, native_research=True)
                 return
-            assert await release
+            if commit_fault == "release_readback_failure":
+                with pytest.raises(OSError, match="synthetic independent readback failure"):
+                    await release
+            else:
+                assert await release
             async with factory.begin() as session:
                 continued = await latest_probe_state(session, account)
                 assert type(continued) is ResearchOnlyState
