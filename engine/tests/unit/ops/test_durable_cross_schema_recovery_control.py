@@ -33,18 +33,7 @@ def _config(revision="a" * 40):
 def _scoped_host(tmp_path, *, schema):
     from nexus.paper.manual_entry import manual_host_scope
 
-    root, env, state, receipt = _BASE_HOST(tmp_path, schema=schema)
-    engine = root / ".venv/bin/nexus-engine-agent-paper-loop"
-    engine.write_text(
-        engine.read_text().replace(
-            "'blocking_codes':options.get('blocking_codes',[])}));",
-            "'blocking_codes':options.get('blocking_codes',[]), "
-            + "'scope_hash':options.get('scope_hash',"
-            + repr(manual_host_scope(_config()))
-            + ")}));",
-        )
-    )
-    return root, env, state, receipt
+    return _BASE_HOST(tmp_path, schema=schema, scope_hash=manual_host_scope(_config()))
 
 
 @pytest.fixture(autouse=True)
@@ -52,7 +41,6 @@ def approved_versions(monkeypatch):
     monkeypatch.setattr(cross, "_ended_host", _scoped_host)
     monkeypatch.setattr(cross, "SOURCE_SCHEMA", SOURCE)
     monkeypatch.setattr(cross, "TARGET_SCHEMA", TARGET)
-    monkeypatch.setattr("nexus.persistence.migrations.CURRENT_MIGRATION_HEAD", TARGET)
     monkeypatch.setattr("nexus.ops.agent_paper_recovery_activation.CURRENT_MIGRATION_HEAD", TARGET)
     monkeypatch.setattr(lifecycle, "ended_activated_host", cross.cross_schema_host)
 

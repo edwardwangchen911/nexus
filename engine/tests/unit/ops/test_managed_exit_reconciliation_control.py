@@ -22,8 +22,8 @@ from unit.ops.test_agent_paper_recovery_control import (
 )
 
 
-def ended_activated_host(tmp_path, *, schema=CURRENT_MIGRATION_HEAD):
-    root, env = recovery_root(tmp_path, schema=schema)
+def ended_activated_host(tmp_path, *, schema=CURRENT_MIGRATION_HEAD, scope_hash=None):
+    root, env = recovery_root(tmp_path, schema=schema, scope_hash=scope_hash)
     (root / ".venv/bin/python3").symlink_to(Path(sys.executable).resolve())
     source = Path(__file__).resolve().parents[4]
     shutil.copy2(source / "scripts/macos/agent-paper-reconciliation.py", root / "scripts/macos")

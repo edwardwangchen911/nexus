@@ -17,8 +17,7 @@ _ended_host = existing.ended_activated_host
 
 @pytest.fixture(autouse=True)
 def historical_engine_version(monkeypatch):
-    # This suite proves the old 0099→0105 contract after the current head advances.
-    monkeypatch.setattr("nexus.persistence.migrations.CURRENT_MIGRATION_HEAD", TARGET_SCHEMA)
+    # Only the in-process activation simulates the old installed engine.
     monkeypatch.setattr(
         "nexus.ops.agent_paper_recovery_activation.CURRENT_MIGRATION_HEAD", TARGET_SCHEMA
     )

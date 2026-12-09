@@ -23,7 +23,7 @@ RECOVERY_CHECK_BRANCH = (
 )
 
 
-def recovery_root(tmp_path, *, schema=CURRENT_MIGRATION_HEAD):
+def recovery_root(tmp_path, *, schema=CURRENT_MIGRATION_HEAD, scope_hash=None):
     root, environment = _service_root(tmp_path)
     source = ROOT / "scripts/macos/agent-paper-recovery.py"
     if source.exists():
@@ -84,6 +84,7 @@ def recovery_root(tmp_path, *, schema=CURRENT_MIGRATION_HEAD):
             "    if options.get('recovery_mutate_env'): env_file.write_bytes(b'CHANGED=true\\n')\n"
             + "    print(json.dumps({'status':options.get('recovery_status','ready'), "
             f"'migration_head':{schema!r}, "
+            f"'scope_hash':options.get('scope_hash',{scope_hash!r}), "
             "'blocking_codes':options.get('blocking_codes',[]), "
             "'failed_stage':options.get('failed_stage'), 'safe_code':options.get('safe_code'), "
             "'stage_elapsed_ms':options.get('stage_elapsed_ms'), "
