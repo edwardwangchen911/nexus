@@ -57,6 +57,9 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
       headers.set("X-Nexus-Daily-SEC-Review-View", "1");
     }
   }
+  if (method === "GET" && /^\/internal\/v1\/paper\/management\/cycles\/[^/?]+$/.test(resolved.pathAndQuery)) {
+    headers.set("X-Nexus-Synthesis-Reservation-View", "1");
+  }
   const protectedHeaders = createEngineHmacHeaders({ keyId: config.keyId, secret: config.secret, method, pathAndQuery: resolved.pathAndQuery, timestamp: Math.floor(Date.now() / 1000), nonce: uuidv7(), actorId: init.actor.userId, requestId: init.actor.requestId || uuidv7(), body });
   for (const name of Object.keys(protectedHeaders)) headers.delete(name);
   for (const [name, value] of Object.entries(protectedHeaders)) headers.set(name, value);

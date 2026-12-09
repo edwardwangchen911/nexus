@@ -8927,6 +8927,16 @@ export interface components {
              */
             status: "accepted" | "rejected" | "unresolved";
         };
+        /** SynthesisReservationResponse */
+        SynthesisReservationResponse: {
+            /**
+             * Business Date
+             * Format: date
+             */
+            business_date: string;
+            /** Reserved Usd */
+            reserved_usd: string;
+        };
         /** SynthesisUsageDispositionResponse */
         SynthesisUsageDispositionResponse: {
             /**
@@ -8939,6 +8949,7 @@ export interface components {
              * @constant
              */
             execution_allowed: false;
+            reservation?: components["schemas"]["SynthesisReservationResponse"] | null;
             /**
              * Status
              * @enum {string}
@@ -11353,7 +11364,9 @@ export interface operations {
     getInternalPaperManagementCycle: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                "X-Nexus-Synthesis-Reservation-View"?: string | null;
+            };
             path: {
                 cycle_id: string;
             };

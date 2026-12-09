@@ -532,6 +532,12 @@ async def test_normal_management_api_reads_disposition_without_mutating_failed_f
                 assert detail is not None
                 assert detail.synthesis.status == "failed" and detail.cycle.status == "unavailable"
                 assert detail.synthesis_usage_disposition.status == expected
+                preserved = await session.scalar(
+                    select(AgentPortfolioSynthesisBudgetReservationRecord).where(
+                        AgentPortfolioSynthesisBudgetReservationRecord.run_id == scope["run_id"]
+                    )
+                )
+                assert preserved is not None
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app(migrated_database_url, now=scope["now"])),
                 base_url="http://testserver",
@@ -548,6 +554,22 @@ async def test_normal_management_api_reads_disposition_without_mutating_failed_f
                 assert data["synthesis_usage_disposition"] == dict(
                     status=expected, usage="unknown", budget_preserved=True, execution_allowed=False
                 )
+                endpoint = f"/internal/v1/paper/management/cycles/{scope['cycle_id']}"
+                enriched = await client.get(
+                    endpoint,
+                    headers=headers("GET", endpoint)
+                    | {
+                        "X-Nexus-Synthesis-Reservation-View": "1",
+                    },
+                )
+                assert enriched.status_code == 200
+                enriched_disposition = enriched.json()["data"]["synthesis_usage_disposition"]
+                if expected == "accepted":
+                    reservation = enriched_disposition["reservation"]
+                    assert reservation["business_date"] == preserved.business_date.isoformat()
+                    assert Decimal(reservation["reserved_usd"]) == preserved.reserved_usd
+                else:
+                    assert "reservation" not in enriched_disposition
             async with sessions() as session:
                 assert await _facts(session) == before
                 assert await _audit_count(session) == audit_count
