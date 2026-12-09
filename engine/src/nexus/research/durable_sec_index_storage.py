@@ -190,6 +190,7 @@ async def read_durable_index_capture(
     if sha256(capture.canonical()).hexdigest() != row.revision:
         raise ValueError("SEC_INDEX_CAPTURE_INVALID")
     originals = []
+    baseline_observed_too_late = False
     # These rows are immutable in storage. Fetch only scalars so the fast path
     # does not populate the caller's identity map or change get/autoflush behavior.
     artifact_values: dict[
@@ -244,9 +245,10 @@ async def read_durable_index_capture(
             != (binding.uri, binding.sha256, binding.byte_size)
             or max(artifact.created_at, artifact.available_at, artifact.received_at)
             > row.available_at
-            or (require_originals_observed_by_as_of and artifact.observed_at > as_of)
         ):
             raise ValueError("SEC_INDEX_ARTIFACT_INVALID")
+        if require_originals_observed_by_as_of and artifact.observed_at > as_of:
+            baseline_observed_too_late = True
         originals.append(await _original(store, binding))
     identity = await _read_identity(
         session, store, snapshot_id=capture.index.identity_snapshot_id, as_of=row.available_at
@@ -276,6 +278,8 @@ async def read_durable_index_capture(
         )
     ):
         raise ValueError("SEC_INDEX_CAPTURE_INVALID")
+    if baseline_observed_too_late:
+        raise ValueError("SEC_BASELINE_INVALID")
     if coverage_details_out is not None:
         # Publish diagnostics only after the exact originals and stored capture
         # have passed every existing check. No additional storage reads.
