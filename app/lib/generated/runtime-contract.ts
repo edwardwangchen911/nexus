@@ -4556,7 +4556,10 @@ export const runtimeContractSchemas = {
             "$ref": "#/components/schemas/NoticeCloseoutReason"
           },
           {
-            "const": "permit_expired",
+            "enum": [
+              "permit_expired",
+              "permit_revoked"
+            ],
             "type": "string"
           },
           {
@@ -16849,6 +16852,97 @@ export const runtimeContractSchemas = {
     "title": "RoleVote",
     "type": "object"
   },
+  "SavedSecBucketView": {
+    "additionalProperties": false,
+    "properties": {
+      "check": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/DurableSecCheckView"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "check_origin": {
+        "anyOf": [
+          {
+            "enum": [
+              "ordinary",
+              "restricted"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Check Origin"
+      },
+      "check_status": {
+        "enum": [
+          "recorded",
+          "missing",
+          "unverified"
+        ],
+        "title": "Check Status",
+        "type": "string"
+      },
+      "collection": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/DurableSecCollectionView"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "collection_unconfirmed": {
+        "title": "Collection Unconfirmed",
+        "type": "boolean"
+      },
+      "execution_locked": {
+        "const": true,
+        "title": "Execution Locked",
+        "type": "boolean"
+      },
+      "observed_at": {
+        "format": "date-time",
+        "title": "Observed At",
+        "type": "string"
+      },
+      "rule_id": {
+        "format": "uuid",
+        "title": "Rule Id",
+        "type": "string"
+      },
+      "scheduled_at": {
+        "format": "date-time",
+        "title": "Scheduled At",
+        "type": "string"
+      },
+      "window_verified": {
+        "title": "Window Verified",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "rule_id",
+      "scheduled_at",
+      "observed_at",
+      "window_verified",
+      "check_status",
+      "check_origin",
+      "check",
+      "collection_unconfirmed",
+      "collection",
+      "execution_locked"
+    ],
+    "title": "SavedSecBucketView",
+    "type": "object"
+  },
   "ScenarioCostBreakdownResponse": {
     "additionalProperties": false,
     "properties": {
@@ -20019,6 +20113,8 @@ export const whatIfRuntimeSchema = runtimeContractSchemas.WhatIfResponse;
 export const researchAdmissionRuntimeSchema = runtimeContractSchemas.ResearchAdmissionResponse;
 
 export const researchRunRuntimeSchema = runtimeContractSchemas.ResearchRunResponse;
+
+export const savedSecBucketRuntimeSchema = runtimeContractSchemas.SavedSecBucketView;
 
 export const dailyBriefRuntimeSchema = runtimeContractSchemas.DailyBriefResponse;
 

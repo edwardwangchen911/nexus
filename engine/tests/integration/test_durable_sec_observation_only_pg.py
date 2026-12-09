@@ -34,10 +34,12 @@ async def test_observation_only_has_database_fences(migrated_database_url):
     ("source", "hold"),
     [
         ("new", None),
+        ("late_check", None),
         ("new", "new_notice"),
         ("new", "notice_cutoff"),
         ("new", "permit_only"),
         ("new", "notice_revoked"),
+        ("new", "notice_revoked_before_claim"),
         ("new", "notice_synthesis_recovery_hold"),
         ("new", "notice_timeout"),
         ("new", "notice_probe_deadline"),
@@ -152,6 +154,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             "notice_cutoff",
             "permit_only",
             "notice_revoked",
+            "notice_revoked_before_claim",
             "notice_synthesis_recovery_hold",
             "notice_timeout",
             "notice_probe_deadline",
@@ -172,7 +175,13 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     }
     should_notify = (
         notice_case
-        in {"new_notice", "notice_revoked", "notice_timeout", "notice_synthesis_recovery_hold"}
+        in {
+            "new_notice",
+            "notice_revoked",
+            "notice_revoked_before_claim",
+            "notice_timeout",
+            "notice_synthesis_recovery_hold",
+        }
         or wait_case
     )
     notice_clock = DisposableClock(migrated_database_url) if notice_case else None
@@ -194,7 +203,16 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         else None
     )
     refused_clock = DisposableClock(migrated_database_url) if hold == "claim_slot_refused" else None
-    controlled_clock = ack_clock or saturation_clock or refused_clock or notice_clock
+    # The ordinary success case must stay in its scheduled bucket through
+    # receipt publication, discovery, and the second readback of the same claim.
+    success_clock = (
+        DisposableClock(migrated_database_url)
+        if source in {"new", "late_check"} and hold is None and notice_case is None
+        else None
+    )
+    controlled_clock = (
+        ack_clock or saturation_clock or refused_clock or notice_clock or success_clock
+    )
     if controlled_clock is not None:
         migrated_database_url = controlled_clock.uncached_url(migrated_database_url)
     factory, store, captured, pointer, calls, client, invoke = await setup(
@@ -254,7 +272,9 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             async with factory.begin() as session:
                 db_now = await session.scalar(select(func.clock_timestamp()))
                 await controlled_clock.set(
-                    session, refresh._bucket(db_now) + timedelta(minutes=6), running=False
+                    session,
+                    refresh._bucket(db_now) + timedelta(minutes=6),
+                    running=controlled_clock is success_clock,
                 )
             logical_now = controlled_clock.now
 
@@ -568,7 +588,9 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
 
             monkeypatch.setattr(storage, "evaluate_discovery", wrong_check_events)
 
-        current_source = "new" if source in {"missing_event", "mismatched_event"} else source
+        current_source = (
+            "new" if source in {"missing_event", "mismatched_event", "late_check"} else source
+        )
 
         def serve(request):
             calls.append(str(request.url))
@@ -1008,12 +1030,53 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 assert await session.scalar(select(func.count()).select_from(Job)) == job_count
                 assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
             return
+        if source == "late_check":
+            assert success_clock is not None
+            record = host.record_restricted_discovery
+
+            async def record_in_next_bucket(session, **kwargs):
+                async with factory.begin() as clock_session:
+                    await success_clock.set(
+                        clock_session, bucket + timedelta(minutes=5), running=False
+                    )
+                return await record(session, **kwargs)
+
+            monkeypatch.setattr(host, "record_restricted_discovery", record_in_next_bucket)
         result = await invoke(
             scheduled_at=bucket,
             calendar_id=calendar_id,
+            only_instrument=rule.instrument_id if source == "late_check" else None,
             restricted_worker=worker,
             expected_probe=expected_probe,
         )
+        if source == "late_check":
+            assert result["status"] == "unknown", result
+            (item,) = result["items"]
+            assert item["status"] == "refreshed" and "check_id" not in item
+            assert item["check_status"] == "unknown"
+            assert item["check_reason"] == "MONITOR_REFRESH_BUCKET_UNAVAILABLE"
+            assert result["provider_requests"] == len(calls) == 2
+            async with factory() as session:
+                claims = select(AuditEvent).where(AuditEvent.action == refresh.CLAIM)
+                receipts = select(AuditEvent).where(AuditEvent.action == refresh.RESULT)
+                claim = (await session.scalars(claims)).one()
+                receipt = (await session.scalars(receipts)).one()
+                assert receipt.payload["operation_id"] == claim.payload["operation_id"]
+                assert receipt.payload["status"] == "refreshed"
+                assert receipt.payload["snapshot_id"] == item["snapshot_id"]
+                assert await session.scalar(select(SecDiscoveryCheck.id)) is None
+                assert await session.scalar(select(SecDiscoveryEvent.id)) is None
+                assert await session.scalar(select(OutboxEvent.id)) is None
+                assert await session.scalar(select(func.count()).select_from(Job)) == job_count
+            repeated = await invoke(
+                scheduled_at=bucket,
+                calendar_id=calendar_id,
+                only_instrument=rule.instrument_id,
+                restricted_worker=worker,
+            )
+            assert repeated["status"] == "missed_bucket" and repeated["provider_requests"] == 0
+            assert len(calls) == 2
+            return
         if ack_clock is not None:
             from nexus.ops.monitor_probe_idle import require_monitor_probe_idle
 
@@ -1151,12 +1214,13 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             async with factory() as session:
                 assert await session.scalar(select(SecDiscoveryCheck)) is None
             return
-        assert result["status"] == ("blocked" if source == "failed" else "refreshed"), result
         if (
             source in {"missing_event", "mismatched_event"}
             or notice_case == "notice_missing_binding"
         ):
+            assert result["status"] == "unknown", result
             assert "check_id" not in result["items"][0]
+            assert result["items"][0]["check_reason"] == "SEC_OBSERVATION_CHECK_UNAVAILABLE"
             async with factory() as session:
                 assert await session.scalar(select(SecDiscoveryCheck)) is None
                 assert await session.scalar(select(SecDiscoveryEvent)) is None
@@ -1167,6 +1231,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     select(AuditEvent).where(AuditEvent.action == refresh.RESULT)
                 )
             return
+        assert result["status"] == ("blocked" if source == "failed" else "refreshed"), result
         assert "check_id" in result["items"][0], result
         captured_requests = len(calls)
         repeat = await invoke(
@@ -1317,6 +1382,41 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 assert proof.check_id == check.id and proof.permit_id == permit.id
                 binding = await session.get(BarkSecNoticeBinding, proof.outbox_id)
                 assert binding.discovery_id == event_id and binding.permit_id == proof.permit_id
+            if notice_case == "notice_revoked_before_claim":
+                notice = view.events[0].notice
+                assert notice is not None
+                assert notice.attempt_count == 0 and notice.closeout_reason is None
+                async with factory.begin() as session:
+                    await revoke_permit(session, permit_id=permit.id, operation_id=uuid4())
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda _: pytest.fail("a revoked unclaimed notice must never send")
+                    )
+                ) as transport:
+                    assert (
+                        await run_bark_sec_worker(
+                            sender, run_forever=False, client=transport, clock=notice_clock.now
+                        )
+                        == 0
+                    )
+                async with factory() as session:
+                    view = await read_durable_sec_view(
+                        session, run, now=await storage._time(session), include_notice=True
+                    )
+                    assert view.events[0].notice is not None
+                    notice = view.events[0].notice
+                    assert (notice.status, notice.attempt_count, notice.closeout_reason) == (
+                        "queued",
+                        0,
+                        "permit_revoked",
+                    )
+                    assert (
+                        await session.scalar(
+                            select(func.count()).select_from(OutboxDeliveryAttempt)
+                        )
+                        == 0
+                    )
+                return
             if notice_case == "notice_synthesis_recovery_hold":
                 async with factory.begin() as session:
                     await probe._require_bark_publication_fence(session)

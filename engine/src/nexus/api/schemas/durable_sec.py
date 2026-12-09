@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
+from nexus.api.schemas.integrations import SuccessMetaResponse
 from nexus.api.schemas.research_monitoring import MonitoringViewModel, NoticeCloseoutReason
 from nexus.outbox.failure import FailureReason
 from pydantic import ConfigDict, Field
@@ -58,8 +59,8 @@ class DurableSecNoticeView(MonitoringViewModel):
     attempted_at: datetime | None = None
     finished_at: datetime | None = None
     failure_reason: FailureReason | None = None
-    closeout_reason: NoticeCloseoutReason | Literal["permit_expired"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+    closeout_reason: NoticeCloseoutReason | Literal["permit_expired", "permit_revoked"] | None = (
+        Field(default=None, exclude_if=lambda value: value is None)
     )
     server_result: Literal["accepted", "http_error", "unconfirmed"] = "unconfirmed"
     device_result: Literal["unknown"] = "unknown"
@@ -104,6 +105,24 @@ class DurableSecCollectionView(MonitoringViewModel):
     claimed_at: datetime
     finished_at: datetime | None
     status: Literal["archived", "failed", "unknown"]
+
+
+class SavedSecBucketView(MonitoringViewModel):
+    rule_id: UUID
+    scheduled_at: datetime
+    observed_at: datetime
+    window_verified: bool
+    check_status: Literal["recorded", "missing", "unverified"]
+    check_origin: Literal["ordinary", "restricted"] | None
+    check: DurableSecCheckView | None
+    collection_unconfirmed: bool
+    collection: DurableSecCollectionView | None
+    execution_locked: Literal[True]
+
+
+class SavedSecBucketEnvelope(MonitoringViewModel):
+    data: SavedSecBucketView
+    meta: SuccessMetaResponse
 
 
 class DurableSecView(MonitoringViewModel):

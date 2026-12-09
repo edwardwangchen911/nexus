@@ -968,6 +968,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/internal/v1/research-runs/{run_id}/sec-check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Saved Research Sec Bucket
+         * @description Read one original SEC bucket without replacing current research detail.
+         */
+        get: operations["getSavedResearchSecBucket"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/internal/v1/risk-audit": {
         parameters: {
             query?: never;
@@ -3023,7 +3043,7 @@ export interface components {
             /** Attempted At */
             attempted_at: string | null;
             /** Closeout Reason */
-            closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | "permit_expired" | null;
+            closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | ("permit_expired" | "permit_revoked") | null;
             /**
              * Device Result
              * @default unknown
@@ -8179,6 +8199,47 @@ export interface components {
              */
             reason: "USER_REQUESTED" | "PERFORMANCE_REGRESSION" | "DATA_QUALITY_CONCERN" | "OPERATIONAL_RISK";
         };
+        /** SavedSecBucketEnvelope */
+        SavedSecBucketEnvelope: {
+            data: components["schemas"]["SavedSecBucketView"];
+            meta: components["schemas"]["SuccessMetaResponse"];
+        };
+        /** SavedSecBucketView */
+        SavedSecBucketView: {
+            check: components["schemas"]["DurableSecCheckView"] | null;
+            /** Check Origin */
+            check_origin: ("ordinary" | "restricted") | null;
+            /**
+             * Check Status
+             * @enum {string}
+             */
+            check_status: "recorded" | "missing" | "unverified";
+            collection: components["schemas"]["DurableSecCollectionView"] | null;
+            /** Collection Unconfirmed */
+            collection_unconfirmed: boolean;
+            /**
+             * Execution Locked
+             * @constant
+             */
+            execution_locked: true;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /**
+             * Rule Id
+             * Format: uuid
+             */
+            rule_id: string;
+            /**
+             * Scheduled At
+             * Format: date-time
+             */
+            scheduled_at: string;
+            /** Window Verified */
+            window_verified: boolean;
+        };
         /** ScenarioCostBreakdownResponse */
         ScenarioCostBreakdownResponse: {
             /** Available At */
@@ -12531,6 +12592,57 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ResearchRunEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NexusErrorEnvelope"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NexusErrorEnvelope"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NexusErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getSavedResearchSecBucket: {
+        parameters: {
+            query: {
+                scheduled_at: string;
+            };
+            header?: never;
+            path: {
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SavedSecBucketEnvelope"];
                 };
             };
             /** @description Unauthorized */

@@ -84,7 +84,12 @@ def boundaries(monkeypatch, tmp_path):
             "private": "must-not-leak",
         }
 
-    helper = SimpleNamespace(capture_exit=capture, publish_exit=publish, SAFE_CODES=frozenset())
+    helper = SimpleNamespace(
+        capture_exit=capture,
+        publish_exit=publish,
+        synthesis_successor=service._reconciliation_module().synthesis_successor,
+        SAFE_CODES=frozenset(),
+    )
     monkeypatch.setattr(service, "_recovery_module", lambda: object())
     monkeypatch.setattr(service, "_reconciliation_module", lambda: helper, raising=False)
     monkeypatch.setattr(adapter, "_load_service", lambda _: service)
@@ -124,7 +129,9 @@ def test_monitor_replacement_requires_the_same_origin_and_denied_readiness(
         "producer": {"active_attempt": attempt, "schema": CURRENT_MIGRATION_HEAD},
         "reconciliation_revision": "a" * 40,
     }
-    manager = SimpleNamespace(read=lambda _: {"attempt": None, "active_attempt": attempt})
+    manager = SimpleNamespace(
+        read=lambda _: {"attempt": None, "active_attempt": attempt, "boot": str(UUID(int=8))}
+    )
     monkeypatch.setattr(service, "_recovery_module", lambda: manager)
     monkeypatch.setattr(helper, "capture_exit", lambda *_: capture)
     monkeypatch.setattr(helper, "monitor_replacement_exited_at", lambda *_: 500, raising=False)

@@ -1,6 +1,7 @@
 """Local SEC entrypoint rejects missing identity without loading model credentials."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +11,7 @@ def test_saved_projection_cli_uses_explicit_filing_without_loading_model_key(mon
 
     from nexus.ops import openai_local, sec_local
 
+    monkeypatch.chdir(Path(__file__).resolve().parents[4])
     filing_id = UUID("00000000-0000-4000-8000-000000000001")
     settings = object()
     seen = []
@@ -119,6 +121,7 @@ def test_saved_financial_filing_cli_never_loads_the_model_key(monkeypatch, capsy
 
     from nexus.ops import openai_local, sec_local
 
+    monkeypatch.chdir(Path(__file__).resolve().parents[4])
     capture_id = UUID(int=10)
     accession = "0000320193-25-000079"
     settings = object()

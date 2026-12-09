@@ -17,7 +17,7 @@ const MAX_AUDIT_EXPORT_BYTES = 32 * 1024 * 1024;
 const MAX_AUDIT_EXPORT_ROWS = 100_000;
 type InternalPath = Extract<keyof paths, `/internal/v1/${string}` | "/health/ready">;
 type DynamicInternalPath = Extract<InternalPath, `${string}{${string}}${string}`>;
-type QueryInternalPath = Extract<InternalPath, "/internal/v1/market" | "/internal/v1/overview" | "/internal/v1/paper/cycles" | "/internal/v1/paper/orders" | "/internal/v1/portfolios" | "/internal/v1/instruments/{instrument_id}/research" | "/internal/v1/instruments/{instrument_id}/research-admission" | "/internal/v1/portfolio-decision-runs/latest" | "/internal/v1/risk-audit" | "/internal/v1/risk-audit/export" | "/internal/v1/strategy-evolution">;
+type QueryInternalPath = Extract<InternalPath, "/internal/v1/market" | "/internal/v1/overview" | "/internal/v1/paper/cycles" | "/internal/v1/paper/orders" | "/internal/v1/portfolios" | "/internal/v1/instruments/{instrument_id}/research" | "/internal/v1/instruments/{instrument_id}/research-admission" | "/internal/v1/portfolio-decision-runs/latest" | "/internal/v1/research-runs/{run_id}/sec-check" | "/internal/v1/risk-audit" | "/internal/v1/risk-audit/export" | "/internal/v1/strategy-evolution">;
 type EngineBody = string | Uint8Array | ArrayBuffer;
 type MethodFor<Path extends InternalPath> =
   | (Exclude<paths[Path]["get"], undefined> extends never ? never : "GET")
@@ -211,7 +211,7 @@ function allowedTarget<Path extends InternalPath>(target: EngineTarget<Path>, ba
   if (!matchesTemplate(template, path)) return null;
 
   const query = dynamic?.query;
-  if (query !== undefined && template !== "/internal/v1/market" && template !== "/internal/v1/overview" && template !== "/internal/v1/paper/cycles" && template !== "/internal/v1/paper/orders" && template !== "/internal/v1/portfolios" && template !== "/internal/v1/instruments/{instrument_id}/research" && template !== "/internal/v1/instruments/{instrument_id}/research-admission" && template !== "/internal/v1/portfolio-decision-runs/latest" && template !== "/internal/v1/risk-audit" && template !== "/internal/v1/risk-audit/export" && template !== "/internal/v1/strategy-evolution") return null;
+  if (query !== undefined && template !== "/internal/v1/market" && template !== "/internal/v1/overview" && template !== "/internal/v1/paper/cycles" && template !== "/internal/v1/paper/orders" && template !== "/internal/v1/portfolios" && template !== "/internal/v1/instruments/{instrument_id}/research" && template !== "/internal/v1/instruments/{instrument_id}/research-admission" && template !== "/internal/v1/portfolio-decision-runs/latest" && template !== "/internal/v1/research-runs/{run_id}/sec-check" && template !== "/internal/v1/risk-audit" && template !== "/internal/v1/risk-audit/export" && template !== "/internal/v1/strategy-evolution") return null;
   const canonicalQuery = template === "/internal/v1/market"
     ? canonicalMarketQuery(query ?? "")
     : template === "/internal/v1/overview"
@@ -226,6 +226,8 @@ function allowedTarget<Path extends InternalPath>(target: EngineTarget<Path>, ba
         ? canonicalResearchQuery(query ?? "")
       : template === "/internal/v1/portfolio-decision-runs/latest"
         ? canonicalPortfolioDecisionQuery(query ?? "")
+      : template === "/internal/v1/research-runs/{run_id}/sec-check"
+        ? canonicalSecBucketQuery(query ?? "")
       : template === "/internal/v1/risk-audit"
         ? canonicalRiskAuditQuery(query ?? "", false)
       : template === "/internal/v1/risk-audit/export"
@@ -329,6 +331,10 @@ function matchesTemplate(template: InternalPath, path: string): boolean {
       ? `/internal/v1/optimization-proposals/{group_id}/${proposal[2]}`
       : "/internal/v1/optimization-proposals/{group_id}";
     return template === expected;
+  }
+  const savedSecBucket = /^\/internal\/v1\/research-runs\/([^/]+)\/sec-check$/.exec(path);
+  if (savedSecBucket && validateUuid(savedSecBucket[1])) {
+    return template === "/internal/v1/research-runs/{run_id}/sec-check";
   }
   const researchRun = /^\/internal\/v1\/research-runs\/([^/]+)$/.exec(path);
   if (researchRun && validateUuid(researchRun[1])) {
@@ -436,6 +442,15 @@ function canonicalPaperCycleQuery(query: string): string | null {
   }
   pairs.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
   return pairs.map(([key, value]) => `${key}=${value}`).join("&");
+}
+
+export function canonicalSecBucketQuery(query: string): string | null {
+  if (query.includes("?") || query.includes("#") || !hasValidPercentEscapes(query)) return null;
+  const entries = [...new URLSearchParams(query).entries()];
+  if (entries.length !== 1 || entries[0][0] !== "scheduled_at") return null;
+  const value = entries[0][1];
+  if (!isUtcIso(value) || !/:\d[05]:00(?:\.000)?Z$/.test(value)) return null;
+  return `scheduled_at=${strictPercentEncode(value)}`;
 }
 
 function canonicalResearchQuery(query: string): string | null {
