@@ -256,7 +256,6 @@ def test_frozen_proof_policy_decoding_is_exact(version, source, target, policy, 
 
 @pytest.fixture
 def engine106(monkeypatch):
-    monkeypatch.setattr("nexus.persistence.migrations.CURRENT_MIGRATION_HEAD", TARGET)
     monkeypatch.setattr("nexus.ops.agent_paper_recovery_activation.CURRENT_MIGRATION_HEAD", TARGET)
     monkeypatch.setattr(cross, "SOURCE_SCHEMA", SOURCE)
     monkeypatch.setattr(cross, "TARGET_SCHEMA", TARGET)

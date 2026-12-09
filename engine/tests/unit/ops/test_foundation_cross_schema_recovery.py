@@ -14,7 +14,6 @@ def versions(monkeypatch):
     monkeypatch.setattr(cross, "_ended_host", durable._scoped_host)
     monkeypatch.setattr(cross, "SOURCE_SCHEMA", SOURCE)
     monkeypatch.setattr(cross, "TARGET_SCHEMA", TARGET)
-    monkeypatch.setattr("nexus.persistence.migrations.CURRENT_MIGRATION_HEAD", TARGET)
     monkeypatch.setattr("nexus.ops.agent_paper_recovery_activation.CURRENT_MIGRATION_HEAD", TARGET)
     monkeypatch.setattr(lifecycle, "ended_activated_host", cross.cross_schema_host)
 

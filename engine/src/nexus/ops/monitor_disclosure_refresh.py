@@ -616,7 +616,7 @@ async def refresh_disclosure_observations(
                             "snapshot_hash": row.revision,
                             "provider_requests": collected["provider_requests"],
                         }
-                        await append_audit_event(
+                        receipt = await append_audit_event(
                             session,
                             actor_id="research-monitor",
                             action=RESULT,
@@ -625,6 +625,12 @@ async def refresh_disclosure_observations(
                             payload={**claim, **item},
                         )
                         result_ready = True
+                    if claim.get("durable_sec") is True and restricted_worker is None:
+                        item.update(
+                            instrument_id=str(instrument),
+                            operation_id=claim["operation_id"],
+                            receipt_id=str(receipt.id),
+                        )
                 except SQLAlchemyError:
                     # A database commit outcome is unknown; never fabricate a terminal result.
                     raise
@@ -712,6 +718,13 @@ async def refresh_disclosure_observations(
                             )
                         if not isinstance(error, ValueError | OSError | SQLAlchemyError):
                             raise
+                        item["check_status"] = "unknown"
+                        item["check_reason"] = (
+                            "MONITOR_REFRESH_BUCKET_UNAVAILABLE"
+                            if isinstance(error, ValueError)
+                            and error.args == ("MONITOR_REFRESH_BUCKET_UNAVAILABLE",)
+                            else "SEC_OBSERVATION_CHECK_UNAVAILABLE"
+                        )
     except TimeoutError as error:
         _report_refresh_failure(scheduled_at, point, error, collection)
         return _result(
@@ -743,7 +756,9 @@ async def refresh_disclosure_observations(
             _report_refresh_failure(scheduled_at, "cleanup", error)
             raise
     statuses = {item["status"] for item in items}
-    if "already_claimed" in statuses or "unknown" in statuses:
+    if statuses & {"already_claimed", "unknown"} or any(
+        item.get("check_status") == "unknown" for item in items
+    ):
         status = "unknown"
     elif statuses & {"failed", "blocked"}:
         status = "partial" if "refreshed" in statuses else "blocked"

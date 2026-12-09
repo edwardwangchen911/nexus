@@ -207,3 +207,119 @@ def test_collect_content_uses_existing_contact_config_and_exact_identity(monkeyp
                 "other",
             ]
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["managed", "standalone", "original_slot", "failed_archive"])
+async def test_unbound_filing_uses_only_managed_preparation_spare_time(monkeypatch, tmp_path, mode):
+    import asyncio
+    from contextlib import asynccontextmanager
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import UUID
+
+    from nexus.monitoring import durable_sec_host
+    from nexus.monitoring.host import preparation_deadline
+    from nexus.ops import (
+        monitor_disclosure_refresh,
+        monitor_price_refresh,
+        research_monitor,
+        sec_atom_candidates,
+        unbound_sec_content,
+    )
+    from nexus.paper import agent_cycle_authority
+    from nexus.paper.single_sol_obligations import original_slot
+
+    start = datetime(2026, 11, 9, 14, 30, tzinfo=UTC)
+    slot = original_slot(start.date())
+    now = slot - timedelta(minutes=1) if mode == "original_slot" else start
+    bucket = now.replace(minute=now.minute // 5 * 5, second=0, microsecond=0)
+    calendar = SimpleNamespace(
+        session=start.date(), market_open_at=start, market_close_at=start + timedelta(hours=6.5)
+    )
+
+    async def scalar(statement):
+        if "clock_timestamp()" in str(statement):
+            return now
+        return research_monitor.CURRENT_MIGRATION_HEAD
+
+    session = SimpleNamespace(execute=AsyncMock(), scalar=scalar)
+
+    @asynccontextmanager
+    async def opened():
+        yield session
+
+    session.begin = opened
+
+    class Factory:
+        kw = {"bind": SimpleNamespace(dispose=AsyncMock())}
+
+        def __call__(self):
+            return opened()
+
+    monkeypatch.setattr(research_monitor, "session_factory", lambda _: Factory())
+    monkeypatch.setattr(
+        agent_cycle_authority,
+        "load_agent_paper_service_calendar_authority",
+        AsyncMock(return_value=calendar),
+    )
+    monkeypatch.setattr(research_monitor, "run", AsyncMock(return_value={"status": "reconciled"}))
+    observed = {"status": "refreshed", "provider_requests": 1}
+    monkeypatch.setattr(sec_atom_candidates, "refresh_candidates", AsyncMock(return_value=observed))
+    calls = []
+
+    async def disclosure(*_, **__):
+        calls.append("disclosure")
+        return observed.copy()
+
+    async def bridge(*_, **__):
+        calls.append("bridge")
+        return {"status": "prepared"}
+
+    async def original(*_, **kwargs):
+        calls.append("filing")
+        assert kwargs["bucket"] == bucket
+        assert kwargs["deadline"] < limit
+        if mode == "failed_archive":
+            raise RuntimeError("isolated material outage")
+        return {"status": "created", "provider_requests": 3}
+
+    async def price(*_, **__):
+        calls.append("price")
+        return observed.copy()
+
+    monkeypatch.setattr(monitor_disclosure_refresh, "refresh_disclosure_observations", disclosure)
+    monkeypatch.setattr(durable_sec_host, "prepare_registered_research", bridge)
+    monkeypatch.setattr(unbound_sec_content, "prepare_unbound_content", original)
+    monkeypatch.setattr(monitor_price_refresh, "refresh_price_observations", price)
+    settings = EngineSettings(
+        database_url="postgresql+asyncpg://localhost/nexus_test_monitor",
+        agent_paper_account_id=UUID(int=1),
+        agent_paper_candidate_batch_id=UUID(int=2),
+        agent_paper_formal_model_config_id=UUID(int=3),
+        agent_paper_cycle_enabled=True,
+    )
+    limit = asyncio.get_running_loop().time() + 240
+    token = preparation_deadline.set(None if mode == "standalone" else limit)
+    try:
+        result = await research_monitor.refresh_configured_observations(
+            settings,
+            calendar_authority_id=UUID(int=4),
+            environment={"SEC_CONTACT": "fixture@example.invalid"},
+            repo_root=tmp_path,
+            scheduled_at=bucket,
+        )
+    finally:
+        preparation_deadline.reset(token)
+    assert result["status"] == "refreshed"
+    assert result["model_requests"] == 0 and result["job_created"] is False
+    if mode in {"managed", "failed_archive"}:
+        assert calls == ["disclosure", "bridge", "filing", "price"]
+        assert result["unbound_filing_content"]["status"] == (
+            "created" if mode == "managed" else "deferred"
+        )
+        assert result["provider_requests"] == (6 if mode == "managed" else None)
+    else:
+        assert calls == ["disclosure", "bridge", "price"]
+        assert "unbound_filing_content" not in result

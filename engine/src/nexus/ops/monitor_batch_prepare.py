@@ -19,6 +19,7 @@ from nexus.monitoring.durable_sec_research import CurrentSecCaptureExpired
 from nexus.monitoring.mixed_readback import not_mixed_consumed
 from nexus.monitoring.storage import lock_security
 from nexus.ops.agent_paper_once import _validate_local_database
+from nexus.ops.filing_collection_once import FilingCollectionHeld
 from nexus.ops.monitor_content_local import _contact, collect_filing_content
 from nexus.paper.candidate_batch import validate_agent_paper_candidate_batch
 from nexus.paper.manual_request import require_manual_account_available
@@ -467,6 +468,19 @@ async def prepare_pending_batch(
                     archive_dir=archive,
                     contact=sec_contact or "",
                 )
+        except FilingCollectionHeld as error:
+            # This batch did not send. Keep an original pending request eligible
+            # for readback without creating another outbound attempt.
+            async with factory() as session, session.begin():
+                batch, now = await _lock_scope(session, account_id, batch_id)
+                state = (
+                    "preparing"
+                    if str(error) == "SEC_MONITOR_CONTENT_REQUEST_UNCONFIRMED"
+                    else "blocked"
+                )
+                result = _result(batch_id, state, str(error))
+                await _record(session, batch, operation, result, now)
+                return result
         except Exception:
             receipt = archive / "result.json"
             try:
@@ -506,6 +520,17 @@ async def prepare_pending_batch(
                 return result
         async with factory() as session, session.begin():
             batch, now = await _lock_scope(session, account_id, batch_id)
+            if collected["status"] == "archived_unqualified":
+                result = _result(
+                    batch_id,
+                    "blocked",
+                    "MONITOR_CONTENT_UNQUALIFIED",
+                    provider_requests=collected["provider_requests"],
+                    collection_snapshot_id=collected["snapshot_id"],
+                    collection_hash=collected["canonical_hash"],
+                )
+                await _record(session, batch, operation, result, now)
+                return result
             phase = "eligibility_after_collection"
             try:
                 await _eligible(session, settings, batch, now)

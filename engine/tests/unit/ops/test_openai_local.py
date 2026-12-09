@@ -31,6 +31,7 @@ def test_strategy_rnd_setup_dispatches_explicit_offline_registration(
     from nexus.ops import openai_local
     from nexus.settings import EngineSettings
 
+    monkeypatch.chdir(Path(__file__).resolve().parents[4])
     settings = EngineSettings(
         database_url="postgresql+asyncpg://localhost/nexus",
         environment="development",
@@ -277,6 +278,7 @@ def test_explicit_research_admission_uses_normal_configuration(monkeypatch, tmp_
     from nexus.ops import openai_local
     from nexus.settings import EngineSettings
 
+    monkeypatch.chdir(Path(__file__).resolve().parents[4])
     request = tmp_path / "request.json"
     request.write_text("{}")
     settings = EngineSettings(database_url="postgresql+asyncpg://localhost/nexus")

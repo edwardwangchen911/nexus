@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import threading
 from datetime import datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
@@ -10,6 +9,9 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.operations import Operations
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from integration import test_single_sol_budget_pg as budget
 from integration.test_compact_sol_lifecycle_pg import compact_registration  # noqa: F401
 from integration.test_sol_profile_pg import SOURCE, current_record
@@ -24,7 +26,6 @@ from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearc
 from nexus.persistence.session import session_factory
 from nexus.settings import EngineSettings
 from sqlalchemy import event, text
-from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 
 
@@ -91,10 +92,18 @@ async def test_compact_natural_cycle_consumes_existing_legacy_day_protection(
     async def concurrent_downgrade(*args, **kwargs):
         await convert(*args, **kwargs)
         if not fenced:
-            with pytest.raises(DBAPIError, match="could not obtain lock"):
+            with pytest.raises(DBAPIError) as blocked:
                 await asyncio.to_thread(
                     command.downgrade, Config("engine/alembic.ini"), "0118_compact_sol_profile"
                 )
+            assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
+            assert (blocked.value.statement or "").startswith(
+                (
+                    "LOCK TABLE public.idempotency_records,",
+                    "DROP TRIGGER nexus_protect_sec_filing_collection "
+                    "ON public.idempotency_records",
+                )
+            )
             fenced.append(True)
 
     if downgrade_race:
@@ -188,69 +197,64 @@ async def test_downgrade_first_prevents_a_waiting_compact_credit_from_committing
     from nexus.paper import single_sol_budget
 
     convert, start = single_sol_budget._convert, candidates.start_schwab_agent_paper_cycle
-    locked, release = threading.Event(), threading.Event()
-    rejected, results = [], []
+    config = Config("engine/alembic.ini")
+    budget_revision = ScriptDirectory.from_config(config).get_revision(
+        "0119_compact_budget_obligations"
+    )
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    results = []
 
-    def barrier(_conn, _cursor, statement, _parameters, _context, _executemany):
-        if (
-            statement.startswith("DO $$ BEGIN")
-            and "COMPACT_BUDGET_DOWNGRADE_FORBIDDEN" in statement
-        ):
-            locked.set()
-            if not release.wait(15):
-                raise RuntimeError("isolated downgrade barrier expired")
+    class BudgetLockHeld(Exception):
+        pass
 
-    async def blocked_credit(*args, **kwargs):
-        task = asyncio.create_task(
-            asyncio.to_thread(
-                command.downgrade, Config("engine/alembic.ini"), "0118_compact_sol_profile"
-            )
-        )
+    def acquire_budget_downgrade_lock(connection):
+        # Run the original migration up to its acquired lock in this transaction.
+        # The full downgrade must run after the scheduled claim has rolled back,
+        # because the newer SEC migrations also lock the idempotency table.
+        def pause_at_lock(_conn, _cursor, statement, _params, _context, _executemany):
+            if statement.startswith("LOCK TABLE single_sol_budget_credits "):
+                raise BudgetLockHeld
+
+        event.listen(connection, "after_cursor_execute", pause_at_lock)
         try:
-            assert await asyncio.to_thread(locked.wait, 10)
-            try:
-                await convert(*args, **kwargs)
-            except DBAPIError as error:
-                assert getattr(error.orig, "sqlstate", None) == "55P03"
-                rejected.append(True)
-                raise
-            pytest.fail("credit committed through a downgrade's write fence")
+            with Operations.context(MigrationContext.configure(connection)):
+                with pytest.raises(BudgetLockHeld):
+                    budget_revision.module.downgrade()
         finally:
-            release.set()
-            await asyncio.wait_for(task, 15)
+            event.remove(connection, "after_cursor_execute", pause_at_lock)
+
+    async def blocked_credit(session, *args, **kwargs):
+        async with factory.kw["bind"].begin() as connection:
+            await connection.run_sync(acquire_budget_downgrade_lock)
+            await session.execute(text("SET LOCAL lock_timeout='2s'"))
+            await convert(session, *args, **kwargs)
 
     async def observe(*args, **kwargs):
         result = await start(*args, **kwargs)
         results.append(result.status)
         return result
 
-    event.listen(Engine, "before_cursor_execute", barrier)
     monkeypatch.setattr(single_sol_budget, "_convert", blocked_credit)
     monkeypatch.setattr(candidates, "start_schwab_agent_paper_cycle", observe)
     try:
-        # The original DB lock error escapes preparation and rolls back. Do not
-        # relabel this as the budget-refusal result or change the success fixture.
-        with pytest.raises(DBAPIError, match="lock timeout"):
+        with pytest.raises(DBAPIError) as blocked:
             await budget.test_natural_research_and_synthesis_convert_their_own_native_reservations(
                 migrated_database_url, monkeypatch, tmp_path, "local-budgeted-single-sol-v1"
             )
-        assert rejected == [True] and results == []
-        factory = session_factory(EngineSettings(database_url=migrated_database_url))
-        try:
-            async with factory() as db:
-                assert await db.scalar(text("SELECT version_num FROM alembic_version")) == (
-                    "0118_compact_sol_profile"
-                )
-                assert await db.scalar(text("SELECT count(*) FROM single_sol_budget_credits")) == 0
-                assert (
-                    await db.scalar(text("SELECT count(*) FROM agent_daily_budget_reservations"))
-                    == 0
-                )
-        finally:
-            await factory.kw["bind"].dispose()
+        assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
+        assert "INSERT INTO single_sol_budget_credits" in (blocked.value.statement or "")
+        assert results == []
+        await asyncio.to_thread(command.downgrade, config, "0118_compact_sol_profile")
+        async with factory() as db:
+            assert await db.scalar(text("SELECT version_num FROM alembic_version")) == (
+                "0118_compact_sol_profile"
+            )
+            assert await db.scalar(text("SELECT count(*) FROM single_sol_budget_credits")) == 0
+            assert (
+                await db.scalar(text("SELECT count(*) FROM agent_daily_budget_reservations")) == 0
+            )
     finally:
-        release.set()
-        event.remove(Engine, "before_cursor_execute", barrier)
+        await factory.kw["bind"].dispose()
 
 
 @pytest.mark.asyncio
