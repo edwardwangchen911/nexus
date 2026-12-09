@@ -1,5 +1,6 @@
 """The ordinary scan can offer one non-model preparation for a confirmed new discovery."""
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -12,7 +13,9 @@ from sqlalchemy import func, select
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("preparation", ["valid", "unconfirmed", "expires_before_seal"])
+@pytest.mark.parametrize(
+    "preparation", ["valid", "unconfirmed", "expires_before_seal", "proof_crosses_deadline"]
+)
 async def test_confirmed_first_bucket_discovery_uses_ordinary_preparation_once(
     migrated_database_url, monkeypatch, tmp_path, preparation
 ):
@@ -255,6 +258,35 @@ async def test_confirmed_first_bucket_discovery_uses_ordinary_preparation_once(
                         IdempotencyRecord.route == durable_sec_host.FIRST_BUCKET_CLAIM
                     )
                 )
+            if preparation == "proof_crosses_deadline":
+                verified = False
+                verify = durable_sec_host._require_confirmed_refresh
+
+                async def slow_proof(*args, **kwargs):
+                    nonlocal verified
+                    await verify(*args, **kwargs)
+                    verified = True
+
+                async def deadline_clock(session, statement, *args, **kwargs):
+                    if (
+                        verified
+                        and str(statement) == "SELECT clock_timestamp() AS clock_timestamp_1"
+                    ):
+                        return bucket + timedelta(minutes=5)
+                    return await original_scalar(session, statement, *args, **kwargs)
+
+                opening_scope.setattr(durable_sec_host, "_require_confirmed_refresh", slow_proof)
+                opening_scope.setattr(AsyncSession, "scalar", deadline_clock)
+                await after_scan()
+                assert verified
+                async with factory() as session:
+                    assert not await session.scalar(select(SecEventResearchBinding.event_id))
+                    assert not await session.scalar(
+                        select(IdempotencyRecord.id).where(
+                            IdempotencyRecord.route == durable_sec_host.FIRST_BUCKET_CLAIM
+                        )
+                    )
+                return
             if preparation != "valid":
                 if preparation == "unconfirmed":
                     attempt = AsyncMock(
@@ -284,8 +316,10 @@ async def test_confirmed_first_bucket_discovery_uses_ordinary_preparation_once(
                         )
                     ) is not None
                 return
-            await after_scan(bridge_result={**earlier, "items": [{"instrument_id": str(uuid4())}]})
-            await after_scan()
+            await asyncio.gather(
+                after_scan(bridge_result={**earlier, "items": [{"instrument_id": str(uuid4())}]}),
+                after_scan(),
+            )
         async with factory() as session:
             batch = await session.scalar(
                 select(MonitorObservationBatch).where(

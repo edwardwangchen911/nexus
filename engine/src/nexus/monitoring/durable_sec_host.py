@@ -652,6 +652,13 @@ async def prepare_first_bucket_research(
                     )
                     if previous is not None:
                         continue
+                    claimed_at = await session.scalar(select(func.clock_timestamp()))
+                    if (
+                        not isinstance(claimed_at, datetime)
+                        or claimed_at.utcoffset() is None
+                        or claimed_at >= source.deadline
+                    ):
+                        continue
                     payload: dict[str, object] = {
                         "account_id": str(account_id),
                         "instrument_id": str(proof.instrument_id),

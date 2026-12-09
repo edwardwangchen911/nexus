@@ -22,6 +22,13 @@ async def test_host_heartbeat_does_not_wait_for_scan_and_shutdown_collects_it(
     started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
     calls = []
     heartbeats = []
+    observations = {"status": "refreshed"}
+
+    async def observe(settings, **kwargs):
+        assert kwargs["account_id"] == ACCOUNT
+        assert kwargs["scheduled_at"] == AT
+        calls.append("observe")
+        return observations
 
     async def scan(settings, **kwargs):
         assert kwargs["account_id"] == ACCOUNT
@@ -30,6 +37,14 @@ async def test_host_heartbeat_does_not_wait_for_scan_and_shutdown_collects_it(
         started.set()
         await release.wait()
         finished.set()
+        return {"status": "scanned"}
+
+    async def after_scan(settings, **kwargs):
+        assert kwargs["account_id"] == ACCOUNT
+        assert kwargs["calendar_authority_id"] == CALENDAR
+        assert kwargs["scheduled_at"] == AT
+        assert kwargs["observations"] is observations
+        calls.append("after")
 
     async def calendar(_settings):
         return CALENDAR
@@ -54,7 +69,9 @@ async def test_host_heartbeat_does_not_wait_for_scan_and_shutdown_collects_it(
     monkeypatch.setattr(loop, "_select_initial_service_calendar_authority_id", calendar)
     monkeypatch.setattr(loop, "heartbeat_agent_paper_loop", heartbeat)
     monkeypatch.setattr(loop, "run_foreground_loop", foreground)
+    monkeypatch.setattr(research_monitor, "refresh_host_observations", observe)
     monkeypatch.setattr(research_monitor, "scan_host_once", scan, raising=False)
+    monkeypatch.setattr(research_monitor, "prepare_host_first_bucket_research", after_scan)
     result = await loop.run_local_agent_paper_loop(
         EngineSettings(
             database_url="postgresql+asyncpg://localhost/nexus_test_monitor",
@@ -66,7 +83,7 @@ async def test_host_heartbeat_does_not_wait_for_scan_and_shutdown_collects_it(
         clock=lambda: AT,
     )
     assert result == loop.AgentPaperLoopAction.STOP_REQUESTED
-    assert calls == ["scan"] and finished.is_set()
+    assert calls == ["observe", "scan", "after"] and finished.is_set()
 
 
 @pytest.mark.asyncio
