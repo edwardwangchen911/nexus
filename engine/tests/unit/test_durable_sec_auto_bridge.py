@@ -76,7 +76,14 @@ async def invoke(settings):
 async def test_normal_helper_reuses_producer_without_dispatch(monkeypatch):
     settings, _, factory, producer = setup(monkeypatch)
     result = await invoke(settings)
-    assert result["items"] == [{"rule_id": str(RULE), "status": "sealed", "batch_id": str(BATCH)}]
+    assert result["items"] == [
+        {
+            "instrument_id": str(INSTRUMENT),
+            "rule_id": str(RULE),
+            "status": "sealed",
+            "batch_id": str(BATCH),
+        }
+    ]
     assert result["model_requests"] == result["provider_requests"] == 0
     assert result["job_created"] is False
     producer.assert_awaited_once()

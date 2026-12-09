@@ -1,12 +1,56 @@
 """Event-controlled monitor scheduling never blocks unrelated model work."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from nexus.monitoring import host
 
 NOW = datetime(2026, 10, 26, 14, 31, 27, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scan_finished", [True, False])
+async def test_optional_preparation_uses_original_deadline_after_committed_scan(scan_finished):
+    calls = []
+    before_deadline = None
+    prepared = {"status": "refreshed"}
+
+    @asynccontextmanager
+    async def scan_turn():
+        calls.append("enter-scan-turn")
+        yield
+        calls.append("leave-scan-turn")
+
+    async def prepare(bucket):
+        nonlocal before_deadline
+        calls.append("prepare")
+        before_deadline = host.preparation_deadline.get()
+        return prepared
+
+    async def scan():
+        calls.append("scan")
+        if not scan_finished:
+            raise RuntimeError("commit status unknown")
+        return {"status": "scanned"}
+
+    async def after_scan(bucket, observations):
+        calls.append("after")
+        assert observations is prepared
+        assert host.preparation_deadline.get() == before_deadline
+        assert before_deadline is not None
+
+    monitor = host.PriceMonitorCoordinator(
+        scan, prepare=prepare, after_scan=after_scan, scan_turn=scan_turn
+    )
+    assert monitor.kick(NOW)
+    await monitor.close()
+    expected = ["prepare", "enter-scan-turn", "scan"]
+    if scan_finished:
+        expected.extend(["leave-scan-turn", "after"])
+    assert calls == expected
+    assert monitor.last_diagnostic == (None if scan_finished else "MONITOR_SCAN_FAILED")
 
 
 @pytest.mark.asyncio

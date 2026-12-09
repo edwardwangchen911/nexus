@@ -13,6 +13,7 @@ from nexus.audit.service import append_audit_event
 from nexus.domain.ids import new_uuid7
 from nexus.domain.time import require_utc
 from nexus.market.current_identity import identity_parse_scope
+from nexus.monitoring.durable_sec_contracts import SecFirstBucketDiscovery
 from nexus.monitoring.durable_sec_storage import _lock, _time, rule_state
 from nexus.monitoring.source_qualification import load_qualified_source
 from nexus.persistence.models.data import DataSnapshot
@@ -218,6 +219,7 @@ async def prepare_durable_sec_research_batch(
     account_id: UUID,
     rule_id: UUID,
     partial_refresh: tuple[datetime, UUID] | None = None,
+    first_bucket: SecFirstBucketDiscovery | None = None,
 ) -> MonitorObservationBatch | None:
     """Material producer only: no outbox, job, budget hold or model requests."""
     rule = await session.get(SecMonitorRule, rule_id)
@@ -227,15 +229,19 @@ async def prepare_durable_sec_research_batch(
     if await rule_state(session, rule) != "active":
         raise ValueError("DURABLE_SEC_RULE_INACTIVE")
     now = await _time(session)
-    earlier_events: tuple[ColumnElement[bool], ...] = ()
+    if first_bucket is not None and (partial_refresh is not None or now >= first_bucket.deadline):
+        raise ValueError(INVALID)
+    event_scope: tuple[ColumnElement[bool], ...] = ()
     if partial_refresh is not None:
         bucket, snapshot_id = partial_refresh
         if not bucket <= now < bucket + timedelta(minutes=5):
             raise ValueError(INVALID)
-        earlier_events = (
+        event_scope = (
             SecDiscoveryEvent.first_seen_at < bucket,
             SecDiscoveryEvent.created_at < bucket,
         )
+    if first_bucket is not None:
+        event_scope = (SecDiscoveryEvent.id.in_(first_bucket.event_ids),)
     plan = await session.scalar(
         select(MonitorPlan)
         .where(
@@ -289,6 +295,8 @@ async def prepare_durable_sec_research_batch(
     )
     if latest is None or (partial_refresh is not None and latest.id != snapshot_id):
         raise ValueError(INVALID)
+    if first_bucket is not None and latest.id != first_bucket.snapshot_id:
+        raise ValueError(INVALID)
     row, capture = await read_durable_index_capture(
         session, configured_exhibit_store(session), snapshot_id=latest.id, as_of=now
     )
@@ -302,7 +310,7 @@ async def prepare_durable_sec_research_batch(
                 SecDiscoveryEvent.account_id == account_id,
                 SecDiscoveryEvent.observation_receipt_id.is_(None),
                 SecDiscoveryEvent.instrument_id == rule.instrument_id,
-                *earlier_events,
+                *event_scope,
                 ~exists(
                     select(SecDiscoveryEventRevision.id).where(
                         SecDiscoveryEventRevision.event_id == SecDiscoveryEvent.id
@@ -367,6 +375,12 @@ async def prepare_durable_sec_research_batch(
             pending_batches.add(previous.batch_id)
         else:
             unsafe_events.add(previous.event_id)
+    if first_bucket is not None and (
+        pending_batches or any(binding.event_id in first_bucket.event_ids for binding in prior_rows)
+    ):
+        # Same-bucket preparation must never refreeze an existing batch or
+        # displace material preparation that might already be in flight.
+        raise ValueError("DURABLE_SEC_PENDING_EVENTS_DEFERRED")
     selected = []
     for event in events:
         prior = [binding for binding in prior_rows if binding.event_id == event.id]
@@ -433,6 +447,8 @@ async def prepare_durable_sec_research_batch(
     if not await disclosure_source_current(session, plan, published):
         raise ValueError("MONITOR_AWAITING_RECONCILIATION")
     if partial_refresh is not None and await _time(session) >= bucket + timedelta(minutes=5):
+        raise ValueError(INVALID)
+    if first_bucket is not None and await _time(session) >= first_bucket.deadline:
         raise ValueError(INVALID)
     now = published
     # Original source bytes may have taken time to read; recheck the publication cutoff.
@@ -554,6 +570,10 @@ async def prepare_durable_sec_research_batch(
             session, old_batch_id=old_batch_id, new_batch_id=batch.id, now=superseded_at
         )
     if partial_refresh is not None and await _time(session) >= bucket + timedelta(minutes=5):
+        raise ValueError(INVALID)
+    if first_bucket is not None and await _time(session) >= min(
+        first_bucket.deadline, plan.valid_until
+    ):
         raise ValueError(INVALID)
     return batch
 
