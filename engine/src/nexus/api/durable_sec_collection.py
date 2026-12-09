@@ -7,6 +7,7 @@ from uuid import UUID
 
 from sqlalchemy import literal_column, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement, TextClause
 
 from nexus.api.schemas.durable_sec import DurableSecCollectionView
 from nexus.domain.time import require_utc
@@ -121,6 +122,7 @@ async def _read_sec_collection(
             scheduled_at=scheduled, claimed_at=claim.occurred_at, finished_at=None, status="unknown"
         )
     )
+    operation_scope: tuple[ColumnElement[bool] | TextClause, ...]
     if scheduled_at is None:
         operation_scope = (
             AuditEvent.action.in_((CLAIM, RESULT)),
