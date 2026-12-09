@@ -25,7 +25,7 @@ from nexus.persistence.models.agents import (
 from nexus.persistence.models.paper import AgentPaperCycleEventRecord, AgentPaperCycleRecord
 from nexus.persistence.models.runtime import AuditEvent, Job, JobAttempt, JobLease
 from nexus.settings import EngineSettings
-from sqlalchemy import func, inspect, select
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 ACTION = "paper.synthesis.unknown_usage_accepted"
@@ -262,6 +262,15 @@ async def test_normal_cli_check_accept_replay_preserves_facts_and_releases_only_
                 now=scope["now"],
                 allow_scheduled_completion=True,
             )
+        async with sessions.begin() as session:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            assert (
+                await manual_request.inspect_recovery_terminal_holds(
+                    session, account_id=scope["account_id"], now=scope["now"], read_only=True
+                )
+                == ()
+            )
+            assert await _facts(session) == before and await _audit_count(session) == 1
         assert len(calls) == 1
     finally:
         await engine.dispose()
@@ -406,6 +415,12 @@ async def test_late_attempt_invalidates_acceptance_without_rewriting_it(
                 )
             )
             assert reserve.state == "reserved" and reserve.settled_usd is None
+        async with sessions.begin() as session:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            with pytest.raises(ValueError, match=BLOCKED):
+                await manual_request.inspect_recovery_terminal_holds(
+                    session, account_id=scope["account_id"], now=scope["now"], read_only=True
+                )
         assert len(calls) == 1
     finally:
         await engine.dispose()

@@ -436,6 +436,40 @@ async def test_cycle_reuses_only_absence_for_already_terminal_jobs(monkeypatch, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_prefetched_cycle_still_requires_exact_job_and_selected_closeout(
+    monkeypatch, duplicate
+):
+    from nexus.agents.research_stages import public
+
+    cycle_id, run_id = uuid4(), uuid4()
+    job = SimpleNamespace(id=uuid4(), payload={"run_id": str(run_id)})
+    stage_jobs = [(job, False)]
+    if duplicate:
+        stage_jobs.append((SimpleNamespace(payload=job.payload, job_type="unrelated"), True))
+    prefetched = SimpleNamespace(stage_jobs=stage_jobs)
+    session = SimpleNamespace(execute=AsyncMock())
+    monkeypatch.setattr(
+        public.manual_request,
+        "_legacy_require_cycle_jobs_settled",
+        AsyncMock(return_value={run_id}),
+    )
+    monkeypatch.setattr(public, "uses_current_stage_schema", AsyncMock(return_value=True))
+    selected = AsyncMock()
+    monkeypatch.setattr(public, "_selected_member_settled", selected)
+    kwargs = {"cycle_id": cycle_id, "now": datetime(2026, 11, 16, tzinfo=UTC)}
+    if duplicate:
+        with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
+            await public._cycle_settled(session, _terminal_runs=prefetched, **kwargs)
+        selected.assert_not_awaited()
+    else:
+        await public._cycle_settled(session, _terminal_runs=prefetched, **kwargs)
+        selected.assert_awaited_once()
+        assert selected.await_args.kwargs["member"].job_id == job.id
+    session.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("companion_selected", [False, True])
 async def test_zero_stage_requires_the_original_route_for_all_three_members(
     monkeypatch, companion_selected

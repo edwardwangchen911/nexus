@@ -21,6 +21,7 @@ from nexus.paper.history_seal import (
     ResearchProcessDiagnosticError,
     _row_hash,
     require_aapl_intake_processes_quiescent,
+    require_research_intake_processes_quiescent,
     require_research_processes_quiescent,
 )
 from nexus.paper.manual_entry import manual_host_scope
@@ -127,7 +128,22 @@ class PreparationCloseReceipt(BaseModel):
 
 def require_preparation_inspector_source(repo_root: Path, revision: str | None) -> Path:
     """Keep the executable inspector bound to the caller's original revision."""
-    script = repo_root / "scripts/macos/agent-paper-loop-service.py"
+    return _require_preparation_source(
+        repo_root, revision, "scripts/macos/agent-paper-loop-service.py"
+    )
+
+
+def require_synthesis_archive_sources(repo_root: Path, revision: str | None) -> None:
+    require_preparation_inspector_source(repo_root, revision)
+    for relative in (
+        "scripts/macos/agent-paper-recovery.py",
+        "scripts/macos/agent-paper-reconciliation.py",
+    ):
+        _require_preparation_source(repo_root, revision, relative)
+
+
+def _require_preparation_source(repo_root: Path, revision: str | None, relative: str) -> Path:
+    script = repo_root / relative
     try:
         if revision is None or script.is_symlink():
             raise PreparationCloseDiagnosticError(
@@ -139,7 +155,7 @@ def require_preparation_inspector_source(repo_root: Path, revision: str | None) 
                 "-C",
                 str(repo_root),
                 "show",
-                revision + ":scripts/macos/agent-paper-loop-service.py",
+                revision + ":" + relative,
             ],
             capture_output=True,
             timeout=5,
@@ -184,13 +200,12 @@ def preparation_service_control_lock(
         ) from None
 
 
-def require_preparation_producers_stopped(
+def require_preparation_host_stopped(
     repo_root: Path,
     env_file: Path,
     *,
     inspector_repo_root: Path | None = None,
     inspector_revision: str | None = None,
-    reviewed_aapl: bool = False,
 ) -> None:
     """Use the normal owner-aware status, never equate a stale heartbeat with exit."""
     if inspector_repo_root is not None:
@@ -232,8 +247,17 @@ def require_preparation_producers_stopped(
     # A normal stop unregisters the job; process quiescence is still required below.
     if status.get("status") not in {"inactive", "stopped"}:
         raise PreparationCloseDiagnosticError("host_status", "HOST_NOT_INACTIVE")
+
+
+def require_preparation_processes_quiescent(
+    *,
+    reviewed_aapl: bool = False,
+    native_synthesis_settings: EngineSettings | None = None,
+) -> None:
     try:
-        if reviewed_aapl:
+        if native_synthesis_settings is not None:
+            require_research_intake_processes_quiescent(native_synthesis_settings)
+        elif reviewed_aapl:
             require_aapl_intake_processes_quiescent()
         else:
             require_research_processes_quiescent()
@@ -252,6 +276,23 @@ def require_preparation_producers_stopped(
         raise PreparationCloseDiagnosticError(
             "research_processes", "QUIESCENCE_UNCONFIRMED"
         ) from None
+
+
+def require_preparation_producers_stopped(
+    repo_root: Path,
+    env_file: Path,
+    *,
+    inspector_repo_root: Path | None = None,
+    inspector_revision: str | None = None,
+    reviewed_aapl: bool = False,
+) -> None:
+    require_preparation_host_stopped(
+        repo_root,
+        env_file,
+        inspector_repo_root=inspector_repo_root,
+        inspector_revision=inspector_revision,
+    )
+    require_preparation_processes_quiescent(reviewed_aapl=reviewed_aapl)
 
 
 async def _proof(

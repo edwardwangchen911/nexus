@@ -112,13 +112,40 @@ test("restricted SEC discovery stays visible through a later failed collection",
   await page.goto(`/research/${instrumentId}?run_id=${runId}`);
   const region = page.getByRole("region", { name: "长期 SEC 公告发现" });
   await expect(region.getByText(/新公告 · 部分覆盖/)).toBeVisible();
-  await expect(region.getByText("仅记录公告发现，未触发通知或研究。")).toBeVisible();
+  await expect(region.getByText("已记录公告发现，未取得研究处理资格。")).toBeVisible();
   await page.getByRole("button", { name: "重新读取", exact: true }).click();
   await expect(region.getByText(/本轮 SEC 原件采集失败/)).toBeVisible();
   await expect(region.getByRole("heading", { name: "8-K · 0000123456-26-000099" })).toBeVisible();
   await expect(region.getByText(/完整覆盖区间未发现/)).toHaveCount(0);
   await expect(region.getByText("暂无可核验通知记录。")).toHaveCount(0);
   expect(methods).toEqual(["GET", "GET"]);
+});
+
+test("a published notice does not turn a read-only SEC observation into research", async ({ page }) => {
+  await installShellFixture(page);
+  await page.route(`**/api/v1/research-runs/${runId}`, (route) => route.fulfill({
+    json: researchEnvelope(researchData({
+      durable_disclosure: {
+        observed_at: decisionTime, rule_id: runId, state: "active", effective_at: decisionTime,
+        forms: ["8-K"], execution_locked: true, latest_check: null, event_count: 1, events: [{
+          event_id: runId, event_key: "sec:0000123456:0000123456-26-000099", form: "8-K",
+          accepted_at: decisionTime, first_seen_at: decisionTime, metadata_status: "recorded",
+          research_status: "observation_only",
+          notice: {
+            outbox_id: runId, attempt_count: 1, status: "published", server_result: "accepted",
+            failure_reason: null, attempted_at: decisionTime, finished_at: decisionTime,
+            device_result: "unknown",
+          },
+        }],
+      },
+    })),
+  }));
+  await page.goto(`/research/${instrumentId}?run_id=${runId}`);
+  const event = page.getByRole("region", { name: "长期 SEC 公告发现" }).getByRole("article");
+  await expect(event.getByText("已记录公告发现，未取得研究处理资格。")).toBeVisible();
+  await expect(event.getByText("已记录响应 · 1 次尝试")).toBeVisible();
+  await expect(event.getByText("Bark 已接受")).toBeVisible();
+  await expect(event.getByText("待核验", { exact: true })).toBeVisible();
 });
 
 test("the SEC page reads a separate human confirmation and preserves Bark's timeout", async ({ page }) => {

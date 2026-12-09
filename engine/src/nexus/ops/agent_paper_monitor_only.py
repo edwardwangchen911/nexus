@@ -20,6 +20,7 @@ from nexus.ops.monitor_disclosure_refresh import refresh_disclosure_observations
 from nexus.ops.preparation_diagnostics import exception_code
 from nexus.paper.host_probe_state import (
     MonitorReplacement,
+    confirm_monitor_synthesis_activation,
     latest_probe_state,
     publish_monitor_only_start,
 )
@@ -92,6 +93,7 @@ async def run_monitor_only(
     shutdown: asyncio.Event,
     wait_sleep: Callable[[float], Awaitable[None]],
     replacement: MonitorReplacement | None = None,
+    verify_synthesis_ancestry: Callable[[], None] | None = None,
 ) -> "AgentPaperLoopAction":
     from nexus.ops.agent_paper_loop import (
         AgentPaperLoopAction,
@@ -131,6 +133,12 @@ async def run_monitor_only(
     factory = session_factory(settings)
     expected = None
     first_seen_at = clock()
+
+    async def verify_ancestry() -> None:
+        if verify_synthesis_ancestry is None:
+            raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+        await asyncio.to_thread(verify_synthesis_ancestry)
+
     try:
         try:
             async with asyncio.timeout(15), factory.begin() as db:
@@ -155,6 +163,11 @@ async def run_monitor_only(
                     version=version,
                     operation_id=operation_id,
                     replacement=replacement,
+                    **(
+                        {"verify_synthesis_ancestry": verify_ancestry}
+                        if replacement is not None and replacement.synthesis_ancestry is not None
+                        else {}
+                    ),
                 )
         except Exception:
             if expected is None:
@@ -177,6 +190,8 @@ async def run_monitor_only(
                 or heartbeat.migration_head != CURRENT_MIGRATION_HEAD
             ):
                 raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+            if replacement is not None and replacement.synthesis_hold is not None:
+                await confirm_monitor_synthesis_activation(db, account_id, expected, replacement)
     finally:
         await factory.kw["bind"].dispose()
 
