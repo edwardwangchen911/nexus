@@ -1,5 +1,6 @@
 """Pure, immutable contracts; discovery grants neither notification nor research authority."""
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
@@ -23,6 +24,15 @@ DiscoveryReason = Literal[
     "DURABLE_SEC_COVERAGE_CONFLICT",
     "DURABLE_SEC_ACCEPTED_CUTOFF_UNPROVEN",
 ]
+
+
+@dataclass(frozen=True)
+class SecRefreshProof:
+    instrument_id: UUID
+    operation_id: UUID
+    receipt_id: UUID
+    snapshot_id: UUID
+    snapshot_hash: str
 
 
 class DurableSecPolicy(BaseModel):

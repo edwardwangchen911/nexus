@@ -12,7 +12,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexus.agents.research_maintenance import require_research_open
 from nexus.agents.research_usage import require_research_accounting_clear
 from nexus.domain.ids import new_uuid7
-from nexus.monitoring.durable_sec_host import current_identity, latest_capture
+from nexus.monitoring.durable_sec_contracts import SecRefreshProof
+from nexus.monitoring.durable_sec_host import (
+    _require_confirmed_refresh,
+    current_identity,
+    latest_capture,
+)
 from nexus.monitoring.durable_sec_research import verify_event_evidence
 from nexus.monitoring.durable_sec_storage import _lock, rule_state
 from nexus.monitoring.filing_archive import SOURCE as FILING_SOURCE
@@ -266,11 +271,17 @@ async def prepare_unbound_content(
     repo_root: Path,
     contact: str,
     deadline: float,
+    confirmed_refreshes: tuple[SecRefreshProof, ...] | None = None,
 ) -> dict[str, object]:
     """Use at most one remaining preparation interval, with no job or notification."""
     if settings.agent_paper_account_id is None or not settings.agent_paper_cycle_enabled:
         return {"status": "disabled", "provider_requests": 0}
     account = settings.agent_paper_account_id
+    confirmed = {proof.instrument_id: proof for proof in confirmed_refreshes or ()}
+    if confirmed_refreshes is not None and (
+        not confirmed or len(confirmed) != len(confirmed_refreshes)
+    ):
+        return {"status": "skipped", "provider_requests": 0}
     loop = asyncio.get_running_loop()
     if deadline - loop.time() < COLLECTION_SECONDS:
         return {"status": "skipped", "provider_requests": 0}
@@ -294,6 +305,8 @@ async def prepare_unbound_content(
                 if len(set(rules)) != 3:
                     raise ValueError(_BLOCKED)
                 query = _events(account, rules, policy.created_at, bucket)
+                if confirmed:
+                    query = query.where(SecDiscoveryEvent.instrument_id.in_(tuple(confirmed)))
                 candidate = None
                 for event in await db.scalars(
                     _without_attempts(query)
@@ -307,7 +320,10 @@ async def prepare_unbound_content(
                     except ValueError:
                         continue
                     if candidate is not None:
-                        break
+                        proof = confirmed.get(event.instrument_id)
+                        if proof is None or proof.snapshot_id == candidate.snapshot_id:
+                            break
+                        candidate = None
             if candidate is None:
                 return {"status": "empty", "provider_requests": 0}
             chosen = candidate
@@ -326,12 +342,20 @@ async def prepare_unbound_content(
                     raise ValueError(_BLOCKED)
                 return now, event
 
+            async def verify_confirmed(
+                db: AsyncSession, rule: SecMonitorRule, now: datetime
+            ) -> None:
+                proof = confirmed.get(rule.instrument_id)
+                if proof is not None:
+                    await _require_confirmed_refresh(db, rule, proof, bucket, now)
+
             async def authorize(db: AsyncSession) -> AutomaticFilingOrigin:
                 now, event = await pending_scope(db)
                 rule = await db.get(SecMonitorRule, event.rule_id)
                 if rule is None:
                     raise ValueError(_BLOCKED)
                 await _lock(db, rule)
+                await verify_confirmed(db, rule, now)
                 await require_research_accounting_clear(db)
                 if await _check_candidate(db, event, cutoff=policy.created_at, now=now) != chosen:
                     raise ValueError(_BLOCKED)
@@ -370,6 +394,7 @@ async def prepare_unbound_content(
                 await _lock(db, rule)
                 if await rule_state(db, rule) != "active":
                     raise ValueError(_BLOCKED)
+                await verify_confirmed(db, rule, now)
                 await require_research_accounting_clear(db)
                 latest = await latest_capture(db, rule, now)
                 if latest is None or latest.id != chosen.snapshot_id:

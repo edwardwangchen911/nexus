@@ -65,6 +65,7 @@ async def collect_fixture_filing(
     verify_transport_reuse=False,
     automatic_at=None,
     pause_after_request=None,
+    confirmed_refresh=None,
 ):
     import asyncio
 
@@ -126,6 +127,26 @@ async def collect_fixture_filing(
                 contact="fixture@example.invalid",
                 deadline=asyncio.get_running_loop().time() + 75,
             )
+            if confirmed_refresh is not None:
+                from dataclasses import replace
+
+                wrong_stock = replace(confirmed_refresh, instrument_id=uuid4())
+                wrong_receipt = replace(confirmed_refresh, receipt_id=uuid4())
+                assert await unbound_sec_content.prepare_unbound_content(
+                    settings, **inputs, confirmed_refreshes=(wrong_stock,)
+                ) == {"status": "empty", "provider_requests": 0}
+                assert await unbound_sec_content.prepare_unbound_content(
+                    settings, **inputs, confirmed_refreshes=(wrong_receipt,)
+                ) == {"status": "deferred", "provider_requests": 0}
+                assert not requested
+                factory = session_factory(settings)
+                try:
+                    async with factory() as db:
+                        key = event.event_key.removeprefix("sec:")
+                        assert await _read_record(db, CLAIM, key) is None
+                finally:
+                    await factory.kw["bind"].dispose()
+                inputs["confirmed_refreshes"] = (confirmed_refresh,)
             if pause_after_request is not None:
                 # The test revokes through the normal CLI while the outbound
                 # request is with the isolated SEC transport.
@@ -279,6 +300,7 @@ async def accept_fixture_notices(database_url, day, event_ids, *, event_at):
         "adopted_graphic",
         "collected",
         "automatic",
+        "automatic_partial",
         "automatic_pause_after_claim",
         "automatic_pause_before_import",
         "newer_failed_run",
@@ -302,6 +324,7 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
     }
     newer_failed_run = resolution in {"newer_failed_run", "newer_failed_run_after_claim"}
     automatic = resolution.startswith("automatic")
+    automatic_partial = resolution == "automatic_partial"
     pause_after_request = {
         "automatic_pause_after_claim": 1,
         "automatic_pause_before_import": 3,
@@ -483,7 +506,8 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 "agent_paper_cycle_enabled": True,
             }
         )
-        event_at = day - timedelta(minutes=4, seconds=50) if automatic else day
+        # Keep discovery in the previous bucket with time for the staged daily readback.
+        event_at = day - timedelta(minutes=2) if automatic else day
         if automatic:
             from nexus.ops.filing_collection_once import _record_values
             from nexus.ops.unbound_sec_content import POLICY
@@ -632,16 +656,69 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                     parser().parse_args(["prepare-sec-event-research", "--rule-id", str(rule.id)]),
                 )
             assert second_event is not None
+            capture_id = capture.id
+            confirmed_refresh = None
+            if automatic_partial:
+                from nexus.monitoring.durable_sec_contracts import SecRefreshProof
+                from nexus.ops import (
+                    durable_sec_index_local,
+                    monitor_disclosure_refresh,
+                    research_identity_local,
+                )
+
+                source_calls = []
+
+                def read_source(request):
+                    source_calls.append(request.url.path)
+                    if request.url.host == "www.sec.gov":
+                        return httpx.Response(200, content=directory)
+                    assert request.url.path == f"/submissions/CIK{rule.issuer_cik}.json"
+                    return httpx.Response(200, content=raw)
+
+                with monkeypatch.context() as source:
+                    source.setattr(research_identity_local, "datetime", WorkerClock)
+                    source.setattr(durable_sec_index_local, "_store", lambda *_: store)
+                    source.setattr(
+                        monitor_disclosure_refresh, "configured_exhibit_store", lambda _: store
+                    )
+                    source.setattr(
+                        monitor_disclosure_refresh,
+                        "_client",
+                        lambda: httpx.AsyncClient(transport=httpx.MockTransport(read_source)),
+                    )
+                    current_source = (
+                        await monitor_disclosure_refresh.refresh_disclosure_observations(
+                            settings,
+                            account_id=pointer.account_id,
+                            calendar_authority_id=CALENDAR_ID,
+                            scheduled_at=day,
+                            environment={"SEC_CONTACT": "fixture@example.invalid"},
+                            repo_root=tmp_path,
+                            only_instrument=rule.instrument_id,
+                        )
+                    )
+                assert current_source["status"] == "refreshed" and len(source_calls) == 2
+                (result,) = current_source["items"]
+                assert result["status"] == "refreshed"
+                capture_id = UUID(result["snapshot_id"])
+                confirmed_refresh = SecRefreshProof(
+                    rule.instrument_id,
+                    UUID(result["operation_id"]),
+                    UUID(result["receipt_id"]),
+                    capture_id,
+                    result["snapshot_hash"],
+                )
             imported = await collect_fixture_filing(
                 settings,
                 store,
-                capture.id,
+                capture_id,
                 event,
                 tmp_path,
                 monkeypatch,
                 verify_transport_reuse=not automatic,
                 automatic_at=day if automatic else None,
                 pause_after_request=pause_after_request,
+                confirmed_refresh=confirmed_refresh,
             )
             if pause_after_request is not None:
                 assert imported is None
@@ -834,6 +911,15 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                     context = DurableSecPendingContext.model_validate(paper["pending_durable_sec"])
                     first, second = context.events
                     assert first.capture_id == second.capture_id
+                    original_captures = {
+                        item.content.archive.index_snapshot_id for item in context.events
+                    }
+                    # The partial refresh reopens the previous filing with a new
+                    # capture. Its sibling still uses the original filing receipt.
+                    expected_captures = (
+                        {capture.id, capture_id} if automatic_partial else {capture.id}
+                    )
+                    assert original_captures == expected_captures
                     parse = Mock(wraps=durable_sec_index._parse_durable_rows)
                     read = AsyncMock(wraps=durable_sec_index_storage.read_durable_index_capture)
                     with monkeypatch.context() as proof_scope:
@@ -843,14 +929,14 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                         )
                         assert await validate_durable_sec_pending(db, context)
                         assert read.await_count == 2
-                        assert parse.call_count == 1
+                        assert parse.call_count == len(expected_captures)
 
                         wrong_hash = sha256((second.capture_hash + "wrong").encode()).hexdigest()
                         mismatched = second.model_copy(update={"capture_hash": wrong_hash})
                         changed = context.model_copy(update={"events": (first, mismatched)})
                         assert not await validate_durable_sec_pending(db, changed)
                         assert read.await_count == 4
-                        assert parse.call_count == 2
+                        assert parse.call_count == 2 * len(expected_captures)
             if resolution == "issue":
                 assert [x["event_key"] for x in paper["pending_durable_sec"]["issues"]] == [
                     f"sec:{rule.issuer_cik}:0000123456-26-000098"

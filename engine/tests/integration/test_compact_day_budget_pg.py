@@ -91,10 +91,12 @@ async def test_compact_natural_cycle_consumes_existing_legacy_day_protection(
     async def concurrent_downgrade(*args, **kwargs):
         await convert(*args, **kwargs)
         if not fenced:
-            with pytest.raises(DBAPIError, match="could not obtain lock"):
+            with pytest.raises(DBAPIError) as blocked:
                 await asyncio.to_thread(
                     command.downgrade, Config("engine/alembic.ini"), "0118_compact_sol_profile"
                 )
+            # PostgreSQL uses the same SQLSTATE for NOWAIT and a lock timeout.
+            assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
             fenced.append(True)
 
     if downgrade_race:
