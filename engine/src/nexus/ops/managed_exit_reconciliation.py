@@ -222,10 +222,13 @@ def read_clean_monitor_stop(
             proof is not None
             and len(history) >= 3
             and history[-3] == state["active_attempt"]
-            and manager.monitor_attempt_never_published(
-                repo_root, state, history[-2], manager.boot_id()
-            )
+            and history[-1] == pending
+            and history[-2].get("runtime_mode") == "monitor_only"
         ):
+            if not manager.monitor_attempt_never_published(
+                repo_root, state, history[-2], manager.boot_id()
+            ):
+                return None
             rejected_monitor = history[-2]["id"]
     if proof is None:
         return None

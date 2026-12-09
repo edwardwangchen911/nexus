@@ -1493,6 +1493,7 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         "version_update",
         "lost_start_confirmation",
         "changed_generation",
+        "second_version_update",
         "unknown",
         "other_boot",
         "other_config",
@@ -1571,7 +1572,8 @@ def test_unpublished_monitor_reapplies_original_stop(tmp_path, case):
     original_bytes, rejected_bytes = original.read_bytes(), receipt.read_bytes()
     if case != "other_boot":
         _executable(tmp_path / "bin/sysctl", f"print({state['boot']!r})\n")
-    if case in {"version_update", "lost_start_confirmation", "changed_generation"}:
+
+    def advance_checkout():
         subprocess.run(
             [
                 "git",
@@ -1588,6 +1590,27 @@ def test_unpublished_monitor_reapplies_original_stop(tmp_path, case):
             ],
             check=True,
         )
+
+    if case in {
+        "version_update",
+        "lost_start_confirmation",
+        "changed_generation",
+        "second_version_update",
+    }:
+        advance_checkout()
+    if case == "second_version_update":
+        intermediate = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+        ).strip()
+        state["monitor_recovery_target_update"] = {
+            "from_revision": state["revision"],
+            "to_revision": intermediate,
+            "pending_attempt": failed["id"],
+            "stop_digest": digest,
+        }
+        state["revision"] = intermediate
+        registry.write_text(json.dumps(state))
+        advance_checkout()
     if case == "changed_generation":
         engine = root / ".venv/bin/nexus-engine-agent-paper-loop"
         gate = "if {'--service-recovery-check','--service-research-only-check'} & set(sys.argv):"
@@ -1619,6 +1642,7 @@ def test_unpublished_monitor_reapplies_original_stop(tmp_path, case):
     action = (
         "recover" if case in {"known", "unknown", "other_boot", "live_pid", "paid"} else "start"
     )
+    registry_before = registry.read_bytes()
     result = _invoke(root, env, action, "--project-name", "nexus-fosun-live")
     after = json.loads(registry.read_text())
     assert original.read_bytes() == original_bytes and receipt.read_bytes() == rejected_bytes
@@ -1641,3 +1665,6 @@ def test_unpublished_monitor_reapplies_original_stop(tmp_path, case):
         assert not starts(root)
         assert after["attempt"] == failed
         assert after["revision"] == state["revision"]
+        if case == "second_version_update":
+            assert registry.read_bytes() == registry_before
+            assert json.loads(result.stdout)["error_code"] == "AGENT_PAPER_RECOVERY_BINDING_CHANGED"
