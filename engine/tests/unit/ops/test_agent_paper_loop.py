@@ -3203,6 +3203,140 @@ def test_host_suspend_reinspects_wall_clock_schedule_before_stale_monotonic_dead
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lease_delta", [None, -1, 40])
+async def test_resume_classifies_proved_settled_synthesis_output_failure(
+    monkeypatch, tmp_path, lease_delta
+):
+    from unittest.mock import AsyncMock
+
+    from nexus.paper.agent_cycle_models import AgentPaperCycleResult
+
+    cycle_id = UUID(int=41)
+    account_id = UUID(int=1)
+    settings = loop.EngineSettings()
+    result = AgentPaperCycleResult(
+        cycle_id=cycle_id,
+        status="unavailable",
+        result_code="PORTFOLIO_SYNTHESIS_UNAVAILABLE",
+        replayed=False,
+    )
+    resume = AsyncMock(return_value=result)
+    proof = settled_output_proof(NOW + timedelta(seconds=lease_delta)) if lease_delta else None
+    read = AsyncMock(return_value=proof)
+    monkeypatch.setattr(loop, "resolve_formal_host_cycle_profile", AsyncMock(return_value=True))
+    monkeypatch.setattr(loop, "resume_once", resume)
+    monkeypatch.setattr(loop, "read_settled_synthesis_failure", read)
+    execution = loop.execute_agent_paper_loop_action(
+        settings,
+        account_id=account_id,
+        repo_root=tmp_path,
+        action=A.RESUME,
+        snapshot=snapshot(
+            cycle_id=cycle_id, cycle_status="researching", research_job_status="succeeded"
+        ),
+    )
+    if lease_delta == -1:
+        assert await execution is None
+    elif lease_delta == 40:
+        with pytest.raises(loop.SettledSynthesisLeasePending) as pending:
+            await execution
+        assert pending.value.proof == proof
+    else:
+        with pytest.raises(loop.ClosedSynthesisTimeout, match="PORTFOLIO_SYNTHESIS_UNAVAILABLE"):
+            await execution
+    resume.assert_awaited_once()
+    read.assert_awaited_once_with(settings, account_id=account_id, cycle_id=cycle_id)
+
+
+def settled_output_proof(expiry):
+    from nexus.paper.synthesis_usage_acceptance import SettledSynthesisOutputFailure
+
+    return SettledSynthesisOutputFailure(
+        UUID(int=41), UUID(int=42), UUID(int=43), expiry, "b" * 64, NOW
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_stage", [None, "hold_write", "release_reproof"])
+async def test_settled_synthesis_keeps_same_heartbeat_without_dispatch(failed_stage):
+    proof = settled_output_proof(NOW + timedelta(seconds=40))
+    now = NOW
+    calls, pulses, ordinary, restricted, holds, releases = [], [], [], [], [], []
+
+    async def inspect():
+        assert not holds or releases == [proof.lease_expires_at]
+        return snapshot(
+            now=now,
+            cycle_id=proof.cycle_id,
+            cycle_status="unavailable" if releases else "researching",
+            cycle_slot_at=NOW,
+            research_job_status=None if releases else "succeeded",
+        )
+
+    async def execute(action, before):
+        calls.append((action, now))
+        assert len(calls) == 1
+        raise loop.SettledSynthesisLeasePending(proof)
+
+    async def record_hold(failure):
+        assert failure is proof
+        holds.append(now)
+        if failed_stage == "hold_write":
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+        return True
+
+    async def release():
+        releases.append(now)
+        assert not restricted
+        assert all(start <= NOW for start in ordinary)
+        if failed_stage == "release_reproof":
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+        return True
+
+    async def heartbeat(seen_at):
+        pulses.append(seen_at)
+
+    async def sleep(seconds):
+        nonlocal now
+        now += timedelta(seconds=seconds)
+
+    result = await loop.run_foreground_loop(
+        inspect=inspect,
+        execute=execute,
+        sleep=sleep,
+        heartbeat=heartbeat,
+        clock=lambda: now,
+        monotonic=lambda: (now - NOW).total_seconds(),
+        kick_monitor=ordinary.append,
+        kick_restricted_monitor=restricted.append,
+        record_settled_synthesis_hold=record_hold,
+        release_settled_synthesis_hold=release,
+        wake_for_pending_work=lambda: asyncio.sleep(0, result=False),
+        shutdown_requested=lambda: len(ordinary) > 1,
+    )
+
+    assert holds == [NOW] and restricted == []
+    assert A.RESUME == calls[0][0]
+    if failed_stage != "hold_write":
+        assert releases == [proof.lease_expires_at]
+        assert sorted({at for at in pulses if at <= proof.lease_expires_at}) == [
+            NOW,
+            NOW + timedelta(seconds=15),
+            NOW + timedelta(seconds=30),
+            proof.lease_expires_at,
+        ]
+    else:
+        assert releases == []
+    if failed_stage is None:
+        assert result == A.STOP_REQUESTED
+        assert calls == [(A.RESUME, NOW)]
+        assert ordinary == [NOW, proof.lease_expires_at + timedelta(seconds=15)]
+    else:
+        assert result == A.STOP_RESULT_UNKNOWN and len(calls) == 1
+        assert ordinary == [NOW]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("confirmed", [True, False])
 async def test_closed_synthesis_timeout_holds_dispatch_before_waiting_for_sec(confirmed):
     cycle_id = UUID(int=41)

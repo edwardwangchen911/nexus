@@ -567,3 +567,200 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
             publish_notice.assert_not_awaited()
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "commit_fault",
+    ["none", "wait_lost_ack", "wait_rollback", "release_lost_ack", "release_rollback"],
+)
+async def test_settled_synthesis_lease_hold_fences_all_dispatch_on_same_host(
+    migrated_database_url,
+    monkeypatch,
+    tmp_path,
+    commit_fault,
+):
+    from contextlib import asynccontextmanager
+    from dataclasses import replace
+    from datetime import datetime
+    from unittest.mock import AsyncMock
+
+    from nexus.paper import settled_synthesis_hold as settled
+    from nexus.paper.host_probe_state import (
+        RESEARCH_SCHEMA,
+        HostSendBlocked,
+        ResearchOnlyState,
+        SettledSynthesisResearchHold,
+        _append_bark_hold,
+        _store_state,
+        require_bark_sec_host_send,
+        require_bark_send,
+        require_host_send,
+        require_monitor_only_capture,
+    )
+    from nexus.paper.synthesis_usage_acceptance import SettledSynthesisOutputFailure
+
+    account, attempt = uuid4(), uuid4()
+    settings = EngineSettings(
+        database_url=migrated_database_url,
+        release_revision="a" * 40,
+        agent_paper_account_id=account,
+    )
+    worker = f"agent-paper-loop-{attempt}:manual:{manual_host_scope(settings)}"
+    version = MANUAL_HOST_PROTOCOL + "+" + "a" * 40
+    factory = session_factory(settings)
+    try:
+        async with factory.begin() as session:
+            now = await session.scalar(select(func.clock_timestamp()))
+            session.add(
+                WorkerHeartbeat(
+                    queue="agent_paper",
+                    worker_id=worker,
+                    process_version=version,
+                    migration_head=CURRENT_MIGRATION_HEAD,
+                    started_at=now,
+                    seen_at=now,
+                )
+            )
+            source = ResearchOnlyState(
+                worker=worker,
+                started=now.isoformat(),
+                version=version,
+                consecutive=0,
+                total=0,
+                reason="RESEARCH_ONLY_ACTIVE",
+                stage="research_only_startup",
+                stage_ms=0,
+                elapsed_ms=0,
+                operation_id=str(attempt),
+                recorded_at=now.isoformat(),
+                clean_stop="a" * 64,
+                source_hold="b" * 64,
+                sealed_history="c" * 64,
+                notifications_allowed=False,
+            )
+            await session.flush()
+            _append_bark_hold(session, account, attempt, source.sealed_history)
+            await _store_state(session, account, source, RESEARCH_SCHEMA, same=False)
+
+        class FaultedWrite:
+            def __init__(self, phase):
+                self.failure = commit_fault.removeprefix(phase + "_")
+                self.first = True
+
+            @asynccontextmanager
+            async def begin(self):
+                injecting, self.first = self.first, False
+                async with factory.begin() as session:
+                    yield session
+                    if injecting and self.failure == "rollback":
+                        raise OSError("synthetic failure before commit")
+                if injecting and self.failure == "lost_ack":
+                    raise OSError("synthetic lost acknowledgment after commit")
+
+        observed = now + timedelta(seconds=2)
+        expiry = observed + timedelta(seconds=40)
+        proof = SettledSynthesisOutputFailure(uuid4(), uuid4(), uuid4(), expiry, "e" * 64, observed)
+        with monkeypatch.context() as fault:
+            # The formal affected cycle is verified separately. Retain the actual
+            # SQL state, locks, heartbeat, audits and send gates in this test.
+            proof_reader = AsyncMock(return_value=proof)
+            fault.setattr(settled, "inspect_settled_synthesis_output_failure", proof_reader)
+
+            async def verified_time(session, state):
+                await settled._verified_host(
+                    session,
+                    worker=state.worker,
+                    started=datetime.fromisoformat(state.started),
+                    version=state.version,
+                )
+                return observed
+
+            fault.setattr(settled, "_verified_at", verified_time)
+            publish = settled.publish_settled_synthesis_wait(
+                FaultedWrite("wait"),
+                account_id=account,
+                operation_id=attempt,
+                worker=worker,
+                proof=proof,
+            )
+            if commit_fault == "wait_rollback":
+                with pytest.raises(ValueError, match="HOST_READ_PROBE"):
+                    await publish
+                async with factory.begin() as session:
+                    assert await latest_probe_state(session, account) == source
+                return
+            waiting = await publish
+            assert isinstance(waiting, SettledSynthesisResearchHold)
+            transport = AsyncMock()
+            async with factory.begin() as session:
+                assert await latest_probe_state(session, account) == waiting
+                for guard in (
+                    lambda: require_host_send(session, account, native_research=True),
+                    lambda: require_bark_send(session),
+                    lambda: require_bark_sec_host_send(
+                        session, account, research_operation_id=str(attempt)
+                    ),
+                ):
+                    with pytest.raises(HostSendBlocked):
+                        await guard()
+                        await transport()
+                with pytest.raises(ValueError, match="MANUAL_HOST_NOT_READY"):
+                    await require_monitor_only_capture(
+                        session, account, worker, expected_probe=waiting
+                    )
+            transport.assert_not_awaited()
+            assert not await settled.release_settled_synthesis_wait(
+                factory,
+                account_id=account,
+                waiting=waiting,
+                repo_root=tmp_path,
+            )
+            with pytest.raises(ValueError, match="HOST_READ_PROBE"):
+                await settled.publish_settled_synthesis_wait(
+                    factory,
+                    account_id=account,
+                    operation_id=attempt,
+                    worker=worker,
+                    proof=proof,
+                )
+            observed = expiry
+            proof_reader.return_value = replace(proof, observed_at=observed, fact_hash="f" * 64)
+            with pytest.raises(ValueError, match="HOST_READ_PROBE"):
+                await settled.release_settled_synthesis_wait(
+                    factory,
+                    account_id=account,
+                    waiting=waiting,
+                    repo_root=tmp_path,
+                )
+            proof_reader.return_value = replace(proof, observed_at=observed)
+            release = settled.release_settled_synthesis_wait(
+                FaultedWrite("release"),
+                account_id=account,
+                waiting=waiting,
+                repo_root=tmp_path,
+            )
+            if commit_fault == "release_rollback":
+                with pytest.raises(ValueError, match="HOST_READ_PROBE"):
+                    await release
+                async with factory.begin() as session:
+                    assert await latest_probe_state(session, account) == waiting
+                    with pytest.raises(HostSendBlocked):
+                        await require_host_send(session, account, native_research=True)
+                return
+            assert await release
+            async with factory.begin() as session:
+                continued = await latest_probe_state(session, account)
+                assert type(continued) is ResearchOnlyState
+                assert continued.operation_id == str(attempt)
+                assert continued.sealed_history == waiting.sealed_history
+                assert continued.total == waiting.total + 1 and not continued.consecutive
+                await require_host_send(session, account, native_research=True)
+                await require_bark_sec_host_send(
+                    session, account, research_operation_id=str(attempt)
+                )
+                with pytest.raises(HostSendBlocked):
+                    await require_bark_send(session)
+
+    finally:
+        await factory.kw["bind"].dispose()

@@ -29,6 +29,9 @@ DENY_SCHEMA = "host_read_probe_deny_v1"
 MONITOR_SCHEMA = "host_monitor_only_v1"
 RESEARCH_SCHEMA = "host_research_only_v1"
 SYNTHESIS_TIMEOUT_SCHEMA = "host_research_synth_timeout_v1"
+SETTLED_SYNTHESIS_SCHEMA = "host_research_synth_settled_v1"
+SETTLED_SYNTHESIS_REASON = "PORTFOLIO_SYNTHESIS_SETTLED_OUTPUT_FAILED"
+SETTLED_SYNTHESIS_RELEASED_STAGE = "settled_synthesis_released"
 BARK_HOLD_ROUTE = "agent-paper-bark-hold-v1"
 _SYNTHESIS_MONITOR_AUDIT = "paper.host.monitor_only_closed_synthesis"
 _SYNTHESIS_SUCCESSOR_AUDIT = "paper.host.monitor_only_synthesis_successor"
@@ -116,6 +119,14 @@ class SynthesisTimeoutResearchHold(ResearchOnlyState):
     proof_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class SettledSynthesisResearchHold(ResearchOnlyState):
+    reason: Literal["PORTFOLIO_SYNTHESIS_SETTLED_OUTPUT_FAILED"]
+    stage: Literal["settled_synthesis_lease"]
+    cycle_id: str
+    lease_expires_at: str
+    proof_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class MonitorSynthesisAncestry(NamedTuple):
     root_attempt: UUID
     root_worker: str
@@ -197,6 +208,19 @@ def _validated(record: IdempotencyRecord) -> ProbeState:
                 and expiry > recorded
             ):
                 raise ValueError(INVALID)
+        elif record.schema_version == SETTLED_SYNTHESIS_SCHEMA:
+            state = SettledSynthesisResearchHold.model_validate(record.response_payload)
+            recorded = datetime.fromisoformat(state.recorded_at)
+            expires = datetime.fromisoformat(state.lease_expires_at)
+            if (
+                state.consecutive != 1
+                or state.pause_outcome is not None
+                or any(str(UUID(value)) != value for value in (state.operation_id, state.cycle_id))
+                or not state.worker.startswith(f"agent-paper-loop-{state.operation_id}:manual:")
+                or any(value.utcoffset() != timedelta() for value in (recorded, expires))
+                or not datetime.fromisoformat(state.started) <= recorded < expires
+            ):
+                raise ValueError(INVALID)
         elif record.schema_version == RESEARCH_SCHEMA:
             if record.response_payload.get("reason") == SATURATION_REASON:
                 state = SaturatedResearchOnlyState.model_validate(record.response_payload)
@@ -217,6 +241,15 @@ def _validated(record: IdempotencyRecord) -> ProbeState:
                 or (
                     state.stage == "research_only_startup"
                     and (state.consecutive or state.total or state.reason != "RESEARCH_ONLY_ACTIVE")
+                )
+                or (
+                    state.stage == SETTLED_SYNTHESIS_RELEASED_STAGE
+                    and (
+                        state.consecutive != 0
+                        or state.total < 2
+                        or state.pause_outcome is not None
+                        or state.reason != SETTLED_SYNTHESIS_REASON
+                    )
                 )
                 or (
                     state.pause_outcome is None
@@ -241,10 +274,12 @@ def _validated(record: IdempotencyRecord) -> ProbeState:
     if (
         state.worker != record.idempotency_key
         or (
-            record.schema_version not in {MONITOR_SCHEMA, SYNTHESIS_TIMEOUT_SCHEMA}
+            record.schema_version
+            not in {MONITOR_SCHEMA, SYNTHESIS_TIMEOUT_SCHEMA, SETTLED_SYNTHESIS_SCHEMA}
             and state.stage not in STAGES
             and not (
-                record.schema_version == RESEARCH_SCHEMA and state.stage == "research_only_startup"
+                record.schema_version == RESEARCH_SCHEMA
+                and state.stage in {"research_only_startup", SETTLED_SYNTHESIS_RELEASED_STAGE}
             )
         )
         or (record.schema_version == SCHEMA and state.reason != "READ_PROBE_DEADLINE")
@@ -306,6 +341,10 @@ async def monitor_only_origin_hash(
         from nexus.paper.synthesis_live_hold import require_synthesis_hold_audit
 
         await require_synthesis_hold_audit(session, account_id, state)
+    if isinstance(state, SettledSynthesisResearchHold):
+        from nexus.paper.settled_synthesis_hold import require_settled_synthesis_wait
+
+        await require_settled_synthesis_wait(session, account_id, state)
     heartbeat = await session.scalar(
         select(WorkerHeartbeat).where(
             WorkerHeartbeat.queue == "agent_paper",
@@ -779,6 +818,10 @@ async def verify_research_only_binding(session: AsyncSession, state: ResearchOnl
         is not True
     ):
         raise ValueError(INVALID)
+    if state.stage == SETTLED_SYNTHESIS_RELEASED_STAGE:
+        from nexus.paper.settled_synthesis_hold import require_settled_synthesis_release
+
+        await require_settled_synthesis_release(session, state)
 
 
 async def require_saturation_audit(
@@ -820,7 +863,8 @@ async def publish_probe_state(
         DeniedProbeState
         | MonitorOnlyState
         | SaturatedResearchOnlyState
-        | SynthesisTimeoutResearchHold,
+        | SynthesisTimeoutResearchHold
+        | SettledSynthesisResearchHold,
     ):
         # A real pause or resume cannot overwrite a deny-only witness.
         raise ValueError(INVALID)
@@ -1202,6 +1246,7 @@ async def require_monitor_only_capture(
 
         if (
             not isinstance(state, ResearchOnlyState)
+            or isinstance(state, SettledSynthesisResearchHold)
             or state != expected_probe
             or state.worker != worker
             or not state.consecutive
@@ -1443,7 +1488,11 @@ async def publish_probe_denial(
     if (
         old != previous
         or isinstance(
-            old, DeniedProbeState | SaturatedResearchOnlyState | SynthesisTimeoutResearchHold
+            old,
+            DeniedProbeState
+            | SaturatedResearchOnlyState
+            | SynthesisTimeoutResearchHold
+            | SettledSynthesisResearchHold,
         )
         or (isinstance(old, ResearchOnlyState) and old.pause_outcome is not None)
     ):
