@@ -60,12 +60,33 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
   const protectedHeaders = createEngineHmacHeaders({ keyId: config.keyId, secret: config.secret, method, pathAndQuery: resolved.pathAndQuery, timestamp: Math.floor(Date.now() / 1000), nonce: uuidv7(), actorId: init.actor.userId, requestId: init.actor.requestId || uuidv7(), body });
   for (const name of Object.keys(protectedHeaders)) headers.delete(name);
   for (const [name, value] of Object.entries(protectedHeaders)) headers.set(name, value);
+
+  const researchDetail = method === "GET" && typeof target !== "string" && target.template === "/internal/v1/research-runs/{run_id}";
+  const started = researchDetail ? performance.now() : null;
+  let deadline: AbortSignal | undefined;
+  let upstreamStatus: number | null = null;
+  let result: EngineResponse<Path>;
   try {
-    const response = await fetch(resolved.url, { ...init, method, headers, body: body.byteLength ? body as unknown as BodyInit : undefined, redirect: "manual", signal: AbortSignal.any([init.signal, AbortSignal.timeout(timeoutForMethod(method))].filter(Boolean) as AbortSignal[]) });
-    return resolved.url.pathname === "/internal/v1/risk-audit/export"
+    deadline = AbortSignal.timeout(timeoutForMethod(method));
+    const response = await fetch(resolved.url, { ...init, method, headers, body: body.byteLength ? body as unknown as BodyInit : undefined, redirect: "manual", signal: AbortSignal.any(init.signal ? [init.signal, deadline] : [deadline]) });
+    upstreamStatus = response.status;
+    result = resolved.url.pathname === "/internal/v1/risk-audit/export"
       ? await sanitizeAuditExportResponse<Path>(response, resolved.url.toString(), resolved.url.pathname, method)
       : await sanitizeEngineResponse<Path>(response, resolved.url.toString(), resolved.url.pathname, method);
-  } catch { return internalFailure<Path>(); }
+  } catch { result = internalFailure<Path>(); }
+
+  if (started !== null && result.status >= 500) {
+    let phase = upstreamStatus === null ? "transport" : "response";
+    if (deadline?.aborted) phase = "deadline";
+    else if (init.signal?.aborted) phase = "caller_cancelled";
+    console.warn(JSON.stringify({
+      event: "nexus_research_detail_read_failed",
+      phase,
+      elapsed_ms: Math.round(performance.now() - started),
+      upstream_status: upstreamStatus,
+    }));
+  }
+  return result;
 }
 
 export async function sanitizeEngineResponse<Path extends InternalPath>(
