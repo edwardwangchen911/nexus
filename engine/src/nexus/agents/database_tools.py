@@ -411,7 +411,10 @@ class _BoundDatabaseExecutors:
                 pass
             else:
                 if target.next_market_open_at > self._decision_time:
-                    result = {**result, DISCLOSURE_REVIEW_TARGET: target.model_dump(mode="json")}
+                    result = {
+                        **result,
+                        DISCLOSURE_REVIEW_TARGET: target.model_dump(mode="json", exclude_none=True),
+                    }
         if monitor_context is not None:
             from nexus.monitoring.mixed_context import MixedMonitorContext, model_view
 
