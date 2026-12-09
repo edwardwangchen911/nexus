@@ -46,7 +46,7 @@ async def test_compact_independent_three_stock_settlement_and_next_admission(
     migrated_database_url, tmp_path, monkeypatch, compact_registration, audit_veto
 ):
     await cases.test_normal_worker_sends_native_sol_three_stages_and_settles_original_price(
-        migrated_database_url, tmp_path, monkeypatch, audit_veto
+        migrated_database_url, tmp_path, monkeypatch, audit_veto, expired=False
     )
 
 
@@ -105,7 +105,7 @@ async def test_compact_single_request_cannot_spend_natural_slot_protection(
         test_new_request_cannot_spend_remaining_natural_obligations as scenario,
     )
 
-    await scenario(migrated_database_url, tmp_path, monkeypatch, capsys)
+    await scenario(migrated_database_url, tmp_path, monkeypatch, capsys, aged_price=False)
 
 
 @pytest.mark.asyncio
