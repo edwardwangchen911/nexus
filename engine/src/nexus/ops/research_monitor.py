@@ -239,6 +239,84 @@ async def refresh_host_observations(
     )
 
 
+def _confirmed_sec_refreshes(result: dict[str, object]) -> tuple[SecRefreshProof, ...]:
+    items = result.get("items")
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise ValueError("SEC_RESEARCH_REFRESH_RECEIPT_INVALID")
+    return tuple(
+        SecRefreshProof(
+            instrument_id=UUID(item["instrument_id"]),
+            operation_id=UUID(item["operation_id"]),
+            receipt_id=UUID(item["receipt_id"]),
+            snapshot_id=UUID(item["snapshot_id"]),
+            snapshot_hash=item["snapshot_hash"],
+        )
+        for item in items
+        if item["status"] == "refreshed" and "receipt_id" in item
+    )
+
+
+async def prepare_host_first_bucket_research(
+    settings: EngineSettings,
+    *,
+    account_id: UUID,
+    calendar_authority_id: UUID,
+    scheduled_at: datetime,
+    repo_root: Path,
+    env_file: Path | None,
+    observations: object,
+) -> None:
+    """Offer one preparation after a successful ordinary scan and exact collection."""
+    if not isinstance(observations, dict) or observations.get("status") != "refreshed":
+        return
+    sources = observations.get("sources")
+    disclosure = sources.get("disclosure") if isinstance(sources, dict) else None
+    if not isinstance(disclosure, dict) or disclosure.get("status") != "refreshed":
+        return
+    bridge = disclosure.get("research_bridge")
+    if not isinstance(bridge, dict) or bridge.get("status") != "prepared":
+        return
+    earlier = bridge.get("items")
+    if not isinstance(earlier, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("instrument_id"), str)
+        for item in earlier
+    ):
+        return
+    filing = observations.get("unbound_filing_content")
+    if filing is not None and (
+        not isinstance(filing, dict) or filing.get("status") not in {"disabled", "skipped", "empty"}
+    ):
+        return
+    excluded = {item["instrument_id"] for item in earlier}
+    proofs = tuple(
+        proof
+        for proof in _confirmed_sec_refreshes(disclosure)
+        if str(proof.instrument_id) not in excluded
+    )
+    if not proofs:
+        return
+    current = await load_host_settings(
+        settings,
+        account_id=account_id,
+        calendar_authority_id=calendar_authority_id,
+        repo_root=repo_root,
+        env_file=env_file,
+    )
+    from nexus.monitoring.durable_sec_host import prepare_first_bucket_research
+    from nexus.ops.agent_paper_formal import require_formal_host_configuration_match
+
+    require_formal_host_configuration_match(settings, current)
+    if settings.agent_paper_candidate_batch_id != current.agent_paper_candidate_batch_id:
+        raise ValueError("MONITOR_HOST_SCOPE_CHANGED")
+    await prepare_first_bucket_research(
+        current,
+        account_id=account_id,
+        calendar_authority_id=calendar_authority_id,
+        scheduled_at=scheduled_at,
+        proofs=proofs,
+    )
+
+
 def _candidate_deadline(preparation: float, bucket: float, now: float) -> float | None:
     from nexus.ops.sec_atom_candidates import REQUEST_TIMEOUT_SECONDS
 
@@ -398,20 +476,7 @@ async def refresh_configured_observations(
                 from nexus.monitoring.durable_sec_host import prepare_registered_research
 
                 if status == "partial":
-                    items = results[source]["items"]
-                    if not isinstance(items, list):
-                        raise ValueError("SEC_RESEARCH_REFRESH_RECEIPT_INVALID")
-                    receipts = tuple(
-                        SecRefreshProof(
-                            instrument_id=UUID(item["instrument_id"]),
-                            operation_id=UUID(item["operation_id"]),
-                            receipt_id=UUID(item["receipt_id"]),
-                            snapshot_id=UUID(item["snapshot_id"]),
-                            snapshot_hash=item["snapshot_hash"],
-                        )
-                        for item in items
-                        if item["status"] == "refreshed" and "receipt_id" in item
-                    )
+                    receipts = _confirmed_sec_refreshes(results[source])
                 bridge = await prepare_registered_research(
                     settings,
                     account_id=settings.agent_paper_account_id,

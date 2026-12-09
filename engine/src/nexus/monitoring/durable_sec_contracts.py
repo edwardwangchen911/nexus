@@ -65,6 +65,13 @@ class DurableSecPolicy(BaseModel):
         return tuple(sorted(value))
 
 
+@dataclass(frozen=True)
+class SecFirstBucketDiscovery:
+    snapshot_id: UUID
+    event_ids: tuple[UUID, ...]
+    deadline: datetime
+
+
 class DiscoveryEvent(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
