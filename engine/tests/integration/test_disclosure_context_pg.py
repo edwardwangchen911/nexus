@@ -11,6 +11,7 @@ from nexus.monitoring.disclosure_context import (
     freeze_disclosure_baseline,
     validate_disclosure_baseline,
 )
+from nexus.monitoring.sec_index_reader import read_monitor_index
 from nexus.ops.sec_index_local import import_index
 from nexus.persistence.models.data import DataArtifact, DataSnapshot
 from nexus.persistence.models.market import Instrument, InstrumentAlias
@@ -177,6 +178,14 @@ async def test_baseline_checks_original_observation_in_one_registration_read(
             # Prove the observed-time gate on an in-memory pending change. The
             # immutable archive remains untouched, including during rollback.
             with session.no_autoflush:
+                with pytest.raises(ValueError, match="^SEC_BASELINE_INVALID$"):
+                    await read_monitor_index(
+                        session,
+                        store,
+                        snapshot_id=snapshot_id,
+                        as_of=cutoff,
+                        for_frozen_baseline=True,
+                    )
                 assert not await validate_disclosure_baseline(session, frozen)
     finally:
         await engine.dispose()
