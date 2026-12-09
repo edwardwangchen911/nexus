@@ -174,6 +174,7 @@ async def read_durable_index_capture(
     *,
     snapshot_id: UUID,
     as_of: datetime,
+    require_originals_observed_by_as_of: bool = False,
     coverage_details_out: dict[str, object] | None = None,
 ) -> tuple[DataSnapshot, DurableIndexCapture]:
     as_of = require_utc(as_of)
@@ -192,7 +193,7 @@ async def read_durable_index_capture(
     # These rows are immutable in storage. Fetch only scalars so the fast path
     # does not populate the caller's identity map or change get/autoflush behavior.
     artifact_values: dict[
-        UUID, Row[tuple[UUID, str, str, str, int, datetime, datetime, datetime]]
+        UUID, Row[tuple[UUID, str, str, str, int, datetime, datetime, datetime, datetime]]
     ] = {}
     keys = [
         session.identity_key(DataArtifact, binding.artifact_id) for binding in capture.originals
@@ -215,12 +216,15 @@ async def read_durable_index_capture(
                     DataArtifact.created_at,
                     DataArtifact.available_at,
                     DataArtifact.received_at,
+                    DataArtifact.observed_at,
                 ).where(DataArtifact.id.in_([binding.artifact_id for binding in capture.originals]))
             )
         }
     for binding in capture.originals:
         artifact: (
-            DataArtifact | Row[tuple[UUID, str, str, str, int, datetime, datetime, datetime]] | None
+            DataArtifact
+            | Row[tuple[UUID, str, str, str, int, datetime, datetime, datetime, datetime]]
+            | None
         )
         # A store read awaits caller code; re-check state on every iteration.
         if (
@@ -240,6 +244,7 @@ async def read_durable_index_capture(
             != (binding.uri, binding.sha256, binding.byte_size)
             or max(artifact.created_at, artifact.available_at, artifact.received_at)
             > row.available_at
+            or (require_originals_observed_by_as_of and artifact.observed_at > as_of)
         ):
             raise ValueError("SEC_INDEX_ARTIFACT_INVALID")
         originals.append(await _original(store, binding))
