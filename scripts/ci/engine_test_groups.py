@@ -230,7 +230,7 @@ PG_SPLITS = (
     "engine/tests/integration/test_monitor_batches_pg.py",
     "engine/tests/integration/test_monitor_daily_v2_native_pg.py",
     "engine/tests/integration/test_monitor_mixed_host_pg.py",
-    "engine/tests/integration/test_monitor_validation_work_pg.py",
+    "engine/tests/integration/test_platform_execution_pg.py",
 )
 MERGE_GROUPS = ("fast", "pg-a", "pg-b", "pg-c", "pg-d", "pg-e", "pg-f", "pg-g")
 

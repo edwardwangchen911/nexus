@@ -72,7 +72,7 @@ class DiskEvidence:
 
 async def child_main(root, at, signal_stop=True):
     from integration.test_schwab_market_stream_import import CREDENTIALS, Socket, _frames
-    from nexus.agents import codex_staged
+    from nexus.agents import codex_staged, platform_native
     from nexus.market import object_store
     from nexus.monitoring import disclosure_context, disclosure_observations, filing_archive
     from nexus.ops import monitor_disclosure_refresh, research_identity_local, schwab_market_stream
@@ -181,7 +181,11 @@ async def child_main(root, at, signal_stop=True):
     async def forbidden_model(*args, **kwargs):
         raise AssertionError("unexpected model invocation in host reconstruction")
 
+    def forbidden_responses_client():
+        raise AssertionError("unexpected Responses client in host reconstruction")
+
     codex_staged.invoke_codex = forbidden_model
+    platform_native.native_http_client = forbidden_responses_client
     errors = []
     native_prepare = research_monitor.refresh_host_observations
 
@@ -388,11 +392,10 @@ async def assert_reconstruction(
         rows = await run_process(settings, root, captured["clock"][0])
         assert rows[-1]["action"] == loop.AgentPaperLoopAction.STOP_REQUESTED.value, rows
         assert rows[0]["result"]["model_requests"] == 0
-        # The parent already made its second normal observe/scan: its newer SEC
-        # capture is false while the original stale-index unknown remains saved.
-        assert rows[0]["result"]["false"] == 2
-        assert rows[0]["result"]["unknown"] == 2
-        assert rows[0]["result"]["checks"] == 4
+        # The parent fixture already saved three price checks and one legacy SEC
+        # check with complete fixture coverage and no match in this bucket.
+        result = rows[0]["result"]
+        assert (result["checks"], result["false"], result["unknown"]) == (4, 4, 0), result
         assert rows[0]["result"].get("new_triggers", 0) == 0
         assert rows[0]["result"].get("notifications", 0) == 0
         assert rows[-1]["source_calls"] == [0, 0], rows

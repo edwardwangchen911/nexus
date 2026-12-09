@@ -1,11 +1,15 @@
 """Explicit exit reconciliation never changes an old activation or starts work."""
 
 import json
+import runpy
 import shutil
 import subprocess
 import sys
 import sysconfig
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -18,8 +22,8 @@ from unit.ops.test_agent_paper_recovery_control import (
 )
 
 
-def ended_activated_host(tmp_path, *, schema=CURRENT_MIGRATION_HEAD):
-    root, env = recovery_root(tmp_path, schema=schema)
+def ended_activated_host(tmp_path, *, schema=CURRENT_MIGRATION_HEAD, scope_hash=None):
+    root, env = recovery_root(tmp_path, schema=schema, scope_hash=scope_hash)
     (root / ".venv/bin/python3").symlink_to(Path(sys.executable).resolve())
     source = Path(__file__).resolve().parents[4]
     shutil.copy2(source / "scripts/macos/agent-paper-reconciliation.py", root / "scripts/macos")
@@ -240,6 +244,152 @@ def test_research_exit_proof_binds_original_timestamp_and_forbids_paid_start(tmp
     assert starts(root) == []
 
 
+@pytest.mark.parametrize(
+    "wrong", ["old_version", "missing_root", "duplicate_identity", "paid_ready"]
+)
+def test_synthesis_successor_proof_cannot_be_downgraded_or_enable_paid_work(wrong):
+    source = Path(__file__).resolve().parents[4]
+    helper = runpy.run_path(str(source / "scripts/macos/agent-paper-reconciliation.py"))
+    proof = {
+        "version": 7,
+        "historical_effects": "not_determined",
+        "business_disposition": "unchanged",
+        "execution_locked": True,
+        "replay_authorized": False,
+        "capture": {
+            "producer": {
+                "active_attempt": {"runtime_mode": "monitor_only"},
+                "schema": CURRENT_MIGRATION_HEAD,
+            },
+            "exit_code": 1,
+            "reconciliation_revision": "a" * 40,
+        },
+        "observed_readiness": {
+            "status": "monitor_only",
+            "paid_dispatch_ready": False,
+            "migration_head": CURRENT_MIGRATION_HEAD,
+            "blocking_codes": [],
+            "execution_locked": True,
+            "external_requests": 0,
+        },
+        "monitor_only_origin": "b" * 64,
+        "monitor_synthesis_successor": {
+            "exit_at": 1700000000.0,
+            "first_activation": str(UUID(int=1)),
+            "root_attempt": str(UUID(int=2)),
+            "root_digest": "c" * 64,
+        },
+    }
+    assert helper["_target"](proof) is None
+    if wrong == "old_version":
+        proof["version"] = 5
+    elif wrong == "missing_root":
+        del proof["monitor_synthesis_successor"]
+    elif wrong == "duplicate_identity":
+        proof["monitor_synthesis_successor"]["root_attempt"] = str(UUID(int=1))
+    else:
+        proof["observed_readiness"]["paid_dispatch_ready"] = True
+    with pytest.raises(ValueError, match="PROOF_INVALID"):
+        helper["_target"](proof)
+
+
+@pytest.mark.parametrize("version", [5, 99])
+def test_reconcile_rejects_unsupported_archived_successor(tmp_path, monkeypatch, version):
+    from nexus.ops import managed_exit_reconciliation as command
+    from nexus.settings import AgentRuntimeMode
+
+    source = Path(__file__).resolve().parents[4]
+    script = runpy.run_path(str(source / "scripts/macos/agent-paper-reconciliation.py"))
+    directory = tmp_path / ".secrets/nexus-agent-paper"
+    directory.mkdir(parents=True, mode=0o700)
+    predecessor = str(UUID(int=1))
+    attempt_id = str(UUID(int=2))
+    archive_path = script["_proof_path"](tmp_path, predecessor)
+    script["_publish"](
+        archive_path,
+        {
+            "version": version,
+            "historical_effects": "not_determined",
+            "business_disposition": "unchanged",
+            "execution_locked": True,
+            "replay_authorized": False,
+            "monitor_synthesis_successor": {},
+            "capture": {
+                "producer": {
+                    "active_attempt": {"runtime_mode": "monitor_only"},
+                    "schema": CURRENT_MIGRATION_HEAD,
+                },
+                "exit_code": 1,
+                "reconciliation_revision": "a" * 40,
+            },
+            "observed_readiness": {
+                "status": "monitor_only",
+                "paid_dispatch_ready": False,
+                "migration_head": CURRENT_MIGRATION_HEAD,
+                "blocking_codes": [],
+                "execution_locked": True,
+                "external_requests": 0,
+            },
+            "monitor_only_origin": "b" * 64,
+        },
+    )
+    _, digest = script["_read"](archive_path)
+    attempt = {
+        "id": attempt_id,
+        "runtime_mode": "monitor_only",
+        "exit_reconciliation_sha256": digest,
+    }
+    receipt_path = directory / f"recovery-activation-{attempt_id}.json"
+    script["_publish"](receipt_path, {"phase": "exited", "reason": "unclassified"})
+    _, receipt_sha = script["_read"](receipt_path)
+    state = {
+        "active_attempt": attempt,
+        "boot": str(UUID(int=3)),
+        "exit_reconciliation_history": [
+            {"attempt_id": predecessor, "consumed_by": attempt_id, "evidence_sha256": digest}
+        ],
+    }
+    capture = {
+        "producer": {
+            "active_attempt": attempt,
+            "schema": CURRENT_MIGRATION_HEAD,
+            "receipt_sha256": receipt_sha,
+        },
+        "exit_code": 1,
+        "reconciliation_revision": "a" * 40,
+    }
+    helper = SimpleNamespace(
+        capture_exit=lambda *_: capture,
+        monitor_replacement_exited_at=script["monitor_replacement_exited_at"],
+        synthesis_successor=script["synthesis_successor"],
+        SAFE_CODES=script["SAFE_CODES"],
+    )
+    service = SimpleNamespace(
+        _reconciliation_module=lambda: helper,
+        _recovery_module=lambda: SimpleNamespace(read=lambda _: state),
+        _service_control_lock=nullcontext,
+    )
+    monkeypatch.setattr(command, "_load_service", lambda _: service)
+    monkeypatch.setattr(command.agent_paper_loop, "acquire_agent_paper_lock", nullcontext)
+
+    def reached_business_gate(*_args, **_kwargs):
+        pytest.fail("invalid archive reached ordinary recovery")
+
+    monkeypatch.setattr(
+        command.recovery, "require_monitor_replacement_process_quiescence", reached_business_gate
+    )
+    result = command.reconcile_managed_exit(
+        SimpleNamespace(agent_runtime_mode=AgentRuntimeMode.RESPONSES, release_revision="a" * 40),
+        repo_root=tmp_path,
+        env_file=tmp_path / "unused",
+        project="nexus-fosun-live",
+        check_only=True,
+    )
+    assert result["blocking_codes"] == ["AGENT_PAPER_EXIT_RECONCILIATION_PROOF_INVALID"]
+    assert result["external_requests"] == 0
+    assert not script["_proof_path"](tmp_path, attempt_id).exists()
+
+
 def test_apply_is_immutable_and_explicit_enable_consumes_once(tmp_path):
     root, env, state_path, receipt_path = ended_activated_host(tmp_path)
     original_activation = receipt_path.read_bytes()
@@ -392,7 +542,9 @@ def test_child_activation_rechecks_consumed_original_proof(tmp_path, monkeypatch
         guard._validate(config)
 
 
-def test_orphan_proof_requires_revalidation_before_pointer_link(tmp_path, monkeypatch):
+def test_orphan_proof_requires_revalidation_before_pointer_link(
+    tmp_path, monkeypatch, *, target_schema=None
+):
     import importlib.util
 
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -414,7 +566,7 @@ def test_orphan_proof_requires_revalidation_before_pointer_link(tmp_path, monkey
         "blocking_codes": [],
         "execution_locked": True,
         "external_requests": 0,
-        "migration_head": CURRENT_MIGRATION_HEAD,
+        "migration_head": CURRENT_MIGRATION_HEAD if target_schema is None else target_schema,
         "scope_hash": "a" * 64,
         "checked_at": "2026-10-27T14:00:00Z",
     }

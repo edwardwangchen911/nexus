@@ -12,13 +12,15 @@ from nexus.audit.service import append_audit_event
 from nexus.market.current_identity import SOURCE as IDENTITY_SOURCE
 from nexus.market.current_identity import identity_parse_scope
 from nexus.market.current_listing_revision import SOURCE as LISTING_SOURCE
-from nexus.market.object_store import ProviderObjectIOUnavailable
+from nexus.market.object_store import ObjectIOSlotUnavailable, ProviderObjectIOUnavailable
 from nexus.monitoring.durable_sec_storage import (
     _lock,
+    _publish_discovery_notice,
     _record_discovery_facts,
     record_discovery,
     rule_state,
 )
+from nexus.notifications.bark_sec_permits import read_observation_enable
 from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.monitoring import MonitorIncrement
 from nexus.persistence.models.runtime import AuditEvent
@@ -181,7 +183,8 @@ async def claim_refresh(
                 # A new bucket may collect new originals through the normal once gate.
                 pass
     except ProviderObjectIOUnavailable as error:
-        if restricted_scope is not None:
+        # A slot rejection starts no object reader. A deadline can leave one running.
+        if restricted_scope is not None and not isinstance(error, ObjectIOSlotUnavailable):
             raise
         # The issuer's read failed before this transaction could claim a collect.
         _report_refresh_failure(scheduled, "claim", error)
@@ -323,7 +326,12 @@ async def record_restricted_discovery(
                 capture_id = snapshot.id
         elif status != "failed" or receipt.payload.get("reason") != "SEC_INDEX_REFRESH_FAILED":
             raise ValueError("SEC_OBSERVATION_RECEIPT_INVALID")
-        check, _ = await _record_discovery_facts(
+        enable = (
+            await read_observation_enable(session, rule.id)
+            if capture_id is not None and expected_probe is None
+            else None
+        )
+        check, discovered = await _record_discovery_facts(
             session,
             account_id=account_id,
             rule_id=rule.id,
@@ -331,6 +339,9 @@ async def record_restricted_discovery(
             scheduled_at=scheduled_at,
             receipt=receipt,
         )
+        if enable is not None:
+            for event in discovered:
+                await _publish_discovery_notice(session, event, observation=(check, enable))
     return check
 
 
