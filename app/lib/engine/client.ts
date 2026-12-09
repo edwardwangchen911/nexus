@@ -45,6 +45,7 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
     headers.set("X-Nexus-Monitor-View", "1");
     if (method === "GET") {
       headers.set("X-Nexus-SEC-Notice-View", "1");
+      headers.set("X-Nexus-SEC-Notice-Permit-View", "1");
       headers.set("X-Nexus-SEC-Notice-Closeout-View", "1");
       headers.set("X-Nexus-SEC-Handset-View", "1");
       headers.set("X-Nexus-SEC-Research-View", "1");
@@ -56,6 +57,9 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
       headers.set("X-Nexus-Daily-SEC-Input-View", "1");
       headers.set("X-Nexus-Daily-SEC-Review-View", "1");
     }
+  }
+  if (method === "GET" && /^\/internal\/v1\/paper\/management\/cycles\/[^/?]+$/.test(resolved.pathAndQuery)) {
+    headers.set("X-Nexus-Synthesis-Reservation-View", "1");
   }
   const protectedHeaders = createEngineHmacHeaders({ keyId: config.keyId, secret: config.secret, method, pathAndQuery: resolved.pathAndQuery, timestamp: Math.floor(Date.now() / 1000), nonce: uuidv7(), actorId: init.actor.userId, requestId: init.actor.requestId || uuidv7(), body });
   for (const name of Object.keys(protectedHeaders)) headers.delete(name);

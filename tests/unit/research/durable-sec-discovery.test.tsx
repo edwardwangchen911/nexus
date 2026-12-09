@@ -84,6 +84,18 @@ describe("durable SEC discovery facts", () => {
     render(<DurableSecDiscovery discovery={view} />);
     expect(screen.getByText("暂无可核验通知记录。")).toBeVisible();
   });
+  it("distinguishes an unavailable notification permit readback from an inactive permit", () => {
+    const { rerender } = render(<DurableSecDiscovery discovery={view} />);
+    expect(screen.queryByText("SEC 公告推送许可")).not.toBeInTheDocument();
+    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: null }} />);
+    expect(screen.getByText("许可状态待核验")).toBeVisible();
+    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { expires_at: null } }} />);
+    expect(screen.getByText("当前无有效许可")).toBeVisible();
+    const expiresAt = "2026-11-17T05:00:00Z";
+    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { expires_at: expiresAt } }} />);
+    expect(screen.getByText(/许可有效至/).querySelector("time")).toHaveAttribute("datetime", expiresAt);
+  });
+
   it("explains unread history separately from bad rows without inventing a negative", () => {
     render(<DurableSecDiscovery discovery={{ ...view, latest_check: { ...view.latest_check!, result: "unknown", reason: "coverage_incomplete", coverage_details: { unread_history_files: 1, invalid_rows: 0, coverage_start_known: true } } }} />);
     expect(screen.getByText(/另有 1 份历史分片未纳入本次核验/)).toBeVisible();

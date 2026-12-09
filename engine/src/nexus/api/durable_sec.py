@@ -16,6 +16,7 @@ from nexus.api.schemas.durable_sec import (
     DurableSecCollectionView,
     DurableSecEventView,
     DurableSecHandsetReceiptView,
+    DurableSecNoticePermitView,
     DurableSecNoticeView,
     DurableSecPreparationRejection,
     DurableSecResearchStatus,
@@ -31,6 +32,7 @@ from nexus.monitoring.durable_sec_daily_contracts import (
 )
 from nexus.monitoring.durable_sec_refreeze import ACTION as REFREEZE_ACTION
 from nexus.monitoring.durable_sec_refreeze import SCHEMA as REFREEZE_SCHEMA
+from nexus.notifications.bark_sec_permits import read_active_permit
 from nexus.notifications.durable_sec import DURABLE_SEC_EVENT, DurableSecNotification
 from nexus.notifications.handset_receipts import eligible_attempt, read_handset_confirmation
 from nexus.outbox.failure import FailureReason, read_delivery_failure
@@ -796,6 +798,7 @@ async def read_durable_sec_view(
     *,
     now: datetime,
     include_notice: bool = False,
+    include_notice_permit: bool = False,
     include_handset: bool = False,
     include_research: bool = False,
     include_collection: bool = False,
@@ -924,6 +927,13 @@ async def read_durable_sec_view(
                     preparation_rejection=rejection,
                 )
             )
+        notice_permit = None
+        if include_notice_permit:
+            permit = await read_active_permit(session, rule_id=rule.id)
+            if permit is None:
+                notice_permit = DurableSecNoticePermitView(expires_at=None)
+            elif permit.created_at <= now < permit.expires_at:
+                notice_permit = DurableSecNoticePermitView(expires_at=permit.expires_at)
         return DurableSecView.model_validate(
             {
                 "observed_at": now,
@@ -937,6 +947,7 @@ async def read_durable_sec_view(
                     else None
                 ),
                 "latest_collection": unknown.latest_collection,
+                "notice_permit": notice_permit,
                 "event_count": count or 0,
                 "events": events,
                 "execution_locked": True,
