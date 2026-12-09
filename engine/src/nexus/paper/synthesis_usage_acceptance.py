@@ -3,7 +3,7 @@
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
@@ -857,6 +857,283 @@ async def require_synthesis_execution_quiescent(session: AsyncSession, *, now: d
     ):
         raise SynthesisUsageDiagnosticError("synthesis_occupancy", "ACCOUNT_NOT_IDLE")
     await require_no_live_research_runs(session, now=now)
+
+
+@dataclass(frozen=True)
+class SettledSynthesisOutputFailure:
+    cycle_id: UUID
+    run_id: UUID
+    job_id: UUID
+    lease_expires_at: datetime
+    fact_hash: str
+    observed_at: datetime
+
+    @property
+    def still_leased(self) -> bool:
+        return self.lease_expires_at > self.observed_at
+
+
+async def inspect_settled_synthesis_output_failure(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    cycle_id: UUID,
+    now: datetime,
+    stabilize: bool = False,
+) -> SettledSynthesisOutputFailure:
+    """Verify original settlement separately from the natural end of its exact leases."""
+    from nexus.agents.platform_portfolio import require_portfolio_settlement_read
+    from nexus.agents.portfolio_synthesis_contracts import canonical_portfolio_synthesis_hash
+    from nexus.agents.portfolio_synthesis_persistence import (
+        load_frozen_synthesis_authority,
+        require_frozen_sol_sources,
+    )
+    from nexus.paper.agent_cycle_models import AgentPaperCycleResult
+
+    await lock_portfolio_account(session, account_id)
+    cycle = await session.get(AgentPaperCycleRecord, cycle_id)
+    if cycle is None or cycle.account_id != account_id or not cycle.execution_locked:
+        raise ValueError(BLOCKED)
+    claim = await _require_original_scheduled_claim(session, cycle, until=now)
+    original = AgentPaperCycleResult.model_validate(claim.response_payload["result"])
+    if not original.research_run_ids or original.order_ids or original.strategy_decision_id:
+        raise ValueError(BLOCKED)
+    event = await session.scalar(
+        select(AgentPaperCycleEventRecord)
+        .where(AgentPaperCycleEventRecord.cycle_id == cycle_id)
+        .order_by(AgentPaperCycleEventRecord.sequence.desc())
+        .limit(1)
+    )
+    if (
+        event is None
+        or (event.from_status, event.to_status, event.result_code)
+        != ("researching", "unavailable", "PORTFOLIO_SYNTHESIS_UNAVAILABLE")
+        or event.created_at > now
+        or event.event_hash
+        != canonical_cycle_event_hash(
+            cycle_id=cycle_id,
+            sequence=event.sequence,
+            from_status="researching",
+            to_status="unavailable",
+            result_code=event.result_code,
+            fact_ids=event.fact_ids,
+            occurred_at=event.occurred_at,
+        )
+        or await session.scalar(
+            select(StrategyDecisionRecord.id)
+            .where(StrategyDecisionRecord.agent_paper_cycle_id == cycle_id)
+            .limit(1)
+        )
+        is not None
+    ):
+        raise ValueError(BLOCKED)
+
+    settlement_query = (
+        select(AgentPortfolioSynthesisRunRecord, AgentPortfolioSynthesisOutputRecord, Job)
+        .join(
+            AgentPortfolioSynthesisOutputRecord,
+            AgentPortfolioSynthesisOutputRecord.run_id == AgentPortfolioSynthesisRunRecord.id,
+        )
+        .join(
+            Job,
+            Job.payload["run_id"].astext == AgentPortfolioSynthesisRunRecord.id.cast(String),
+        )
+        .where(AgentPortfolioSynthesisRunRecord.cycle_id == cycle_id)
+    )
+    if stabilize:
+        settlement_query = settlement_query.with_for_update(nowait=True)
+    record = (await session.execute(settlement_query)).one_or_none()
+    if record is None:
+        raise ValueError(BLOCKED)
+    run, output, job = record
+    content_hash = canonical_portfolio_synthesis_hash(
+        {"schema_version": "portfolio_synthesis_terminal_v1", "status": "failed", "intent": None}
+    )
+    if (
+        run.status != "failed"
+        or run.settled_cost_usd is None
+        or run.completed_at is None
+        or job.finished_at is None
+        or not run.completed_at <= job.finished_at <= event.created_at
+        or job.last_error_code != "PORTFOLIO_SYNTHESIS_FAILED"
+        or output.status != "failed"
+        or output.intent is not None
+        or output.content_hash != content_hash
+        or output.binding_hash
+        != canonical_portfolio_synthesis_hash(
+            {
+                "schema_version": "portfolio_synthesis_binding_v1",
+                "run_id": run.id,
+                "input_hash": run.input_hash,
+                "content_hash": content_hash,
+            }
+        )
+    ):
+        raise ValueError(BLOCKED)
+
+    receipts = list(
+        await session.scalars(
+            select(AuditEvent)
+            .where(AuditEvent.actor_id == f"sol-portfolio:{job.id}")
+            .order_by(AuditEvent.event_seq)
+        )
+    )
+    if [row.action for row in receipts] != [
+        "portfolio.responses." + phase
+        for phase in ("prepared", "authorized", "terminal", "cleanup")
+    ] or any(row.schema_version != "sol_portfolio_responses_v1" for row in receipts):
+        raise ValueError(BLOCKED)
+    prepared, authorized, terminal, cleanup = receipts
+    if (
+        not prepared.occurred_at
+        <= authorized.occurred_at
+        <= terminal.occurred_at
+        <= cleanup.occurred_at
+        <= job.finished_at
+        or terminal.payload.get("status") != "completed"
+        or terminal.payload.get("intent_hash") is not None
+        or cleanup.payload.get("failed") is not True
+        or cleanup.payload.get("pre_send_rejected") is not False
+    ):
+        raise ValueError(BLOCKED)
+    for receipt in receipts:
+        await _require_canonical_audit_event(session, receipt)
+
+    model = await session.get(AgentModelConfigRecord, run.model_config_id)
+    if model is None or model.platform_profile is None:
+        raise ValueError(BLOCKED)
+    frozen = await load_frozen_synthesis_authority(session, run)
+    await require_frozen_sol_sources(session, frozen)
+    members = tuple(
+        await session.scalars(
+            select(AgentResearchOutputRecord.run_id).where(
+                AgentResearchOutputRecord.id.in_(run.research_output_ids),
+            )
+        )
+    )
+    if len(members) != len(original.research_run_ids) or set(members) != set(
+        original.research_run_ids
+    ):
+        raise ValueError(BLOCKED)
+    checked = await require_portfolio_settlement_read(session, run, frozen, output, model, now)
+    failure = checked.failure
+    if (
+        checked.reported_model is None
+        or failure is None
+        or (failure.phase, failure.error_kind) != ("response_validation", "output_validation")
+        or failure.terminal_seen is not True
+        or not failure.cleanup_confirmed
+        or failure.cleanup_error_kind is not None
+        or failure.proof_error_phase is not None
+    ):
+        raise ValueError(BLOCKED)
+    return await _settled_synthesis_lease_boundary(
+        session,
+        now=now,
+        cycle=cycle,
+        run=run,
+        combination_job=job,
+        members=members,
+        stabilize=stabilize,
+        settlement_hash=job_input_hash(
+            {
+                "claim": _row_hash(claim),
+                "event": event.event_hash,
+                "run": _row_hash(run),
+                "output": _row_hash(output),
+                "receipts": [receipt.event_hash for receipt in receipts],
+            }
+        ),
+    )
+
+
+async def _settled_synthesis_lease_boundary(
+    session: AsyncSession,
+    *,
+    now: datetime,
+    cycle: AgentPaperCycleRecord,
+    run: AgentPortfolioSynthesisRunRecord,
+    combination_job: Job,
+    members: tuple[UUID, ...],
+    stabilize: bool,
+    settlement_hash: str,
+) -> SettledSynthesisOutputFailure:
+    from nexus.agents.synthesis_lifecycle import SYNTHESIS_LEASE_SECONDS
+    from nexus.paper.current_preparation_acceptance import require_no_live_research_runs
+
+    kinds = ("agent.research", "agent.paper.research", "agent.portfolio_synthesis")
+    if (
+        await session.scalar(
+            select(Job.id)
+            .where(Job.job_type.in_(kinds), Job.status.in_(("queued", "running")))
+            .limit(1)
+        )
+        is not None
+    ):
+        raise ValueError(BLOCKED)
+    await require_no_live_research_runs(session, now=now)
+
+    owners = {str(member) for member in (*members, run.id)}
+    lease_query = (
+        select(Job, JobAttempt, JobLease)
+        .join(JobAttempt, JobAttempt.job_id == Job.id)
+        .join(JobLease, JobLease.job_id == Job.id)
+        .where(Job.payload["run_id"].astext.in_(owners))
+        .order_by(Job.id)
+    )
+    if stabilize:
+        lease_query = lease_query.with_for_update(nowait=True).execution_options(
+            populate_existing=True
+        )
+    rows = (await session.execute(lease_query)).all()
+    if len(rows) != len(owners) or {job.payload.get("run_id") for job, _, _ in rows} != owners:
+        raise ValueError(BLOCKED)
+    for job, attempt, lease in rows:
+        expected_type = (
+            "agent.portfolio_synthesis" if job.id == combination_job.id else "agent.paper.research"
+        )
+        expected_status = "failed" if job.id == combination_job.id else "succeeded"
+        if (
+            job.job_type != expected_type
+            or job.status != expected_status
+            or attempt.outcome != expected_status
+            or attempt.attempt_no != 1
+            or job.attempt_count != 1
+            or job.manual_retry_count != 0
+            or job.finished_at is None
+            or not lease.heartbeat_at <= job.finished_at <= now
+            or job.finished_at != attempt.finished_at
+            or job.started_at != attempt.started_at
+            or attempt.worker_id != lease.worker_id
+            or attempt.lease_token != lease.lease_token
+            or attempt.fence_token != lease.fence_token
+            or lease.expires_at > now + timedelta(seconds=SYNTHESIS_LEASE_SECONDS)
+        ):
+            raise ValueError(BLOCKED)
+
+    exact_jobs = {job.id for job, _, _ in rows}
+    live = set(
+        await session.scalars(
+            select(JobLease.job_id)
+            .join(Job, Job.id == JobLease.job_id)
+            .where(Job.job_type.in_(kinds), JobLease.expires_at > now)
+        )
+    )
+    if not live.issubset(exact_jobs):
+        raise ValueError(BLOCKED)
+    return SettledSynthesisOutputFailure(
+        cycle_id=cycle.id,
+        run_id=run.id,
+        job_id=combination_job.id,
+        lease_expires_at=max(lease.expires_at for _, _, lease in rows),
+        fact_hash=job_input_hash(
+            {
+                "settlement": settlement_hash,
+                "owners": [[_row_hash(row) for row in entry] for entry in rows],
+            }
+        ),
+        observed_at=now,
+    )
 
 
 async def _eligibility(
