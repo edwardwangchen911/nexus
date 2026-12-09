@@ -91,10 +91,18 @@ async def test_compact_natural_cycle_consumes_existing_legacy_day_protection(
     async def concurrent_downgrade(*args, **kwargs):
         await convert(*args, **kwargs)
         if not fenced:
-            with pytest.raises(DBAPIError, match="could not obtain lock"):
+            with pytest.raises(DBAPIError) as blocked:
                 await asyncio.to_thread(
                     command.downgrade, Config("engine/alembic.ini"), "0118_compact_sol_profile"
                 )
+            assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
+            assert (blocked.value.statement or "").startswith(
+                (
+                    "LOCK TABLE public.idempotency_records,",
+                    "DROP TRIGGER nexus_protect_sec_filing_collection "
+                    "ON public.idempotency_records",
+                )
+            )
             fenced.append(True)
 
     if downgrade_race:
