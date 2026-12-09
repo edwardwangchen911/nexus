@@ -22,7 +22,7 @@ from nexus.agents.research_stages.protocol import (
 )
 from nexus.agents.research_stages.routes import _selected_route_for_owner, owner
 from nexus.jobs.models import JOB_PRIORITIES, JobKeyV1, JobType, canonical_job_key, job_input_hash
-from nexus.jobs.repository import job_lease_consumed
+from nexus.jobs.repository import job_attempt_consumed_lease
 from nexus.ops.pending_probe import probe_terminal_proof_step
 from nexus.persistence.models.agents import (
     AgentDailyBudgetReservationRecord,
@@ -31,6 +31,15 @@ from nexus.persistence.models.agents import (
     AgentResearchRunRecord,
 )
 from nexus.persistence.models.runtime import Job, JobAttempt, JobLease
+
+_TERMINAL_MEMBER = text("""
+    SELECT m.job_id, m.scope_id, m.work_deadline, s.stopped,
+           t.closed_at, t.known, t.evidence, t.observed_stages, t.chain_hash
+    FROM research_stage_member m
+    JOIN research_stage_scope s ON s.id = m.scope_id
+    LEFT JOIN research_stage_terminal t ON t.run_id = m.run_id
+    WHERE m.run_id = :run
+""")
 
 
 @dataclass(frozen=True)
@@ -74,20 +83,8 @@ async def read_terminal_proof(
         and await session.scalar(text("SELECT to_regclass('research_stage_member')")) is None
     ):
         return None
-    member = (
-        (
-            await session.execute(
-                text(
-                    "SELECT m.*,s.stopped FROM research_stage_member m JOIN research_stage_scope s "
-                    "ON s.id=m.scope_id WHERE m.run_id=:run"
-                ),
-                {"run": run_id},
-            )
-        )
-        .mappings()
-        .one_or_none()
-    )
-    if member is None:
+    terminal = (await session.execute(_TERMINAL_MEMBER, {"run": run_id})).mappings().one_or_none()
+    if terminal is None:
         if (
             current
             or await session.scalar(text("SELECT to_regclass('research_stage_route')")) is not None
@@ -97,23 +94,14 @@ async def read_terminal_proof(
             ):
                 raise ProtocolRejected(invalid)
         return None
-    terminal = (
-        (
-            await session.execute(
-                text("SELECT * FROM research_stage_terminal WHERE run_id=:run"), {"run": run_id}
-            )
-        )
-        .mappings()
-        .one_or_none()
-    )
-    if terminal is None or terminal["closed_at"] > now:
+    if terminal["closed_at"] is None or terminal["closed_at"] > now:
         raise ProtocolRejected(invalid)
     probe_terminal_proof_step("owner_binding")
     run = await session.get(AgentResearchRunRecord, run_id)
     jobs = tuple(
         await session.scalars(select(Job).where(Job.payload["run_id"].astext == str(run_id)))
     )
-    if run is None or len(jobs) != 1 or jobs[0].id != member["job_id"]:
+    if run is None or len(jobs) != 1 or jobs[0].id != terminal["job_id"]:
         raise ProtocolRejected(invalid)
     job = jobs[0]
     if expected_job_id is not None and job.id != expected_job_id:
@@ -121,7 +109,7 @@ async def read_terminal_proof(
     scope, kind = await owner(session, run, job)
     if expected_owner is not None and (scope, kind) != expected_owner:
         raise ProtocolRejected(invalid)
-    if scope != member["scope_id"]:
+    if scope != terminal["scope_id"]:
         raise ProtocolRejected(invalid)
     # owner() already verifies the frozen evidence binding for increments.
     if (
@@ -140,7 +128,13 @@ async def read_terminal_proof(
     )
     probe_terminal_proof_step("lease_attempt")
     leases = tuple(await session.scalars(select(JobLease).where(JobLease.job_id == job.id)))
-    attempts = tuple(await session.scalars(select(JobAttempt).where(JobAttempt.job_id == job.id)))
+    attempts = tuple(
+        await session.scalars(
+            select(JobAttempt)
+            .where(JobAttempt.job_id == job.id)
+            .execution_options(populate_existing=True)
+        )
+    )
     probe_terminal_proof_step("job_reservation")
     if model is None or budget is None:
         raise ProtocolRejected(invalid)
@@ -205,7 +199,7 @@ async def read_terminal_proof(
     orphan = job.status == "dead_letter"
     if orphan:
         if (
-            not member["stopped"]
+            not terminal["stopped"]
             or run.status != "failed"
             or job.last_error_code != "LEASE_EXPIRED"
             or job.result_code is not None
@@ -215,8 +209,8 @@ async def read_terminal_proof(
             or job.finished_at < lease.expires_at
         ):
             raise ProtocolRejected(invalid)
-    elif job.status not in {"succeeded", "failed"} or not await job_lease_consumed(
-        session, job=job, lease=lease, now=now
+    elif job.status not in {"succeeded", "failed"} or not job_attempt_consumed_lease(
+        job=job, lease=lease, attempt=attempt, now=now
     ):
         raise ProtocolRejected(invalid)
     probe_terminal_proof_step("stage_evidence")
@@ -234,7 +228,7 @@ async def read_terminal_proof(
         close_empty_unknown
         and kind == "independent"
         and not orphan
-        and member["stopped"]
+        and terminal["stopped"]
         and run.status == "failed"
         and job.status == "failed"
         and terminal["known"] is False
@@ -275,7 +269,7 @@ async def read_terminal_proof(
             )
             or not lease.acquired_at
             <= auth["authorized_at"]
-            < min(lease.expires_at, member["work_deadline"])
+            < min(lease.expires_at, terminal["work_deadline"])
             or auth["authorized_at"] > terminal["closed_at"]
         ):
             raise ProtocolRejected(invalid)
@@ -320,7 +314,7 @@ async def read_terminal_proof(
         elif (
             held
             and run.status == "failed"
-            and member["stopped"]
+            and terminal["stopped"]
             and job.status == ("dead_letter" if orphan else "failed")
         ):
             from nexus.agents.synthesis import observed_usage_cost
