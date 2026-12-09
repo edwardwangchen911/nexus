@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -38,6 +39,5 @@ def test_code_migration_head_matches_actual_migration_graph():
     from alembic.script import ScriptDirectory
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 
-    assert ScriptDirectory.from_config(Config("engine/alembic.ini")).get_heads() == [
-        CURRENT_MIGRATION_HEAD
-    ]
+    config = Config(str(Path(__file__).resolve().parents[4] / "engine/alembic.ini"))
+    assert ScriptDirectory.from_config(config).get_heads() == [CURRENT_MIGRATION_HEAD]

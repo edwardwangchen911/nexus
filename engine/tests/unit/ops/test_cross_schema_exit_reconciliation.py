@@ -210,7 +210,9 @@ def test_cross_schema_late_change_cannot_authorize_start(tmp_path, fault):
 def test_cross_schema_interruption_and_competing_consumers(tmp_path, monkeypatch, case):
     monkeypatch.setattr(existing, "ended_activated_host", cross_schema_host)
     if case == "orphan":
-        existing.test_orphan_proof_requires_revalidation_before_pointer_link(tmp_path, monkeypatch)
+        existing.test_orphan_proof_requires_revalidation_before_pointer_link(
+            tmp_path, monkeypatch, target_schema=TARGET_SCHEMA
+        )
     elif case == "revoked":
         existing.test_consumed_proof_archives_with_its_confirmed_pending_end(tmp_path, "revoked")
     else:
