@@ -22,8 +22,8 @@ from unit.ops.test_agent_paper_recovery_control import (
 )
 
 
-def ended_activated_host(tmp_path, *, schema=CURRENT_MIGRATION_HEAD):
-    root, env = recovery_root(tmp_path, schema=schema)
+def ended_activated_host(tmp_path, *, schema=CURRENT_MIGRATION_HEAD, scope_hash=None):
+    root, env = recovery_root(tmp_path, schema=schema, scope_hash=scope_hash)
     (root / ".venv/bin/python3").symlink_to(Path(sys.executable).resolve())
     source = Path(__file__).resolve().parents[4]
     shutil.copy2(source / "scripts/macos/agent-paper-reconciliation.py", root / "scripts/macos")
@@ -370,7 +370,7 @@ def test_reconcile_rejects_unsupported_archived_successor(tmp_path, monkeypatch,
         _service_control_lock=nullcontext,
     )
     monkeypatch.setattr(command, "_load_service", lambda _: service)
-    monkeypatch.setattr(command, "acquire_agent_paper_lock", nullcontext)
+    monkeypatch.setattr(command.agent_paper_loop, "acquire_agent_paper_lock", nullcontext)
 
     def reached_business_gate(*_args, **_kwargs):
         pytest.fail("invalid archive reached ordinary recovery")
@@ -542,7 +542,9 @@ def test_child_activation_rechecks_consumed_original_proof(tmp_path, monkeypatch
         guard._validate(config)
 
 
-def test_orphan_proof_requires_revalidation_before_pointer_link(tmp_path, monkeypatch):
+def test_orphan_proof_requires_revalidation_before_pointer_link(
+    tmp_path, monkeypatch, *, target_schema=None
+):
     import importlib.util
 
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -564,7 +566,7 @@ def test_orphan_proof_requires_revalidation_before_pointer_link(tmp_path, monkey
         "blocking_codes": [],
         "execution_locked": True,
         "external_requests": 0,
-        "migration_head": CURRENT_MIGRATION_HEAD,
+        "migration_head": CURRENT_MIGRATION_HEAD if target_schema is None else target_schema,
         "scope_hash": "a" * 64,
         "checked_at": "2026-10-27T14:00:00Z",
     }

@@ -63,7 +63,9 @@ async def test_research_hydration_reads_one_version_and_rechecks_next_request(
     monkeypatch.setattr(research, "read_stage_trace", AsyncMock(return_value=None))
     monkeypatch.setattr(research, "read_research_inputs", AsyncMock(return_value=None))
     saved_gap = object()
-    gap_reader = AsyncMock(return_value=SimpleNamespace(pending_monitoring_v2_gap=saved_gap))
+    gap_reader = AsyncMock(
+        return_value=SimpleNamespace(pending_monitoring_v2_gap=saved_gap, pending_durable_sec=None)
+    )
     sec_gap = object()
     monkeypatch.setattr(research, "read_frozen_daily_monitoring_context", gap_reader)
     monkeypatch.setattr(research, "_daily_sec_input_gap", lambda _: sec_gap)
