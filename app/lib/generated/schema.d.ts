@@ -3033,6 +3033,11 @@ export interface components {
              */
             status: "confirmed" | "unverified";
         };
+        /** DurableSecNoticePermitView */
+        DurableSecNoticePermitView: {
+            /** Expires At */
+            expires_at: string | null;
+        };
         /** DurableSecNoticeView */
         DurableSecNoticeView: {
             /**
@@ -3122,6 +3127,7 @@ export interface components {
             forms: ("8-K" | "8-K/A")[];
             latest_check: components["schemas"]["DurableSecCheckView"] | null;
             latest_collection?: components["schemas"]["DurableSecCollectionView"] | null;
+            notice_permit?: components["schemas"]["DurableSecNoticePermitView"] | null;
             /**
              * Observed At
              * Format: date-time
@@ -10075,6 +10081,7 @@ export interface operations {
                 "X-Nexus-SEC-Event-Id-View"?: string | null;
                 "X-Nexus-SEC-Handset-View"?: string | null;
                 "X-Nexus-SEC-Notice-Closeout-View"?: string | null;
+                "X-Nexus-SEC-Notice-Permit-View"?: string | null;
                 "X-Nexus-SEC-Notice-View"?: string | null;
                 "X-Nexus-SEC-Preparation-View"?: string | null;
                 "X-Nexus-SEC-Research-View"?: string | null;
@@ -12574,6 +12581,7 @@ export interface operations {
                 "X-Nexus-SEC-Event-Id-View"?: string | null;
                 "X-Nexus-SEC-Handset-View"?: string | null;
                 "X-Nexus-SEC-Notice-Closeout-View"?: string | null;
+                "X-Nexus-SEC-Notice-Permit-View"?: string | null;
                 "X-Nexus-SEC-Notice-View"?: string | null;
                 "X-Nexus-SEC-Preparation-View"?: string | null;
                 "X-Nexus-SEC-Research-View"?: string | null;

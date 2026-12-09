@@ -4527,6 +4527,28 @@ export const runtimeContractSchemas = {
     "title": "DurableSecHandsetReceiptView",
     "type": "object"
   },
+  "DurableSecNoticePermitView": {
+    "additionalProperties": false,
+    "properties": {
+      "expires_at": {
+        "anyOf": [
+          {
+            "format": "date-time",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Expires At"
+      }
+    },
+    "required": [
+      "expires_at"
+    ],
+    "title": "DurableSecNoticePermitView",
+    "type": "object"
+  },
   "DurableSecNoticeView": {
     "additionalProperties": false,
     "properties": {
@@ -4790,6 +4812,16 @@ export const runtimeContractSchemas = {
         "anyOf": [
           {
             "$ref": "#/components/schemas/DurableSecCollectionView"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "notice_permit": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/DurableSecNoticePermitView"
           },
           {
             "type": "null"

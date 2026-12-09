@@ -15,6 +15,22 @@ const view: components["schemas"]["DurableSecView"] = {
     accepted_at: "2026-11-17T01:00:00Z", first_seen_at: at, metadata_status: "recorded" }],
 };
 describe("durable SEC discovery facts", () => {
+  it("shows the current SEC notice permit independently of the discovery rule", () => {
+    const { rerender } = render(<DurableSecDiscovery discovery={view} />);
+    expect(screen.queryByText("SEC 公告推送许可")).toBeNull();
+
+    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { expires_at: null } }} />);
+    expect(screen.getByText("规则已启用")).toBeVisible();
+    expect(screen.getByText("当前无有效许可")).toBeVisible();
+
+    const expiresAt = "2026-11-17T03:15:00Z";
+    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { expires_at: expiresAt } }} />);
+    expect(screen.getByText(/许可有效至/).querySelector("time")).toHaveAttribute("datetime", expiresAt);
+
+    rerender(<DurableSecDiscovery discovery={{ ...view, state: "unknown", notice_permit: null }} />);
+    expect(screen.getByText("许可状态待核验")).toBeVisible();
+  });
+
   it("keeps the latest check separate and ignores a late result after choosing a missing bucket", async () => {
     const runId = "00000000-0000-4000-8000-000000000003";
     const older = "2026-11-17T02:55:00Z";
