@@ -123,6 +123,40 @@ async def test_one_exact_filing_per_operation_then_zero_http_prepared_reuse(
     )
     assert first["status"] == "preparing", first
     assert first["provider_requests"] == 2 and len(calls) == 2
+    from nexus.ops import monitor_content_local
+    from nexus.ops.research_monitor import parser, run
+
+    async with factory() as session:
+        claim = await session.scalar(
+            select(AuditEvent).where(
+                AuditEvent.action == "research.monitor.material_collection_claimed"
+            )
+        )
+        assert claim is not None
+    manual_path = tmp_path / "separate-manual-archive"
+    manual = parser().parse_args(
+        [
+            "collect-content",
+            "--index-snapshot-id",
+            claim.payload["index_snapshot_id"],
+            "--accession",
+            claim.payload["accession"],
+            "--archive-dir",
+            str(manual_path),
+        ]
+    )
+    manual._sec_contact = "test@example.invalid"
+
+    async def reject_http(*args, **kwargs):
+        raise AssertionError("The batch owns the original outbound filing collection")
+
+    with monkeypatch.context() as readback:
+        readback.setattr(monitor_content_local, "_store", lambda *_: store)
+        readback.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reject_http)
+        reused = await run(settings, manual)
+    assert reused["snapshot_id"] == first["collection_snapshot_id"]
+    assert reused["status"] == "existing" and reused["provider_requests"] == 0
+    assert not manual_path.exists()
     assert await confirm_batch_preparation(
         settings, account_id=settings.agent_paper_account_id, batch_id=batch_id
     )

@@ -5,7 +5,7 @@ and its digest is unique. Callers still check every binding, time and original.
 Pending ORM writes and changed or expired mapped objects retain the original query.
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from datetime import datetime
@@ -73,56 +73,89 @@ def artifact_read_scope(session: AsyncSession, *, max_entries: int = 256) -> Ite
             session.info.pop(_KEY, None)
 
 
-async def read_artifact(
-    session: AsyncSession, digest: str
-) -> DataArtifact | ArtifactRegistration | None:
+def _scope_for_read(session: AsyncSession) -> _Scope | None:
     scope = session.info.get(_KEY)
-    if isinstance(scope, _Scope) and scope.owner is session:
-        current = _transaction(session)
-        if current != scope.transaction or not _usable(session):
-            scope.rows.clear()
-            scope.transaction = current
-    reusable = (
-        isinstance(scope, _Scope)
-        and scope.active
-        and scope.owner is session
-        and _usable(session)
-        and not (session.new or session.dirty or session.deleted)
-    )
-    if reusable and isinstance(scope, _Scope) and (row := scope.rows.get(digest)) is not None:
-        existing = session.identity_map.get(session.identity_key(DataArtifact, row.id))
-        if existing is None:
-            return row
-        if isinstance(existing, DataArtifact):
-            state = inspect(existing)
-            if (
-                state.persistent
-                and state.session is session.sync_session
-                and not state.modified
-                and not state.unloaded
-                and not state.expired_attributes
-                and all(
-                    getattr(existing, field.name) == getattr(row, field.name)
-                    for field in fields(ArtifactRegistration)
-                )
-            ):
-                return existing
-    record = await session.scalar(select(DataArtifact).where(DataArtifact.sha256 == digest))
+    if not isinstance(scope, _Scope) or scope.owner is not session or not scope.active:
+        return None
+    current = _transaction(session)
+    usable = _usable(session)
+    if current != scope.transaction or not usable:
+        scope.rows.clear()
+        scope.transaction = current
+    return scope if usable and not (session.new or session.dirty or session.deleted) else None
+
+
+def _reuse(
+    session: AsyncSession, scope: _Scope, digest: str
+) -> DataArtifact | ArtifactRegistration | None:
+    row = scope.rows.get(digest)
+    if row is None:
+        return None
+    existing = session.identity_map.get(session.identity_key(DataArtifact, row.id))
+    if existing is None:
+        return row
+    if not isinstance(existing, DataArtifact):
+        return None
+    state = inspect(existing)
     if (
-        reusable
-        and isinstance(scope, _Scope)
-        and scope.active
-        and _usable(session)
-        and record is not None
-        and record.sha256 == digest
-        and len(scope.rows) < scope.limit
-        and not (session.new or session.dirty or session.deleted)
+        state.persistent
+        and state.session is session.sync_session
+        and not state.modified
+        and not state.unloaded
+        and not state.expired_attributes
+        and all(
+            getattr(existing, field.name) == getattr(row, field.name)
+            for field in fields(ArtifactRegistration)
+        )
     ):
-        current = _transaction(session)
-        if current != scope.transaction:
-            scope.rows.clear()
-            scope.transaction = current
+        return existing
+    return None
+
+
+def _remember(scope: _Scope, record: DataArtifact, digest: str) -> None:
+    if record.sha256 == digest and len(scope.rows) < scope.limit:
         scope.rows[digest] = ArtifactRegistration(
             **{field.name: getattr(record, field.name) for field in fields(ArtifactRegistration)}
         )
-    return record
+
+
+async def read_artifact(
+    session: AsyncSession, digest: str
+) -> DataArtifact | ArtifactRegistration | None:
+    scope = _scope_for_read(session)
+    if scope is not None and (record := _reuse(session, scope, digest)) is not None:
+        return record
+    registration = await session.scalar(select(DataArtifact).where(DataArtifact.sha256 == digest))
+    if scope is not None and registration is not None and _scope_for_read(session) is scope:
+        _remember(scope, registration, digest)
+    return registration
+
+
+async def read_artifacts(
+    session: AsyncSession, digests: Iterable[str]
+) -> dict[str, DataArtifact | ArtifactRegistration]:
+    """Read missing immutable registrations together; never retain a missing digest."""
+    scope = _scope_for_read(session)
+    requested = set(digests)
+    found = (
+        {
+            digest: registration
+            for digest in requested
+            if (registration := _reuse(session, scope, digest)) is not None
+        }
+        if scope is not None
+        else {}
+    )
+    missing = requested - found.keys()
+    if missing:
+        registrations = await session.scalars(
+            select(DataArtifact).where(DataArtifact.sha256.in_(missing))
+        )
+        reusable_scope = _scope_for_read(session)
+        for row in registrations:
+            if row.sha256 not in missing:
+                continue
+            found[row.sha256] = row
+            if scope is not None and reusable_scope is scope:
+                _remember(scope, row, row.sha256)
+    return found

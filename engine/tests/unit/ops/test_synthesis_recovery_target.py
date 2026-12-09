@@ -1,7 +1,9 @@
 """Isolation routes the trusted inspector without weakening producer ownership."""
 
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -51,6 +53,52 @@ def test_trusted_inspector_receives_original_owner_paths(tmp_path, monkeypatch):
     assert commands[0][commands[0].index("--repo-root") + 1] == str(owner)
     assert commands[0][commands[0].index("--env-file") + 1] == str(owner / "infra/.env.local")
     assert calls == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["running", "inactive"])
+async def test_synthesis_native_identity_does_not_replace_host_stop(tmp_path, monkeypatch, status):
+    from nexus.paper import manual_preparation_close as close
+    from nexus.paper import synthesis_usage_acceptance as maintenance
+    from nexus.settings import EngineSettings
+
+    account_id, cycle_id, run_id = uuid4(), uuid4(), uuid4()
+    settings = EngineSettings(agent_paper_account_id=account_id)
+    session = SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(account_id=account_id)))
+    monkeypatch.setattr(
+        close.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout=f'{{"status":"{status}"}}'),
+    )
+    monkeypatch.setattr(maintenance, "synthesis_usage_accepted", AsyncMock(return_value=False))
+    verified = AsyncMock(return_value=({"id": "verified"}, "stop", datetime.now(UTC), {}))
+    monkeypatch.setattr(maintenance, "_native_maintenance_source", verified)
+    eligibility = AsyncMock()
+    monkeypatch.setattr(maintenance, "_eligibility", eligibility)
+    called = []
+    monkeypatch.setattr(close, "require_research_intake_processes_quiescent", called.append)
+    monkeypatch.setattr(
+        close, "require_research_processes_quiescent", lambda: pytest.fail("fallback")
+    )
+    options = dict(
+        account_id=account_id,
+        cycle_id=cycle_id,
+        run_id=run_id,
+        now=datetime.now(UTC),
+        repo_root=tmp_path,
+        env_file=tmp_path / "env",
+        native_maintenance_settings=settings,
+    )
+
+    if status == "running":
+        with pytest.raises(close.PreparationCloseDiagnosticError) as caught:
+            await maintenance.check_failed_synthesis_usage(session, **options)
+        assert caught.value.code == "HOST_NOT_INACTIVE"
+        assert not called and not verified.await_count and not eligibility.await_count
+    else:
+        result = await maintenance.check_failed_synthesis_usage(session, **options)
+        assert result.check_only and result.status == "eligible_at_check"
+        assert called == [settings] and verified.await_count == eligibility.await_count == 1
 
 
 def _recovery_fixture(
@@ -205,14 +253,16 @@ def test_inspector_loading_failure_has_safe_diagnostic(tmp_path, monkeypatch):
     assert caught.value.code == "INSPECTION_FAILED"
 
 
-def test_inspector_rejects_changed_source_at_pinned_revision(tmp_path):
+@pytest.mark.parametrize("changed", ["loop-service", "recovery", "reconciliation"])
+def test_inspector_rejects_changed_source_at_pinned_revision(tmp_path, changed):
     import subprocess
 
     from nexus.paper import manual_preparation_close as close
 
     script = tmp_path / "scripts/macos/agent-paper-loop-service.py"
     script.parent.mkdir(parents=True)
-    script.write_text("# trusted inspector\n")
+    for name in ("loop-service", "recovery", "reconciliation"):
+        (script.parent / f"agent-paper-{name}.py").write_text("# trusted inspector\n")
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
     subprocess.run(
@@ -234,7 +284,8 @@ def test_inspector_rejects_changed_source_at_pinned_revision(tmp_path):
         ["git", "-C", str(tmp_path), "rev-parse", "HEAD"], text=True
     ).strip()
     assert close.require_preparation_inspector_source(tmp_path, revision) == script
-    script.write_text("# changed inspector\n")
+    close.require_synthesis_archive_sources(tmp_path, revision)
+    (script.parent / f"agent-paper-{changed}.py").write_text("# changed inspector\n")
     with pytest.raises(close.PreparationCloseDiagnosticError) as caught:
-        close.require_preparation_inspector_source(tmp_path, revision)
+        close.require_synthesis_archive_sources(tmp_path, revision)
     assert caught.value.code == "SOURCE_IDENTITY_INVALID"

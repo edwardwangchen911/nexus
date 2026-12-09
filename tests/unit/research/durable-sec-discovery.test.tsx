@@ -178,8 +178,19 @@ describe("durable SEC discovery facts", () => {
     render(<DurableSecDiscovery discovery={{ ...view, events: [
       { ...view.events[0], research_status: "observation_only" },
     ] }} />);
-    expect(screen.getByText("仅记录公告发现，未触发通知或研究。")).toBeVisible();
+    expect(screen.getByText("已记录公告发现，未取得研究处理资格。")).toBeVisible();
     expect(screen.queryByText("暂无可核验通知记录。")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+  it("shows the notice receipt independently of restricted research", () => {
+    render(<DurableSecDiscovery discovery={{ ...view, events: [
+      { ...view.events[0], research_status: "observation_only",
+        notice: { outbox_id: "00000000-0000-4000-8000-000000000099", status: "queued",
+          attempt_count: 0, server_result: "unconfirmed", device_result: "unknown",
+          attempted_at: null, finished_at: null, failure_reason: null } },
+    ] }} />);
+    expect(screen.getByText("已记录公告发现，未取得研究处理资格。")).toBeVisible();
+    expect(screen.getByText("等待领取 · 0 次尝试")).toBeVisible();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
   it("shows the original preparation rejection without claiming a failed model run", () => {

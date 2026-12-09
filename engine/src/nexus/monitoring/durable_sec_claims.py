@@ -11,9 +11,11 @@ from nexus.audit.service import append_audit_event
 from nexus.domain.ids import new_uuid7
 from nexus.domain.time import require_utc
 from nexus.monitoring.storage import lock_security
+from nexus.notifications.bark_sec_permits import stage_observation_notice
 from nexus.paper.agent_cycle_authority import load_agent_paper_service_calendar_authority
 from nexus.persistence.models.monitoring import MonitorIncrement, MonitorTrigger
 from nexus.persistence.models.sec_monitor import (
+    BarkSecObservationEnable,
     SecAutoIncrementDayClaim,
     SecDiscoveryCheck,
     SecDiscoveryEvent,
@@ -129,11 +131,12 @@ async def claim_notice(
     outbox_id: UUID,
     legacy_trigger_id: UUID | None,
     now: datetime,
+    observation: tuple[SecDiscoveryCheck, BarkSecObservationEnable] | None = None,
 ) -> bool:
     now = require_utc(now)
     rule, active = await _rule_state(session, account_id, instrument_id, now)
     if rule is None:
-        return True
+        return observation is None
     if not active:
         return False
     old = await session.scalar(
@@ -168,7 +171,7 @@ async def claim_notice(
         )
         .execution_options(populate_existing=True)
     )
-    if event is None or event.observation_receipt_id is not None:
+    if event is None or (event.observation_receipt_id is not None) != (observation is not None):
         return False
     conflict = await session.scalar(
         select(SecDiscoveryEventRevision.id)
@@ -179,6 +182,12 @@ async def claim_notice(
     )
     if conflict is not None:
         return False
+    if observation is not None:
+        check, enable = observation
+        if legacy_trigger_id is not None or not await stage_observation_notice(
+            session, discovery=event, check=check, enable=enable, outbox_id=outbox_id
+        ):
+            return False
     row = SecNotificationClaim(
         id=new_uuid7(),
         account_id=account_id,

@@ -266,6 +266,68 @@ async def test_pending_cleanup_failure_records_cleanup_not_original_read(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_deadline_retains_time_spent_before_the_last_pending_stage(monkeypatch):
+    from nexus.ops import pending_probe
+
+    entered = asyncio.Event()
+    elapsed = 0.0
+    cutoff = asyncio.timeout(None)
+    monkeypatch.setattr(pending_probe, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(host, "monotonic", lambda: elapsed)
+
+    @asynccontextmanager
+    async def begin():
+        nonlocal elapsed
+        elapsed = 2.0
+        yield SimpleNamespace(execute=AsyncMock(), info={})
+
+    async def peek(*args, **kwargs):
+        nonlocal elapsed
+        elapsed = 3.0
+        pending_probe.probe_stage("preparation")
+        elapsed = 4.0
+        pending_probe.probe_stage("independent_proof")
+        elapsed = 9.0
+        pending_probe.probe_stage("preparation")
+        elapsed = 10.0
+        pending_probe.probe_stage("independent_proof")
+        elapsed = 14.0
+        pending_probe.probe_stage("native_claims")
+        entered.set()
+        await asyncio.Event().wait()
+
+    def factory(_settings):
+        return SimpleNamespace(begin=begin, kw={"bind": SimpleNamespace(dispose=AsyncMock())})
+
+    monkeypatch.setattr(host, "session_factory", factory)
+    monkeypatch.setattr(host, "artifact_read_scope", lambda _: nullcontext())
+    monkeypatch.setattr(host, "evidence_read_scope", lambda _: nullcontext())
+    monkeypatch.setattr(host, "peek_manual_request", peek)
+    account = uuid4()
+    settings = EngineSettings.for_test().model_copy(
+        update={"agent_paper_manual_enabled": True, "agent_paper_account_id": account}
+    )
+    task = asyncio.create_task(
+        pending_probe.bounded_probe(
+            lambda: host.manual_work_pending(settings, account_id=account), cutoff
+        )
+    )
+    await entered.wait()
+    elapsed = 15.0
+    cutoff.reschedule(asyncio.get_running_loop().time())
+    result = await task
+    assert isinstance(result, pending_probe.ReadProbeDeadline)
+    assert (result.stage, result.stage_ms, result.elapsed_ms) == ("native_claims", 1_000, 15_000)
+    assert dict(result.read_phase_ms) == {
+        "before_manual_requests": 2_000,
+        "manual_requests": 1_000,
+        "preparation": 2_000,
+        "independent_proof": 9_000,
+        "native_claims": 1_000,
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure", ["own", "inner", "close", "dispose", "external", "object_reader"]
 )
@@ -539,7 +601,12 @@ async def test_recovery_reinspects_new_day_before_one_dispatch(monkeypatch, caps
         "resume_publish_failed": "resume_record",
     }
     if finish in failure_steps:
-        diagnostic = json.loads(capsys.readouterr().err)
+        stderr = capsys.readouterr().err
+        diagnostics = [json.loads(line) for line in stderr.splitlines()]
+        (diagnostic,) = [
+            event for event in diagnostics if event["event"] == "agent_paper_loop_failure"
+        ]
+        assert "private-deadline-field" not in stderr
         assert diagnostic["inspection_site"] == "pending_work"
         assert diagnostic.get("pending_probe_step") == failure_steps[finish], diagnostic
         if finish in {

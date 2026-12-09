@@ -12,9 +12,11 @@ from unit.ops.test_agent_paper_host_service import _invoke, _register
 from unit.ops.test_agent_paper_recovery_control import options, register_pid, starts
 from unit.ops.test_managed_exit_reconciliation_control import ended_activated_host
 
+_TARGET_SCOPE = "a" * 64
+
 
 def setup(tmp_path, monkeypatch):
-    root, env, state_path, receipt_path = ended_activated_host(tmp_path)
+    root, env, state_path, receipt_path = ended_activated_host(tmp_path, scope_hash=_TARGET_SCOPE)
     for key in ("HOME", "PATH"):
         monkeypatch.setenv(key, env[key])
     spec = importlib.util.spec_from_file_location(
@@ -35,7 +37,7 @@ def setup(tmp_path, monkeypatch):
         revision=capture["reconciliation_revision"],
         policy="same_schema_price_renewal_v1",
         config_hash=hashlib.sha256(changed).hexdigest(),
-        scope_hash="a" * 64,
+        scope_hash=_TARGET_SCOPE,
         old_model_id=str(UUID(int=3)),
         new_model_id=str(UUID(int=4)),
         old_model_hash="b" * 64,
@@ -66,14 +68,6 @@ def setup(tmp_path, monkeypatch):
             source_environment=source,
         )
 
-    # Existing fake engine represents a full ready check; give it its target scope.
-    engine = root / ".venv/bin/nexus-engine-agent-paper-loop"
-    engine.write_text(
-        engine.read_text().replace(
-            "'blocking_codes':options.get('blocking_codes',[])}",
-            "'blocking_codes':options.get('blocking_codes',[]),'scope_hash':'" + "a" * 64 + "'}",
-        )
-    )
     return (
         root,
         env,
@@ -120,7 +114,8 @@ def test_check_apply_switch_enable_and_child_binding(tmp_path, monkeypatch):
     config.write_bytes(changed)
     assert publish()["status"] == "already_reconciled"
     options(root, kickstart_state="inactive", exit=1)
-    _invoke(root, env, "enable-recovery")
+    enabled = _invoke(root, env, "enable-recovery")
+    assert enabled.returncode == 0, enabled.stdout + enabled.stderr
     state = json.loads(state_path.read_text())
     assert len(starts(root)) == 1
     assert state["config_hash"] == target["config_hash"]

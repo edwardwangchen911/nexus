@@ -12,13 +12,16 @@ from nexus.audit.service import append_audit_event
 from nexus.market.current_identity import SOURCE as IDENTITY_SOURCE
 from nexus.market.current_identity import identity_parse_scope
 from nexus.market.current_listing_revision import SOURCE as LISTING_SOURCE
-from nexus.market.object_store import ProviderObjectIOUnavailable
+from nexus.market.object_store import ObjectIOSlotUnavailable, ProviderObjectIOUnavailable
+from nexus.monitoring.durable_sec_contracts import SecRefreshProof
 from nexus.monitoring.durable_sec_storage import (
     _lock,
+    _publish_discovery_notice,
     _record_discovery_facts,
     record_discovery,
     rule_state,
 )
+from nexus.notifications.bark_sec_permits import read_observation_enable
 from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.monitoring import MonitorIncrement
 from nexus.persistence.models.runtime import AuditEvent
@@ -181,7 +184,8 @@ async def claim_refresh(
                 # A new bucket may collect new originals through the normal once gate.
                 pass
     except ProviderObjectIOUnavailable as error:
-        if restricted_scope is not None:
+        # A slot rejection starts no object reader. A deadline can leave one running.
+        if restricted_scope is not None and not isinstance(error, ObjectIOSlotUnavailable):
             raise
         # The issuer's read failed before this transaction could claim a collect.
         _report_refresh_failure(scheduled, "claim", error)
@@ -323,7 +327,12 @@ async def record_restricted_discovery(
                 capture_id = snapshot.id
         elif status != "failed" or receipt.payload.get("reason") != "SEC_INDEX_REFRESH_FAILED":
             raise ValueError("SEC_OBSERVATION_RECEIPT_INVALID")
-        check, _ = await _record_discovery_facts(
+        enable = (
+            await read_observation_enable(session, rule.id)
+            if capture_id is not None and expected_probe is None
+            else None
+        )
+        check, discovered = await _record_discovery_facts(
             session,
             account_id=account_id,
             rule_id=rule.id,
@@ -331,6 +340,9 @@ async def record_restricted_discovery(
             scheduled_at=scheduled_at,
             receipt=receipt,
         )
+        if enable is not None:
+            for event in discovered:
+                await _publish_discovery_notice(session, event, observation=(check, enable))
     return check
 
 
@@ -381,6 +393,84 @@ class _BridgeGap(Exception):
         self.status = status
 
 
+async def _require_confirmed_refresh(
+    session: AsyncSession,
+    rule: SecMonitorRule,
+    proof: SecRefreshProof,
+    scheduled_at: datetime,
+    now: datetime,
+) -> None:
+    from nexus.ops.monitor_disclosure_refresh import CLAIM, FEED, RESULT, SCHEMA
+
+    records = tuple(
+        await session.scalars(
+            select(AuditEvent)
+            .where(
+                AuditEvent.actor_id == "research-monitor",
+                AuditEvent.schema_version == SCHEMA,
+                AuditEvent.action.in_((CLAIM, RESULT)),
+                AuditEvent.payload["operation_id"].astext == str(proof.operation_id),
+            )
+            .order_by(AuditEvent.event_seq)
+            .limit(3)
+        )
+    )
+    invalid = "SEC_RESEARCH_REFRESH_RECEIPT_INVALID"
+    if len(records) != 2:
+        raise _BridgeGap(invalid)
+    claim, receipt = records
+    scope = {
+        "account_id": str(rule.account_id),
+        "instrument_id": str(rule.instrument_id),
+        "rule_id": str(rule.id),
+        "issuer_cik": rule.issuer_cik,
+        "scheduled_at": scheduled_at.isoformat(),
+        "feed": FEED,
+        "durable_sec": True,
+    }
+    if (
+        proof.instrument_id != rule.instrument_id
+        or (claim.action, receipt.action, receipt.id) != (CLAIM, RESULT, proof.receipt_id)
+        or not scheduled_at <= claim.occurred_at <= receipt.occurred_at <= now
+        or receipt.occurred_at >= scheduled_at + timedelta(minutes=5)
+        or max(claim.created_at, receipt.created_at) > now
+        or "restricted_worker" in claim.payload
+        or any(claim.payload.get(key) != value for key, value in scope.items())
+        or any(receipt.payload.get(key) != value for key, value in claim.payload.items())
+        or (
+            receipt.payload.get("status"),
+            receipt.payload.get("snapshot_id"),
+            receipt.payload.get("snapshot_hash"),
+        )
+        != ("refreshed", str(proof.snapshot_id), proof.snapshot_hash)
+    ):
+        raise _BridgeGap(invalid)
+    snapshot = await session.get(DataSnapshot, proof.snapshot_id)
+    index = snapshot.payload.get("index") if snapshot is not None else None
+    if (
+        snapshot is None
+        or snapshot.source != SOURCE
+        or snapshot.revision != proof.snapshot_hash
+        or max(
+            snapshot.created_at, snapshot.available_at, snapshot.observed_at, snapshot.received_at
+        )
+        > receipt.occurred_at
+        or not isinstance(index, dict)
+        or (index.get("instrument_id"), index.get("issuer_cik"), index.get("identity_snapshot_id"))
+        != (str(rule.instrument_id), rule.issuer_cik, claim.payload.get("identity_snapshot_id"))
+    ):
+        raise _BridgeGap(invalid)
+    with identity_parse_scope(), evidence_read_scope(session), artifact_read_scope(session):
+        try:
+            identity = await current_identity(session, rule, now)
+        except ProviderObjectIOUnavailable as error:
+            raise _BridgeGap(error.error_code, status="unavailable") from error
+        except (ValueError, OSError) as error:
+            raise _BridgeGap(invalid) from error
+    if str(identity) != claim.payload.get("identity_snapshot_id"):
+        raise _BridgeGap(invalid)
+
+
 async def _has_unconsumed_unsubmitted_event(
     session: AsyncSession, *, account_id: UUID, instrument_id: UUID
 ) -> bool:
@@ -422,6 +512,7 @@ async def prepare_registered_research(
     account_id: UUID,
     calendar_authority_id: UUID,
     scheduled_at: datetime,
+    confirmed_refreshes: tuple[SecRefreshProof, ...] | None = None,
 ) -> dict[str, object]:
     """Prepare saved earlier-bucket events within host preparation, never dispatch a job.
 
@@ -459,6 +550,11 @@ async def prepare_registered_research(
             _, instruments = await _scope(
                 session, settings, account_id, calendar_authority_id, scheduled_at
             )
+        proofs = {proof.instrument_id: proof for proof in confirmed_refreshes or ()}
+        if confirmed_refreshes is not None:
+            if len(proofs) != len(confirmed_refreshes) or not set(proofs).issubset(instruments):
+                raise ValueError("SEC_RESEARCH_REFRESH_RECEIPT_INVALID")
+            instruments = tuple(instrument for instrument in instruments if instrument in proofs)
         for instrument_id in instruments:
             try:
                 async with (
@@ -497,9 +593,19 @@ async def prepare_registered_research(
                     if await _has_unconsumed_unsubmitted_event(
                         session, account_id=account_id, instrument_id=instrument_id
                     ):
+                        proof = proofs.get(instrument_id)
                         try:
+                            if proof is not None:
+                                await _require_confirmed_refresh(
+                                    session, rule, proof, scheduled_at, now
+                                )
                             batch = await prepare_durable_sec_research_batch(
-                                session, account_id=account_id, rule_id=rule.id
+                                session,
+                                account_id=account_id,
+                                rule_id=rule.id,
+                                partial_refresh=(scheduled_at, proof.snapshot_id)
+                                if proof is not None
+                                else None,
                             )
                         except ProviderObjectIOUnavailable as error:
                             raise _BridgeGap(error.error_code, status="unavailable") from error
