@@ -4,7 +4,7 @@ import argparse
 import asyncio
 import json
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -49,8 +49,10 @@ def _schwab_authentication(
     next_scheduled_decision_at: datetime | None = None,
 ) -> dict[str, str | None]:
     result = inspect_schwab_token_readiness(root, now=now, process_environment=environment)
+    decision_window_end = scheduled_decision_at + timedelta(minutes=5)
+    decision_window_open = scheduled_decision_at <= now < decision_window_end
     if (
-        now >= scheduled_decision_at
+        now >= decision_window_end
         and next_market_open_at is not None
         and next_scheduled_decision_at is not None
     ):
@@ -60,15 +62,15 @@ def _schwab_authentication(
     result["target_scheduled_decision_at"] = scheduled_decision_at.isoformat()
     expires_at = result["local_access_expires_at"]
     expiry = datetime.fromisoformat(expires_at) if expires_at is not None else None
-    for field, target in (
-        ("opening_access_token", market_open_at),
-        ("scheduled_decision_access_token", scheduled_decision_at),
+    for field, target, window_open in (
+        ("opening_access_token", market_open_at, False),
+        ("scheduled_decision_access_token", scheduled_decision_at, decision_window_open),
     ):
-        if now >= target:
+        if not window_open and now >= target:
             result[field] = "not_upcoming"
         elif expiry is None:
             result[field] = "unknown"
-        elif expiry - target <= TOKEN_REFRESH_WINDOW:
+        elif expiry - max(now, target) <= TOKEN_REFRESH_WINDOW:
             result[field] = "refresh_required"
         else:
             result[field] = "current"

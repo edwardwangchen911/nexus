@@ -231,6 +231,43 @@ def test_readiness_projects_next_session_after_current_decision(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("elapsed_minutes", "expected_state", "next_day"),
+    [(0, "current", False), (3, "refresh_required", False), (5, "refresh_required", True)],
+)
+def test_readiness_preserves_the_active_original_decision_window(
+    tmp_path, elapsed_minutes, expected_state, next_day
+):
+    from nexus.ops.agent_paper_readiness import _schwab_authentication
+
+    current_slot = NOW
+    current_open = current_slot - timedelta(minutes=30)
+    next_open = current_open + timedelta(days=1)
+    next_slot = current_slot + timedelta(days=1)
+    oauth.save_schwab_token(
+        tmp_path,
+        oauth.SchwabOAuthToken(
+            "fake-access", "fake-refresh", current_open, current_slot + timedelta(minutes=8)
+        ),
+    )
+    result = _schwab_authentication(
+        tmp_path,
+        {},
+        now=current_slot + timedelta(minutes=elapsed_minutes),
+        market_open_at=current_open,
+        scheduled_decision_at=current_slot,
+        next_market_open_at=next_open,
+        next_scheduled_decision_at=next_slot,
+    )
+    assert (
+        result["target_scheduled_decision_at"]
+        == (next_slot if next_day else current_slot).isoformat()
+    )
+    assert result["opening_access_token"] == ("refresh_required" if next_day else "not_upcoming")
+    assert result["scheduled_decision_access_token"] == expected_state
+    assert result["remote_authentication"] == "not_checked"
+
+
+@pytest.mark.parametrize(
     "invalid", [{"AGENT_RUNTIME_MODE": "invalid-route"}, {"AGENT_DAILY_BUDGET_USD": "0"}]
 )
 def test_readiness_rejects_invalid_configuration_before_inspection(

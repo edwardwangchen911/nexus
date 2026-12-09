@@ -128,9 +128,7 @@ def _require_utc(value: datetime) -> datetime:
     return value
 
 
-async def has_active_portfolio_synthesis_prompt(
-    session: AsyncSession, *, as_of: datetime
-) -> bool:
+async def has_active_portfolio_synthesis_prompt(session: AsyncSession, *, as_of: datetime) -> bool:
     """Mirror the formal trigger's prompt authority before its decision window."""
     prompt = await session.scalar(
         select(AgentPromptVersionRecord).where(
@@ -372,9 +370,7 @@ async def inspect_agent_paper_candidate_static_readiness(
     macro_series = {item.series for item in macro_observations.values()}
     macro_complete = macro_series == PAPER_MACRO_SERIES
     macro_available_at = (
-        max(item.available_at for item in macro_observations.values())
-        if macro_complete
-        else None
+        max(item.available_at for item in macro_observations.values()) if macro_complete else None
     )
     macro_status = (
         "missing"
