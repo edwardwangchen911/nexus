@@ -34,7 +34,7 @@ from nexus.jobs.daily_research import (
     admit_agent_paper_research,
 )
 from nexus.jobs.models import JobType, job_input_hash
-from nexus.monitoring.disclosure_context import DisclosureReviewTarget
+from nexus.monitoring.disclosure_context import DisclosureReviewTarget, opening_event_next_bucket
 from nexus.paper.agent_cycle_authority import (
     CycleAuthority,
     load_agent_paper_service_calendar_authority,
@@ -1850,6 +1850,7 @@ async def _disclosure_review_target(
             calendar_authority_id=calendar.calendar_authority_id,
             next_session=calendar.next_session,
             next_market_open_at=calendar.next_market_open_at,
+            opening_event_next_bucket_at=opening_event_next_bucket(calendar.next_market_open_at),
         )
     except ValidationError:
         return None

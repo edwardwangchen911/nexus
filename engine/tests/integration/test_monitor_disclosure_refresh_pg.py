@@ -100,6 +100,7 @@ async def setup(database_url, monkeypatch, root, *, listed_history=False):
         scheduled_at=None,
         *,
         calendar_id=CALENDAR_ID,
+        only_instrument=None,
         restricted_worker=None,
         expected_probe=None,
         prepare_tick=False,
@@ -124,6 +125,7 @@ async def setup(database_url, monkeypatch, root, *, listed_history=False):
             else environment,
             repo_root=root,
             restricted_worker=restricted_worker,
+            **({"only_instrument": only_instrument} if only_instrument is not None else {}),
             **({"expected_probe": expected_probe} if expected_probe is not None else {}),
         )
 

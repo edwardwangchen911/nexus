@@ -6,7 +6,7 @@ from hashlib import sha256
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import exists, or_, select, text
+from sqlalchemy import ColumnElement, exists, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.audit.service import append_audit_event
@@ -213,7 +213,11 @@ async def read_binding_observation(
 
 
 async def prepare_durable_sec_research_batch(
-    session: AsyncSession, *, account_id: UUID, rule_id: UUID
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    rule_id: UUID,
+    partial_refresh: tuple[datetime, UUID] | None = None,
 ) -> MonitorObservationBatch | None:
     """Material producer only: no outbox, job, budget hold or model requests."""
     rule = await session.get(SecMonitorRule, rule_id)
@@ -223,6 +227,15 @@ async def prepare_durable_sec_research_batch(
     if await rule_state(session, rule) != "active":
         raise ValueError("DURABLE_SEC_RULE_INACTIVE")
     now = await _time(session)
+    earlier_events: tuple[ColumnElement[bool], ...] = ()
+    if partial_refresh is not None:
+        bucket, snapshot_id = partial_refresh
+        if not bucket <= now < bucket + timedelta(minutes=5):
+            raise ValueError(INVALID)
+        earlier_events = (
+            SecDiscoveryEvent.first_seen_at < bucket,
+            SecDiscoveryEvent.created_at < bucket,
+        )
     plan = await session.scalar(
         select(MonitorPlan)
         .where(
@@ -274,7 +287,7 @@ async def prepare_durable_sec_research_batch(
         )
         .limit(1)
     )
-    if latest is None:
+    if latest is None or (partial_refresh is not None and latest.id != snapshot_id):
         raise ValueError(INVALID)
     row, capture = await read_durable_index_capture(
         session, configured_exhibit_store(session), snapshot_id=latest.id, as_of=now
@@ -289,6 +302,7 @@ async def prepare_durable_sec_research_batch(
                 SecDiscoveryEvent.account_id == account_id,
                 SecDiscoveryEvent.observation_receipt_id.is_(None),
                 SecDiscoveryEvent.instrument_id == rule.instrument_id,
+                *earlier_events,
                 ~exists(
                     select(SecDiscoveryEventRevision.id).where(
                         SecDiscoveryEventRevision.event_id == SecDiscoveryEvent.id
@@ -309,6 +323,7 @@ async def prepare_durable_sec_research_batch(
         )
     )
     from nexus.monitoring.durable_sec_refreeze import batch_unsubmitted
+    from nexus.ops.filing_collection_once import automatic_filing_blocks_binding
     from nexus.persistence.models.sec_refreeze import SecResearchBatchSupersession
 
     # Shared receipt/identity freshness is not a per-event defect or an empty queue.
@@ -372,13 +387,41 @@ async def prepare_durable_sec_research_batch(
             entry = verify_event_evidence(event, capture, now=now)
         except ValueError:
             continue
+        if not prior and await automatic_filing_blocks_binding(
+            session,
+            account_id=account_id,
+            event_id=event.id,
+            instrument_id=rule.instrument_id,
+            issuer_cik=rule.issuer_cik,
+            entry=entry,
+        ):
+            continue
         selected.append((event, entry))
+    if partial_refresh is not None:
+        # A partial wakeup can replace only whole existing batches. Batches
+        # outside this selection can continue with their original custody.
+        selected_ids = {event.id for event, _ in selected}
+        pending_members: dict[UUID, set[UUID]] = {batch_id: set() for batch_id in pending_batches}
+        for binding in prior_rows:
+            if binding.batch_id in pending_members:
+                pending_members[binding.batch_id].add(binding.event_id)
+        pending_batches = set()
+        for batch_id, members in pending_members.items():
+            if members.isdisjoint(selected_ids):
+                continue
+            if not members.issubset(selected_ids):
+                raise ValueError("DURABLE_SEC_PENDING_EVENTS_DEFERRED")
+            pending_batches.add(batch_id)
     if len(pending_batches) == 1:
         candidate_id = next(iter(pending_batches))
         old_bindings = [binding for binding in prior_rows if binding.batch_id == candidate_id]
         if {binding.event_id for binding in old_bindings} == {
             event.id for event, _ in selected
         } and all(binding.plan_id == plan.id for binding in old_bindings):
+            if partial_refresh is not None and await _time(session) >= bucket + timedelta(
+                minutes=5
+            ):
+                raise ValueError(INVALID)
             return await session.get(MonitorObservationBatch, candidate_id)
     if not selected:
         return None
@@ -389,6 +432,8 @@ async def prepare_durable_sec_research_batch(
         raise ValueError("MONITOR_AWAITING_RECONCILIATION")
     if not await disclosure_source_current(session, plan, published):
         raise ValueError("MONITOR_AWAITING_RECONCILIATION")
+    if partial_refresh is not None and await _time(session) >= bucket + timedelta(minutes=5):
+        raise ValueError(INVALID)
     now = published
     # Original source bytes may have taken time to read; recheck the publication cutoff.
     for event, _entry in selected:
@@ -508,6 +553,8 @@ async def prepare_durable_sec_research_batch(
         await append_supersession(
             session, old_batch_id=old_batch_id, new_batch_id=batch.id, now=superseded_at
         )
+    if partial_refresh is not None and await _time(session) >= bucket + timedelta(minutes=5):
+        raise ValueError(INVALID)
     return batch
 
 
