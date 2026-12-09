@@ -543,8 +543,10 @@ def inspect_schwab_token_readiness(
 ) -> dict[str, str | None]:
     """Inspect stored validity only; current tokens do not prove remote authorization."""
     state, reason = "current", None
+    token = None
     try:
-        require_live_schwab_access_token(load_schwab_token(repo_root), now=now)
+        token = load_schwab_token(repo_root)
+        require_live_schwab_access_token(token, now=now)
     except SchwabOAuthError as error:
         state = (
             "refresh_required" if str(error) == "SCHWAB_OAUTH_ACCESS_TOKEN_EXPIRED" else "invalid"
@@ -554,6 +556,7 @@ def inspect_schwab_token_readiness(
         state, reason = "invalid", "SCHWAB_OAUTH_TOKEN_STORE_INVALID"
     result: dict[str, str | None] = {
         "local_access_token": state,
+        "local_access_expires_at": token.expires_at.isoformat() if token is not None else None,
         "reason_code": reason,
         "remote_authentication": "not_checked",
         "market_window_evidence": "not_evaluated",
@@ -561,7 +564,8 @@ def inspect_schwab_token_readiness(
     directory = repo_root.resolve() / ".secrets" / "nexus-schwab-local" / ".refresh-rejections"
     if directory.exists() or directory.is_symlink():
         try:
-            token = load_schwab_token(repo_root)
+            if token is None:
+                raise SchwabOAuthError("SCHWAB_OAUTH_TOKEN_STORE_INVALID")
             config = load_schwab_app_config(repo_root, process_environment or {})
             previous = _read_refresh_rejection(repo_root, token, config)
             if previous is not None:
