@@ -606,3 +606,60 @@ def test_clean_research_handoff_checks_existing_bark_container(
     else:
         with pytest.raises(ValueError, match="BARK_NOT_DISABLED"):
             recovery.require_research_bark_disabled(env)
+
+
+@pytest.mark.parametrize("recheck_passes", [True, False])
+def test_unpublished_monitor_source_requires_successful_recheck(
+    boundaries, monkeypatch, tmp_path, recheck_passes
+):
+    import hashlib
+
+    adapter, service, _, _, _, _ = boundaries
+    env = tmp_path / "env"
+    env.write_bytes(b"test")
+    registry = tmp_path / ".secrets/nexus-agent-paper/recovery.json"
+    registry.parent.mkdir(parents=True)
+    registry.touch()
+    active = {"id": "active", "revision": "a" * 40, "runtime_mode": "monitor_only"}
+    rejected = {"id": "rejected", "runtime_mode": "monitor_only"}
+    pending = {"id": "next", "runtime_mode": "monitor_only"}
+    state = {
+        "root": str(tmp_path),
+        "env_file": str(env),
+        "config_hash": hashlib.sha256(env.read_bytes()).hexdigest(),
+        "boot": "boot",
+        "active_attempt": active,
+        "attempt": pending,
+        "attempts": [active, rejected, pending],
+    }
+    observations = iter((True, recheck_passes))
+
+    def monitor_never_published(root, actual_state, attempt, boot):
+        assert (root, actual_state, attempt, boot) == (tmp_path, state, rejected, "boot")
+        return next(observations)
+
+    def clean_stop(root, actual_state, *, pending):
+        assert pending is state["attempt"]
+        assert monitor_never_published(root, actual_state, rejected, "boot")
+        return "d" * 64, 500_000_000_000
+
+    manager = SimpleNamespace(
+        read=lambda _: state,
+        boot_id=lambda: "boot",
+        clean_monitor_stop=clean_stop,
+        monitor_attempt_never_published=monitor_never_published,
+    )
+    monkeypatch.setattr(service, "_recovery_module", lambda: manager)
+    monkeypatch.setattr(
+        adapter.subprocess,
+        "check_output",
+        lambda *args, **kwargs: f"CURRENT_MIGRATION_HEAD = {CURRENT_MIGRATION_HEAD!r}",
+    )
+
+    result = adapter.read_clean_monitor_stop(tmp_path, env, pending=pending)
+
+    if recheck_passes:
+        assert result is not None and result[1]["unpublished_monitor_attempt"] == rejected["id"]
+    else:
+        assert result is None
+    assert "unpublished_monitor_attempt" not in active

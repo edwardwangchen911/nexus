@@ -485,6 +485,8 @@ def continue_unpublished_monitor(service, root, env_file, project, state, *, rep
         raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
     pending = state["attempt"]
     if state["revision"] != target["revision"]:
+        if state["revision"] != pending["revision"]:
+            raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
         if (
             subprocess.run(
                 [
