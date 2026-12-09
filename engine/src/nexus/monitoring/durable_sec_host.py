@@ -1,6 +1,7 @@
 """Host adapters for registered SEC scopes; no research authority or TTL extension."""
 
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID, uuid4
@@ -9,11 +10,12 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.audit.service import append_audit_event
+from nexus.jobs.models import job_input_hash
 from nexus.market.current_identity import SOURCE as IDENTITY_SOURCE
 from nexus.market.current_identity import identity_parse_scope
 from nexus.market.current_listing_revision import SOURCE as LISTING_SOURCE
 from nexus.market.object_store import ObjectIOSlotUnavailable, ProviderObjectIOUnavailable
-from nexus.monitoring.durable_sec_contracts import SecRefreshProof
+from nexus.monitoring.durable_sec_contracts import SecFirstBucketDiscovery, SecRefreshProof
 from nexus.monitoring.durable_sec_storage import (
     _lock,
     _publish_discovery_notice,
@@ -24,7 +26,7 @@ from nexus.monitoring.durable_sec_storage import (
 from nexus.notifications.bark_sec_permits import read_observation_enable
 from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.monitoring import MonitorIncrement
-from nexus.persistence.models.runtime import AuditEvent
+from nexus.persistence.models.runtime import AuditEvent, IdempotencyRecord
 from nexus.persistence.models.sec_daily import SecDurableDailyEventReceipt
 from nexus.persistence.models.sec_monitor import (
     SecDiscoveryCheck,
@@ -44,6 +46,8 @@ if TYPE_CHECKING:
     from nexus.settings import EngineSettings
 
 SOURCE = "sec_durable_disclosure_index"
+FIRST_BUCKET_CLAIM = "research-monitor-sec-first-bucket-prepare"
+FIRST_BUCKET_SCHEMA = "sec_first_bucket_v1"
 
 
 async def registered_rule(
@@ -506,6 +510,203 @@ async def _has_unconsumed_unsubmitted_event(
     )
 
 
+async def _first_bucket_discovery(
+    session: AsyncSession,
+    settings: "EngineSettings",
+    *,
+    account_id: UUID,
+    calendar_id: UUID,
+    bucket: datetime,
+    proof: SecRefreshProof,
+) -> tuple[SecDiscoveryCheck, SecFirstBucketDiscovery] | None:
+    from nexus.monitoring.host import BATCH_PREPARATION_HEADROOM_SECONDS
+    from nexus.ops.monitor_disclosure_refresh import _scope
+    from nexus.paper.agent_cycle_authority import load_agent_paper_service_calendar_authority
+    from nexus.paper.host_probe_state import require_host_admitting
+    from nexus.paper.single_sol_obligations import original_slot
+
+    now, instruments = await _scope(session, settings, account_id, calendar_id, bucket)
+    if proof.instrument_id not in instruments:
+        return None
+    await require_host_admitting(session, account_id)
+    calendar = await load_agent_paper_service_calendar_authority(
+        session, now=now, expected_calendar_authority_id=calendar_id
+    )
+    slot = original_slot(calendar.session)
+    if bucket <= slot <= now:
+        return None
+    deadline = min(bucket + timedelta(minutes=5), calendar.market_close_at)
+    if now < slot:
+        deadline = min(deadline, slot - timedelta(seconds=BATCH_PREPARATION_HEADROOM_SECONDS))
+    if now >= deadline:
+        return None
+    rule = await registered_rule(session, account_id, proof.instrument_id)
+    if rule is None:
+        return None
+    await _lock(session, rule)
+    if await rule_state(session, rule) != "active":
+        return None
+    check = await session.scalar(
+        select(SecDiscoveryCheck).where(
+            SecDiscoveryCheck.rule_id == rule.id,
+            SecDiscoveryCheck.scheduled_at == bucket,
+            SecDiscoveryCheck.capture_id == proof.snapshot_id,
+            SecDiscoveryCheck.result == "true",
+            SecDiscoveryCheck.checked_at <= now,
+            SecDiscoveryCheck.created_at <= now,
+        )
+    )
+    if check is None or "observation_receipt_id" in check.observation:
+        return None
+    items = check.observation.get("events")
+    if not isinstance(items, list):
+        return None
+    keys = {
+        item["event_key"]
+        for item in items
+        if isinstance(item, dict)
+        and item.get("classification") == "new"
+        and isinstance(item.get("event_key"), str)
+    }
+    if not keys:
+        return None
+    events = tuple(
+        await session.scalars(
+            select(SecDiscoveryEvent)
+            .where(
+                SecDiscoveryEvent.account_id == account_id,
+                SecDiscoveryEvent.rule_id == rule.id,
+                SecDiscoveryEvent.instrument_id == proof.instrument_id,
+                SecDiscoveryEvent.capture_id == proof.snapshot_id,
+                SecDiscoveryEvent.event_key.in_(keys),
+                SecDiscoveryEvent.first_seen_at == check.checked_at,
+                SecDiscoveryEvent.created_at <= now,
+                SecDiscoveryEvent.observation_receipt_id.is_(None),
+            )
+            .order_by(SecDiscoveryEvent.id)
+        )
+    )
+    if {event.event_key for event in events} != keys:
+        return None
+    await _require_confirmed_refresh(session, rule, proof, bucket, now)
+    return (
+        check,
+        SecFirstBucketDiscovery(
+            snapshot_id=proof.snapshot_id,
+            event_ids=tuple(event.id for event in events),
+            deadline=deadline,
+        ),
+    )
+
+
+async def prepare_first_bucket_research(
+    settings: "EngineSettings",
+    *,
+    account_id: UUID,
+    calendar_authority_id: UUID,
+    scheduled_at: datetime,
+    proofs: tuple[SecRefreshProof, ...],
+) -> None:
+    """Try each newly committed discovery once, using the ordinary material producer."""
+    from nexus.agents.research_maintenance import require_research_open
+    from nexus.monitoring.durable_sec_research import prepare_durable_sec_research_batch
+    from nexus.paper.account_transaction_turn import account_transaction_turn
+    from nexus.persistence.session import session_factory
+
+    require_research_open()
+    if (
+        not settings.agent_paper_cycle_enabled
+        or settings.agent_paper_formal_model_config_id is None
+        or settings.agent_paper_account_id != account_id
+        or len({proof.instrument_id for proof in proofs}) != len(proofs)
+    ):
+        raise ValueError("MONITOR_HOST_SCOPE_CHANGED")
+    factory = session_factory(settings)
+    try:
+        for proof in proofs:
+            read_discovery = partial(
+                _first_bucket_discovery,
+                settings=settings,
+                account_id=account_id,
+                calendar_id=calendar_authority_id,
+                bucket=scheduled_at,
+                proof=proof,
+            )
+
+            try:
+                async with (
+                    account_transaction_turn(settings),
+                    factory() as session,
+                    session.begin(),
+                ):
+                    discovery = await read_discovery(session)
+                    if discovery is None:
+                        continue
+                    check, source = discovery
+                    previous = await session.scalar(
+                        select(IdempotencyRecord.id).where(
+                            IdempotencyRecord.actor_id == "research-monitor",
+                            IdempotencyRecord.route == FIRST_BUCKET_CLAIM,
+                            IdempotencyRecord.idempotency_key == str(check.id),
+                        )
+                    )
+                    if previous is not None:
+                        continue
+                    payload: dict[str, object] = {
+                        "account_id": str(account_id),
+                        "instrument_id": str(proof.instrument_id),
+                        "rule_id": str(check.rule_id),
+                        "check_id": str(check.id),
+                        "operation_id": str(proof.operation_id),
+                        "receipt_id": str(proof.receipt_id),
+                        "snapshot_id": str(proof.snapshot_id),
+                        "scheduled_at": scheduled_at.isoformat(),
+                        "event_ids": [str(event_id) for event_id in source.event_ids],
+                    }
+                    session.add(
+                        IdempotencyRecord(
+                            actor_id="research-monitor",
+                            route=FIRST_BUCKET_CLAIM,
+                            idempotency_key=str(check.id),
+                            request_hash=job_input_hash(payload),
+                            schema_version=FIRST_BUCKET_SCHEMA,
+                            response_payload=payload,
+                        )
+                    )
+                async with (
+                    account_transaction_turn(settings),
+                    factory() as session,
+                    session.begin(),
+                ):
+                    confirmed = await read_discovery(session)
+                    if confirmed is None or confirmed[0].id != check.id or confirmed[1] != source:
+                        continue
+                    try:
+                        await prepare_durable_sec_research_batch(
+                            session,
+                            account_id=account_id,
+                            rule_id=check.rule_id,
+                            first_bucket=source,
+                        )
+                    except (ValueError, ProviderObjectIOUnavailable) as error:
+                        # Roll back only this issuer's preparation; its separate
+                        # claim still forbids a second attempt for the same check.
+                        if isinstance(error, ProviderObjectIOUnavailable) or str(error) in (
+                            "MONITOR_AWAITING_RECONCILIATION",
+                            "DURABLE_SEC_RULE_INACTIVE",
+                            "DURABLE_SEC_PENDING_EVENTS_DEFERRED",
+                            "MONITOR_PENDING_OVERFLOW",
+                            "DURABLE_SEC_RESEARCH_EVIDENCE_INVALID",
+                        ):
+                            raise _BridgeGap("SEC_FIRST_BUCKET_PREPARATION_BLOCKED") from error
+                        raise
+            except _BridgeGap:
+                # Known pre-write proof rejection or issuer-local prepare failure.
+                continue
+    finally:
+        await factory.kw["bind"].dispose()
+
+
 async def prepare_registered_research(
     settings: "EngineSettings",
     *,
@@ -573,7 +774,13 @@ async def prepare_registered_research(
                         continue
                     await _lock(session, rule)
                     if await rule_state(session, rule) != "active":
-                        results.append({"rule_id": str(rule.id), "status": "inactive"})
+                        results.append(
+                            {
+                                "instrument_id": str(instrument_id),
+                                "rule_id": str(rule.id),
+                                "status": "inactive",
+                            }
+                        )
                         continue
                     pending = await session.scalar(
                         select(SecDiscoveryEvent.id)
@@ -614,6 +821,7 @@ async def prepare_registered_research(
                                 raise
                             raise _BridgeGap(str(error)) from error
                     result: dict[str, object] = {
+                        "instrument_id": str(instrument_id),
                         "rule_id": str(rule.id),
                         "status": "empty" if batch is None else "sealed",
                         "batch_id": None if batch is None else str(batch.id),

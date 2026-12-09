@@ -3260,6 +3260,7 @@ async def run_local_agent_paper_loop(
             from nexus.monitoring.host import PriceMonitorCoordinator
             from nexus.ops.research_monitor import (
                 load_host_settings,
+                prepare_host_first_bucket_research,
                 refresh_host_observations,
                 scan_host_once,
             )
@@ -3306,11 +3307,23 @@ async def run_local_agent_paper_loop(
                     env_file=env_file,
                 )
 
+            async def prepare_first_bucket(scheduled_at: datetime, observations: object) -> None:
+                await prepare_host_first_bucket_research(
+                    settings,
+                    scheduled_at=scheduled_at,
+                    account_id=account_id,
+                    calendar_authority_id=calendar_authority_id,
+                    repo_root=repo_root,
+                    env_file=env_file,
+                    observations=observations,
+                )
+
             from nexus.paper.account_transaction_turn import account_transaction_turn
 
             monitor = PriceMonitorCoordinator(
                 scan_monitor,
                 prepare=prepare_monitor,
+                after_scan=prepare_first_bucket,
                 scan_turn=lambda: account_transaction_turn(settings, account_id=account_id),
             )
             reported_monitor_bucket: datetime | None = None
