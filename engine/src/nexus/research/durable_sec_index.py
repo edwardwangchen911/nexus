@@ -29,6 +29,10 @@ from nexus.research.sec_disclosure_index import (
 from nexus.research.sec_index_storage import _receipt
 
 _FIELDS = ("accessionNumber", "form", "acceptanceDateTime", "filingDate", "primaryDocument")
+_ACCESSION = re.compile(r"[0-9]{10}-[0-9]{2}-[0-9]{6}")
+_ACCEPTED_AT = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})"
+)
 
 
 class SecMetadataFact(BaseModel):
@@ -46,7 +50,9 @@ class SecMetadataFact(BaseModel):
     def relative_document(cls, value: str) -> str:
         # Metadata for non-target SEC forms may use xsl/... paths. Preserve
         # those exact facts without granting a filing fetch or HTML-reader right.
-        if any(part in ("", ".", "..") for part in value.split("/")):
+        if value in ("", ".", "..") or (
+            "/" in value and any(part in ("", ".", "..") for part in value.split("/"))
+        ):
             raise ValueError("SEC_DURABLE_ROW_INVALID")
         return value
 
@@ -181,25 +187,17 @@ def _parse_durable_rows(raw: bytes, issuer_cik: str, received: datetime) -> _Par
     received_before: datetime | None = None
     for number in range(next(iter(lengths))):
         accession = recent["accessionNumber"][number]
-        key = (
-            accession
-            if isinstance(accession, str)
-            and re.fullmatch(r"[0-9]{10}-[0-9]{2}-[0-9]{6}", accession)
-            else None
-        )
+        key = accession if isinstance(accession, str) and _ACCESSION.fullmatch(accession) else None
         try:
             accepted_raw = recent["acceptanceDateTime"][number]
             # Require second precision; a truncated minute/day cannot establish
             # which side of the rule's activation boundary a disclosure belongs to.
-            if not isinstance(accepted_raw, str) or not re.fullmatch(
-                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})",
-                accepted_raw,
-            ):
+            if not isinstance(accepted_raw, str) or not _ACCEPTED_AT.fullmatch(accepted_raw):
                 raise ValueError("SEC_DURABLE_ROW_INVALID")
             fact = SecMetadataFact(
                 accession_number=accession,
                 form=recent["form"][number],
-                accepted_at=_timestamp(recent["acceptanceDateTime"][number]),
+                accepted_at=_timestamp(accepted_raw),
                 filed_at=datetime.combine(
                     date.fromisoformat(recent["filingDate"][number]), time.min, UTC
                 ),
