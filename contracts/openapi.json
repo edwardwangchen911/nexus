@@ -18233,6 +18233,114 @@
         "title": "RollbackRequest",
         "type": "object"
       },
+      "SavedSecBucketEnvelope": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/SavedSecBucketView"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/SuccessMetaResponse"
+          }
+        },
+        "required": [
+          "data",
+          "meta"
+        ],
+        "title": "SavedSecBucketEnvelope",
+        "type": "object"
+      },
+      "SavedSecBucketView": {
+        "additionalProperties": false,
+        "properties": {
+          "check": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DurableSecCheckView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "check_origin": {
+            "anyOf": [
+              {
+                "enum": [
+                  "ordinary",
+                  "restricted"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Check Origin"
+          },
+          "check_status": {
+            "enum": [
+              "recorded",
+              "missing",
+              "unverified"
+            ],
+            "title": "Check Status",
+            "type": "string"
+          },
+          "collection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DurableSecCollectionView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "collection_unconfirmed": {
+            "title": "Collection Unconfirmed",
+            "type": "boolean"
+          },
+          "execution_locked": {
+            "const": true,
+            "title": "Execution Locked",
+            "type": "boolean"
+          },
+          "observed_at": {
+            "format": "date-time",
+            "title": "Observed At",
+            "type": "string"
+          },
+          "rule_id": {
+            "format": "uuid",
+            "title": "Rule Id",
+            "type": "string"
+          },
+          "scheduled_at": {
+            "format": "date-time",
+            "title": "Scheduled At",
+            "type": "string"
+          },
+          "window_verified": {
+            "title": "Window Verified",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "rule_id",
+          "scheduled_at",
+          "observed_at",
+          "window_verified",
+          "check_status",
+          "check_origin",
+          "check",
+          "collection_unconfirmed",
+          "collection",
+          "execution_locked"
+        ],
+        "title": "SavedSecBucketView",
+        "type": "object"
+      },
       "ScenarioCostBreakdownResponse": {
         "additionalProperties": false,
         "properties": {
@@ -26386,6 +26494,76 @@
           }
         },
         "summary": "Get Research Run"
+      }
+    },
+    "/internal/v1/research-runs/{run_id}/sec-check": {
+      "get": {
+        "description": "Read one original SEC bucket without replacing current research detail.",
+        "operationId": "getSavedResearchSecBucket",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scheduled_at",
+            "required": true,
+            "schema": {
+              "title": "Scheduled At",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedSecBucketEnvelope"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NexusErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NexusErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NexusErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Get Saved Research Sec Bucket"
       }
     },
     "/internal/v1/risk-audit": {

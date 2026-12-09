@@ -37,6 +37,7 @@ import {
   readinessRuntimeSchema,
   researchAdmissionRuntimeSchema,
   researchRunRuntimeSchema,
+  savedSecBucketRuntimeSchema,
   riskAuditPageRuntimeSchema,
   runtimeContractSchemas,
   strategySummaryRuntimeSchema,
@@ -611,6 +612,13 @@ function allowedSuccessData(data: unknown, requestUrl?: string, schemaPath?: str
       && (Array.isArray(expectedEvolutionAction)
         ? expectedEvolutionAction.includes(String(data.action))
         : data.action === expectedEvolutionAction)
+      ? data
+      : INVALID_DATA;
+  }
+  const savedSecBucket = /^\/internal\/v1\/research-runs\/([^/]+)\/sec-check$/.exec(pathname);
+  if (savedSecBucket && validateUuid(savedSecBucket[1])) {
+    return requestMethod?.toUpperCase() === "GET" && isPlain(data)
+      && matchesRuntimeSchema(data, savedSecBucketRuntimeSchema) && data.execution_locked === true
       ? data
       : INVALID_DATA;
   }
@@ -1770,6 +1778,14 @@ function responseIdentityValid(data: unknown, meta: Record<string, unknown>, req
   if (!requestUrl) return true;
   try {
     const url = new URL(requestUrl);
+    if (/^\/(?:api|internal)\/v1\/research-runs\/[^/]+\/sec-check$/.test(url.pathname)) {
+      const values = url.searchParams.getAll("scheduled_at");
+      const requested = values.length === 1 ? comparableUtcInstant(values[0]) : null;
+      if (!isPlain(data) || requested === null || comparableUtcInstant(data.scheduled_at) !== requested
+        || comparableUtcInstant(data.observed_at) !== comparableUtcInstant(meta.as_of)) return false;
+      return [data.check, data.collection].every((part) =>
+        part === null || isPlain(part) && comparableUtcInstant(part.scheduled_at) === requested);
+    }
     if (/^\/(?:api|internal)\/v1\/instruments\/[^/]+\/research(?:-admission)?$/.test(url.pathname)) {
       const values = url.searchParams.getAll("as_of");
       const requested = values.length === 1 ? comparableUtcInstant(values[0]) : null;

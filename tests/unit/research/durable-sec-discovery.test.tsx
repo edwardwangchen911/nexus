@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { DurableSecDiscovery } from "../../../app/components/durable-sec-discovery";
 import { ResearchPanel } from "../../../app/(protected)/research/[instrumentId]/page";
@@ -15,6 +15,43 @@ const view: components["schemas"]["DurableSecView"] = {
     accepted_at: "2026-11-17T01:00:00Z", first_seen_at: at, metadata_status: "recorded" }],
 };
 describe("durable SEC discovery facts", () => {
+  it("keeps the latest check separate and ignores a late result after choosing a missing bucket", async () => {
+    const runId = "00000000-0000-4000-8000-000000000003";
+    const older = "2026-11-17T02:55:00Z";
+    let finishOld!: (response: Response) => void;
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }))
+      .mockResolvedValueOnce(Response.json({ data: {
+        rule_id: view.rule_id, scheduled_at: "2026-11-17T03:05:00Z",
+        observed_at: "2026-11-17T03:10:00Z", window_verified: true, check_status: "missing",
+        check_origin: null, check: null, collection: null, collection_unconfirmed: false,
+        execution_locked: true,
+      } }));
+    try {
+      render(<DurableSecDiscovery discovery={view} runId={runId} />);
+      const history = within(screen.getByRole("region", { name: "历史 SEC 检查" }));
+      const field = history.getByLabelText("五分钟时段（北京时间）");
+      const submit = history.getByRole("button", { name: "查看该时段" });
+      fireEvent.change(field, { target: { value: "2026-11-17T10:55" } });
+      fireEvent.click(submit);
+      const [url, first] = fetch.mock.calls[0];
+      expect(url).toContain(`/research-runs/${runId}/sec-check?scheduled_at=2026-11-17T02%3A55%3A00.000Z`);
+      fireEvent.change(field, { target: { value: "2026-11-17T11:05" } });
+      fireEvent.click(submit);
+      expect(first?.signal?.aborted).toBe(true);
+      expect(await history.findByText("本桶未保存检查，无法确认公告情况。")).toBeVisible();
+      await act(async () => finishOld(Response.json({ data: {
+        rule_id: view.rule_id, scheduled_at: older, check: view.latest_check,
+      } })));
+      expect(history.getByText("本桶没有可核验的采集回执。")).toBeVisible();
+      expect(history.queryByRole("region", { name: "本桶公告发现检查" })).not.toBeInTheDocument();
+      expect(within(screen.getByRole("region", { name: "最近公告发现检查" }))
+        .getByText(/新公告 · 部分覆盖/)).toBeVisible();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   it("shows capture failure without changing the previously saved discovery", () => {
     const discovery = { ...view, observed_at: "2026-11-17T03:06:00Z", latest_collection: {
       scheduled_at: "2026-11-17T03:05:00Z", claimed_at: "2026-11-17T03:05:01Z",
