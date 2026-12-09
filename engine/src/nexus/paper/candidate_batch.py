@@ -128,9 +128,7 @@ def _require_utc(value: datetime) -> datetime:
     return value
 
 
-async def has_active_portfolio_synthesis_prompt(
-    session: AsyncSession, *, as_of: datetime
-) -> bool:
+async def has_active_portfolio_synthesis_prompt(session: AsyncSession, *, as_of: datetime) -> bool:
     """Mirror the formal trigger's prompt authority before its decision window."""
     prompt = await session.scalar(
         select(AgentPromptVersionRecord).where(
@@ -343,6 +341,11 @@ async def inspect_agent_paper_candidate_static_readiness(
         PORTFOLIO_ALLOCATION_V1.decision_local_time,
         tzinfo=ZoneInfo(PORTFOLIO_ALLOCATION_V1.decision_timezone),
     ).astimezone(UTC)
+    next_scheduled_slot = datetime.combine(
+        calendar.next_session,
+        PORTFOLIO_ALLOCATION_V1.decision_local_time,
+        tzinfo=ZoneInfo(PORTFOLIO_ALLOCATION_V1.decision_timezone),
+    ).astimezone(UTC)
     target_decision_slot = datetime.combine(
         calendar.session,
         PORTFOLIO_ALLOCATION_V1.decision_local_time,
@@ -367,9 +370,7 @@ async def inspect_agent_paper_candidate_static_readiness(
     macro_series = {item.series for item in macro_observations.values()}
     macro_complete = macro_series == PAPER_MACRO_SERIES
     macro_available_at = (
-        max(item.available_at for item in macro_observations.values())
-        if macro_complete
-        else None
+        max(item.available_at for item in macro_observations.values()) if macro_complete else None
     )
     macro_status = (
         "missing"
@@ -612,6 +613,14 @@ async def inspect_agent_paper_candidate_static_readiness(
     return {
         "status": "ready_static" if static_ready else "blocked",
         "decision_session": calendar.session.isoformat(),
+        "market_open_at": calendar.market_open_at.isoformat(),
+        "scheduled_decision_at": scheduled_slot.isoformat(),
+        "next_market_open_at": (
+            calendar.next_market_open_at.isoformat()
+            if calendar.next_market_open_at is not None
+            else None
+        ),
+        "next_scheduled_decision_at": next_scheduled_slot.isoformat(),
         "prior_session": prior_session.isoformat(),
         "current_session": calendar.local_date.isoformat(),
         "scheduled_trigger": scheduled_trigger,
