@@ -19,6 +19,9 @@ STAGES = frozenset(
         "native_claims",
     }
 )
+BEFORE_MANUAL_REQUESTS = "before_manual_requests"
+READ_PHASES = STAGES | {BEFORE_MANUAL_REQUESTS}
+
 INDEPENDENT_PROOF_STEPS = frozenset(
     {
         "audit_records",
@@ -59,6 +62,7 @@ class ReadProbeDeadline:
     elapsed_ms: int
     independent_proof_step: str | None = None
     terminal_proof_step: str | None = None
+    read_phase_ms: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -80,6 +84,26 @@ class ProbeTrace:
     started: float = field(default_factory=monotonic)
     independent_proof_step: str | None = None
     terminal_proof_step: str | None = None
+    entered_stage: bool = False
+    phase_seconds: dict[str, float] = field(default_factory=dict)
+
+    def accumulate_phase(self, end: float) -> None:
+        phase = self.stage if self.entered_stage else BEFORE_MANUAL_REQUESTS
+        if phase in READ_PHASES:
+            self.phase_seconds[phase] = self.phase_seconds.get(phase, 0.0) + (end - self.since)
+
+    def deadline(self, end: float) -> ReadProbeDeadline:
+        self.accumulate_phase(end)
+        return ReadProbeDeadline(
+            self.stage,
+            int((end - self.since) * 1000),
+            int((end - self.started) * 1000),
+            independent_proof_step=self.independent_proof_step,
+            terminal_proof_step=self.terminal_proof_step,
+            read_phase_ms=tuple(
+                (phase, int(seconds * 1000)) for phase, seconds in self.phase_seconds.items()
+            ),
+        )
 
 
 trace: ContextVar[ProbeTrace | None] = ContextVar("pending_probe", default=None)
@@ -88,8 +112,11 @@ trace: ContextVar[ProbeTrace | None] = ContextVar("pending_probe", default=None)
 def probe_stage(stage: str) -> None:
     current = trace.get()
     if current is not None:
+        now = monotonic()
+        current.accumulate_phase(now)
+        current.entered_stage = True
         current.stage = stage
-        current.since = monotonic()
+        current.since = now
         current.independent_proof_step = None
         current.terminal_proof_step = None
 
@@ -124,7 +151,8 @@ def record_baseline_slot_refusal(error: ObjectIOSlotUnavailable) -> bool:
 async def bounded_probe(
     read: Callable[[], Awaitable[bool]], timer: asyncio.Timeout
 ) -> bool | ReadProbeDeadline | ReadProbeSaturation:
-    current = ProbeTrace(owner=asyncio.current_task())
+    started = monotonic()
+    current = ProbeTrace(owner=asyncio.current_task(), started=started, since=started)
     token = trace.set(current)
     try:
         with track_object_readers() as readers:

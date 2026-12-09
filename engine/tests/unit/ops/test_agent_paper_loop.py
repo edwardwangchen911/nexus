@@ -3202,6 +3202,66 @@ def test_host_suspend_reinspects_wall_clock_schedule_before_stale_monotonic_dead
     assert sleeps == [pytest.approx(15)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_closed_synthesis_timeout_holds_dispatch_before_waiting_for_sec(confirmed):
+    cycle_id = UUID(int=41)
+    now = NOW
+    calls = []
+    pulses = []
+    ordinary = []
+    restricted = []
+    advances = []
+
+    async def inspect():
+        return snapshot(
+            now=now, cycle_id=cycle_id, cycle_status="researching", research_job_status="succeeded"
+        )
+
+    async def execute(action, before):
+        calls.append(action)
+        assert before.cycle_id == cycle_id
+        raise loop.ClosedSynthesisTimeout(cycle_id)
+
+    async def record_hold(identity):
+        assert identity == cycle_id
+        if not confirmed:
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+
+    async def advance(seen_at):
+        advances.append(seen_at)
+        return len(advances) >= 2
+
+    async def heartbeat(seen_at):
+        pulses.append(seen_at)
+
+    async def sleep(seconds):
+        nonlocal now
+        now += timedelta(seconds=seconds)
+
+    result = await loop.run_foreground_loop(
+        inspect=inspect,
+        execute=execute,
+        sleep=sleep,
+        heartbeat=heartbeat,
+        clock=lambda: now,
+        kick_monitor=ordinary.append,
+        kick_restricted_monitor=restricted.append,
+        record_synthesis_hold=record_hold,
+        advance_synthesis_hold=advance,
+        shutdown_requested=lambda: len(restricted) == 2,
+    )
+
+    assert calls == [A.RESUME] and ordinary == [NOW]
+    if confirmed:
+        assert result == A.STOP_REQUESTED
+        assert len(pulses) >= 4
+        assert restricted == advances[1:] and len(restricted) == 2
+    else:
+        assert result == A.STOP_RESULT_UNKNOWN
+        assert advances == restricted == []
+
+
 def test_running_normal_action_finishes_before_due_evaluation_is_selected(monkeypatch, tmp_path):
     monkeypatch.setattr(loop, "read_initial_probe_pause", lambda *_: asyncio.sleep(0, result=False))
     env_file = explicit_service_config(tmp_path)
@@ -6440,7 +6500,7 @@ def test_object_saturation_hold_cannot_resume_normal_dispatch(monkeypatch, confi
 
 
 @pytest.mark.parametrize("durable", [True, False])
-def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatch, durable):
+def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatch, capsys, durable):
     from nexus.ops.pending_probe import ReadProbeDeadline
 
     start = NOW
@@ -6449,7 +6509,17 @@ def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatc
     restricted = []
     heartbeats = []
     inspections = []
-    deadline = ReadProbeDeadline("independent_proof", 10_000, 15_000)
+    deadline = ReadProbeDeadline(
+        "independent_proof",
+        10_000,
+        15_000,
+        read_phase_ms=(
+            ("before_manual_requests", 2_000),
+            ("independent_proof", 10_000),
+            ("private-marker", 7_000),
+            ("native_claims", 20_000),
+        ),
+    )
 
     async def inspect():
         inspections.append(current)
@@ -6496,6 +6566,16 @@ def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatc
     )
     assert inspections == [start]
     assert original_monitor == [start]
+    timing = [
+        json.loads(line)
+        for line in capsys.readouterr().err.splitlines()
+        if '"event": "agent_paper_pending_read_deadline"' in line
+    ]
+    assert len(timing) == 1
+    assert timing[0]["read_phase_ms"] == {
+        "before_manual_requests": 2_000,
+        "independent_proof": 10_000,
+    }
     if durable:
         assert action is A.STOP_REQUESTED
         assert restricted == [start + timedelta(seconds=30), start + timedelta(seconds=45)]

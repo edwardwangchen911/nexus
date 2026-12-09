@@ -34,6 +34,19 @@ async def test_observation_only_has_database_fences(migrated_database_url):
     ("source", "hold"),
     [
         ("new", None),
+        ("new", "new_notice"),
+        ("new", "notice_cutoff"),
+        ("new", "permit_only"),
+        ("new", "notice_revoked"),
+        ("new", "notice_synthesis_recovery_hold"),
+        ("new", "notice_timeout"),
+        ("new", "notice_probe_deadline"),
+        ("new", "notice_probe_saturation"),
+        ("new", "notice_pause_unknown"),
+        ("new", "notice_heartbeat_wait"),
+        ("new", "notice_lease_wait"),
+        ("new", "notice_permit_wait"),
+        ("new", "notice_missing_binding"),
         ("failed", None),
         ("no_proven_cutoff", None),
         ("closed", None),
@@ -43,7 +56,12 @@ async def test_observation_only_has_database_fences(migrated_database_url):
         ("new", "saturation"),
         ("new", "saturation-lost-ack"),
         ("new", "saturation-rollback"),
+        ("new", "synthesis-timeout"),
         ("new", "denial"),
+        ("new", "claim_slot_refused"),
+        ("new", "claim_commit_ack_lost"),
+        ("new", "claim_rollback"),
+        ("new", "claim_session_close_failed"),
         ("failed", "denial"),
         ("new", "other_rule_closed"),
         ("new", "other_rule_open"),
@@ -61,11 +79,12 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     migrated_database_url, monkeypatch, tmp_path, source, hold
 ):
     import json
-    from asyncio import to_thread
+    from asyncio import create_task, sleep, timeout, to_thread
     from contextlib import asynccontextmanager
     from datetime import datetime, timedelta
     from hashlib import sha256
     from pathlib import Path
+    from threading import BoundedSemaphore
     from types import SimpleNamespace
     from uuid import uuid4
     from zoneinfo import ZoneInfo
@@ -74,18 +93,29 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     from alembic import command
     from alembic.config import Config
     from helpers.durable_test_clock import DisposableClock
+    from integration.test_bark_sec_permits_pg import _append_hold
     from integration.test_monitor_disclosure_refresh_pg import setup
     from nexus.api.durable_sec import read_durable_sec_view
     from nexus.audit.service import append_audit_event
     from nexus.jobs.models import job_input_hash
+    from nexus.market import object_store
     from nexus.monitoring import durable_sec_host as host
     from nexus.monitoring import durable_sec_storage as storage
     from nexus.monitoring.durable_sec_claims import claim_notice
     from nexus.monitoring.durable_sec_daily import freeze_durable_sec_pending
-    from nexus.ops import durable_sec_index_local
+    from nexus.notifications.bark_sec_permits import (
+        issue_permit,
+        read_active_permit,
+        read_observation_enable,
+        revoke_permit,
+    )
+    from nexus.notifications.durable_sec_gate import DurableSecPublisher
+    from nexus.notifications.worker import BarkSecWorkerSettings, run_bark_sec_worker
+    from nexus.ops import bark_sec, durable_sec_index_local
     from nexus.ops import monitor_disclosure_refresh as refresh
     from nexus.ops import monitor_probe_idle as idle
     from nexus.paper import host_probe_state as probe
+    from nexus.paper.manual_host_exit import record_host_exit
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
     from nexus.persistence.models.agents import AgentResearchRunRecord
     from nexus.persistence.models.backtest import (
@@ -98,10 +128,13 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         AuditEvent,
         IdempotencyRecord,
         Job,
+        OutboxDeliveryAttempt,
         OutboxEvent,
         WorkerHeartbeat,
     )
     from nexus.persistence.models.sec_monitor import (
+        BarkSecNoticeBinding,
+        BarkSecObservationNotice,
         SecDiscoveryCheck,
         SecDiscoveryEvent,
         SecNotificationClaim,
@@ -111,6 +144,44 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.orm import SessionTransaction
 
+    notice_case = (
+        hold
+        if hold
+        in {
+            "new_notice",
+            "notice_cutoff",
+            "permit_only",
+            "notice_revoked",
+            "notice_synthesis_recovery_hold",
+            "notice_timeout",
+            "notice_probe_deadline",
+            "notice_probe_saturation",
+            "notice_pause_unknown",
+            "notice_heartbeat_wait",
+            "notice_lease_wait",
+            "notice_permit_wait",
+            "notice_missing_binding",
+        }
+        else None
+    )
+    wait_case = notice_case in {"notice_heartbeat_wait", "notice_lease_wait", "notice_permit_wait"}
+    fault_case = notice_case in {
+        "notice_probe_deadline",
+        "notice_probe_saturation",
+        "notice_pause_unknown",
+    }
+    should_notify = (
+        notice_case
+        in {"new_notice", "notice_revoked", "notice_timeout", "notice_synthesis_recovery_hold"}
+        or wait_case
+    )
+    notice_clock = DisposableClock(migrated_database_url) if notice_case else None
+    if notice_case:
+        hold = {
+            "notice_probe_deadline": "committed_pause",
+            "notice_probe_saturation": "saturation",
+            "notice_pause_unknown": "denial",
+        }.get(notice_case)
     real_scalar = AsyncSession.scalar
     ack_clock = (
         DisposableClock(migrated_database_url)
@@ -118,11 +189,12 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         else None
     )
     saturation_clock = (
-        DisposableClock(migrated_database_url)
-        if hold in {"saturation", "saturation-lost-ack", "saturation-rollback"}
+        (notice_clock or DisposableClock(migrated_database_url))
+        if hold in {"saturation", "saturation-lost-ack", "saturation-rollback", "synthesis-timeout"}
         else None
     )
-    controlled_clock = ack_clock or saturation_clock
+    refused_clock = DisposableClock(migrated_database_url) if hold == "claim_slot_refused" else None
+    controlled_clock = ack_clock or saturation_clock or refused_clock or notice_clock
     if controlled_clock is not None:
         migrated_database_url = controlled_clock.uncached_url(migrated_database_url)
     factory, store, captured, pointer, calls, client, invoke = await setup(
@@ -138,7 +210,9 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
 
     monkeypatch.setattr(durable_sec_index_local, "collect_durable_index", collect)
     operation = uuid4()
-    worker = f"agent-paper-loop-{operation}:manual:test"
+    managed_version = fault_case or hold == "synthesis-timeout"
+    worker = f"agent-paper-loop-{operation}:manual:{'a' * 64 if managed_version else 'test'}"
+    host_version = f"nexus-manual-paper-v1+{'b' * 40}" if managed_version else "candidate-test"
     calendar_id = uuid4()
     missing_observation = hold in {
         "observation_ack_unknown",
@@ -160,6 +234,13 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             if saturation_clock is not None
             else ("SEC_PROBE_COMPATIBLE_READER_ROLLBACK_REQUIRED", "0143_frozen_sol_reserve")
         )
+        if hold == "synthesis-timeout":
+            code, predecessor = (
+                "SEC_SYNTHESIS_TIMEOUT_COMPATIBLE_READER_REQUIRED",
+                "0149_sec_monitor_only_bark",
+            )
+        elif notice_case is not None:
+            code = "BARK_SEC_OBSERVATION_COMPATIBLE_READER_REQUIRED"
         with pytest.raises(DBAPIError, match=code):
             await to_thread(command.downgrade, config, predecessor)
         async with factory() as session:
@@ -190,6 +271,65 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             rule = await storage.enable_rule(
                 session, account_id=pointer.account_id, plan_id=plan.id
             )
+        if notice_clock is not None:
+            sender = BarkSecWorkerSettings.model_validate(
+                {
+                    "DATABASE_URL": migrated_database_url,
+                    "NEXUS_BARK_DEVICE_KEY": "fixture-device",
+                    "NEXUS_BARK_ENCRYPTION_KEY": "0123456789abcdef",
+                    "NEXUS_BARK_SEC_CONSUMER_KEY": "2" * 64,
+                }
+            )
+            identity = sender.identity()
+            async with factory.begin() as session:
+                hold_id = await _append_hold(session, pointer.account_id)
+            async with factory.begin() as session:
+                permit = await issue_permit(
+                    session,
+                    operation_id=uuid4(),
+                    account_id=pointer.account_id,
+                    rule_id=rule.id,
+                    recipient_digest=identity.recipient_digest,
+                    consumer_digest=identity.consumer_digest,
+                    covered_hold_ids=(hold_id,),
+                    expires_at=await storage._time(session)
+                    + (
+                        timedelta(seconds=65)
+                        if notice_case == "notice_permit_wait"
+                        else timedelta(hours=1)
+                    ),
+                )
+            effective_at = notice_clock.now() + timedelta(seconds=45)
+            if notice_case != "permit_only":
+                operator = bark_sec.OperatorSettings.model_validate(
+                    {
+                        "DATABASE_URL": migrated_database_url,
+                        "account_id": pointer.account_id,
+                        "rule_ids": [rule.id],
+                        "recipient_digest": identity.recipient_digest,
+                        "consumer_digest": identity.consumer_digest,
+                    }
+                )
+                for action in ("enable-observations", "observation-status"):
+                    args = bark_sec._parser().parse_args(
+                        [
+                            "--config",
+                            "unused",
+                            action,
+                            "--permit-id",
+                            str(permit.id),
+                            *(
+                                ["--effective-at", effective_at.isoformat()]
+                                if action == "enable-observations"
+                                else []
+                            ),
+                        ]
+                    )
+                    assert (await bark_sec._manage(operator, args))["observation_effective_at"] == (
+                        effective_at.isoformat()
+                    )
+            async with factory.begin() as session:
+                await notice_clock.set(session, effective_at + timedelta(seconds=5), running=False)
         async with factory.begin() as session:
             now = await session.scalar(select(func.clock_timestamp()))
             bucket = refresh._bucket(now)
@@ -231,7 +371,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     queue="agent_paper",
                     started_at=now,
                     seen_at=now,
-                    process_version="candidate-test",
+                    process_version=host_version,
                     migration_head=CURRENT_MIGRATION_HEAD,
                 )
             )
@@ -241,7 +381,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             state = probe.MonitorOnlyState(
                 worker=worker,
                 started=now.isoformat(),
-                version="candidate-test",
+                version=host_version,
                 consecutive=1,
                 total=1,
                 reason=probe.MONITOR_REASON,
@@ -259,12 +399,14 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     **state.model_dump(exclude={"admitting", "reason", "stage"}),
                     clean_stop="a" * 64,
                     source_hold="b" * 64,
-                    sealed_history="c" * 64,
+                    sealed_history=("a" if notice_case else "c") * 64,
                     notifications_allowed=False,
                     stage="independent_proof",
                     reason="READ_PROBE_DEADLINE" if committed else probe.DENY_REASON,
                     pause_outcome=None if committed else "commit_unknown",
                 )
+                if refused_clock is not None:
+                    proof = proof.model_copy(update={"pause_outcome": "rejected"})
                 if saturation_clock is not None:
                     proof = proof.model_copy(
                         update={
@@ -275,17 +417,18 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                             "pause_outcome": None,
                         }
                     )
-                bark = {"notifications_allowed": False, "seal": proof.sealed_history}
-                session.add(
-                    IdempotencyRecord(
-                        actor_id="synthetic-hold",
-                        route=probe.BARK_HOLD_ROUTE,
-                        idempotency_key=str(operation),
-                        schema_version="host_bark_hold_v1",
-                        request_hash=job_input_hash(bark),
-                        response_payload=bark,
+                if not notice_case:
+                    bark = {"notifications_allowed": False, "seal": proof.sealed_history}
+                    session.add(
+                        IdempotencyRecord(
+                            actor_id="synthetic-hold",
+                            route=probe.BARK_HOLD_ROUTE,
+                            idempotency_key=str(operation),
+                            schema_version="host_bark_hold_v1",
+                            request_hash=job_input_hash(bark),
+                            response_payload=bark,
+                        )
                     )
-                )
                 state = proof
                 expected_probe = proof
                 if hold == "stale_proof":
@@ -442,7 +585,9 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 for key, value in {
                     "accessionNumber": "0000123456-26-000099",
                     "form": "8-K",
-                    "acceptanceDateTime": now.isoformat(),
+                    "acceptanceDateTime": (
+                        effective_at if notice_case == "notice_cutoff" else now
+                    ).isoformat(),
                     "filingDate": now.date().isoformat(),
                     "primaryDocument": "independent-new.htm",
                 }.items():
@@ -452,6 +597,12 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         monkeypatch.setattr(
             refresh, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(serve))
         )
+        if notice_case == "notice_missing_binding":
+
+            async def omit_binding(*_args):
+                return None
+
+            monkeypatch.setattr(storage, "bind_observation_notice", omit_binding)
         if saturation_clock is not None:
             from nexus.jobs.models import QueueName
             from nexus.jobs.repository import upsert_worker_heartbeat
@@ -462,7 +613,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 account_id=pointer.account_id,
                 worker=worker,
                 started=now,
-                version="candidate-test",
+                version=host_version,
                 proof=proof,
             )
             with pytest.raises(ValueError, match=probe.INVALID):
@@ -473,6 +624,9 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             class FaultedPublication:
                 first = True
 
+                def __init__(self, *, roll_back: bool = False) -> None:
+                    self.roll_back = roll_back or hold == "saturation-rollback"
+
                 @asynccontextmanager
                 async def begin(self):
                     if not self.first:
@@ -482,7 +636,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     self.first = False
                     async with factory.begin() as writer:
                         yield writer
-                        if hold == "saturation-rollback":
+                        if self.roll_back:
                             raise OSError("controlled rollback")
                     raise OSError("controlled lost acknowledgement")
 
@@ -502,15 +656,131 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 assert not calls
                 return
             publish_factory = FaultedPublication() if hold == "saturation-lost-ack" else factory
-            state = await probe.publish_and_confirm_saturation_hold(
-                publish_factory, **args, operation_id=operation
-            )
-            expected_probe = state
-            assert state.saturation_probe_id == str(proof.probe_id)
-            with pytest.raises(ValueError, match=probe.INVALID):
-                await probe.publish_and_confirm_saturation_hold(
-                    factory, **args, operation_id=operation
+            if hold == "synthesis-timeout":
+                from nexus.paper import synthesis_live_hold
+                from nexus.paper.manual_host_exit import record_host_exit
+                from nexus.paper.synthesis_usage_acceptance import LiveSynthesisTimeout
+                from nexus.workbench.read_service import WorkbenchReadService
+
+                hold_input = LiveSynthesisTimeout(
+                    uuid4(), uuid4(), uuid4(), now, now + timedelta(seconds=2), "1" * 64
                 )
+
+                async def closed_transport(*_args, **kwargs):
+                    assert kwargs["cycle_id"] == hold_input.cycle_id
+                    return hold_input
+
+                async def full_history(*_args, **kwargs):
+                    assert kwargs["now"] >= hold_input.lease_expires_at
+                    assert kwargs["expected"] == hold_input
+
+                # Original-run proof has a separate native transport/lease
+                # test. This case exercises the actual persistence and SEC path.
+                monkeypatch.setattr(
+                    synthesis_live_hold, "inspect_live_synthesis_timeout", closed_transport
+                )
+                monkeypatch.setattr(
+                    synthesis_live_hold, "confirm_live_synthesis_timeout", full_history
+                )
+                waiting = await synthesis_live_hold.publish_synthesis_timeout_hold(
+                    factory,
+                    account_id=pointer.account_id,
+                    cycle_id=hold_input.cycle_id,
+                    operation_id=operation,
+                    worker=worker,
+                )
+                async with factory.begin() as session:
+                    view, _ = await WorkbenchReadService(
+                        session, now, expected_release_revision="b" * 40
+                    )._loop_status(pointer.account_id)
+                    assert (view.status, view.reason_code) == (
+                        "degraded",
+                        "SYNTHESIS_TIMEOUT_WAITING",
+                    )
+                waiting_result = await invoke(
+                    scheduled_at=bucket,
+                    calendar_id=calendar_id,
+                    restricted_worker=worker,
+                    expected_probe=waiting,
+                )
+                assert waiting_result["provider_requests"] == 0 and not calls
+                with pytest.raises(IntegrityError, match="SEC_OBSERVATION_ORIGIN_INVALID"):
+                    async with factory.begin() as session:
+                        await session.execute(
+                            text("""
+                            INSERT INTO sec_discovery_checks
+                                (id, rule_id, scheduled_at, checked_at, result, coverage,
+                                 observation, reason)
+                            VALUES
+                                (:id, :rule, :bucket, :now, 'unknown', 'partial', '{}'::jsonb,
+                                 'fixture')
+                        """),
+                            {"id": uuid4(), "rule": rule.id, "bucket": bucket, "now": now},
+                        )
+                assert (
+                    await synthesis_live_hold.publish_synthesis_sec_ready(
+                        factory, account_id=pointer.account_id, waiting=waiting, repo_root=tmp_path
+                    )
+                    is None
+                )
+                now += timedelta(seconds=3)
+                async with factory.begin() as session:
+                    await saturation_clock.set(session, now, running=False)
+                    await upsert_worker_heartbeat(
+                        session,
+                        queue=QueueName.AGENT_PAPER,
+                        worker_id=worker,
+                        started_at=args["started"],
+                        seen_at=now,
+                        process_version=waiting.version,
+                        migration_head=CURRENT_MIGRATION_HEAD,
+                    )
+                assert (
+                    await synthesis_live_hold.publish_synthesis_sec_ready(
+                        FaultedPublication(roll_back=True),
+                        account_id=pointer.account_id,
+                        waiting=waiting,
+                        repo_root=tmp_path,
+                    )
+                    is None
+                )
+                state = await synthesis_live_hold.publish_synthesis_sec_ready(
+                    FaultedPublication(),
+                    account_id=pointer.account_id,
+                    waiting=waiting,
+                    repo_root=tmp_path,
+                )
+                assert state is not None and state.phase == "sec_ready"
+                async with factory.begin() as session:
+                    service = WorkbenchReadService(session, now, expected_release_revision="b" * 40)
+                    view, _ = await service._loop_status(pointer.account_id)
+                    assert (view.status, view.reason_code) == (
+                        "degraded",
+                        "SYNTHESIS_TIMEOUT_SEC_ONLY",
+                    )
+                    stopped = await session.begin_nested()
+                    await record_host_exit(
+                        session,
+                        worker_id=worker,
+                        started_at=args["started"],
+                        process_version=state.version,
+                    )
+                    view, _ = await service._loop_status(pointer.account_id)
+                    assert (view.status, view.reason_code) == (
+                        "offline",
+                        "SYNTHESIS_TIMEOUT_STOPPED",
+                    )
+                    await stopped.rollback()
+            else:
+                state = await probe.publish_and_confirm_saturation_hold(
+                    publish_factory, **args, operation_id=operation
+                )
+                assert state.saturation_probe_id == str(proof.probe_id)
+                with pytest.raises(ValueError, match=probe.INVALID):
+                    await probe.publish_and_confirm_saturation_hold(
+                        factory, **args, operation_id=operation
+                    )
+            expected_probe = state
             rejected = await invoke(
                 scheduled_at=bucket,
                 calendar_id=calendar_id,
@@ -555,6 +825,16 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             bucket = next_bucket
         if hold == "committed_pause":
             await check_downgrade_is_refused()
+        if notice_case in {
+            "notice_probe_deadline",
+            "notice_probe_saturation",
+            "notice_pause_unknown",
+        }:
+            async with factory.begin() as session:
+                active = await read_active_permit(session, rule_id=rule.id)
+                enable = await read_observation_enable(session, rule.id)
+                assert active is not None and active.id == permit.id
+                assert enable is not None and enable.permit_id == permit.id
         if missing_observation:
 
             async def missing_observation_acknowledgement(*_, **__):
@@ -621,6 +901,113 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     evidence_file.write_bytes(verified_bytes)
                     evidence_file.chmod(0o600)
             evidence_file.write_bytes(verified_bytes)
+        if refused_clock is not None:
+
+            def unexpected_read():
+                pytest.fail("slot refusal must happen before an object reader starts")
+
+            async def refused_identity(*_args):
+                return await object_store._run_object_io(unexpected_read)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(object_store, "_OBJECT_IO_GATE", BoundedSemaphore(0))
+                fault.setattr(host, "current_identity", refused_identity)
+                refused = await invoke(
+                    scheduled_at=bucket,
+                    calendar_id=calendar_id,
+                    restricted_worker=worker,
+                    expected_probe=expected_probe,
+                )
+            assert refused["items"] == [
+                {"status": "unknown", "reason": "SEC_BASELINE_SCOPE_UNAVAILABLE"}
+            ]
+            assert refused["provider_requests"] == refused["model_requests"] == 0
+            assert not calls
+            async with factory.begin() as session:
+                assert await session.scalar(select(SecDiscoveryCheck)) is None
+                assert (
+                    await session.scalar(
+                        select(AuditEvent).where(
+                            AuditEvent.action.in_((refresh.CLAIM, refresh.RESULT))
+                        )
+                    )
+                    is None
+                )
+                assert await probe.latest_probe_state(session, pointer.account_id) == expected_probe
+                later = bucket + timedelta(minutes=5, seconds=1)
+                now = await refused_clock.set(session, later, running=False)
+                heartbeat = await session.scalar(
+                    select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == worker)
+                )
+                heartbeat.seen_at = now
+            captured["clock"][0] = now
+            bucket = refresh._bucket(now)
+        if hold in {"claim_commit_ack_lost", "claim_rollback", "claim_session_close_failed"}:
+            real_claim = refresh._claim
+            real_commit = SessionTransaction.commit
+            real_close = AsyncSession.close
+            captured_claims = []
+
+            async def claim_before_boundary_failure(session, **kwargs):
+                claim = await real_claim(session, **kwargs)
+                assert claim is not None and "operation_id" in claim
+                captured_claims.append(claim["operation_id"])
+                session.info["lose_claim_confirmation"] = True
+                return claim
+
+            def commit_with_claim_failure(transaction, *args, **kwargs):
+                if transaction.parent is not None or not transaction.session.info.pop(
+                    "lose_claim_confirmation", False
+                ):
+                    return real_commit(transaction, *args, **kwargs)
+                if hold == "claim_rollback":
+                    transaction.rollback()
+                    raise ValueError("claim commit failed before submission")
+                committed = real_commit(transaction, *args, **kwargs)
+                if hold == "claim_commit_ack_lost":
+                    raise ValueError("claim commit acknowledgement lost")
+                transaction.session.info["lose_close_confirmation"] = True
+                return committed
+
+            async def close_after_claim(session):
+                lose = session.info.pop("lose_close_confirmation", False)
+                await real_close(session)
+                if lose:
+                    raise ValueError("session close acknowledgement lost")
+
+            with monkeypatch.context() as fault:
+                fault.setattr(refresh, "_claim", claim_before_boundary_failure)
+                fault.setattr(SessionTransaction, "commit", commit_with_claim_failure)
+                fault.setattr(AsyncSession, "close", close_after_claim)
+                result = await invoke(
+                    scheduled_at=bucket,
+                    calendar_id=calendar_id,
+                    restricted_worker=worker,
+                    expected_probe=expected_probe,
+                )
+            assert result["reason"] == "SEC_INDEX_REFRESH_UNAVAILABLE"
+            assert result["provider_requests"] == result["model_requests"] == 0
+            assert not calls and len(captured_claims) == 1
+            async with factory() as session:
+                claims = (
+                    await session.scalars(
+                        select(AuditEvent).where(AuditEvent.action == refresh.CLAIM)
+                    )
+                ).all()
+                assert [claim.payload["operation_id"] for claim in claims] == (
+                    [] if hold == "claim_rollback" else captured_claims
+                )
+                assert (
+                    await session.scalar(
+                        select(AuditEvent).where(AuditEvent.action == refresh.RESULT)
+                    )
+                    is None
+                )
+                assert await session.scalar(select(SecDiscoveryCheck)) is None
+                assert await probe.latest_probe_state(session, pointer.account_id) == expected_probe
+                assert await session.scalar(select(func.count()).select_from(Job)) == job_count
+                assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
+            return
         result = await invoke(
             scheduled_at=bucket,
             calendar_id=calendar_id,
@@ -765,12 +1152,17 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 assert await session.scalar(select(SecDiscoveryCheck)) is None
             return
         assert result["status"] == ("blocked" if source == "failed" else "refreshed"), result
-        if source in {"missing_event", "mismatched_event"}:
+        if (
+            source in {"missing_event", "mismatched_event"}
+            or notice_case == "notice_missing_binding"
+        ):
             assert "check_id" not in result["items"][0]
             async with factory() as session:
                 assert await session.scalar(select(SecDiscoveryCheck)) is None
                 assert await session.scalar(select(SecDiscoveryEvent)) is None
                 assert await session.scalar(select(OutboxEvent)) is None
+                assert await session.scalar(select(BarkSecObservationNotice)) is None
+                assert await session.scalar(select(SecNotificationClaim)) is None
                 assert await session.scalar(
                     select(AuditEvent).where(AuditEvent.action == refresh.RESULT)
                 )
@@ -820,8 +1212,12 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     old_result = await session.get(AuditEvent, result_id)
                     assert old_result.payload["provider_requests"] is None
             assert await session.scalar(select(func.count()).select_from(Job)) == job_count
-            assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
-            assert await session.scalar(select(func.count()).select_from(SecNotificationClaim)) == 0
+            assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == int(
+                should_notify
+            )
+            assert await session.scalar(
+                select(func.count()).select_from(SecNotificationClaim)
+            ) == int(should_notify)
             view = await read_durable_sec_view(
                 session,
                 run,
@@ -904,7 +1300,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             assert event is not None and event.observation_receipt_id == receipt.id
             assert view.event_count == 1
             assert view.events[0].research_status == "observation_only"
-            assert view.events[0].notice is None
+            assert (view.events[0].notice is not None) is should_notify
             assert not await claim_notice(
                 session,
                 account_id=rule.account_id,
@@ -915,9 +1311,235 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 now=now,
             )
             event_id = event.id
+        if should_notify:
+            async with factory() as session:
+                proof = await session.get(BarkSecObservationNotice, event_id)
+                assert proof.check_id == check.id and proof.permit_id == permit.id
+                binding = await session.get(BarkSecNoticeBinding, proof.outbox_id)
+                assert binding.discovery_id == event_id and binding.permit_id == proof.permit_id
+            if notice_case == "notice_synthesis_recovery_hold":
+                async with factory.begin() as session:
+                    await probe._require_bark_publication_fence(session)
+                    probe._append_bark_hold(session, pointer.account_id, operation, "a" * 64)
+                async with factory.begin() as session:
+                    assert await read_active_permit(session, rule_id=rule.id) is None
+                    with pytest.raises(probe.HostSendBlocked, match=probe.PAUSED):
+                        await probe.require_bark_sec_host_send(
+                            session, pointer.account_id, monitor_operation_id=str(operation)
+                        )
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(
+                        lambda _: pytest.fail("the restricted recovery must deny transport")
+                    )
+                ) as transport:
+                    assert (
+                        await run_bark_sec_worker(
+                            sender, run_forever=False, client=transport, clock=notice_clock.now
+                        )
+                        == 0
+                    )
+                async with factory.begin() as session:
+                    outbox = await session.get(OutboxEvent, proof.outbox_id)
+                    assert outbox.status == "queued" and outbox.attempt_count == 0
+                return
+            posts = []
+            crossed_boundaries = []
+
+            def accept(request):
+                posts.append(request.url.path)
+                if notice_case == "notice_timeout":
+                    raise httpx.ReadTimeout("synthetic wait after request", request=request)
+                return httpx.Response(200, json={"code": 200})
+
+            if notice_case == "notice_revoked":
+                send = DurableSecPublisher.__call__
+
+                async def revoke_after_claim(publisher, message):
+                    assert message.event_id == proof.outbox_id and message.delivery is not None
+                    async with factory.begin() as session:
+                        await revoke_permit(session, permit_id=permit.id, operation_id=uuid4())
+                    await send(publisher, message)
+
+                monkeypatch.setattr(DurableSecPublisher, "__call__", revoke_after_claim)
+
+            if wait_case:
+                send = DurableSecPublisher.__call__
+
+                async def cross_expiry_while_waiting(publisher, message):
+                    async with factory.begin() as locker:
+                        original = await locker.scalar(
+                            select(OutboxEvent)
+                            .where(OutboxEvent.id == message.event_id)
+                            .with_for_update()
+                        )
+                        assert original.status == "delivering" and message.delivery is not None
+                        locker_pid = await locker.scalar(text("SELECT pg_backend_pid()"))
+                        sending = create_task(send(publisher, message))
+                        async with timeout(10):
+                            while True:
+                                async with factory() as observer:
+                                    is_blocked = await observer.scalar(
+                                        text("""
+                                        SELECT EXISTS(
+                                          SELECT FROM pg_stat_activity
+                                          WHERE :locker = ANY(pg_blocking_pids(pid)))
+                                    """),
+                                        {"locker": locker_pid},
+                                    )
+                                if is_blocked:
+                                    break
+                                assert not sending.done()
+                                await sleep(0.05)
+                        boundary = {
+                            "notice_heartbeat_wait": now + timedelta(seconds=31),
+                            "notice_lease_wait": message.delivery.expires_at,
+                            "notice_permit_wait": permit.expires_at,
+                        }[notice_case]
+                        async with factory.begin() as advance:
+                            # Remap only the already installed disposable clock's value.
+                            await advance.execute(
+                                text("""
+                                UPDATE fixture_clock.durable_clock_owner SET logical_at=:at
+                                WHERE database_name=current_database() AND token=:owner
+                            """),
+                                {"at": boundary, "owner": notice_clock.token},
+                            )
+                            if notice_case != "notice_heartbeat_wait":
+                                pulse = await advance.scalar(
+                                    select(WorkerHeartbeat).where(
+                                        WorkerHeartbeat.worker_id == worker
+                                    )
+                                )
+                                pulse.seen_at = boundary
+                        notice_clock.logical = boundary
+                        crossed_boundaries.append(boundary)
+                    await sending
+
+                monkeypatch.setattr(DurableSecPublisher, "__call__", cross_expiry_while_waiting)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(accept)) as transport:
+                await run_bark_sec_worker(
+                    sender, run_forever=False, client=transport, clock=notice_clock.now
+                )
+                assert (
+                    await run_bark_sec_worker(
+                        sender, run_forever=False, client=transport, clock=notice_clock.now
+                    )
+                    == 0
+                )
+            if wait_case:
+                assert len(crossed_boundaries) == 1
+            assert posts == ([] if notice_case == "notice_revoked" or wait_case else ["/push"])
+            async with factory.begin() as session:
+                outbox = await session.get(OutboxEvent, proof.outbox_id)
+                assert outbox.attempt_count == 1
+                assert (
+                    await session.scalar(select(func.count()).select_from(OutboxDeliveryAttempt))
+                    == 1
+                )
+                view = await read_durable_sec_view(
+                    session,
+                    run,
+                    now=await storage._time(session),
+                    include_notice=True,
+                    include_research=True,
+                )
+                assert view.events[0].research_status == "observation_only"
+                assert view.events[0].notice.status == (
+                    "published" if notice_case == "new_notice" else "dead_letter"
+                )
+                if notice_case == "notice_timeout":
+                    assert view.events[0].notice.failure_reason == "READ_TIMEOUT"
+                    assert view.events[0].notice.server_result == "unconfirmed"
+        if fault_case:
+            resumed_operation = uuid4()
+            resumed_worker = f"agent-paper-loop-{resumed_operation}:manual:{'e' * 64}"
+            await factory.kw["bind"].dispose()
+            async with factory.begin() as session:
+                resumed_at = await notice_clock.set(
+                    session, now + timedelta(seconds=2), running=False
+                )
+                original_beat = await session.scalar(
+                    select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == worker)
+                )
+                await record_host_exit(
+                    session,
+                    worker_id=worker,
+                    started_at=original_beat.started_at,
+                    process_version=original_beat.process_version,
+                )
+                session.add(
+                    WorkerHeartbeat(
+                        worker_id=resumed_worker,
+                        queue="agent_paper",
+                        started_at=resumed_at,
+                        seen_at=resumed_at,
+                        process_version=host_version,
+                        migration_head=CURRENT_MIGRATION_HEAD,
+                    )
+                )
+                recovered = probe.MonitorOnlyState(
+                    worker=resumed_worker,
+                    started=resumed_at.isoformat(),
+                    version=host_version,
+                    consecutive=1,
+                    total=1,
+                    reason=probe.MONITOR_REASON,
+                    stage="monitor_only_startup",
+                    elapsed_ms=0,
+                    stage_ms=0,
+                    operation_id=str(resumed_operation),
+                    recorded_at=resumed_at.isoformat(),
+                    admitting=False,
+                )
+                await probe._store_state(
+                    session,
+                    pointer.account_id,
+                    recovered,
+                    probe.MONITOR_SCHEMA,
+                    same=False,
+                    expected=state,
+                )
+            async with factory.begin() as session:
+                await probe.require_bark_sec_host_send(
+                    session, pointer.account_id, monitor_operation_id=str(resumed_operation)
+                )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _: pytest.fail("a fault observation must not reach transport")
+                )
+            ) as transport:
+                assert (
+                    await run_bark_sec_worker(
+                        sender, run_forever=False, client=transport, clock=notice_clock.now
+                    )
+                    == 0
+                )
+        if notice_case:
+            # An event already committed cannot be granted a second notice or
+            # given its first one retrospectively even with a real permit.
+            with pytest.raises(IntegrityError, match="BARK_SEC_OBSERVATION_NOTICE_INVALID"):
+                async with factory.begin() as session:
+                    await session.execute(
+                        text("""
+                          INSERT INTO bark_sec_observation_notices
+                            (discovery_id,outbox_id,permit_id,check_id,host_operation_id)
+                          VALUES (:event,:outbox,:permit,:check,:operation)
+                        """),
+                        {
+                            "event": event_id,
+                            "outbox": uuid4(),
+                            "permit": permit.id,
+                            "check": check.id,
+                            "operation": operation,
+                        },
+                    )
         if hold == "denial" or saturation_clock is not None:
             await check_downgrade_is_refused()
-            for race in ("newer_hold", "unmarked_event"):
+            races = ["newer_hold", "unmarked_event"]
+            if hold == "synthesis-timeout":
+                races.extend(("wrong_schema", "unknown_phase", "lease_missing", "lease_null"))
+            for race in races:
                 with pytest.raises(IntegrityError, match="SEC_OBSERVATION_ORIGIN_INVALID"):
                     async with factory.begin() as session:
                         if race == "newer_hold":
@@ -935,6 +1557,69 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                                     "worker": worker,
                                 },
                             )
+                        elif race in {"wrong_schema", "unknown_phase"}:
+                            await session.execute(
+                                text("""
+                                    UPDATE idempotency_records
+                                    SET schema_version=CASE WHEN :race='wrong_schema'
+                                        THEN 'host_research_only_v1' ELSE schema_version END,
+                                        response_payload=CASE WHEN :race='unknown_phase'
+                                        THEN jsonb_set(
+                                            response_payload,'{phase}','"unknown"'::jsonb)
+                                        ELSE response_payload END
+                                    WHERE actor_id=:actor AND route=:route
+                                      AND idempotency_key=:worker
+                                """),
+                                {
+                                    "actor": f"host-read-probe:{pointer.account_id}",
+                                    "route": probe.ROUTE,
+                                    "worker": worker,
+                                    "race": race,
+                                },
+                            )
+                        elif race in {"lease_missing", "lease_null"}:
+                            # On this disposable database, construct two
+                            # agreeing malformed audit payloads to test the
+                            # origin trigger's own rejection. The surrounding
+                            # transaction rolls back the complete fixture.
+                            await session.execute(
+                                text("""
+                                ALTER TABLE audit_events
+                                DISABLE TRIGGER trg_audit_events_immutable
+                            """)
+                            )
+                            await session.execute(
+                                text("""
+                                    UPDATE audit_events SET payload=CASE WHEN :missing
+                                      THEN payload#-'{state,lease_expires_at}'
+                                      ELSE jsonb_set(payload,
+                                          '{state,lease_expires_at}','null'::jsonb) END
+                                    WHERE action IN ('paper.host.synthesis_timeout_hold',
+                                                     'paper.host.synthesis_timeout_sec_ready')
+                                      AND payload#>>'{state,worker}'=:worker
+                                """),
+                                {"missing": race == "lease_missing", "worker": worker},
+                            )
+                            await session.execute(
+                                text("""
+                                ALTER TABLE audit_events
+                                ENABLE TRIGGER trg_audit_events_immutable
+                            """)
+                            )
+                            await session.execute(
+                                text("""
+                                    UPDATE idempotency_records SET response_payload=CASE
+                                      WHEN :missing THEN response_payload-'lease_expires_at'
+                                      ELSE jsonb_set(response_payload,
+                                          '{lease_expires_at}','null'::jsonb) END
+                                    WHERE route=:route AND idempotency_key=:worker
+                                """),
+                                {
+                                    "missing": race == "lease_missing",
+                                    "worker": worker,
+                                    "route": probe.ROUTE,
+                                },
+                            )
                         await session.execute(
                             text("""
                               INSERT INTO sec_discovery_events
@@ -948,7 +1633,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                             """),
                             {
                                 "id": uuid4(),
-                                "receipt": receipt.id if race == "newer_hold" else None,
+                                "receipt": None if race == "unmarked_event" else receipt.id,
                                 "source": event_id,
                             },
                         )
