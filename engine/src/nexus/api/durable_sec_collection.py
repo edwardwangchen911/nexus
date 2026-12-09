@@ -1,11 +1,13 @@
 """Project an existing SEC collection receipt without fetching or interpreting filings."""
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from re import fullmatch
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import literal_column, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement, TextClause
 
 from nexus.api.schemas.durable_sec import DurableSecCollectionView
 from nexus.domain.time import require_utc
@@ -16,9 +18,43 @@ from nexus.research.durable_sec_index_storage import SCHEMA as CAPTURE_SCHEMA
 from nexus.research.durable_sec_index_storage import SOURCE as CAPTURE_SOURCE
 
 
+@dataclass(frozen=True)
+class SavedSecCollection:
+    view: DurableSecCollectionView
+    capture_id: UUID | None = None
+    restricted_receipt_id: UUID | None = None
+    restricted_calendar_id: UUID | None = None
+
+
 async def read_latest_sec_collection(
     session: AsyncSession, rule: SecMonitorRule, now: datetime
 ) -> DurableSecCollectionView | None:
+    record = await _read_sec_collection(session, rule, now)
+    return record.view if record is not None else None
+
+
+async def read_saved_sec_collection(
+    session: AsyncSession, rule: SecMonitorRule, *, now: datetime, scheduled_at: datetime
+) -> SavedSecCollection | None:
+    now = require_utc(now)
+    scheduled_at = require_utc(scheduled_at)
+    if (
+        scheduled_at > now
+        or scheduled_at.minute % 5
+        or scheduled_at.second
+        or scheduled_at.microsecond
+    ):
+        raise ValueError("DURABLE_SEC_BUCKET_INVALID")
+    return await _read_sec_collection(session, rule, now, scheduled_at=scheduled_at)
+
+
+async def _read_sec_collection(
+    session: AsyncSession,
+    rule: SecMonitorRule,
+    now: datetime,
+    *,
+    scheduled_at: datetime | None = None,
+) -> SavedSecCollection | None:
     from nexus.ops.monitor_disclosure_refresh import CLAIM, FEED, RESULT, SCHEMA
 
     visible = (
@@ -27,7 +63,7 @@ async def read_latest_sec_collection(
         AuditEvent.created_at <= now,
         AuditEvent.occurred_at <= now,
     )
-    claim = await session.scalar(
+    query = (
         select(AuditEvent)
         .where(
             *visible,
@@ -41,8 +77,31 @@ async def read_latest_sec_collection(
             AuditEvent.payload["durable_sec"].astext == "true",
         )
         .order_by(AuditEvent.event_seq.desc())
-        .limit(1)
     )
+    if scheduled_at is None:
+        claim = await session.scalar(query.limit(1))
+    else:
+        claims = (
+            await session.scalars(
+                query.where(
+                    # Literal predicate and JSON keys let PostgreSQL use the
+                    # partial index even with a generic prepared plan.
+                    text(
+                        "audit_events.actor_id = 'research-monitor' "
+                        "AND audit_events.schema_version = 'monitor_disclosure_refresh_v1' "
+                        "AND audit_events.action = 'research.monitor.disclosure_refresh_claimed'"
+                    ),
+                    literal_column("(audit_events.payload->>'rule_id')") == str(rule.id),
+                    literal_column("(audit_events.payload->>'scheduled_at')")
+                    == scheduled_at.isoformat(),
+                    AuditEvent.occurred_at >= scheduled_at,
+                    AuditEvent.occurred_at < scheduled_at + timedelta(minutes=5),
+                ).limit(2)
+            )
+        ).all()
+        if len(claims) > 1:
+            raise ValueError("DURABLE_SEC_BUCKET_COLLECTION_UNCONFIRMED")
+        claim = claims[0] if claims else None
     if claim is None or claim.payload.get("durable_sec") is not True:
         return None
     try:
@@ -58,17 +117,32 @@ async def read_latest_sec_collection(
         or not scheduled <= claim.occurred_at < scheduled + timedelta(minutes=5)
     ):
         return None
-    unknown = DurableSecCollectionView(
-        scheduled_at=scheduled, claimed_at=claim.occurred_at, finished_at=None, status="unknown"
+    unknown = SavedSecCollection(
+        DurableSecCollectionView(
+            scheduled_at=scheduled, claimed_at=claim.occurred_at, finished_at=None, status="unknown"
+        )
     )
+    operation_scope: tuple[ColumnElement[bool] | TextClause, ...]
+    if scheduled_at is None:
+        operation_scope = (
+            AuditEvent.action.in_((CLAIM, RESULT)),
+            AuditEvent.payload["operation_id"].astext == str(operation),
+        )
+    else:
+        # Match the existing unique operation receipt index in generic plans.
+        operation_scope = (
+            text(
+                "audit_events.actor_id = 'research-monitor' "
+                "AND audit_events.schema_version = 'monitor_disclosure_refresh_v1' "
+                "AND audit_events.action IN ('research.monitor.disclosure_refresh_claimed', "
+                "'research.monitor.disclosure_refresh_result')"
+            ),
+            literal_column("(audit_events.payload->>'operation_id')") == str(operation),
+        )
     markers = (
         await session.scalars(
             select(AuditEvent)
-            .where(
-                *visible,
-                AuditEvent.action.in_((CLAIM, RESULT)),
-                AuditEvent.payload["operation_id"].astext == str(operation),
-            )
+            .where(*visible, *operation_scope)
             .order_by(AuditEvent.event_seq)
             .limit(3)
         )
@@ -80,11 +154,32 @@ async def read_latest_sec_collection(
         receipt.payload.get(key) != value for key, value in claim.payload.items()
     ):
         return unknown
+    if scheduled_at is not None and claim.payload != {
+        key: value
+        for key, value in receipt.payload.items()
+        if key not in {"status", "snapshot_id", "snapshot_hash", "reason", "provider_requests"}
+    }:
+        return unknown
+    worker = claim.payload.get("restricted_worker")
+    calendar_id = claim.payload.get("calendar_authority_id")
+    restricted_calendar_id = None
+    if isinstance(worker, str) and worker and isinstance(calendar_id, str):
+        try:
+            restricted_calendar_id = UUID(calendar_id)
+        except ValueError:
+            pass
+    restricted_receipt_id = receipt.id if restricted_calendar_id is not None else None
     if (
         receipt.payload.get("status") == "failed"
         and receipt.payload.get("reason") == "SEC_INDEX_REFRESH_FAILED"
     ):
-        return unknown.model_copy(update={"status": "failed", "finished_at": receipt.occurred_at})
+        return SavedSecCollection(
+            unknown.view.model_copy(
+                update={"status": "failed", "finished_at": receipt.occurred_at}
+            ),
+            restricted_receipt_id=restricted_receipt_id,
+            restricted_calendar_id=restricted_calendar_id,
+        )
     if receipt.payload.get("status") != "refreshed":
         return unknown
     try:
@@ -112,4 +207,9 @@ async def read_latest_sec_collection(
     )
     if archived is None:
         return unknown
-    return unknown.model_copy(update={"status": "archived", "finished_at": receipt.occurred_at})
+    return SavedSecCollection(
+        unknown.view.model_copy(update={"status": "archived", "finished_at": receipt.occurred_at}),
+        capture_id=snapshot_id,
+        restricted_receipt_id=restricted_receipt_id,
+        restricted_calendar_id=restricted_calendar_id,
+    )

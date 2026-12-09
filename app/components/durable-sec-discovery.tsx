@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { components } from "../lib/generated/schema";
 import { formatDisplayTime } from "../lib/display-format";
 import { Badge } from "./ui/badge";
@@ -112,9 +113,108 @@ export function DailySecReviews({ reviews }: { reviews: components["schemas"]["D
   </section>;
 }
 
-export function DurableSecDiscovery({ discovery, dailyProposal }: {
+function CollectionCard({ collection, historical = false }: { collection: NonNullable<View["latest_collection"]>; historical?: boolean }) {
+  return <section className="decision-card__section" aria-label={historical ? "本桶 SEC 采集回执" : "最近 SEC 采集回执"}>
+      <h3>{historical ? "本桶 SEC 采集回执" : "最近 SEC 采集回执"}</h3>
+      <p>{collectionStatuses[collection.status]}</p>
+      <dl className="decision-card__versions">
+        <div><dt>计划采集时间</dt><dd><time dateTime={collection.scheduled_at}>{formatDisplayTime(collection.scheduled_at)}</time></dd></div>
+        <div><dt>领取时间</dt><dd>{formatDisplayTime(collection.claimed_at)}</dd></div>
+        {collection.finished_at ? <div><dt>回执时间</dt><dd>{formatDisplayTime(collection.finished_at)}</dd></div> : null}
+      </dl>
+    </section>;
+}
+
+function CheckCard({ check, historical = false }: { check: NonNullable<View["latest_check"]>; historical?: boolean }) {
+  return <section className="decision-card__section" aria-label={historical ? "本桶公告发现检查" : "最近公告发现检查"}>
+      <h3>{historical ? "本桶保存的检查" : "最近已保存检查"}</h3>
+      {!check.evaluation_version && check.coverage === "complete" ? <>
+        <p>{check.result === "false" ? "历史记录（按旧口径）· 当时保存为完整覆盖、未发现新公告" : "历史记录（按旧口径）· 当时保存为完整覆盖"}</p>
+        <p>{historical ? "本桶完整受理覆盖仍未知。" : "当前受理区间完整性未知，等待按新口径完成下一次常规检查。"}</p>
+      </> : <p>{results[check.result]} · {coverage[check.coverage]}</p>}
+      {check.source_received_at ? <p>SEC 原件收到时间：{formatDisplayTime(check.source_received_at)}。</p> : null}
+      {!check.evaluation_version && check.interval_start && check.interval_end ? <p>历史记录区间：{formatDisplayTime(check.interval_start)} 至 {formatDisplayTime(check.interval_end)}。</p> : null}
+      <dl className="decision-card__versions">
+        <div><dt>计划检查时间</dt><dd><time dateTime={check.scheduled_at}>{formatDisplayTime(check.scheduled_at)}</time></dd></div>
+        <div><dt>实际检查时间</dt><dd><time dateTime={check.checked_at}>{formatDisplayTime(check.checked_at)}</time></dd></div>
+      </dl>
+      <p>这是当时的保存结果，不代表当前资料仍然新鲜。</p>
+      {check.result === "true" && check.coverage !== "complete" ? <p>已独立确认的新增公告仍成立；未覆盖部分保持未知。</p> : null}
+      {check.result === "unknown" ? <p>{historical && check.reason === "source_stale" ? "此前留存的原件已超过新鲜度要求。" : reasons[check.reason ?? "evidence_unverified"]}不按“没有公告”处理。</p> : null}
+      {check.coverage_details ? <div>
+        {check.coverage_details.unread_history_files ? <p>另有 {check.coverage_details.unread_history_files} 份历史分片未纳入本次核验，不能据此给出完整范围的无新增结论。</p> : null}
+        <p>{check.coverage_details.invalid_rows ? `${check.coverage_details.invalid_rows} 行原件存在问题，受影响记录保持未知。` : (historical && check.reason === "source_stale" ? "此前留存的原件核验时未发现坏行。" : "已核验原件没有发现坏行。")}</p>
+        {!check.coverage_details.coverage_start_known ? <p>本次覆盖起点尚未核验。</p> : null}
+      </div> : null}
+    </section>;
+}
+
+type SavedBucket = components["schemas"]["SavedSecBucketView"];
+
+function SavedBucketLookup({ runId, ruleId }: { runId: string; ruleId: string }) {
+  const [time, setTime] = useState("");
+  const [request, setRequest] = useState<{ slot: string; status: "pending" | "failed"; result?: never } | { slot: string; status: "ready"; result: SavedBucket } | null>(null);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+
+  function reset(next: string) {
+    pending.current?.abort();
+    setRequest(null);
+    setTime(next);
+  }
+
+  async function lookup(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const chosen = new Date(`${time}:00+08:00`);
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(time) || !Number.isFinite(chosen.getTime())) return;
+    const slot = chosen.toISOString();
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    setRequest({ slot, status: "pending" });
+    try {
+      const query = new URLSearchParams({ scheduled_at: slot });
+      const reply = await fetch(`/api/v1/research-runs/${encodeURIComponent(runId)}/sec-check?${query}`, {
+        headers: { accept: "application/json" }, signal: controller.signal,
+      });
+      if (!reply.ok) throw new Error("SEC bucket read failed");
+      const { data }: { data: SavedBucket } = await reply.json();
+      if (data.rule_id !== ruleId || Date.parse(data.scheduled_at) !== chosen.getTime()) {
+        throw new Error("SEC bucket identity mismatch");
+      }
+      if (!controller.signal.aborted) setRequest({ slot, status: "ready", result: data });
+    } catch {
+      if (!controller.signal.aborted) setRequest({ slot, status: "failed" });
+    }
+  }
+
+  const result = request?.result;
+  return <section className="decision-card__section" aria-label="历史 SEC 检查">
+    <h3>历史 SEC 检查</h3>
+    <form onSubmit={lookup}>
+      <label>五分钟时段（北京时间） <input type="datetime-local" value={time} step={300} required
+        onChange={event => reset(event.currentTarget.value)} /></label>
+      <button type="submit">查看该时段</button>
+      {request ? <button type="button" onClick={() => reset("")}>返回最新</button> : null}
+    </form>
+    {request ? <p>所选时段：<time dateTime={request.slot}>{formatDisplayTime(request.slot)}</time></p> : null}
+    {request?.status === "pending" ? <p role="status">正在读取原时段记录。</p> : null}
+    {request?.status === "failed" ? <p role="alert">无法读取该时段。请核对交易日和五分钟时点。</p> : null}
+    {result && !result.window_verified ? <p>历史交易窗口未核验。</p> : null}
+    {result?.window_verified ? <>
+      {result.collection ? <CollectionCard collection={result.collection} historical />
+        : <p>{result.collection_unconfirmed ? "本桶采集回执待核验。" : "本桶没有可核验的采集回执。"}</p>}
+      {result.check ? <CheckCard check={result.check} historical />
+        : <p>{result.check_status === "missing" ? "本桶未保存检查，无法确认公告情况。" : "本桶检查依据待核验。"}</p>}
+      {result.check_origin === "restricted" ? <p>本桶检查来自受限只读监控。</p> : null}
+    </> : null}
+  </section>;
+}
+
+export function DurableSecDiscovery({ discovery, dailyProposal, runId }: {
   discovery: View;
   dailyProposal?: DailyProposal | null;
+  runId?: string;
 }): React.ReactElement {
   const check = discovery.latest_check;
   const collection = discovery.latest_collection;
@@ -130,37 +230,10 @@ export function DurableSecDiscovery({ discovery, dailyProposal }: {
       <div><dt>公告和通知读取时点</dt><dd>{formatDisplayTime(discovery.observed_at)}</dd></div>
       <div><dt>公告类型</dt><dd>{discovery.forms.length ? discovery.forms.join(" · ") : "待核验"}</dd></div>
     </dl>
-    {collection ? <section className="decision-card__section" aria-label="最近 SEC 采集回执">
-      <h3>最近 SEC 采集回执</h3>
-      <p>{collectionStatuses[collection.status]}</p>
-      <dl className="decision-card__versions">
-        <div><dt>计划采集时间</dt><dd><time dateTime={collection.scheduled_at}>{formatDisplayTime(collection.scheduled_at)}</time></dd></div>
-        <div><dt>领取时间</dt><dd>{formatDisplayTime(collection.claimed_at)}</dd></div>
-        {collection.finished_at ? <div><dt>回执时间</dt><dd>{formatDisplayTime(collection.finished_at)}</dd></div> : null}
-      </dl>
-    </section> : null}
+    {collection ? <CollectionCard collection={collection} /> : null}
     {differentSlots ? <p role="note">最近采集回执与最近检查属于不同五分钟时段。</p> : null}
-    {check ? <section className="decision-card__section" aria-label="最近公告发现检查">
-      <h3>最近已保存检查</h3>
-      {!check.evaluation_version && check.coverage === "complete" ? <>
-        <p>{check.result === "false" ? "历史记录（按旧口径）· 当时保存为完整覆盖、未发现新公告" : "历史记录（按旧口径）· 当时保存为完整覆盖"}</p>
-        <p>当前受理区间完整性未知，等待按新口径完成下一次常规检查。</p>
-      </> : <p>{results[check.result]} · {coverage[check.coverage]}</p>}
-      {check.source_received_at ? <p>SEC 原件收到时间：{formatDisplayTime(check.source_received_at)}。</p> : null}
-      {!check.evaluation_version && check.interval_start && check.interval_end ? <p>历史记录区间：{formatDisplayTime(check.interval_start)} 至 {formatDisplayTime(check.interval_end)}。</p> : null}
-      <dl className="decision-card__versions">
-        <div><dt>计划检查时间</dt><dd><time dateTime={check.scheduled_at}>{formatDisplayTime(check.scheduled_at)}</time></dd></div>
-        <div><dt>实际检查时间</dt><dd><time dateTime={check.checked_at}>{formatDisplayTime(check.checked_at)}</time></dd></div>
-      </dl>
-      <p>这是当时的保存结果，不代表当前资料仍然新鲜。</p>
-      {check.result === "true" && check.coverage !== "complete" ? <p>已独立确认的新增公告仍成立；未覆盖部分保持未知。</p> : null}
-      {check.result === "unknown" ? <p>{reasons[check.reason ?? "evidence_unverified"]}不按“没有公告”处理。</p> : null}
-      {check.coverage_details ? <div>
-        {check.coverage_details.unread_history_files ? <p>另有 {check.coverage_details.unread_history_files} 份历史分片未纳入本次核验，不能据此给出完整范围的无新增结论。</p> : null}
-        <p>{check.coverage_details.invalid_rows ? `${check.coverage_details.invalid_rows} 行原件存在问题，受影响记录保持未知。` : "已核验原件没有发现坏行。"}</p>
-        {!check.coverage_details.coverage_start_known ? <p>本次覆盖起点尚未核验。</p> : null}
-      </div> : null}
-    </section> : <p>尚无可核验的已保存检查；不表示没有公告。</p>}
+    {check ? <CheckCard check={check} /> : <p>尚无可核验的已保存检查；不表示没有公告。</p>}
+    {runId ? <SavedBucketLookup key={`${runId}:${discovery.rule_id}`} runId={runId} ruleId={discovery.rule_id} /> : null}
     <p>共保存 {discovery.event_count} 项新增公告{discovery.event_count > 5 ? "，仅显示最近 5 项" : ""}。首次发现时间不等于公告发布时间；生效前的旧公告不作为新增。</p>
     {discovery.events.map((event) => {
       const review = event.event_id ? dailyReviews.get(event.event_id) : undefined;

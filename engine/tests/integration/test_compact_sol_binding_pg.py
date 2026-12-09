@@ -134,8 +134,9 @@ async def test_uncommitted_compact_registration_blocks_downgrade(
                 units_version=COMPACT_PLATFORM_UNITS_VERSION,
             )
             schema_before = await db.scalar(text("SELECT version_num FROM alembic_version"))
-            with pytest.raises(DBAPIError, match="could not obtain lock"):
+            with pytest.raises(DBAPIError) as blocked:
                 await asyncio.to_thread(command.downgrade, config, "0117_budgeted_single_sol")
+            assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
         async with factory() as db:
             assert await db.get(AgentModelConfigRecord, model.id) is not None
             # The entire failed migration chain must preserve its starting schema.

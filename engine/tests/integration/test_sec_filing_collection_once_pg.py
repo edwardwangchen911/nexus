@@ -14,6 +14,7 @@ from nexus.ops.filing_collection_once import (
     claim_filing_collection,
     record_filing_collection_failure,
 )
+from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD, SCHEMA_ADMISSION_LOCK_KEY
 from nexus.research.sec_disclosure_index import SecIndexEntry
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -74,8 +75,10 @@ async def test_failed_or_unconfirmed_original_cannot_claim_again_with_a_new_inde
     verification_engine = create_async_engine(migrated_database_url)
     try:
         async with verification_engine.connect() as connection:
-            assert await connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-                "0151_sec_filing_collection_once"
+            # A refused downgrade rolls back every intermediate revision.
+            assert (
+                await connection.scalar(text("SELECT version_num FROM alembic_version"))
+                == CURRENT_MIGRATION_HEAD
             )
     finally:
         await verification_engine.dispose()
@@ -87,7 +90,6 @@ async def test_downgrade_orders_against_actual_schema_admission(migrated_databas
     from nexus.ops.filing_collection_once import _record_values
     from nexus.ops.research_monitor import parser, run
     from nexus.ops.unbound_sec_content import POLICY
-    from nexus.persistence.migrations import SCHEMA_ADMISSION_LOCK_KEY
     from nexus.persistence.models.runtime import IdempotencyRecord
     from nexus.settings import EngineSettings
 
@@ -95,7 +97,6 @@ async def test_downgrade_orders_against_actual_schema_admission(migrated_databas
     factory = async_sessionmaker(engine)
     config = Config(str(Path(__file__).parents[2] / "alembic.ini"))
     old = "0150_sec_synthesis_timeout_hold"
-    new = "0151_sec_filing_collection_once"
     lock_args = {"key": SCHEMA_ADMISSION_LOCK_KEY}
 
     async def lock_seen(mode, granted):
@@ -156,7 +157,7 @@ async def test_downgrade_orders_against_actual_schema_admission(migrated_databas
                 await writer
         async with engine.connect() as observed:
             assert await observed.scalar(text("SELECT version_num FROM alembic_version")) == (
-                new if order == "writer_first" else old
+                CURRENT_MIGRATION_HEAD if order == "writer_first" else old
             )
             assert bool(
                 await observed.scalar(

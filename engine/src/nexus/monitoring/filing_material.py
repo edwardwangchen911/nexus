@@ -28,6 +28,12 @@ REVIEW_MATERIAL_SCHEMA_REVISIONS = frozenset(
         "0144_sec_probe_hold",
         "0145_bark_sec_permits",
         "0146_sec_handset_receipt",
+        "0147_sec_daily_batch_partition",
+        "0148_sec_object_probe_hold",
+        "0149_sec_monitor_only_bark",
+        "0150_sec_synthesis_timeout_hold",
+        "0151_sec_filing_collection_once",
+        "0152_sec_saved_bucket_index",
     }
 )
 
