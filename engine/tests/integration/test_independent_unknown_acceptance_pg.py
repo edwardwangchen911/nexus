@@ -204,6 +204,17 @@ async def test_independent_acceptance_preserves_native_facts_and_history_gates(
             assert await run(settings, **{**kwargs, "job_ids": (next_job,)})
         async with factory.begin() as session:
             row = (await session.scalars(select(ManualPaperRequest))).one()
+            # The staged worker can advance its monotonic clock past the shared
+            # fixture clock. Closeout must observe the terminal it just committed.
+            closed_at = await session.scalar(
+                text(
+                    "SELECT max(t.closed_at) FROM research_stage_terminal t "
+                    "JOIN research_stage_route r USING (run_id) WHERE r.scope_id=:scope"
+                ),
+                {"scope": row.id},
+            )
+            if closed_at is not None:
+                captured["clock"][0] = max(captured["clock"][0], closed_at)
             try:
                 result = await finish_research_request(session, row=row, cancel_unused=True)
             except ValueError as error:
