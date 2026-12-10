@@ -361,3 +361,38 @@ async def test_restore_cancel_waits_for_issued_transaction_before_cleanup(
     result = json.loads((recovery.output / "result.json").read_text())
     assert result["status"] == "failed" and result["target_residue"] == 0
     assert not result.get("database_restored", False)
+
+
+@pytest.mark.asyncio
+async def test_macos_low_disk_refuses_before_creating_output_or_starting_docker(
+    tmp_path, monkeypatch
+):
+    from nexus.ops import local_recovery
+
+    tmp_path.chmod(0o700)
+    write_private(tmp_path / "database.dump", b"synthetic")
+    write_private(tmp_path / "manifest.json", b"{}")
+    monkeypatch.setattr(
+        local_recovery,
+        "read_backup",
+        lambda _: {
+            "format": "nexus_local_backup_v1",
+            "source_port": 55439,
+            "schema": "synthetic",
+        },
+    )
+    monkeypatch.setattr(local_recovery.sys, "platform", "darwin")
+    monkeypatch.setattr(local_recovery, "_MACOS_DATA_VOLUME", tmp_path.parent, raising=False)
+    monkeypatch.setattr(
+        local_recovery, "disk_usage", lambda _: SimpleNamespace(free=882788 * 1024), raising=False
+    )
+    recovery = LocalRecovery(tmp_path, tmp_path)
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("low host disk must stop before any Docker action")
+
+    monkeypatch.setattr(recovery, "command", unexpected)
+    with pytest.raises(RecoveryError, match="RECOVERY_DISK_HEADROOM_INSUFFICIENT"):
+        await recovery.execute()
+    assert recovery.output is None
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["database.dump", "manifest.json"]

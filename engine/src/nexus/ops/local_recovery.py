@@ -17,6 +17,7 @@ import subprocess
 import sys
 from datetime import UTC, date, datetime
 from pathlib import Path
+from shutil import disk_usage
 from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
@@ -38,6 +39,9 @@ _URI = re.compile(r"s3://[^\s\"'<>`)\]}]+")
 _MAX_OBJECT_BYTES = 64 * 1024 * 1024
 _MAX_TOTAL_BYTES = 512 * 1024 * 1024
 _MAX_OBJECTS = 10000
+_MACOS_DATA_VOLUME = Path("/System/Volumes/Data")
+_RECOVERY_MEMORY_MIB = 1280
+_DISK_HEADROOM_INSUFFICIENT = "RECOVERY_DISK_HEADROOM_INSUFFICIENT"
 _LABEL = "nexus.recovery.run_id"
 _REQUIRED_TABLES = {
     "provider_capabilities",
@@ -114,6 +118,27 @@ def read_backup(directory: Path) -> dict[str, Any]:
     ):
         raise RecoveryError("RECOVERY_BACKUP_MANIFEST_INVALID")
     return manifest
+
+
+def require_recovery_disk_headroom(backup: Path) -> None:
+    """Check space for the bounded object copy and macOS Docker scratch."""
+    object_copy_budget = _MAX_TOTAL_BYTES
+    if sys.platform != "darwin":
+        if disk_usage(backup).free <= object_copy_budget:
+            raise RecoveryError(_DISK_HEADROOM_INSUFFICIENT)
+        return
+
+    # The verified dump is copied into the Docker writable layer. The tmpfs
+    # database also consumes VM memory, which can drive host swap on macOS.
+    data_volume_budget = (backup / "database.dump").stat().st_size + _RECOVERY_MEMORY_MIB * 1024**2
+    if backup.stat().st_dev == _MACOS_DATA_VOLUME.stat().st_dev:
+        if disk_usage(backup).free <= object_copy_budget + data_volume_budget:
+            raise RecoveryError(_DISK_HEADROOM_INSUFFICIENT)
+    elif (
+        disk_usage(backup).free <= object_copy_budget
+        or disk_usage(_MACOS_DATA_VOLUME).free <= data_volume_budget
+    ):
+        raise RecoveryError(_DISK_HEADROOM_INSUFFICIENT)
 
 
 async def database_rows(connection: AsyncConnection) -> list[dict[str, Any]]:
@@ -350,8 +375,8 @@ class LocalRecovery:
             "--log-driver=none",
             # tmpfs counts against this limit. Leave room above its 1 GiB limit
             # for PostgreSQL and its client processes.
-            "--memory=1280m",
-            "--memory-swap=1280m",
+            f"--memory={_RECOVERY_MEMORY_MIB}m",
+            f"--memory-swap={_RECOVERY_MEMORY_MIB}m",
             "-e",
             "POSTGRES_USER=nexus_recovery",
             "-e",
@@ -623,6 +648,7 @@ class LocalRecovery:
         for path in (self.backup, self.backup / "database.dump", self.backup / "manifest.json"):
             if path.stat().st_mode & 0o077:
                 raise RecoveryError("RECOVERY_PRIVATE_BACKUP_REQUIRED")
+        require_recovery_disk_headroom(self.backup)
         self.output = self.backup / f"recovery-{self.run_id}"
         self.output.mkdir(mode=0o700)
         result: dict[str, Any] = {"status": "failed", "run_id": self.run_id, "stage": "start"}
@@ -684,8 +710,13 @@ def main() -> int:
     args = parser.parse_args()
     try:
         result = asyncio.run(LocalRecovery(args.backup, args.repo_root).execute())
-    except (Exception, KeyboardInterrupt, BaseExceptionGroup):
-        print(json.dumps({"status": "failed", "error": "LOCAL_RECOVERY_FAILED"}), file=sys.stderr)
+    except (Exception, KeyboardInterrupt, BaseExceptionGroup) as error:
+        code = (
+            _DISK_HEADROOM_INSUFFICIENT
+            if isinstance(error, RecoveryError) and str(error) == _DISK_HEADROOM_INSUFFICIENT
+            else "LOCAL_RECOVERY_FAILED"
+        )
+        print(json.dumps({"status": "failed", "error": code}), file=sys.stderr)
         return 1
     print(json.dumps(result))
     return 0
