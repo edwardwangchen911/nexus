@@ -23,7 +23,11 @@ async def test_reconstructed_host_preserves_typed_unknown_usage_and_never_reinvo
     from hashlib import sha256
     from uuid import UUID
 
-    from helpers.mixed_stage import add_mixed_fields
+    from helpers.mixed_stage import (
+        add_mixed_fields,
+        install_mixed_responses,
+        mixed_responses_settings,
+    )
     from helpers.monitor_host_process import (
         run_process,
         write_environment,
@@ -32,7 +36,6 @@ async def test_reconstructed_host_preserves_typed_unknown_usage_and_never_reinvo
     from integration.test_candidate_multistock_path import _set_test_insert_clock
     from integration.test_monitor_mixed_host_pg import ready_host_batch
     from integration.test_monitor_session_budget_pg import preserved_rows, workload_counts
-    from nexus.agents import codex_staged
     from nexus.monitoring import filing_archive
     from nexus.ops import agent_paper_loop as loop
     from nexus.ops.research_monitor import run
@@ -41,10 +44,12 @@ async def test_reconstructed_host_preserves_typed_unknown_usage_and_never_reinvo
     from nexus.persistence.models.runtime import OutboxEvent
     from nexus.worker import run_agent_worker_once
     from sqlalchemy import func, select, text
-    from unit.agents.test_codex_sdk import _restore_view
 
     factory, settings, captured, pointer, batch_id, normal = await ready_host_batch(
         migrated_database_url, monkeypatch, tmp_path
+    )
+    settings, clock = await mixed_responses_settings(
+        migrated_database_url, factory, settings, normal.now
     )
     prepared = await run(settings, argparse.Namespace(action="prepare-batch", batch_id=batch_id))
     assert prepared["status"] == "prepared"
@@ -63,26 +68,17 @@ async def test_reconstructed_host_preserves_typed_unknown_usage_and_never_reinvo
             select(MonitorIncrement).where(MonitorIncrement.batch_id == batch_id)
         )
         assert str(member.run_id) == admitted["run_id"]
-    native = codex_staged.invoke_codex
-    calls = []
-
-    async def unknown(payload, **kwargs):
-        wire = _restore_view(payload)
-        calls.append(wire["stage"])
-        if wire["stage"] == "critique":
-            raise TimeoutError("controlled unknown usage")
-        raw, usage = await native(payload, **kwargs)
-        body = json.loads(raw)
-        add_mixed_fields(body, wire)
-        return json.dumps(body), usage
-
-    monkeypatch.setattr(codex_staged, "invoke_codex", unknown)
+    calls, _ = install_mixed_responses(
+        monkeypatch, captured["store"], response=add_mixed_fields, fail_on_critique=True
+    )
     assert await run_agent_worker_once(
         settings, job_ids=(UUID(admitted["job_id"]),), formal_stage_capacity=True
     )
     assert calls == ["research", "critique"]
     captured["clock"][0] += timedelta(minutes=2)
     await _set_test_insert_clock(factory, captured["clock"][0])
+    async with factory.begin() as session:
+        await clock.set(session, captured["clock"][0], running=False)
     terminal = await run(
         settings, argparse.Namespace(action="finish", trigger_id=member.trigger_id)
     )

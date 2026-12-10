@@ -1036,6 +1036,20 @@ class StagedCodexCommittee(CodexCommittee):
                     "next_market_open_at. A shorter proposal or no proposal is allowed. "
                     "The target cannot extend evidence validity or replace any review."
                 )
+                target = security["disclosure_review_target"]
+                if isinstance(target, dict) and isinstance(
+                    target.get("opening_event_next_bucket_at"), str
+                ):
+                    payload["instructions"] = cast(str, payload["instructions"]) + (
+                        " opening_event_next_bucket_at is a reference for filings first found "
+                        "in the opening bucket. Without an earlier saved event to wake normal "
+                        "preparation, those filings can first be considered in the next bucket. "
+                        "With an earlier wakeup, those filings may also be considered in the "
+                        "same bucket. If the evidence supports covering the next bucket, set "
+                        "valid_until strictly after opening_event_next_bucket_at and consider "
+                        "time for materials and processing. Shorter proposals and no proposal "
+                        "remain allowed. Eligibility and the scheduled daily slot are unchanged."
+                    )
             market = self._outputs.get("market_state")
             proposed = None if market is None else market.disclosure_proposal
             if stage != "research":

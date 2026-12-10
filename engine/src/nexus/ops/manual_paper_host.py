@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.market.current_identity import identity_parse_scope
-from nexus.ops.pending_probe import ReadProbeDeadline, ReadProbeSaturation, probe_stage, trace
+from nexus.ops.pending_probe import ReadProbeSaturation, probe_stage, trace
 from nexus.paper.agent_cycle_authority import select_agent_paper_service_calendar_authority
 from nexus.paper.current_preparation_recovery import (
     begin_preparation_effects,
@@ -497,14 +497,7 @@ async def manual_work_pending(settings: EngineSettings, *, account_id: UUID) -> 
                     and phase == "manual_requests"
                 ):
                     cancelled = error
-                    end = monotonic()
-                    current.interrupted = ReadProbeDeadline(
-                        current.stage,
-                        int((end - current.since) * 1000),
-                        int((end - current.started) * 1000),
-                        independent_proof_step=current.independent_proof_step,
-                        terminal_proof_step=current.terminal_proof_step,
-                    )
+                    current.interrupted = current.deadline(monotonic())
                 elif (
                     current is not None
                     and error is current.refused_baseline_read

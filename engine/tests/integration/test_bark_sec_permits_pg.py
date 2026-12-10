@@ -43,6 +43,111 @@ async def _append_hold(session, account_id):
 
 
 @pytest.mark.asyncio
+async def test_observation_enable_commits_once_or_remains_absent(
+    migrated_database_url, monkeypatch, tmp_path
+):
+    from nexus.notifications.bark_sec_permits import enable_observation_notices, issue_permit
+    from nexus.ops import bark_sec
+    from nexus.persistence.models.sec_monitor import BarkSecObservationEnable
+    from sqlalchemy.exc import DBAPIError
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.orm import SessionTransaction
+
+    real_scalar = AsyncSession.scalar
+    factory, store, _, pointer, _, client, _ = await setup(
+        migrated_database_url, monkeypatch, tmp_path
+    )
+    monkeypatch.setattr(AsyncSession, "scalar", real_scalar)
+    monkeypatch.setattr(durable_sec_storage, "configured_exhibit_store", lambda session: store)
+    permit_id = uuid4()
+    try:
+        async with factory.begin() as db:
+            plan = await db.scalar(select(MonitorPlan).where(MonitorPlan.kind == "disclosure"))
+            rule = await enable_rule(db, account_id=pointer.account_id, plan_id=plan.id)
+            hold = await _append_hold(db, pointer.account_id)
+            now = await db.scalar(select(func.pg_catalog.clock_timestamp()))
+        effective = now + timedelta(minutes=3)
+        async with factory.begin() as db:
+            await issue_permit(
+                db,
+                operation_id=permit_id,
+                rule_id=rule.id,
+                account_id=pointer.account_id,
+                recipient_digest="c" * 64,
+                consumer_digest="d" * 64,
+                covered_hold_ids=(hold,),
+                expires_at=now + timedelta(minutes=6),
+            )
+        with pytest.raises(DBAPIError) as timeout_error:
+            async with factory.begin() as writer:
+                async with writer.begin_nested():
+                    await enable_observation_notices(
+                        writer, permit_id=permit_id, effective_at=effective
+                    )
+                async with factory() as reader:
+                    assert await reader.get(BarkSecObservationEnable, permit_id) is None
+                writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
+                assert await writer.scalar(text("SHOW transaction_timeout")) == "8s"
+                await writer.execute(text("SELECT pg_sleep(9)"))
+        assert timeout_error.value.connection_invalidated
+        async with factory() as reader:
+            assert await reader.get(BarkSecObservationEnable, permit_id) is None
+            assert not await reader.scalar(
+                text("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid=:pid)"),
+                {"pid": writer_pid},
+            )
+
+        settings = bark_sec.OperatorSettings.model_validate(
+            {
+                "DATABASE_URL": migrated_database_url,
+                "account_id": pointer.account_id,
+                "rule_ids": [rule.id],
+                "recipient_digest": "c" * 64,
+                "consumer_digest": "d" * 64,
+            }
+        )
+        args = bark_sec._parser().parse_args(
+            [
+                "--config",
+                "unused",
+                "enable-observations",
+                "--permit-id",
+                str(permit_id),
+                "--effective-at",
+                effective.isoformat(),
+            ]
+        )
+        original = bark_sec.enable_observation_notices
+        commit = SessionTransaction.commit
+        writes = []
+
+        async def register(session, **kwargs):
+            writes.append(kwargs["permit_id"])
+            row = await original(session, **kwargs)
+            session.info["test_lost_enable_ack"] = True
+            return row
+
+        def lose_confirmation(transaction, *args, **kwargs):
+            lose = transaction.parent is None and transaction.session.info.pop(
+                "test_lost_enable_ack", False
+            )
+            response = commit(transaction, *args, **kwargs)
+            if lose:
+                raise TimeoutError("controlled missing commit confirmation")
+            return response
+
+        monkeypatch.setattr(bark_sec, "enable_observation_notices", register)
+        monkeypatch.setattr(SessionTransaction, "commit", lose_confirmation)
+        result = await bark_sec._manage(settings, args)
+        assert result["observation_effective_at"] == effective.isoformat()
+        assert result["observation_enabled"] is False
+        assert writes == [permit_id]
+    finally:
+        await client.aclose()
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
 async def test_sec_permit_visibility_identity_revocation_and_new_hold(
     migrated_database_url, monkeypatch, tmp_path
 ):
@@ -170,6 +275,7 @@ async def test_sec_permit_visibility_identity_revocation_and_new_hold(
         "savepoint",
         "nested_discovery",
         "revoke_after_claim",
+        "revoked_before_claim",
         "expired_before_claim",
         "config_drift",
     ],
@@ -207,11 +313,13 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
         SecNotificationClaim,
     )
 
-    expiry_clock = (
-        DisposableClock(migrated_database_url) if case == "expired_before_claim" else None
+    permit_clock = (
+        DisposableClock(migrated_database_url)
+        if case in {"expired_before_claim", "revoked_before_claim"}
+        else None
     )
-    if expiry_clock is not None:
-        migrated_database_url = expiry_clock.uncached_url(migrated_database_url)
+    if permit_clock is not None:
+        migrated_database_url = permit_clock.uncached_url(migrated_database_url)
     factory, store, captured, pointer, _, client, _ = await setup(
         migrated_database_url, monkeypatch, tmp_path
     )
@@ -444,14 +552,33 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
                 assert row.started_at == started and row.seen_at == beat
             return httpx.Response(200, json={"code": 200})
 
-        if expiry_clock is not None:
+        if case == "revoked_before_claim":
+            assert permit_clock is not None
+            async with factory.begin() as session:
+                before_revocation = (
+                    await session.execute(text("SELECT pg_catalog.clock_timestamp()"))
+                ).scalar_one()
+                after_revocation = await permit_clock.set(
+                    session, before_revocation + timedelta(seconds=1), running=False
+                )
+                await revoke_permit(session, permit_id=permit_id, operation_id=uuid4())
+            async with factory() as session:
+                historical = await _read_notice(session, event, before_revocation)
+                assert historical is not None and historical.closeout_reason is None
+                assert permit is not None and after_revocation < permit.expires_at
+                notice = await _read_notice(session, event, after_revocation)
+                assert notice is not None and notice.status == "queued"
+                assert notice.attempt_count == 0 and notice.closeout_reason == "permit_revoked"
+
+        if case == "expired_before_claim":
+            assert permit_clock is not None
             async with factory.begin() as session:
                 before_expiry = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
                 before = await _read_notice(session, event, before_expiry)
                 assert before is not None
                 assert before.status == "queued" and before.closeout_reason is None
                 assert permit is not None
-                at_expiry = await expiry_clock.set(session, permit.expires_at, running=False)
+                at_expiry = await permit_clock.set(session, permit.expires_at, running=False)
                 captured["clock"][0] = at_expiry
                 await upsert_worker_heartbeat(
                     session,
@@ -464,7 +591,7 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
                 )
                 await require_host_admitting(session, pointer.account_id)
 
-        expiry_worker_clock = {"clock": expiry_clock.now} if expiry_clock is not None else {}
+        worker_clock = {"clock": permit_clock.now} if permit_clock is not None else {}
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
             assert await run_bark_worker(legacy, run_forever=False, client=transport) == 0
             wrong = BarkSecWorkerSettings.model_validate(
@@ -476,18 +603,20 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
                 run_forever=False,
                 client=transport,
                 verify_config=config_guard,
-                **expiry_worker_clock,
+                **worker_clock,
             )
-            assert total == int(should_bind and expiry_clock is None)
+            assert total == int(should_bind and permit_clock is None)
             assert await run_bark_sec_worker(worker, run_forever=False, client=transport) == 0
         assert posts == (["/push"] if case == "current" else [])
-        if expiry_clock is not None:
+        if permit_clock is not None:
             async with factory() as session:
                 final = await session.get(OutboxEvent, claim.outbox_id)
                 attempt = await session.scalar(select(OutboxDeliveryAttempt))
                 assert final.status == "queued" and final.attempt_count == 0 and attempt is None
-                notice = await _read_notice(session, event, expiry_clock.now())
-                assert notice is not None and notice.closeout_reason == "permit_expired"
+                notice = await _read_notice(session, event, permit_clock.now())
+                assert notice is not None
+                expected = "permit_expired" if case == "expired_before_claim" else "permit_revoked"
+                assert notice.closeout_reason == expected
         if case in {"revoke_after_claim", "config_drift"}:
             assert claimed == ([claim.outbox_id] if case == "revoke_after_claim" else [])
             async with factory() as session:

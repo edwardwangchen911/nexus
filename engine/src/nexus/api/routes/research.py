@@ -3,6 +3,7 @@
 import hashlib
 import json
 from datetime import datetime
+from re import fullmatch
 from typing import Annotated, Literal, cast
 from uuid import UUID
 
@@ -35,7 +36,12 @@ from nexus.agents.persistence import (
 )
 from nexus.agents.portfolio_context import PortfolioResearchContext, read_portfolio_context
 from nexus.api.auth import VerifiedServiceActor
-from nexus.api.dependencies import get_settings, require_service_actor, transactional_session
+from nexus.api.dependencies import (
+    get_session_factory,
+    get_settings,
+    require_service_actor,
+    transactional_session,
+)
 from nexus.api.durable_sec import read_daily_sec_reviews, read_durable_sec_view
 from nexus.api.errors import ErrorCode, NexusError
 from nexus.api.monitoring_applicability import read_applicability
@@ -44,6 +50,7 @@ from nexus.api.research_disclosure_monitoring import read_disclosure_monitoring_
 from nexus.api.research_inputs import read_research_inputs
 from nexus.api.research_monitoring import read_monitoring_view
 from nexus.api.research_stages import read_stage_trace
+from nexus.api.saved_sec_bucket import read_saved_sec_bucket
 from nexus.api.schemas.agents import (
     AgentRunStatus,
     DailyMonitoringPartitionView,
@@ -56,6 +63,7 @@ from nexus.api.schemas.agents import (
     ResearchRunResponse,
     utc_now,
 )
+from nexus.api.schemas.durable_sec import SavedSecBucketEnvelope
 from nexus.api.schemas.integrations import NexusErrorEnvelope, SuccessMetaResponse
 from nexus.domain.decimal import decimal_to_string
 from nexus.domain.evidence import EvidenceRef
@@ -75,8 +83,8 @@ from nexus.settings import AgentRuntimeMode, EngineSettings
 from nexus.strategy.intents import ResearchIntent
 from nexus.workbench.evidence_read_scope import evidence_read_scope
 from pydantic import ValidationError
-from sqlalchemy import desc, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import desc, func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 router = APIRouter()
 
@@ -181,6 +189,7 @@ def _research_wire(
     status: int = 200,
     headers: dict[str, str] | None = None,
     include_sec_notices: bool = False,
+    include_sec_notice_permit: bool = False,
     include_sec_handset: bool = False,
     include_sec_notice_closeout: bool = False,
     include_sec_research: bool = False,
@@ -214,6 +223,8 @@ def _research_wire(
             trigger.pop("notification_closeout_reason", None)
     discovery = content["data"].get("durable_disclosure")
     if discovery is not None:
+        if not include_sec_notice_permit:
+            discovery.pop("notice_permit", None)
         if not include_sec_collection:
             discovery.pop("latest_collection", None)
         for event in discovery["events"]:
@@ -320,6 +331,9 @@ async def get_research_run(
     run_id: UUID,
     monitor_view: Annotated[str | None, Header(alias="X-Nexus-Monitor-View")] = None,
     sec_notice_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Notice-View")] = None,
+    sec_notice_permit_view: Annotated[
+        str | None, Header(alias="X-Nexus-SEC-Notice-Permit-View")
+    ] = None,
     sec_notice_closeout_view: Annotated[
         str | None, Header(alias="X-Nexus-SEC-Notice-Closeout-View")
     ] = None,
@@ -358,6 +372,7 @@ async def get_research_run(
                 output,
                 window_summary=monitor_view == "1",
                 include_sec_notices=sec_notice_view == "1",
+                include_sec_notice_permit=sec_notice_permit_view == "1",
                 include_sec_handset=sec_handset_view == "1",
                 include_sec_research=sec_research_view == "1",
                 include_sec_collection=sec_collection_view == "1",
@@ -371,6 +386,7 @@ async def get_research_run(
         ),
         monitor_view,
         include_sec_notices=sec_notice_view == "1",
+        include_sec_notice_permit=sec_notice_permit_view == "1",
         include_sec_handset=sec_handset_view == "1",
         include_sec_notice_closeout=sec_notice_closeout_view == "1",
         include_sec_research=sec_research_view == "1",
@@ -381,6 +397,53 @@ async def get_research_run(
         include_daily_monitoring_partition=daily_monitoring_partition_view == "1",
         include_daily_sec_input_gap=daily_sec_input_view == "1",
         include_daily_sec_reviews=daily_sec_review_view == "1",
+    )
+
+
+@router.get(
+    "/internal/v1/research-runs/{run_id}/sec-check",
+    response_model=SavedSecBucketEnvelope,
+    operation_id="getSavedResearchSecBucket",
+    responses={
+        401: {"model": NexusErrorEnvelope},
+        404: {"model": NexusErrorEnvelope},
+        422: {"model": NexusErrorEnvelope},
+    },
+)
+async def get_saved_research_sec_bucket(
+    run_id: UUID,
+    request: Request,
+    scheduled_at: Annotated[str, Query()],
+    actor: VerifiedServiceActor = Depends(require_service_actor),
+    factory: async_sessionmaker[AsyncSession] = Depends(get_session_factory),
+) -> SavedSecBucketEnvelope:
+    """Read one original SEC bucket without replacing current research detail."""
+    if (
+        list(request.query_params.keys()) != ["scheduled_at"]
+        or len(request.query_params.getlist("scheduled_at")) != 1
+        or fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d[05]:00(?:\.000)?Z", scheduled_at) is None
+    ):
+        raise NexusError(ErrorCode.VALIDATION_ERROR, "The SEC bucket is invalid.", status_code=422)
+    # The shared auth dependency handles its nonce in a separate transaction.
+    async with factory() as session, session.begin():
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        now = await session.scalar(select(func.transaction_timestamp()))
+        assert isinstance(now, datetime)
+        run = await session.get(AgentResearchRunRecord, run_id)
+        if run is None:
+            raise NexusError(ErrorCode.NOT_FOUND, "Research rule was not found.", status_code=404)
+        try:
+            result = await read_saved_sec_bucket(
+                session, run, now=now, scheduled_at=datetime.fromisoformat(scheduled_at)
+            )
+        except ValueError as error:
+            raise NexusError(
+                ErrorCode.VALIDATION_ERROR, "The SEC bucket is invalid.", status_code=422
+            ) from error
+        if result is None:
+            raise NexusError(ErrorCode.NOT_FOUND, "Research rule was not found.", status_code=404)
+    return SavedSecBucketEnvelope(
+        data=result, meta=SuccessMetaResponse(request_id=actor.request_id, as_of=now)
     )
 
 
@@ -399,6 +462,9 @@ async def get_instrument_research(
     as_of: Annotated[datetime, Query()],
     monitor_view: Annotated[str | None, Header(alias="X-Nexus-Monitor-View")] = None,
     sec_notice_view: Annotated[str | None, Header(alias="X-Nexus-SEC-Notice-View")] = None,
+    sec_notice_permit_view: Annotated[
+        str | None, Header(alias="X-Nexus-SEC-Notice-Permit-View")
+    ] = None,
     sec_notice_closeout_view: Annotated[
         str | None, Header(alias="X-Nexus-SEC-Notice-Closeout-View")
     ] = None,
@@ -460,6 +526,7 @@ async def get_instrument_research(
                 output,
                 window_summary=monitor_view == "1",
                 include_sec_notices=sec_notice_view == "1",
+                include_sec_notice_permit=sec_notice_permit_view == "1",
                 include_sec_handset=sec_handset_view == "1",
                 include_sec_research=sec_research_view == "1",
                 include_sec_collection=sec_collection_view == "1",
@@ -473,6 +540,7 @@ async def get_instrument_research(
         ),
         monitor_view,
         include_sec_notices=sec_notice_view == "1",
+        include_sec_notice_permit=sec_notice_permit_view == "1",
         include_sec_handset=sec_handset_view == "1",
         include_sec_notice_closeout=sec_notice_closeout_view == "1",
         include_sec_research=sec_research_view == "1",
@@ -514,6 +582,7 @@ async def _hydrate_response(
     observation_reader: ObservationReadback | None = None,
     window_summary: bool = False,
     include_sec_notices: bool = False,
+    include_sec_notice_permit: bool = False,
     include_sec_handset: bool = False,
     include_sec_research: bool = False,
     include_sec_collection: bool = False,
@@ -684,6 +753,7 @@ async def _hydrate_response(
                     run,
                     now=reader.read_at,
                     include_notice=include_sec_notices,
+                    include_notice_permit=include_sec_notice_permit,
                     include_handset=include_sec_handset,
                     include_research=include_sec_research,
                     include_collection=include_sec_collection,

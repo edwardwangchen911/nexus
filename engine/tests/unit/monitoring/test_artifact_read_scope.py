@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 from nexus.persistence.models.data import DataArtifact
-from nexus.research.artifact_read_scope import artifact_read_scope, read_artifact
+from nexus.research.artifact_read_scope import artifact_read_scope, read_artifact, read_artifacts
 from sqlalchemy import inspect
 from sqlalchemy.orm import Session as OrmSession
 from sqlalchemy.orm import make_transient_to_detached
@@ -67,6 +67,32 @@ async def test_registration_is_bounded_frozen_and_not_reused_across_scopes():
     with artifact_read_scope(session):
         await read_artifact(session, "a" * 64)
     assert session.calls == 4
+
+
+@pytest.mark.asyncio
+async def test_batch_reuses_registrations_and_retries_a_missing_digest():
+    session = Session()
+    original = session.row
+    queries = []
+
+    async def scalars(query):
+        digests = next(iter(query.compile().params.values()))
+        queries.append(set(digests))
+        return [session.row] if session.row.sha256 in digests else []
+
+    session.scalars = scalars
+    pending = "b" * 64
+    with artifact_read_scope(session):
+        first = await read_artifacts(session, [original.sha256, pending])
+        assert first == {original.sha256: original}
+        session.row = Session().row
+        session.row.sha256 = pending
+        second = await read_artifacts(session, [original.sha256, pending])
+        assert set(second) == {original.sha256, pending}
+        assert second[original.sha256].id == original.id and second[pending] is session.row
+        assert (await read_artifact(session, pending)).id == session.row.id
+        assert queries == [{original.sha256, pending}, {pending}]
+        assert session.calls == 0
 
 
 @pytest.mark.asyncio

@@ -4,9 +4,11 @@ import asyncio
 import json
 import sys
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
+from time import monotonic_ns
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -46,6 +48,7 @@ from nexus.settings import EngineSettings
 
 if TYPE_CHECKING:
     from nexus.paper.host_probe_state import ResearchOnlyState
+    from nexus.research.durable_sec_index_storage import SecIndexPhase
 
 CLAIM = "research.monitor.disclosure_refresh_claimed"
 RESULT = "research.monitor.disclosure_refresh_result"
@@ -139,12 +142,23 @@ async def _refresh_transaction[T](
     # The enclosing refresh deadline still applies. Only a confirmed pre-write
     # lock miss can wait; errors from executing or committing a claim propagate.
     while True:
+        operation_rejection: ValueError | None = None
         try:
             async with account_transaction_turn(settings), factory() as session, session.begin():
-                return await operation(session)
+                try:
+                    return await operation(session)
+                except ValueError as error:
+                    operation_rejection = error
+                    raise
         except _RefreshAccountLockBusy:
             # Release both the database transaction and the local scheduling turn.
             await asyncio.sleep(1)
+        except ValueError as error:
+            # Only validation from the operation is local to this issuer. A
+            # different failure from the transaction boundary blocks the batch.
+            if error is not operation_rejection:
+                raise RuntimeError("SEC_REFRESH_TRANSACTION_UNCONFIRMED") from error
+            raise
 
 
 async def _claim(
@@ -178,12 +192,13 @@ async def _claim(
     )
     from nexus.paper.host_probe_state import (
         SaturatedResearchOnlyState,
+        SynthesisTimeoutResearchHold,
         require_host_admitting,
         require_monitor_only_capture,
     )
 
     if isinstance(
-        expected_probe, SaturatedResearchOnlyState
+        expected_probe, SaturatedResearchOnlyState | SynthesisTimeoutResearchHold
     ) and scheduled <= datetime.fromisoformat(expected_probe.recorded_at):
         raise ValueError("MONITOR_REFRESH_BUCKET_UNAVAILABLE")
     if restricted_worker is None:
@@ -195,13 +210,25 @@ async def _claim(
     reviewed_closure = None
     if expected_probe is None:
         await require_held_disclosure_closed(session, account_id)
+    elif isinstance(expected_probe, SynthesisTimeoutResearchHold):
+        if instrument_id not in instruments:
+            return None
+        # Keep the account → security → audit lock order used by publication.
+        await lock_security(session, account_id=account_id, instrument_id=instrument_id)
+        reviewed_closure = await require_monitor_probe_idle(
+            session,
+            account_id,
+            continuation_repo_root=repo_root,
+            accept_historical_capture_close=True,
+        )
     else:
         reviewed_closure = await require_monitor_probe_idle(
             session, account_id, continuation_repo_root=repo_root
         )
     if instrument_id not in instruments:
         return None
-    await lock_security(session, account_id=account_id, instrument_id=instrument_id)
+    if not isinstance(expected_probe, SynthesisTimeoutResearchHold):
+        await lock_security(session, account_id=account_id, instrument_id=instrument_id)
     from nexus.monitoring.durable_sec_host import claim_refresh, registered_rule
 
     rule = await registered_rule(session, account_id, instrument_id)
@@ -359,9 +386,27 @@ _RefreshPoint = Literal[
 ]
 
 
-def _report_refresh_failure(scheduled_at: datetime, point: _RefreshPoint, error: Exception) -> None:
+@dataclass
+class _CollectionTiming:
+    started_ns: int = field(default_factory=monotonic_ns)
+    phase: "SecIndexPhase" = "client_open"
+    phase_started_ns: int | None = None
+
+    def enter(self, phase: "SecIndexPhase") -> None:
+        self.phase = phase
+        self.phase_started_ns = monotonic_ns()
+
+
+def _report_refresh_failure(
+    scheduled_at: datetime,
+    point: _RefreshPoint,
+    error: Exception,
+    collection: _CollectionTiming | None = None,
+    *,
+    operation_id: str | None = None,
+) -> None:
     try:
-        payload = {
+        payload: dict[str, str | int] = {
             "event": "research.monitor.disclosure_refresh_failed",
             "scheduled_at": scheduled_at.isoformat(),
             "failure_point": point,
@@ -371,14 +416,48 @@ def _report_refresh_failure(scheduled_at: datetime, point: _RefreshPoint, error:
                 else exception_code(error)
             ),
         }
+        if operation_id is not None:
+            payload["operation_id"] = operation_id
+        if point == "collect" and collection is not None:
+            now = monotonic_ns()
+            phase_started = collection.phase_started_ns or collection.started_ns
+            payload["collection_phase"] = collection.phase
+            payload["collection_phase_elapsed_ms"] = (now - phase_started) // 1_000_000
+            payload["collection_elapsed_ms"] = (now - collection.started_ns) // 1_000_000
         if isinstance(error, IdentityCollectionFailure):
             payload["sec_failure_code"] = error.failure_code
             payload["sec_stage"] = error.stage
-            if error.http_timeout_phase is not None:
-                payload["http_timeout_phase"] = error.http_timeout_phase
+            payload.update(error.http_timeout_diagnostics)
         print(json.dumps(payload, sort_keys=True), file=sys.stderr, flush=True)
     except Exception:
         # Logging must never change the source outcome or transaction cleanup.
+        pass
+
+
+def _report_failure_receipt_committed(
+    scheduled_at: datetime,
+    operation_id: str,
+    waiting_at_ns: int,
+    acquired_at_ns: int,
+    committed_at_ns: int,
+) -> None:
+    try:
+        print(
+            json.dumps(
+                {
+                    "event": "research.monitor.disclosure_failure_receipt_committed",
+                    "scheduled_at": scheduled_at.isoformat(),
+                    "operation_id": operation_id,
+                    "account_turn_wait_ms": (acquired_at_ns - waiting_at_ns) // 1_000_000,
+                    "receipt_transaction_ms": (committed_at_ns - acquired_at_ns) // 1_000_000,
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception:
+        # The receipt was already committed. Diagnostics do not change its outcome.
         pass
 
 
@@ -429,6 +508,7 @@ async def refresh_disclosure_observations(
     requests: int | None = 0
     in_flight = False
     point: _RefreshPoint = "scope"
+    collection: _CollectionTiming | None = None
     try:
         async with asyncio.timeout(TOTAL_TIMEOUT_SECONDS):
             _, instruments = await _refresh_transaction(
@@ -486,9 +566,10 @@ async def refresh_disclosure_observations(
                 in_flight = True
                 result_ready = False
                 point = "collect"
+                collection = _CollectionTiming() if claim.get("durable_sec") is True else None
                 try:
                     async with _client() as client:
-                        if claim.get("durable_sec") is True:
+                        if collection is not None:
                             from nexus.ops.durable_sec_index_local import collect_durable_index
 
                             collected = await collect_durable_index(
@@ -498,7 +579,9 @@ async def refresh_disclosure_observations(
                                 contact=contact or "",
                                 client=client,
                                 directory_in_bucket=directory_in_bucket,
+                                on_phase=collection.enter,
                             )
+                            collection.enter("client_close")
                         else:
                             collected = await collect_index(
                                 settings,
@@ -563,7 +646,7 @@ async def refresh_disclosure_observations(
                             "snapshot_hash": row.revision,
                             "provider_requests": collected["provider_requests"],
                         }
-                        await append_audit_event(
+                        receipt = await append_audit_event(
                             session,
                             actor_id="research-monitor",
                             action=RESULT,
@@ -572,6 +655,12 @@ async def refresh_disclosure_observations(
                             payload={**claim, **item},
                         )
                         result_ready = True
+                    if claim.get("durable_sec") is True and restricted_worker is None:
+                        item.update(
+                            instrument_id=str(instrument),
+                            operation_id=claim["operation_id"],
+                            receipt_id=str(receipt.id),
+                        )
                 except SQLAlchemyError:
                     # A database commit outcome is unknown; never fabricate a terminal result.
                     raise
@@ -580,7 +669,11 @@ async def refresh_disclosure_observations(
                     # acknowledgement even when the driver does not wrap it.
                     if result_ready:
                         raise
-                    _report_refresh_failure(scheduled_at, point, error)
+                    operation = claim.get("operation_id")
+                    operation_id = operation if isinstance(operation, str) else None
+                    _report_refresh_failure(
+                        scheduled_at, point, error, collection, operation_id=operation_id
+                    )
                     point = "failure_receipt"
                     # A terminal identity failure cannot have reached the later
                     # listed-history collector. Its own receipt already has the full count.
@@ -596,21 +689,29 @@ async def refresh_disclosure_observations(
                         "reason": "SEC_INDEX_REFRESH_FAILED",
                         "provider_requests": count,
                     }
-                    async with (
-                        account_transaction_turn(settings),
-                        factory() as session,
-                        session.begin(),
-                    ):
-                        now = await session.scalar(select(func.clock_timestamp()))
-                        if not isinstance(now, datetime):
-                            raise ValueError("MONITOR_CLOCK_UNAVAILABLE")
-                        await append_audit_event(
-                            session,
-                            actor_id="research-monitor",
-                            action=RESULT,
-                            schema_version=SCHEMA,
-                            occurred_at=now,
-                            payload={**claim, **item},
+                    waiting_at_ns = monotonic_ns()
+                    async with account_transaction_turn(settings):
+                        acquired_at_ns = monotonic_ns()
+                        async with factory() as session, session.begin():
+                            now = await session.scalar(select(func.clock_timestamp()))
+                            if not isinstance(now, datetime):
+                                raise ValueError("MONITOR_CLOCK_UNAVAILABLE")
+                            await append_audit_event(
+                                session,
+                                actor_id="research-monitor",
+                                action=RESULT,
+                                schema_version=SCHEMA,
+                                occurred_at=now,
+                                payload={**claim, **item},
+                            )
+                        committed_at_ns = monotonic_ns()
+                    if operation_id is not None:
+                        _report_failure_receipt_committed(
+                            scheduled_at,
+                            operation_id,
+                            waiting_at_ns,
+                            acquired_at_ns,
+                            committed_at_ns,
                         )
                 observed_count = item["provider_requests"]
                 requests = (
@@ -659,8 +760,15 @@ async def refresh_disclosure_observations(
                             )
                         if not isinstance(error, ValueError | OSError | SQLAlchemyError):
                             raise
+                        item["check_status"] = "unknown"
+                        item["check_reason"] = (
+                            "MONITOR_REFRESH_BUCKET_UNAVAILABLE"
+                            if isinstance(error, ValueError)
+                            and error.args == ("MONITOR_REFRESH_BUCKET_UNAVAILABLE",)
+                            else "SEC_OBSERVATION_CHECK_UNAVAILABLE"
+                        )
     except TimeoutError as error:
-        _report_refresh_failure(scheduled_at, point, error)
+        _report_refresh_failure(scheduled_at, point, error, collection)
         return _result(
             "unknown",
             reason=OBSERVATION_WRITE_UNCONFIRMED
@@ -674,7 +782,7 @@ async def refresh_disclosure_observations(
             isinstance(error, ValueError) and str(error) == "MONITOR_REFRESH_BUCKET_UNAVAILABLE"
         )
         if not missed:
-            _report_refresh_failure(scheduled_at, point, error)
+            _report_refresh_failure(scheduled_at, point, error, collection)
         return _result(
             "missed_bucket" if missed else "unknown",
             reason="MONITOR_REFRESH_BUCKET_UNAVAILABLE"
@@ -690,7 +798,9 @@ async def refresh_disclosure_observations(
             _report_refresh_failure(scheduled_at, "cleanup", error)
             raise
     statuses = {item["status"] for item in items}
-    if "already_claimed" in statuses or "unknown" in statuses:
+    if statuses & {"already_claimed", "unknown"} or any(
+        item.get("check_status") == "unknown" for item in items
+    ):
         status = "unknown"
     elif statuses & {"failed", "blocked"}:
         status = "partial" if "refreshed" in statuses else "blocked"

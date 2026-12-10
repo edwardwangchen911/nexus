@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { DurableSecDiscovery } from "../../../app/components/durable-sec-discovery";
 import { ResearchPanel } from "../../../app/(protected)/research/[instrumentId]/page";
@@ -15,6 +15,43 @@ const view: components["schemas"]["DurableSecView"] = {
     accepted_at: "2026-11-17T01:00:00Z", first_seen_at: at, metadata_status: "recorded" }],
 };
 describe("durable SEC discovery facts", () => {
+  it("keeps the latest check separate and ignores a late result after choosing a missing bucket", async () => {
+    const runId = "00000000-0000-4000-8000-000000000003";
+    const older = "2026-11-17T02:55:00Z";
+    let finishOld!: (response: Response) => void;
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }))
+      .mockResolvedValueOnce(Response.json({ data: {
+        rule_id: view.rule_id, scheduled_at: "2026-11-17T03:05:00Z",
+        observed_at: "2026-11-17T03:10:00Z", window_verified: true, check_status: "missing",
+        check_origin: null, check: null, collection: null, collection_unconfirmed: false,
+        execution_locked: true,
+      } }));
+    try {
+      render(<DurableSecDiscovery discovery={view} runId={runId} />);
+      const history = within(screen.getByRole("region", { name: "历史 SEC 检查" }));
+      const field = history.getByLabelText("五分钟时段（北京时间）");
+      const submit = history.getByRole("button", { name: "查看该时段" });
+      fireEvent.change(field, { target: { value: "2026-11-17T10:55" } });
+      fireEvent.click(submit);
+      const [url, first] = fetch.mock.calls[0];
+      expect(url).toContain(`/research-runs/${runId}/sec-check?scheduled_at=2026-11-17T02%3A55%3A00.000Z`);
+      fireEvent.change(field, { target: { value: "2026-11-17T11:05" } });
+      fireEvent.click(submit);
+      expect(first?.signal?.aborted).toBe(true);
+      expect(await history.findByText("本桶未保存检查，无法确认公告情况。")).toBeVisible();
+      await act(async () => finishOld(Response.json({ data: {
+        rule_id: view.rule_id, scheduled_at: older, check: view.latest_check,
+      } })));
+      expect(history.getByText("本桶没有可核验的采集回执。")).toBeVisible();
+      expect(history.queryByRole("region", { name: "本桶公告发现检查" })).not.toBeInTheDocument();
+      expect(within(screen.getByRole("region", { name: "最近公告发现检查" }))
+        .getByText(/新公告 · 部分覆盖/)).toBeVisible();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   it("shows capture failure without changing the previously saved discovery", () => {
     const discovery = { ...view, observed_at: "2026-11-17T03:06:00Z", latest_collection: {
       scheduled_at: "2026-11-17T03:05:00Z", claimed_at: "2026-11-17T03:05:01Z",
@@ -47,6 +84,18 @@ describe("durable SEC discovery facts", () => {
     render(<DurableSecDiscovery discovery={view} />);
     expect(screen.getByText("暂无可核验通知记录。")).toBeVisible();
   });
+  it("distinguishes an unavailable notification permit readback from an inactive permit", () => {
+    const { rerender } = render(<DurableSecDiscovery discovery={view} />);
+    expect(screen.queryByText("SEC 公告推送许可")).not.toBeInTheDocument();
+    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: null }} />);
+    expect(screen.getByText("许可状态待核验")).toBeVisible();
+    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { expires_at: null } }} />);
+    expect(screen.getByText("当前无有效许可")).toBeVisible();
+    const expiresAt = "2026-11-17T05:00:00Z";
+    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { expires_at: expiresAt } }} />);
+    expect(screen.getByText(/许可有效至/).querySelector("time")).toHaveAttribute("datetime", expiresAt);
+  });
+
   it("explains unread history separately from bad rows without inventing a negative", () => {
     render(<DurableSecDiscovery discovery={{ ...view, latest_check: { ...view.latest_check!, result: "unknown", reason: "coverage_incomplete", coverage_details: { unread_history_files: 1, invalid_rows: 0, coverage_start_known: true } } }} />);
     expect(screen.getByText(/另有 1 份历史分片未纳入本次核验/)).toBeVisible();
@@ -181,8 +230,19 @@ describe("durable SEC discovery facts", () => {
     render(<DurableSecDiscovery discovery={{ ...view, events: [
       { ...view.events[0], research_status: "observation_only" },
     ] }} />);
-    expect(screen.getByText("仅记录公告发现，未触发通知或研究。")).toBeVisible();
+    expect(screen.getByText("已记录公告发现，未取得研究处理资格。")).toBeVisible();
     expect(screen.queryByText("暂无可核验通知记录。")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  });
+  it("shows the notice receipt independently of restricted research", () => {
+    render(<DurableSecDiscovery discovery={{ ...view, events: [
+      { ...view.events[0], research_status: "observation_only",
+        notice: { outbox_id: "00000000-0000-4000-8000-000000000099", status: "queued",
+          attempt_count: 0, server_result: "unconfirmed", device_result: "unknown",
+          attempted_at: null, finished_at: null, failure_reason: null } },
+    ] }} />);
+    expect(screen.getByText("已记录公告发现，未取得研究处理资格。")).toBeVisible();
+    expect(screen.getByText("等待领取 · 0 次尝试")).toBeVisible();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
   it("shows the original preparation rejection without claiming a failed model run", () => {
@@ -242,13 +302,16 @@ describe("durable SEC discovery facts", () => {
     expect(screen.queryByText("Bark 已接受")).not.toBeInTheDocument();
   });
 
-  it("shows an unclaimed notice as unsent once its original permit expires", () => {
+  it.each([
+    ["permit_expired", "发送许可已到期"],
+    ["permit_revoked", "发送许可已撤销"],
+  ] as const)("shows an unclaimed notice as unsent for %s", (closeout, label) => {
     render(<DurableSecDiscovery discovery={{ ...view, events: [{ ...view.events[0], notice: {
       outbox_id: "00000000-0000-4000-8000-000000000099", status: "queued", attempt_count: 0,
       attempted_at: null, finished_at: null, failure_reason: null,
-      server_result: "unconfirmed", device_result: "unknown", closeout_reason: "permit_expired",
+      server_result: "unconfirmed", device_result: "unknown", closeout_reason: closeout,
     } }] }} />);
-    expect(screen.getByText("发送许可已到期 · 0 次尝试")).toBeVisible();
+    expect(screen.getByText(`${label} · 0 次尝试`)).toBeVisible();
     expect(screen.getByText("未发送")).toBeVisible();
     expect(screen.getByText("无本次投递")).toBeVisible();
     expect(screen.queryByText(/等待领取/)).not.toBeInTheDocument();

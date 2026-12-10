@@ -398,7 +398,9 @@ async def prepare_agent_paper_research_snapshot(
         and disclosure_review_target.next_market_open_at > decision_time
     ):
         # Bind the hint to this snapshot's revision without changing the legacy context bytes.
-        payload[DISCLOSURE_REVIEW_TARGET] = disclosure_review_target.model_dump(mode="json")
+        payload[DISCLOSURE_REVIEW_TARGET] = disclosure_review_target.model_dump(
+            mode="json", exclude_none=True
+        )
     snapshot_revision = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     snapshot_id = await session.scalar(
         insert(DataSnapshot)

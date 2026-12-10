@@ -72,6 +72,14 @@ async def preopen_fixture_clock(url, monkeypatch, *, target=None):
                 "SET search_path TO fixture_clock,public,pg_catalog"
             )
         )
+        # Price registration runs on the fixture clock. Its SQL verification
+        # must compare the audit receipt with the same clock.
+        await db.execute(
+            text(
+                "ALTER FUNCTION public.nexus_sol_paid_price_status(uuid,timestamptz,timestamptz) "
+                "SET search_path TO fixture_clock,pg_catalog,public"
+            )
+        )
         await db.execute(
             text("""DO $$ DECLARE obj record; BEGIN
             FOR obj IN SELECT table_name FROM information_schema.columns

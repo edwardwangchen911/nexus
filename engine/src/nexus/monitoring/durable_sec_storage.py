@@ -22,7 +22,11 @@ from nexus.monitoring.durable_sec_contracts import (
 from nexus.monitoring.durable_sec_evaluation import evaluate_discovery, stable_event_key
 from nexus.monitoring.sec_index_reader import read_monitor_index
 from nexus.monitoring.storage import lock_security
-from nexus.notifications.bark_sec_permits import bind_prospective_notice, read_active_permit
+from nexus.notifications.bark_sec_permits import (
+    bind_observation_notice,
+    bind_prospective_notice,
+    read_active_permit,
+)
 from nexus.notifications.durable_sec import DURABLE_SEC_EVENT, DurableSecNotification
 from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.market import InstrumentAlias
@@ -31,6 +35,7 @@ from nexus.persistence.models.runtime import AuditEvent, OutboxEvent
 from nexus.persistence.models.sec_conflicts import SecDisclosureKeyConflict
 from nexus.persistence.models.sec_monitor import (
     BarkSecNoticePermit,
+    BarkSecObservationEnable,
     SecDiscoveryCheck,
     SecDiscoveryEvent,
     SecDiscoveryEventRevision,
@@ -367,7 +372,11 @@ async def _record_discovery_facts(
         legacy_by_key = {key: (document, trigger_id) for key, document, trigger_id in legacy}
         # Generic metadata preserves conflicts even when the form changed out of
         # scope. Invalid rows remain explicit unknowns; they never erase originals.
-        facts = evidence.metadata_entries if evidence is not None else index.entries
+        # A rejected source can explain the check, but its rows cannot establish a
+        # new conflict. An evaluated interval still allows row-level conflicts.
+        facts: tuple[SecMetadataFact | SecIndexEntry, ...] = ()
+        if decision.interval_end is not None:
+            facts = evidence.metadata_entries if evidence is not None else index.entries
         conflicts = []
         if evidence is not None:
             observation["row_issues"] = [v.model_dump(mode="json") for v in evidence.issues]
@@ -478,7 +487,11 @@ async def _record_discovery_facts(
 
 
 async def _publish_discovery_notice(
-    session: AsyncSession, event: SecDiscoveryEvent, *, permit: BarkSecNoticePermit | None
+    session: AsyncSession,
+    event: SecDiscoveryEvent,
+    *,
+    permit: BarkSecNoticePermit | None = None,
+    observation: tuple[SecDiscoveryCheck, BarkSecObservationEnable] | None = None,
 ) -> None:
     entry = SecIndexEntry.model_validate(event.entry)
     now = event.first_seen_at
@@ -491,6 +504,7 @@ async def _publish_discovery_notice(
         outbox_id=outbox_id,
         legacy_trigger_id=None,
         now=now,
+        observation=observation,
     ):
         return
     symbols = tuple(
@@ -529,7 +543,9 @@ async def _publish_discovery_notice(
         )
     )
     await session.flush()
-    if permit is not None:
+    if observation is not None:
+        await bind_observation_notice(session, event.id, outbox_id)
+    elif permit is not None:
         await bind_prospective_notice(
             session,
             candidate=permit,

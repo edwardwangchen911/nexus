@@ -348,7 +348,12 @@ def inspect_health(service, root, env_file):
         and heartbeat.get("intake_hold_current") is True
         and heartbeat.get("dispatch_ready") is False
         and heartbeat.get("dispatch_reason")
-        in {"READ_PROBE_DEADLINE", "READ_PROBE_PAUSE_UNCONFIRMED", "RESEARCH_SETTLEMENT_HOLD"}
+        in {
+            "READ_PROBE_DEADLINE",
+            "READ_PROBE_PAUSE_UNCONFIRMED",
+            "RESEARCH_SETTLEMENT_HOLD",
+            "PORTFOLIO_SYNTHESIS_CLOSED_TIMEOUT",
+        }
     )
     if preflight.get("status") != "ready" and not denied_but_live:
         return None, "HEALTH_PREFLIGHT_BLOCKED"
@@ -469,10 +474,73 @@ def recheck_prior_boot_active(service, root, env_file, project, expected):
         raise ValueError("AGENT_PAPER_RECOVERY_EXIT_UNCONFIRMED")
 
 
+def continue_unpublished_monitor(service, root, env_file, project, state, *, report):
+    """Use the normal recovery gate while preserving the rejected activation and stop proof."""
+    status, last_exit = service._launchctl_inspection("launchctl", root, env_file, project)
+    proof = unpublished_monitor_stop(root, state, status, last_exit)
+    if proof is None or state["desired"] != "enabled":
+        raise ValueError("AGENT_PAPER_RECOVERY_START_UNCONFIRMED")
+    target = binding(service, root, env_file, project)
+    if any(state[key] != target[key] for key in ("root", "env_file", "project", "config_hash")):
+        raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+    pending = state["attempt"]
+    if state["revision"] != target["revision"]:
+        if state["revision"] != pending["revision"]:
+            raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+        if (
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "merge-base",
+                    "--is-ancestor",
+                    state["revision"],
+                    target["revision"],
+                ],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            ).returncode
+            != 0
+        ):
+            raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+        checked = engine_check(service, root, env_file, "--service-recovery-check")
+        if (
+            not ready_to_start(checked)
+            or not clean_monitor_readiness(state, proof, checked, fallback=True)
+            or checked.get("migration_head") != state["schema"]
+            or checked.get("clean_monitor_stop_hold") != pending.get("clean_monitor_stop_hold")
+            or checked.get("clean_monitor_seal") != pending.get("clean_monitor_seal")
+        ):
+            raise StartDependencyBlocked("engine_readiness", checked)
+        current = read(root)
+        observed = service._launchctl_inspection("launchctl", root, env_file, project)
+        if (
+            current != state
+            or binding(service, root, env_file, project) != target
+            or unpublished_monitor_stop(root, current, *observed) != proof
+        ):
+            raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+        state["monitor_recovery_target_update"] = {
+            "from_revision": state["revision"],
+            "to_revision": target["revision"],
+            "pending_attempt": pending["id"],
+            "stop_digest": proof[0],
+        }
+        state["revision"] = target["revision"]
+        write(root, state)
+    return recover(service, root, env_file, project, report=report)
+
+
 def enable(service, root, env_file, project, *, report=True, research_only=False):
     service._private_directory(root)
     previous = read(root)
     if previous is not None and previous.get("attempt") is not None:
+        if not research_only:
+            return continue_unpublished_monitor(
+                service, root, env_file, project, previous, report=report
+            )
         raise ValueError("AGENT_PAPER_RECOVERY_START_UNCONFIRMED")
     status, last_exit = service._launchctl_inspection("launchctl", root, env_file, project)
     if research_only and (project != "nexus-fosun-live" or status != "stopped"):
@@ -704,7 +772,10 @@ def clean_monitor_stop(root, state, *, pending=None):
             and len(history) >= 3
             and history[-3] == attempt
             and history[-1] == pending
-            and _research_attempt_never_published(root, state, history[-2], target_boot)
+            and (
+                _research_attempt_never_published(root, state, history[-2], target_boot)
+                or monitor_attempt_never_published(root, state, history[-2], target_boot)
+            )
         ):
             rejected = history[-2]
             history_matches = True
@@ -962,6 +1033,59 @@ def _research_attempt_never_published(root, state, attempt, current_boot):
     )
 
 
+def monitor_attempt_never_published(root, state, attempt, current_boot):
+    if (
+        state.get("project") != "nexus-fosun-live"
+        or attempt.get("runtime_mode") != "monitor_only"
+        or attempt.get("boot") != current_boot
+        or attempt.get("old_instance") != state.get("instance")
+        or not isinstance(attempt.get("clean_monitor_stop_hold"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", attempt["clean_monitor_stop_hold"]) is None
+    ):
+        return False
+    receipt = activation_receipt(root, state, attempt)
+    return (
+        receipt is not None
+        and receipt.get("phase") == "rejected"
+        and receipt.get("reason") == "PRE_ACTIVATION_REJECTED"
+        and receipt.get("failed_stage") == "process_before_check"
+        and receipt.get("safe_code") == "PROCESS_QUIESCENCE_UNCONFIRMED"
+        and type(receipt.get("pid")) is int
+        and isinstance(receipt.get("process_started"), str)
+        and bool(receipt["process_started"])
+        and process(receipt["pid"]) is None
+    )
+
+
+def unpublished_monitor_stop(root, state, status, last_exit):
+    if state is None:
+        return None
+    pending = state.get("attempt")
+    current_boot = boot_id()
+    if (
+        pending is None
+        or status != "inactive"
+        or last_exit != 1
+        or state.get("boot") != current_boot
+        or state.get("generation") != pending.get("generation")
+        or not monitor_attempt_never_published(root, state, pending, current_boot)
+    ):
+        return None
+    original = clean_monitor_stop(root, state, pending=pending)
+    if original is None or original[0] != pending.get("clean_monitor_stop"):
+        return None
+    if pending.get("revision") != state["revision"] and state.get(
+        "monitor_recovery_target_update"
+    ) != {
+        "from_revision": pending.get("revision"),
+        "to_revision": state["revision"],
+        "pending_attempt": pending["id"],
+        "stop_digest": original[0],
+    }:
+        return None
+    return original
+
+
 def unpublished_research_stop(root, state, status, last_exit):
     """Reapply only the original clean monitor proof after a known unpublished handoff."""
     pending = state.get("attempt")
@@ -1167,6 +1291,8 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
         return finish("EXIT_UNCONFIRMED")
     pending = state.get("attempt")
     unpublished = unpublished_research_stop(root, state, status, last_exit)
+    if not research_only and unpublished is None:
+        unpublished = unpublished_monitor_stop(root, state, status, last_exit)
     if (
         pending is not None
         and pending.get("runtime_mode") == "research_only"
@@ -1344,7 +1470,7 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
         if observed_clean is None and unpublished is not None:
             observed_clean = unpublished_research_stop(
                 root, observed_state, observed_status, observed_exit
-            )
+            ) or unpublished_monitor_stop(root, observed_state, observed_status, observed_exit)
         if observed_clean != clean_stop:
             return start_blocked("clean_stop_recheck")
         attempt["clean_monitor_stop"] = clean_stop[0]

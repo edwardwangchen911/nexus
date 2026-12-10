@@ -64,28 +64,33 @@ async def test_saved_monitoring_api_and_optional_normal_browser(
     now = captured["clock"][0]
     try:
         if reason in {"unknown_usage", "addressed"}:
-            from helpers.mixed_stage import add_mixed_fields
+            from helpers.mixed_stage import (
+                add_mixed_fields,
+                install_mixed_responses,
+                mixed_responses_settings,
+                use_prepared_stage_fixture,
+            )
             from integration.test_candidate_multistock_path import _set_test_insert_clock
             from nexus.agents import codex_staged
             from nexus.monitoring.reconciliation import reconcile_account_results
             from nexus.ops.monitor_dispatch import dispatch_configured_once
             from nexus.ops.research_monitor import parser, run
-            from unit.agents.test_codex_sdk import _restore_view
 
-            native = codex_staged.invoke_codex
-            stages = []
+            settings, clock = await mixed_responses_settings(
+                migrated_database_url, factory, settings, now
+            )
+            prepared_response = codex_staged.invoke_codex
 
-            async def unknown(payload, **kwargs):
-                wire = _restore_view(payload)
-                stages.append(wire["stage"])
-                if reason == "unknown_usage" and wire["stage"] == "critique":
-                    raise TimeoutError("controlled monitoring unknown")
-                raw, usage = await native(payload, **kwargs)
-                body = json.loads(raw)
+            async def model_response(body, wire):
+                await use_prepared_stage_fixture(body, wire, prepared_response)
                 add_mixed_fields(body, wire)
-                return json.dumps(body), usage
 
-            monkeypatch.setattr(codex_staged, "invoke_codex", unknown)
+            stages, _ = install_mixed_responses(
+                monkeypatch,
+                captured["store"],
+                response=model_response,
+                fail_on_critique=reason == "unknown_usage",
+            )
             async with factory() as session:
                 if reason == "addressed":
                     prior_plans = {
@@ -108,10 +113,10 @@ async def test_saved_monitoring_api_and_optional_normal_browser(
             dispatched = await dispatch_configured_once(
                 settings, trigger_id=trigger.id, calendar_authority_id=CALENDAR_ID
             )
-            native_run_id = UUID(str(dispatched["run_id"]))
             assert dispatched["status"] == (
                 "unknown" if reason == "unknown_usage" else "completed"
             ), dispatched
+            native_run_id = UUID(str(dispatched["run_id"]))
             assert stages == (
                 ["research", "critique"]
                 if reason == "unknown_usage"
@@ -124,6 +129,8 @@ async def test_saved_monitoring_api_and_optional_normal_browser(
             captured["clock"][0] = end + timedelta(seconds=1)
             now = captured["clock"][0]
             await _set_test_insert_clock(factory, now)
+            async with factory.begin() as session:
+                await clock.set(session, now, running=False)
             await run(settings, parser().parse_args(["finish", "--trigger-id", str(trigger.id)]))
             async with factory() as session, session.begin():
                 reconciled = await reconcile_account_results(
