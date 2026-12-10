@@ -16,7 +16,11 @@ from nexus.ops.local_stack import LocalStackConfigurationError, _validate_local_
 from nexus.ops.schwab_market_stream import TOKEN_REFRESH_WINDOW
 from nexus.paper.candidate_batch import inspect_agent_paper_candidate_static_readiness
 from nexus.persistence.session import session_factory
-from nexus.providers.market.schwab_oauth import inspect_schwab_token_readiness
+from nexus.providers.market.schwab_oauth import (
+    REFRESH_ATTEMPT_STORE_INVALID,
+    REFRESH_OUTCOME_UNKNOWN,
+    inspect_schwab_token_readiness,
+)
 from nexus.settings import EngineSettings
 
 
@@ -119,6 +123,8 @@ def main(argv: list[str] | None = None) -> int:
         if (
             result["status"] == "ready_static"
             and authentication["remote_authentication"] != "known_rejected"
+            and authentication["reason_code"]
+            not in {REFRESH_OUTCOME_UNKNOWN, REFRESH_ATTEMPT_STORE_INVALID}
         )
         else 1
     )
