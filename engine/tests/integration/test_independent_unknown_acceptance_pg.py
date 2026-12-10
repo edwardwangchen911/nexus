@@ -620,14 +620,17 @@ async def test_independent_acceptance_preserves_native_facts_and_history_gates(
                     assert diagnostic["pending_work_kind"] == "validation"
                     return diagnostic.get("pending_terminal_proof_step")
 
-                diagnostics = []
-                for reader, result in (("job_lease_consumed", False), ("stage_evidence", [])):
-                    with monkeypatch.context() as fault:
-                        rejected = AsyncMock(return_value=result)
-                        fault.setattr(proof, reader, rejected)
-                        diagnostics.append(await pending_diagnostic())
-                        rejected.assert_awaited_once()
-                assert diagnostics == ["lease_attempt", "stage_evidence"]
+                with monkeypatch.context() as fault:
+                    rejected_attempt = Mock(return_value=False)
+                    fault.setattr(proof, "job_attempt_consumed_lease", rejected_attempt)
+                    assert await pending_diagnostic() == "lease_attempt"
+                    rejected_attempt.assert_called_once()
+
+                with monkeypatch.context() as fault:
+                    missing_evidence = AsyncMock(return_value=[])
+                    fault.setattr(proof, "stage_evidence", missing_evidence)
+                    assert await pending_diagnostic() == "stage_evidence"
+                    missing_evidence.assert_awaited_once()
 
                 endpoint = "http://private-baseline-canary.example"
                 baseline_failures = (
