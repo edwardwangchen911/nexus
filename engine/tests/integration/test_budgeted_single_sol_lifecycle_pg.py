@@ -663,3 +663,83 @@ async def test_real_v5_admission_serializes_with_downgrade(
         if first == "migration":
             event.remove(Engine, "before_cursor_execute", before_sql)
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["admission", "downgrade"])
+async def test_v5_rollout_reads_committed_result_when_commit_ack_is_lost(
+    migrated_database_url, tmp_path, monkeypatch, operation
+):
+    import asyncio
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
+
+    factory, settings, _, ids, _, _ = await legacy.single_scope(
+        migrated_database_url, tmp_path, monkeypatch
+    )
+
+    async def call(*args):
+        return await manual_paper.run(settings, manual_paper.parser().parse_args(list(args)))
+
+    policy = ("--admission-policy", "shared-budget")
+    selected = str(ids[0])
+    offer = await call("inspect-single-sol-intent", "--instrument-id", selected, *policy)
+    commit = PGDialect_asyncpg.do_commit
+
+    def lose_commit_ack(dialect, connection):
+        commit(dialect, connection)
+        raise OSError("isolated connection lost after commit")
+
+    config = Config("engine/alembic.ini")
+    key = "v5-original-ack-unknown"
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(PGDialect_asyncpg, "do_commit", lose_commit_ack)
+            with pytest.raises(OSError, match="isolated connection lost after commit"):
+                if operation == "admission":
+                    await call(
+                        "start-single-sol",
+                        "--instrument-id",
+                        selected,
+                        "--idempotency-key",
+                        key,
+                        "--expected-intent-hash",
+                        offer.intent_hash,
+                        *policy,
+                    )
+                else:
+                    await asyncio.to_thread(
+                        command.downgrade, config, "0152_sec_saved_bucket_index"
+                    )
+
+        async with factory() as db:
+            head = await db.scalar(text("SELECT version_num FROM alembic_version"))
+            identities = (await db.execute(text("SELECT id FROM manual_paper_requests"))).scalars()
+            ids_read_back = list(identities)
+            reservations = await db.scalar(
+                text("SELECT count(*) FROM agent_daily_budget_reservations")
+            )
+        assert reservations == 0
+        if operation == "admission":
+            from sqlalchemy.exc import DBAPIError
+
+            assert head == "0153_routine_shared_sol_owner"
+            assert len(ids_read_back) == 1
+            original = await call("read", "--request-id", str(ids_read_back[0]))
+            assert original.request_id == ids_read_back[0] and original.status == "queued"
+            with pytest.raises(DBAPIError, match="ROUTINE_SHARED_SOL_DOWNGRADE_PENDING"):
+                await asyncio.to_thread(command.downgrade, config, "0152_sec_saved_bucket_index")
+        else:
+            assert head == "0152_sec_saved_bucket_index"
+            assert ids_read_back == []
+            async with factory() as db:
+                assert (
+                    await db.scalar(
+                        text("SELECT to_regclass('public.nexus_shared_v5_budget_scopes')")
+                    )
+                    is None
+                )
+    finally:
+        await factory.kw["bind"].dispose()
