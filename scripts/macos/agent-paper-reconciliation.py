@@ -1147,22 +1147,27 @@ def archived_sealed_exit_monitor_seal(root, state, attempt, current_boot):
     archived = _archived_monitor_proof(root, state, attempt, current_boot)
     if archived is None or archived[0]["version"] != 8:
         return None
-    _verify_monitor_activation_instance(root, attempt, state.get("instance"))
+    _verify_monitor_activation_instance(root, attempt, state.get("instance"), clean_stop=True)
     return archived[0]["monitor_sealed_exit"]["seal"]
 
 
-def _verify_monitor_activation_instance(root, attempt, instance):
+def _verify_monitor_activation_instance(root, attempt, instance, *, clean_stop=False):
     path = root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(attempt['id'])}.json"
     pending = path.with_suffix(".write-pending")
     if pending.exists() or pending.is_symlink():
         _reject("BINDING_CHANGED")
     receipt, _ = _read(path)
+    outcome = (receipt.get("phase"), receipt.get("reason"))
+    verified_outcomes = (
+        {("activated", "READY"), ("exited", "stop_requested")}
+        if clean_stop
+        else {("activated", "READY"), ("exited", "unclassified")}
+    )
     if (
         pending.exists()
         or pending.is_symlink()
         or receipt.get("version") != 1
-        or (receipt.get("phase"), receipt.get("reason"))
-        not in {("activated", "READY"), ("exited", "unclassified")}
+        or outcome not in verified_outcomes
         or receipt.get("attempt_id") != attempt["id"]
         or any(receipt.get(key) != attempt.get(key) for key in ("boot", "generation", "revision"))
         or not isinstance(instance, dict)

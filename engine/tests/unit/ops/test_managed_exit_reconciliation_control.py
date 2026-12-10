@@ -1040,3 +1040,46 @@ def test_unconfirmed_receipt_write_blocks_reconciliation_and_consumption(tmp_pat
     assert _invoke(root, env, action).returncode != 0
     assert starts(root) == []
     assert marker.exists() and receipt_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("pid_matches", [True, False])
+def test_archived_sealed_exit_carries_seal_only_for_proven_stop_instance(tmp_path, pid_matches):
+    source = Path(__file__).resolve().parents[4]
+    helper = runpy.run_path(str(source / "scripts/macos/agent-paper-reconciliation.py"))
+    archive = helper["archived_sealed_exit_monitor_seal"]
+    attempt = {
+        "id": str(UUID(int=1)),
+        "generation": str(UUID(int=2)),
+        "boot": str(UUID(int=3)),
+        "revision": "a" * 40,
+    }
+    seal = "b" * 64
+    archive.__globals__["_archived_monitor_proof"] = lambda *_: (
+        {"version": 8, "monitor_sealed_exit": {"seal": seal}},
+        "c" * 64,
+    )
+    directory = tmp_path / ".secrets/nexus-agent-paper"
+    directory.mkdir(parents=True, mode=0o700)
+    path = directory / f"recovery-activation-{attempt['id']}.json"
+    helper["_publish"](
+        path,
+        {
+            "version": 1,
+            "attempt_id": attempt["id"],
+            "generation": attempt["generation"],
+            "boot": attempt["boot"],
+            "revision": attempt["revision"],
+            "phase": "exited",
+            "reason": "stop_requested",
+            "pid": 1000,
+            "process_started": "original-process",
+        },
+    )
+    instance = {"pid": 1000 if pid_matches else 1001, "started": "original-process"}
+    if pid_matches:
+        assert archive(tmp_path, {"instance": instance}, attempt, attempt["boot"]) == seal
+    else:
+        with pytest.raises(ValueError, match="BINDING_CHANGED"):
+            archive(tmp_path, {"instance": instance}, attempt, attempt["boot"])
+    with pytest.raises(ValueError, match="BINDING_CHANGED"):
+        helper["_verify_monitor_activation_instance"](tmp_path, attempt, instance)
