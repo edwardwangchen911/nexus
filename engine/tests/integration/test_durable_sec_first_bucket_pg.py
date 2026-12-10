@@ -14,7 +14,15 @@ from sqlalchemy import func, select
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "preparation", ["valid", "unconfirmed", "expires_before_seal", "proof_crosses_deadline"]
+    "preparation",
+    [
+        "valid",
+        "unconfirmed",
+        "expires_before_seal",
+        "proof_crosses_deadline",
+        "occupancy_during_proof",
+        "late_occupancy",
+    ],
 )
 async def test_confirmed_first_bucket_discovery_uses_ordinary_preparation_once(
     migrated_database_url, monkeypatch, tmp_path, preparation
@@ -286,6 +294,44 @@ async def test_confirmed_first_bucket_discovery_uses_ordinary_preparation_once(
                             IdempotencyRecord.route == durable_sec_host.FIRST_BUCKET_CLAIM
                         )
                     )
+                return
+            if preparation in {"occupancy_during_proof", "late_occupancy"}:
+                occupied = ValueError("MONITOR_ACCOUNT_BUSY_OR_UNKNOWN")
+                during_proof = preparation == "occupancy_during_proof"
+                proof_read = asyncio.Event()
+                verify = durable_sec_host._require_confirmed_refresh
+
+                async def proof_with_new_occupancy(*args, **kwargs):
+                    await verify(*args, **kwargs)
+                    proof_read.set()
+
+                async def reject_after_proof(*args, **kwargs):
+                    assert proof_read.is_set()
+                    raise occupied
+
+                if during_proof:
+                    opening_scope.setattr(
+                        durable_sec_host, "_require_confirmed_refresh", proof_with_new_occupancy
+                    )
+                checked = AsyncMock(
+                    side_effect=reject_after_proof if during_proof else [None, occupied, occupied]
+                )
+                opening_scope.setattr(
+                    "nexus.monitoring.admission.require_monitor_account_available", checked
+                )
+                await after_scan()
+                await after_scan()
+                assert checked.await_count == (2 if during_proof else 3)
+                async with factory() as session:
+                    assert not await session.scalar(select(SecEventResearchBinding.event_id))
+                    assert await session.scalar(
+                        select(func.count())
+                        .select_from(IdempotencyRecord)
+                        .where(
+                            IdempotencyRecord.route == durable_sec_host.FIRST_BUCKET_CLAIM,
+                            IdempotencyRecord.idempotency_key == str(check.id),
+                        )
+                    ) == (0 if during_proof else 1)
                 return
             if preparation != "valid":
                 if preparation == "unconfirmed":

@@ -86,6 +86,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "daily_handoff_capacity",
         "distinct_first_claim",
         "unknown_first_rival",
+        "live_first_rival",
     ],
     ids=[
         "two-generations",
@@ -111,6 +112,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
         "partition-capacity-fallback",
         "distinct-first-claim",
         "unknown-first-rival",
+        "live-first-rival",
     ],
 )
 async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor(
@@ -1534,18 +1536,37 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 )
                 assert calls == []
                 return
-            if budget_pressure == "unknown_first_rival":
+            if budget_pressure in {"unknown_first_rival", "live_first_rival"}:
+                from unittest.mock import AsyncMock
+
                 from nexus.agents.research_stages.proof import read_terminal_proof
+                from nexus.audit.service import append_audit_event
+                from nexus.monitoring import durable_sec_host
                 from nexus.monitoring.admission import require_monitor_account_available
+                from nexus.monitoring.durable_sec_contracts import SecRefreshProof
+                from nexus.ops import monitor_disclosure_refresh
+                from nexus.persistence.models.data import DataSnapshot
+                from nexus.persistence.models.runtime import IdempotencyRecord, JobLease
 
                 job_id, run_id = UUID(admitted["job_id"]), UUID(admitted["run_id"])
-                assert await synchronized_worker(
-                    settings, job_ids=(job_id,), formal_stage_capacity=True
-                )
+                live_rival = budget_pressure == "live_first_rival"
+                if live_rival:
+                    # Keep the real staged claim and lease without entering execution.
+                    execute = AsyncMock()
+                    with monkeypatch.context() as live:
+                        live.setattr(
+                            "nexus.agents.research_stages.executor.execute_staged_claim",
+                            execute,
+                        )
+                        assert await synchronized_worker(
+                            settings, job_ids=(job_id,), formal_stage_capacity=True
+                        )
+                    execute.assert_awaited_once()
+                else:
+                    assert await synchronized_worker(
+                        settings, job_ids=(job_id,), formal_stage_capacity=True
+                    )
                 async with factory() as db:
-                    proof = await read_terminal_proof(db, run_id=run_id, now=controller.now())
-                    child = await db.get(AgentResearchRunRecord, run_id)
-                    job = await db.get(Job, job_id)
                     hold = (
                         await db.scalars(
                             select(AgentDailyBudgetReservationRecord).where(
@@ -1553,27 +1574,33 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                             )
                         )
                     ).one()
-                    assert proof is not None and proof.cleanup_confirmed and not proof.known
-                    assert child.status == job.status == "failed" and child.settled_cost_usd is None
-                    assert job.attempt_count == 1 and calls == ["research"]
                     assert hold.state == "reserved" and hold.settled_usd is None
+                    if not live_rival:
+                        proof = await read_terminal_proof(db, run_id=run_id, now=controller.now())
+                        child = await db.get(AgentResearchRunRecord, run_id)
+                        job = await db.get(Job, job_id)
+                        assert proof is not None and proof.cleanup_confirmed and not proof.known
+                        assert child.status == job.status == "failed"
+                        assert child.settled_cost_usd is None
+                        assert job.attempt_count == 1 and calls == ["research"]
 
                 received = controller.now().replace(second=0, microsecond=0)
                 received += timedelta(minutes=5 - received.minute % 5)
-                captured["clock"][0] = received
-                async with factory.begin() as db:
-                    await controller.set(db, received, running=False, refresh_defaults=True)
-                    unchanged = await save_capture(db, raw)
-                async with factory.begin() as db:
-                    unchanged_check = await durable.record_discovery(
-                        db,
-                        account_id=pointer.account_id,
-                        rule_id=rule.id,
-                        capture_id=unchanged.id,
-                        scheduled_at=received,
-                    )
-                    assert unchanged_check.result != "true"
-                received += timedelta(minutes=5)
+                if not live_rival:
+                    captured["clock"][0] = received
+                    async with factory.begin() as db:
+                        await controller.set(db, received, running=False, refresh_defaults=True)
+                        unchanged = await save_capture(db, raw)
+                    async with factory.begin() as db:
+                        unchanged_check = await durable.record_discovery(
+                            db,
+                            account_id=pointer.account_id,
+                            rule_id=rule.id,
+                            capture_id=unchanged.id,
+                            scheduled_at=received,
+                        )
+                        assert unchanged_check.result != "true"
+                    received += timedelta(minutes=5)
                 monkeypatch.setattr(candidate, "AT", received)
                 captured["clock"][0] = received
                 async with factory.begin() as db:
@@ -1581,7 +1608,95 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 await append_session_fresh_inputs(
                     factory, pointer.instrument_id, controller.now(), decision_session=day.date()
                 )
-                _, rival_event = await record_rival_event(received)
+                earlier = await durable_sec_host.prepare_registered_research(
+                    settings,
+                    account_id=pointer.account_id,
+                    calendar_authority_id=CALENDAR_ID,
+                    scheduled_at=received,
+                )
+                assert earlier["items"] == []
+                rival_capture_id, rival_event = await record_rival_event(received)
+                operation = uuid4()
+                async with factory.begin() as db:
+                    rival_capture = await db.get(DataSnapshot, rival_capture_id)
+                    payload = {
+                        "operation_id": str(operation),
+                        "account_id": str(pointer.account_id),
+                        "instrument_id": str(pointer.instrument_id),
+                        "rule_id": str(rule.id),
+                        "issuer_cik": rule.issuer_cik,
+                        "identity_snapshot_id": str(rule.identity_snapshot_id),
+                        "scheduled_at": received.isoformat(),
+                        "feed": monitor_disclosure_refresh.FEED,
+                        "durable_sec": True,
+                    }
+                    for action, result in (
+                        (monitor_disclosure_refresh.CLAIM, {}),
+                        (
+                            monitor_disclosure_refresh.RESULT,
+                            {
+                                "status": "refreshed",
+                                "snapshot_id": str(rival_capture_id),
+                                "snapshot_hash": rival_capture.revision,
+                                "provider_requests": 2,
+                            },
+                        ),
+                    ):
+                        receipt = await append_audit_event(
+                            db,
+                            actor_id="research-monitor",
+                            action=action,
+                            schema_version=monitor_disclosure_refresh.SCHEMA,
+                            payload={**payload, **result},
+                            occurred_at=received,
+                        )
+                fresh = SecRefreshProof(
+                    pointer.instrument_id,
+                    operation,
+                    receipt.id,
+                    rival_capture_id,
+                    rival_capture.revision,
+                )
+                checks = []
+
+                async def observe_occupied(*args, **kwargs):
+                    try:
+                        await require_monitor_account_available(*args, **kwargs)
+                    except ValueError as error:
+                        checks.append(str(error))
+                        raise
+
+                with monkeypatch.context() as occupancy:
+                    occupancy.setattr(
+                        "nexus.monitoring.admission.require_monitor_account_available",
+                        observe_occupied,
+                    )
+                    await durable_sec_host.prepare_first_bucket_research(
+                        settings,
+                        account_id=pointer.account_id,
+                        calendar_authority_id=CALENDAR_ID,
+                        scheduled_at=received,
+                        proofs=(fresh,),
+                    )
+                assert checks == ["MONITOR_ACCOUNT_BUSY_OR_UNKNOWN"]
+                async with factory.begin() as db:
+                    assert not await db.scalar(
+                        select(IdempotencyRecord.id).where(
+                            IdempotencyRecord.route == durable_sec_host.FIRST_BUCKET_CLAIM
+                        )
+                    )
+                    if live_rival:
+                        current = await db.get(Job, job_id)
+                        lease = await db.scalar(select(JobLease).where(JobLease.job_id == job_id))
+                        assert current.status == "running" and lease.expires_at > received
+                        assert calls == []
+                        assert not await db.scalar(
+                            select(SecEventResearchBinding.id).where(
+                                SecEventResearchBinding.event_id == rival_event.id
+                            )
+                        )
+                if live_rival:
+                    return
                 before = await row_ids()
 
                 async def prepare_after_unknown():

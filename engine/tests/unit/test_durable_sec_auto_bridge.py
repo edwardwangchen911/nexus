@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
@@ -108,6 +109,59 @@ async def test_no_earlier_saved_event_has_no_producer(monkeypatch):
     session.scalar.return_value = None
     assert (await invoke(settings))["items"] == []
     producer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier_work", [False, True])
+async def test_first_bucket_only_excludes_issuers_with_an_earlier_preparation(
+    monkeypatch, earlier_work
+):
+    from nexus.ops import agent_paper_formal, research_monitor
+
+    settings, session, _, earlier_producer = setup(monkeypatch)
+    settings.agent_paper_candidate_batch_id = UUID(int=33)
+    session.scalar.side_effect = [UUID(int=31), UUID(int=32) if earlier_work else None]
+    earlier_producer.return_value = None
+    earlier = await invoke(settings)
+
+    first_bucket_producer = AsyncMock()
+    monkeypatch.setattr(host, "prepare_first_bucket_research", first_bucket_producer)
+    monkeypatch.setattr(research_monitor, "load_host_settings", AsyncMock(return_value=settings))
+    monkeypatch.setattr(
+        agent_paper_formal, "require_formal_host_configuration_match", lambda *_: None
+    )
+    item = {
+        "instrument_id": str(INSTRUMENT),
+        "status": "refreshed",
+        "operation_id": str(UUID(int=20)),
+        "receipt_id": str(UUID(int=21)),
+        "snapshot_id": str(UUID(int=22)),
+        "snapshot_hash": "a" * 64,
+    }
+    await research_monitor.prepare_host_first_bucket_research(
+        settings,
+        account_id=ACCOUNT,
+        calendar_authority_id=CALENDAR,
+        scheduled_at=NOW,
+        repo_root=Path("."),
+        env_file=None,
+        observations={
+            "status": "refreshed",
+            "sources": {
+                "disclosure": {"status": "refreshed", "items": [item], "research_bridge": earlier},
+            },
+        },
+    )
+
+    if earlier_work:
+        earlier_producer.assert_awaited_once()
+        assert earlier["items"][0]["status"] == "empty"
+        first_bucket_producer.assert_not_awaited()
+    else:
+        earlier_producer.assert_not_awaited()
+        assert earlier["items"] == []
+        first_bucket_producer.assert_awaited_once()
+        assert first_bucket_producer.await_args.kwargs["proofs"][0].instrument_id == INSTRUMENT
 
 
 @pytest.mark.asyncio
