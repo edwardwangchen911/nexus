@@ -33,9 +33,7 @@ async def append_audit_event(
         from nexus.monitoring.original_occupancy import fence_failure_append
 
         await fence_failure_append(session, payload.get("run_id"))
-    if action == "research.monitor.disclosure_refresh_result" and (
-        payload.get("durable_sec") is True and "restricted_worker" not in payload
-    ):
+    if action == "research.monitor.disclosure_refresh_result":
         from nexus.paper.sec_capture_quiescence import require_capture_can_finish
 
         await require_capture_can_finish(session, str(payload["operation_id"]))

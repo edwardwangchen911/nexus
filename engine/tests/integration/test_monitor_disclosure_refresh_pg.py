@@ -2,7 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -29,8 +29,12 @@ def settings_for_import(factory):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result_first", [False, True])
-async def test_quiescence_serializes_with_original_result(migrated_database_url, result_first):
+async def test_quiescence_serializes_with_original_result(
+    migrated_database_url, result_first, monkeypatch
+):
     from nexus.audit.service import append_audit_event
+    from nexus.ops.monitor_probe_idle import require_monitor_probe_idle
+    from nexus.paper import sec_capture_quiescence
     from nexus.paper.sec_capture_quiescence import (
         CaptureQuiesced,
         append_quiescence,
@@ -122,6 +126,33 @@ async def test_quiescence_serializes_with_original_result(migrated_database_url,
             assert (canonical_result is not None) is result_first
             assert (disposition is not None) is (not result_first)
             assert (await close(reader)).id == winner.id
+        if not result_first:
+            for extra in ({"durable_sec": None}, {"restricted_worker": None}):
+                async with factory.begin() as late:
+                    with pytest.raises(CaptureQuiesced):
+                        await append_audit_event(
+                            late,
+                            actor_id="research-monitor",
+                            action=refresh.RESULT,
+                            schema_version=refresh.SCHEMA,
+                            occurred_at=at + timedelta(hours=2),
+                            payload={**body, **extra, "status": "failed"},
+                        )
+
+            async def legacy_writer(_session, _operation):
+                pass
+
+            monkeypatch.setattr(sec_capture_quiescence, "require_capture_can_finish", legacy_writer)
+            async with factory.begin() as legacy:
+                await result(legacy)
+            async with factory.begin() as reader:
+                with pytest.raises(ValueError, match="SEC_CAPTURE_CLOSE_BLOCKED"):
+                    await read_quiescence(reader, claim)
+                for accept in (False, True):
+                    with pytest.raises(ValueError, match="HOST_READ_PROBE_STATE_INVALID"):
+                        await require_monitor_probe_idle(
+                            reader, UUID(body["account_id"]), accept_quiesced_captures=accept
+                        )
     finally:
         await factory.kw["bind"].dispose()
 

@@ -221,16 +221,18 @@ async def require_monitor_probe_idle(
         ):
             raise ValueError(INVALID)
     reviewed: dict[str, str] = {}
-    quiesced: frozenset[str] = frozenset()
-    if accept_quiesced_captures:
-        from nexus.paper.sec_capture_quiescence import quiesced_operations, read_quiescence
+    from nexus.paper.sec_capture_quiescence import quiesced_operations, read_quiescence
 
-        quiesced = await quiesced_operations(session)
+    quiesced = await quiesced_operations(session)
     for operation, events in by_disclosure.items():
         if len(events) == 1 and acknowledged is not None and events[0].id == acknowledged.id:
             continue
-        if accept_quiesced_captures and operation in quiesced:
-            if len(events) != 1 or events[0].action != disclosure.CLAIM:
+        if operation in quiesced:
+            if (
+                not accept_quiesced_captures
+                or len(events) != 1
+                or events[0].action != disclosure.CLAIM
+            ):
                 raise ValueError(INVALID)
             if await read_quiescence(session, events[0]) is None:
                 raise ValueError(INVALID)

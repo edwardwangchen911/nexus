@@ -55,6 +55,8 @@ async def quiesced_operations(session: AsyncSession) -> frozenset[str]:
 
 
 async def require_capture_can_finish(session: AsyncSession, operation: str) -> None:
+    if operation != str(UUID(operation)):
+        raise ValueError(BLOCKED)
     await lock_capture_outcome(session, operation)
     if await _receipt(session, operation) is not None:
         raise CaptureQuiesced(BLOCKED)
@@ -164,6 +166,7 @@ async def read_quiescence(session: AsyncSession, claim: AuditEvent) -> AuditEven
         result is not None
         or current.event_hash != claim.event_hash
         or saved.schema_version != SCHEMA
+        or body.get("account_id") != claim.payload["account_id"]
         or event is None
         or (event.actor_id, event.action, event.schema_version) != (ACTOR, ACTION, SCHEMA)
         or event.event_hash != body.get("audit_hash")
@@ -189,6 +192,8 @@ async def quiescences_for_origin(
         select(IdempotencyRecord).where(
             IdempotencyRecord.actor_id == ACTOR,
             IdempotencyRecord.route == ROUTE,
+            IdempotencyRecord.response_payload["account_id"].astext == str(account),
+            IdempotencyRecord.created_at >= started,
         )
     )
     found = []
@@ -250,7 +255,11 @@ async def append_quiescence(
             idempotency_key=operation,
             request_hash=job_input_hash(payload),
             schema_version=SCHEMA,
-            response_payload={"audit_id": str(event.id), "audit_hash": event.event_hash},
+            response_payload={
+                "audit_id": str(event.id),
+                "audit_hash": event.event_hash,
+                "account_id": str(current.payload["account_id"]),
+            },
         )
     )
     await session.flush()

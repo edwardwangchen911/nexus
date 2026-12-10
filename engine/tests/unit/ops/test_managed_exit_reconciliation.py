@@ -111,6 +111,65 @@ def test_reconciliation_keeps_both_locks_through_capture_canonical_check_and_pub
     assert "private" not in result
 
 
+@pytest.mark.parametrize("check_only", [True, False])
+def test_capture_quiescence_uses_old_exit_without_publishing_recovery(
+    boundaries, monkeypatch, tmp_path, check_only
+):
+    from nexus.ops import quiesced_sec_capture
+
+    adapter, service, helper, config, _, events = boundaries
+    config = config.model_copy(update={"agent_runtime_mode": AgentRuntimeMode.RESPONSES})
+    attempt = {"id": str(UUID(int=7)), "runtime_mode": "research_only", "revision": "a" * 40}
+    original = UUID(int=8)
+    old_receipt = {
+        "producer": {
+            "active_attempt": attempt,
+            "schema": CURRENT_MIGRATION_HEAD,
+            "receipt_sha256": "b" * 64,
+        },
+        "reconciliation_revision": "a" * 40,
+    }
+    env = tmp_path / "env"
+    env.write_text("NEXUS_BARK_ENABLED=false\n")
+    manager = SimpleNamespace(read=lambda _: {"attempt": None, "active_attempt": attempt})
+    monkeypatch.setattr(service, "_recovery_module", lambda: manager)
+    monkeypatch.setattr(helper, "capture_exit", lambda *_: old_receipt)
+    monkeypatch.setattr(
+        helper, "monitor_replacement_exited_at", lambda *_, **__: 500.0, raising=False
+    )
+    monkeypatch.setattr(recovery, "require_research_bark_disabled", lambda _: None)
+    monkeypatch.setattr(recovery, "require_monitor_replacement_process_quiescence", lambda: None)
+    monkeypatch.setattr(quiesced_sec_capture, "require_capture_processes_quiescent", lambda: None)
+
+    async def close(_settings, _root, operation, *, revalidate, **kwargs):
+        assert operation == original
+        assert kwargs["attempt"] == attempt and kwargs["exit_hash"] == "b" * 64
+        assert kwargs["check_only"] is check_only
+        revalidate()
+        with pytest.raises(RuntimeError, match="AGENT_PAPER_SERVICE_CONTROL_BUSY"):
+            with service._service_control_lock():
+                pytest.fail("capture was outside the maintenance lock")
+        with pytest.raises(RuntimeError, match="AGENT_PAPER_LOOP_ALREADY_RUNNING"):
+            with loop.acquire_agent_paper_lock():
+                pytest.fail("capture was outside the lifetime lock")
+        return {"status": "capture_quiescence_eligible" if check_only else "capture_quiesced"}
+
+    monkeypatch.setattr(quiesced_sec_capture, "quiesce_capture", close)
+    result = adapter.reconcile_managed_exit(
+        config,
+        repo_root=tmp_path,
+        env_file=env,
+        project="nexus-fosun-live",
+        check_only=check_only,
+        monitor_research_exit_attempt_id=UUID(attempt["id"]),
+        quiesce_sec_capture_id=original,
+    )
+    assert result["status"] == ("capture_quiescence_eligible" if check_only else "capture_quiesced")
+    assert result["current_eligible"] is False
+    assert result["external_requests"] == 0
+    assert events == []
+
+
 @pytest.mark.parametrize("fault", [None, "ready", "changed_origin", "unquiet"])
 def test_monitor_replacement_requires_the_same_origin_and_denied_readiness(
     boundaries, monkeypatch, tmp_path, fault

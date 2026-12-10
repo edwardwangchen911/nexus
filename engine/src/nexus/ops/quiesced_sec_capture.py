@@ -46,6 +46,8 @@ def require_capture_processes_quiescent() -> None:
         check=True,
         timeout=5,
     ).stdout
+    if not rows.strip():
+        raise ValueError(BLOCKED)
     for row in rows.splitlines():
         parts = row.strip().split(None, 1)
         if len(parts) != 2 or not parts[0].isdigit():
@@ -157,7 +159,7 @@ async def _source(
     attempt: dict[str, object],
     exited: datetime,
     operation: UUID,
-) -> tuple[AuditEvent, AuditEvent | None, SecMonitorRule, SecDiscoveryCheck]:
+) -> tuple[AuditEvent, AuditEvent | None, SecMonitorRule, SecDiscoveryCheck | None]:
     from nexus.ops.agent_paper_loop import agent_paper_host_identity
 
     claim, result = await original_markers(session, str(operation))
@@ -211,6 +213,7 @@ async def _source(
         archived = await read_saved_sec_collection(session, rule, now=now, scheduled_at=slot)
         if archived is None or archived.view.status not in {"archived", "failed"}:
             raise ValueError(BLOCKED)
+        return claim, result, rule, None
     check = await session.scalar(
         select(SecDiscoveryCheck).where(
             SecDiscoveryCheck.rule_id == rule.id,
@@ -224,6 +227,22 @@ async def _source(
     ):
         raise ValueError(BLOCKED)
     return claim, result, rule, check
+
+
+def _check_facts(check: SecDiscoveryCheck) -> tuple[object, ...]:
+    if "observation_receipt_id" in check.observation:
+        raise ValueError(BLOCKED)
+    return (
+        check.id,
+        check.capture_id,
+        check.rule_id,
+        check.scheduled_at,
+        check.checked_at,
+        check.result,
+        check.coverage,
+        check.observation,
+        check.reason,
+    )
 
 
 async def quiesce_capture(
@@ -264,11 +283,13 @@ async def quiesce_capture(
             )
             if result is None:
                 if (
-                    check.result != "unknown"
+                    check is None
+                    or check.result != "unknown"
                     or check.coverage not in {"partial", "unknown"}
                     or check.capture_id is None
                 ):
                     raise ValueError(BLOCKED)
+                check_facts = _check_facts(check)
                 now = await reader.scalar(text("SELECT clock_timestamp()"))
                 if not isinstance(now, datetime):
                     raise ValueError(BLOCKED)
@@ -336,12 +357,22 @@ async def quiesce_capture(
             current, terminal, _, current_check = await _source(
                 session, settings, account, attempt, exited, operation
             )
-            if current.event_hash != claim.event_hash or current_check.id != check.id:
+            if current.event_hash != claim.event_hash:
                 raise ValueError(BLOCKED)
             prior = await read_quiescence(session, current)
             if terminal is not None:
                 return {"status": "original_capture_result_confirmed", "audit_id": str(terminal.id)}
-            if result is not None or check.capture_id is None:
+            if (
+                result is not None
+                or check is None
+                or current_check is None
+                or _check_facts(current_check) != check_facts
+            ):
+                raise ValueError(BLOCKED)
+            from nexus.persistence.models.data import DataSnapshot
+
+            stored = await session.get(DataSnapshot, snapshot_id, populate_existing=True)
+            if stored is None or stored.revision != snapshot_rev:
                 raise ValueError(BLOCKED)
             for key in (
                 f"sec-index-current:{rule.instrument_id}",
