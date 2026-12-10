@@ -1,11 +1,15 @@
 """Original research facts for monitoring only; never grants formal execution authority."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import SessionTransaction
 
 from nexus.agents.actionable_research import (
     _all_nested_evidence_bound,
@@ -64,6 +68,7 @@ from nexus.persistence.models.paper import AgentPaperCycleRecord
 from nexus.persistence.models.research import ResearchEvidenceRef
 from nexus.persistence.models.runtime import Job, JobLease
 from nexus.strategy.intents import ResearchIntent
+from nexus.workbench.evidence_read_scope import uses_evidence_store
 
 
 async def _qualify_source(
@@ -338,11 +343,75 @@ class QualifiedSource:
     role_outputs: tuple[CommitteeRoleOutput, ...]
 
 
+@dataclass(frozen=True)
+class _QualifiedSourceRead:
+    session: AsyncSession
+    transaction: SessionTransaction
+    store: object
+    sources: dict[tuple[UUID, UUID, datetime], QualifiedSource]
+
+
+_qualified_source_read: ContextVar[_QualifiedSourceRead | None] = ContextVar(
+    "qualified_source_read", default=None
+)
+
+
+@asynccontextmanager
+async def verified_qualified_source_scope(session: AsyncSession) -> AsyncIterator[None]:
+    """Reuse successful source proofs within one read-only database snapshot."""
+    transaction = session.sync_session.get_transaction()
+    if (
+        transaction is None
+        or session.in_nested_transaction()
+        or await session.scalar(text("SHOW transaction_isolation")) != "repeatable read"
+        or await session.scalar(text("SHOW transaction_read_only")) != "on"
+    ):
+        yield
+        return
+    scope = _QualifiedSourceRead(session, transaction, session.info.get("sec_exhibit_store"), {})
+    token = _qualified_source_read.set(scope)
+    try:
+        yield
+    finally:
+        _qualified_source_read.reset(token)
+        scope.sources.clear()
+
+
 async def load_qualified_source(
     session: AsyncSession, *, account_id: UUID, output_id: UUID, now: datetime
 ) -> QualifiedSource:
     """Verify original complete/partial research facts without approving a proposal."""
     now = require_utc(now)
+    scope = _qualified_source_read.get()
+    if (
+        scope is None
+        or scope.session is not session
+        or scope.transaction is not session.sync_session.get_transaction()
+        or not scope.transaction.is_active
+        or not session.is_active
+        or session.in_nested_transaction()
+        or not uses_evidence_store(session, scope.store)
+        or session.new
+        or session.dirty
+        or session.deleted
+    ):
+        return await _load_qualified_source(
+            session, account_id=account_id, output_id=output_id, now=now
+        )
+    key = (account_id, output_id, now)
+    if (source := scope.sources.get(key)) is not None:
+        return source
+    source = await _load_qualified_source(
+        session, account_id=account_id, output_id=output_id, now=now
+    )
+    if len(scope.sources) < 32:
+        scope.sources[key] = source
+    return source
+
+
+async def _load_qualified_source(
+    session: AsyncSession, *, account_id: UUID, output_id: UUID, now: datetime
+) -> QualifiedSource:
     invalid = "MONITOR_SOURCE_INVALID"
     output = await session.get(AgentResearchOutputRecord, output_id)
     run = None if output is None else await session.get(AgentResearchRunRecord, output.run_id)
