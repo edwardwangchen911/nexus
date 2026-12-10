@@ -195,7 +195,7 @@ def test_nontext_declared_exhibit_is_explicitly_unsupported_and_never_omitted():
         document_inventory(inventory, entry=entry, issuer_cik="0000123456")
 
 
-def sec_display_inventory():
+def sec_display_inventory(*, zip_summary=False):
     entry, inventory, raw = source()
     inventory = inventory.replace(
         f'<a href="{BASE}main.htm">main.htm</a>'.encode(),
@@ -209,13 +209,20 @@ def sec_display_inventory():
         f'<td><a href="{BASE}{ACCESSION}.txt">{ACCESSION}.txt</a></td>'
         "<td>&nbsp;</td><td>1000</td></tr>"
     ).encode()
+    if zip_summary:
+        summary += (
+            "<tr><td>&nbsp;</td><td>Complete submission files archive</td>"
+            f'<td><a href="{BASE}{ACCESSION}.zip">{ACCESSION}.zip</a></td>'
+            "<td>&nbsp;</td><td>2000</td></tr>"
+        ).encode()
     return entry, inventory.replace(b"</table>", summary + b"</table>"), raw
 
 
-def test_real_sec_inline_label_and_exact_submission_summary_are_not_extra_attachments():
+@pytest.mark.parametrize("zip_summary", [False, True])
+def test_real_sec_inline_label_and_exact_submission_summary_are_not_extra_attachments(zip_summary):
     from nexus.monitoring.filing_content import document_inventory
 
-    entry, inventory, raw = sec_display_inventory()
+    entry, inventory, raw = sec_display_inventory(zip_summary=zip_summary)
     rows = document_inventory(inventory, entry=entry, issuer_cik="0000123456")
     assert [x[0] for x in rows] == list(raw)
 
@@ -256,9 +263,38 @@ def test_sec_display_rows_do_not_relax_link_identity_or_attachment_contract(dama
         inventory = inventory.replace(
             b"</table>",
             b'<tr><td>7</td><td>Logo</td><td><a href="logo.jpg">logo.jpg</a></td>'
-            b'<td>GRAPHIC</td><td>100</td></tr></table>',
+            b"<td>GRAPHIC</td><td>100</td></tr></table>",
         )
     with pytest.raises(ValueError):
+        document_inventory(inventory, entry=entry, issuer_cik="0000123456")
+
+
+@pytest.mark.parametrize("damage", ["wrong_directory", "wrong_anchor", "reordered", "duplicate"])
+def test_sec_zip_summary_requires_the_exact_link_and_final_position(damage):
+    from nexus.monitoring.filing_content import document_inventory
+
+    entry, inventory, _ = sec_display_inventory(zip_summary=True)
+    if damage == "wrong_directory":
+        inventory = inventory.replace(
+            (BASE + ACCESSION + ".zip").encode(),
+            (BASE.replace("123456/", "654321/") + ACCESSION + ".zip").encode(),
+        )
+    elif damage == "wrong_anchor":
+        inventory = inventory.replace(f">{ACCESSION}.zip</a>".encode(), b">another.zip</a>")
+    else:
+        text_start = inventory.index(b"<tr><td>&nbsp;</td><td>Complete submission text file")
+        zip_start = inventory.index(b"<tr><td>&nbsp;</td><td>Complete submission files archive")
+        end = inventory.index(b"</table>")
+        if damage == "reordered":
+            inventory = (
+                inventory[:text_start]
+                + inventory[zip_start:end]
+                + inventory[text_start:zip_start]
+                + inventory[end:]
+            )
+        else:
+            inventory = inventory[:end] + inventory[zip_start:]
+    with pytest.raises(ValueError, match="SEC_MONITOR_INVENTORY_INVALID"):
         document_inventory(inventory, entry=entry, issuer_cik="0000123456")
 
 
