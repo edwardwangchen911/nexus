@@ -639,6 +639,107 @@ async def test_five_candidate_cycle_reaches_no_trade_and_replays_exactly_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("registration", ["visible", "future", "corrupt", "after_freeze"])
+async def test_ordinary_synthesis_prompt_rollout_preserves_frozen_authority(
+    migrated_database_url, monkeypatch, registration
+):
+    from nexus.agents import portfolio_synthesis_prompts
+    from nexus.agents.portfolio_synthesis_persistence import load_frozen_synthesis_authority
+
+    engine, sessions, kwargs = await seed_synthesis(migrated_database_url)
+    version = "portfolio-management-synthesis-v2"
+    monkeypatch.setattr(portfolio_synthesis_prompts, "DEFAULT_SYNTHESIS_PROMPT_VERSION", version)
+    content = "State the existing output rules"
+    now = kwargs["now"]
+    try:
+        async with sessions.begin() as session:
+            if registration == "after_freeze":
+                first = await admit_portfolio_synthesis(session, **kwargs)
+                original = first.run.frozen_input.copy()
+            else:
+                first = None
+            row = AgentPromptVersionRecord(
+                role="portfolio_decision",
+                version=version,
+                content=content,
+                content_hash=sha256(content.encode()).hexdigest()
+                if registration != "corrupt"
+                else "0" * 64,
+                created_at=now + timedelta(seconds=1) if registration == "future" else now,
+            )
+            session.add(row)
+            await session.flush()
+            if registration == "corrupt":
+                with pytest.raises(ValueError, match="PORTFOLIO_SYNTHESIS_PROMPT_INVALID"):
+                    await admit_portfolio_synthesis(session, **kwargs)
+                assert not await session.scalar(
+                    select(func.count()).select_from(AgentPortfolioSynthesisRunRecord)
+                )
+                return
+            admitted = await admit_portfolio_synthesis(session, **kwargs)
+            expected = version if registration == "visible" else "portfolio-management-synthesis-v1"
+            assert admitted.run.frozen_input["prompt_version"] == expected
+            if first is not None:
+                assert admitted.replayed and admitted.run.frozen_input == original
+            run_id = admitted.run.id
+        if registration == "visible":
+            monkeypatch.setattr(
+                portfolio_synthesis_prompts,
+                "DEFAULT_SYNTHESIS_PROMPT_VERSION",
+                "portfolio-management-synthesis-v1",
+            )
+            async with sessions.begin() as session:
+                run = await session.get(AgentPortfolioSynthesisRunRecord, run_id)
+                assert run is not None
+                frozen = await load_frozen_synthesis_authority(session, run)
+                assert frozen.prompt_version == version and frozen.prompt_version_id == row.id
+                run.status = "running"
+                intent = synthesis_intent(run)
+            terminal = dict(
+                run_id=run_id,
+                input_hash=run.input_hash,
+                status="completed",
+                intent=intent,
+                input_tokens=10,
+                output_tokens=20,
+                now=now + timedelta(minutes=1),
+            )
+            async with sessions.begin() as session:
+                output = await persist_portfolio_synthesis_terminal(session, **terminal)
+                reservation = await session.scalar(
+                    select(AgentPortfolioSynthesisBudgetReservationRecord)
+                )
+                assert output.status == "completed"
+                assert reservation.state == "settled"
+            async with sessions.begin() as session:
+                replay = await persist_portfolio_synthesis_terminal(session, **terminal)
+                assert replay.id == output.id
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_guided_prompt_registry_is_exact_and_idempotent(migrated_database_url):
+    from nexus.agents.portfolio_synthesis_prompts import register_guided_synthesis_prompt
+
+    engine = create_async_engine(migrated_database_url)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions.begin() as session:
+            first = await register_guided_synthesis_prompt(session)
+            assert first["registered"] is True
+        async with sessions.begin() as session:
+            replay = await register_guided_synthesis_prompt(session)
+            assert replay == (first | {"registered": False})
+            prompt = (await session.scalars(select(AgentPromptVersionRecord))).one()
+            assert prompt.content_hash == first["content_hash"]
+            assert "stance is watch" in prompt.content
+            assert "choice's own security research output" in prompt.content
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_one_run_job_reservation_replay_and_conflict(migrated_database_url):
     engine, sessions, kwargs = await seed_synthesis(migrated_database_url)
     try:

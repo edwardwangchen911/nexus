@@ -60,6 +60,55 @@ async def test_formal_responses_portfolio(
         assert rejected == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("portfolio_case", ["complete", "invalid_output"])
+async def test_guided_prompt_uses_normal_native_portfolio_lifecycle(
+    migrated_database_url, monkeypatch, tmp_path, portfolio_case
+):
+    from hashlib import sha256
+    from pathlib import Path
+
+    from nexus.agents import portfolio_synthesis_prompts
+    from nexus.paper import agent_cycle
+    from nexus.persistence.models.agents import AgentPromptVersionRecord
+
+    version = portfolio_synthesis_prompts.GUIDED_SYNTHESIS_PROMPT_VERSION
+    monkeypatch.setattr(portfolio_synthesis_prompts, "DEFAULT_SYNTHESIS_PROMPT_VERSION", version)
+    original = agent_cycle.resume_schwab_agent_paper_cycle
+    content = (
+        Path(portfolio_synthesis_prompts.__file__).parent / "prompts" / f"{version}.md"
+    ).read_text(encoding="utf-8")
+
+    async def publish_before_admission(session, **kwargs):
+        if kwargs["idempotency_key"] == "sol-formal-portfolio-admit":
+            session.add(
+                AgentPromptVersionRecord(
+                    role="portfolio_decision",
+                    version=version,
+                    content=content,
+                    content_hash=sha256(content.encode()).hexdigest(),
+                    created_at=kwargs["now"],
+                )
+            )
+            await session.flush()
+        return await original(session, **kwargs)
+
+    async def complete(*args):
+        portfolio = args[2]
+        assert portfolio.frozen_input["prompt_version"] == version
+        assert portfolio.prompt_hash == sha256(content.encode()).hexdigest()
+        await _run_native_portfolio_http(*args)
+
+    monkeypatch.setattr(agent_cycle, "resume_schwab_agent_paper_cycle", publish_before_admission)
+    await normal_research(
+        migrated_database_url,
+        monkeypatch,
+        tmp_path,
+        portfolio_case,
+        complete,
+    )
+
+
 async def _run_native_portfolio_http(
     factory,
     host,

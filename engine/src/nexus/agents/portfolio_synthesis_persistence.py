@@ -22,7 +22,6 @@ from nexus.agents.persistence import (
     load_actionable_research_output,
 )
 from nexus.agents.portfolio_synthesis_contracts import (
-    SYNTHESIS_PROMPT_VERSION,
     SYNTHESIS_TOOL_HASH,
     PortfolioSecurityOutputV1,
     PortfolioSynthesisInputV1,
@@ -35,6 +34,10 @@ from nexus.agents.portfolio_synthesis_diagnostics import (
     FailureObservation,
     SynthesisDiagnosticConflict,
     bind_failure_diagnostic,
+)
+from nexus.agents.portfolio_synthesis_prompts import (
+    ORDINARY_SYNTHESIS_PROMPT_VERSIONS,
+    select_ordinary_synthesis_prompt,
 )
 from nexus.agents.synthesis import usage_cost
 from nexus.agents.synthesis_lifecycle import BOUNDED_SYNTHESIS_JOB, LEGACY_SYNTHESIS_JOB
@@ -95,7 +98,7 @@ def _frozen_run(
     run: AgentPortfolioSynthesisRunRecord, *, economic_authority: bool = False
 ) -> PortfolioSynthesisInputV1:
     frozen = PortfolioSynthesisInputV1.model_validate(run.frozen_input)
-    if not economic_authority and frozen.prompt_version != SYNTHESIS_PROMPT_VERSION:
+    if not economic_authority and frozen.prompt_version not in ORDINARY_SYNTHESIS_PROMPT_VERSIONS:
         raise ValueError("PORTFOLIO_SYNTHESIS_PROMPT_INVALID")
     if (
         canonical_portfolio_synthesis_hash(frozen) != run.input_hash
@@ -574,22 +577,15 @@ async def admit_portfolio_synthesis(
         )
         prompt = await session.get(AgentPromptVersionRecord, prompt_id)
     else:
-        prompt = await session.scalar(
-            select(AgentPromptVersionRecord).where(
-                AgentPromptVersionRecord.role == "portfolio_decision",
-                AgentPromptVersionRecord.version == SYNTHESIS_PROMPT_VERSION,
-                AgentPromptVersionRecord.release_channel == "active",
-                *(
-                    []
-                    if protection is None
-                    else [
-                        AgentPromptVersionRecord.id
-                        == UUID(
-                            str(cast(dict[str, str], protection.payload["synthesis_prompt"])["id"])
-                        )
-                    ]
-                ),
-            )
+        identity = (
+            None
+            if protection is None
+            else cast(dict[str, str], protection.payload["synthesis_prompt"])
+        )
+        prompt = await select_ordinary_synthesis_prompt(
+            session,
+            as_of=now,
+            bound=identity,
         )
     if (
         prompt is None
