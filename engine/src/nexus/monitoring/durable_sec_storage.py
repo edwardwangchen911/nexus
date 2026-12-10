@@ -372,7 +372,11 @@ async def _record_discovery_facts(
         legacy_by_key = {key: (document, trigger_id) for key, document, trigger_id in legacy}
         # Generic metadata preserves conflicts even when the form changed out of
         # scope. Invalid rows remain explicit unknowns; they never erase originals.
-        facts = evidence.metadata_entries if evidence is not None else index.entries
+        # A rejected source can explain the check, but its rows cannot establish a
+        # new conflict. An evaluated interval still allows row-level conflicts.
+        facts: tuple[SecMetadataFact | SecIndexEntry, ...] = ()
+        if decision.interval_end is not None:
+            facts = evidence.metadata_entries if evidence is not None else index.entries
         conflicts = []
         if evidence is not None:
             observation["row_issues"] = [v.model_dump(mode="json") for v in evidence.issues]

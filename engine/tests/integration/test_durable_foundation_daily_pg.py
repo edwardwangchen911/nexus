@@ -1375,7 +1375,12 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 else:
                     producer.assert_awaited_once()
                 assert result["items"] == [
-                    {"rule_id": str(rule.id), "status": "empty", "batch_id": None}
+                    {
+                        "instrument_id": str(pointer.instrument_id),
+                        "rule_id": str(rule.id),
+                        "status": "empty",
+                        "batch_id": None,
+                    }
                 ]
     finally:
         await factory.kw["bind"].dispose()

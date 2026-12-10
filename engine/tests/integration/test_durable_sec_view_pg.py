@@ -302,7 +302,12 @@ async def test_durable_sec_api_projection_outlives_anchor_without_research_autho
             now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
             now = closeout_at or now
             view = await read_durable_sec_view(
-                session, run, now=now, include_notice=True, include_research=True
+                session,
+                run,
+                now=now,
+                include_notice=True,
+                include_research=True,
+                include_notice_permit=True,
             )
             notice = view.events[0].notice
             assert notice is not None and notice.outbox_id == queued.outbox_id
@@ -374,6 +379,12 @@ async def test_durable_sec_api_projection_outlives_anchor_without_research_autho
                 _research_wire(envelope, "1", include_sec_research=True).body
             )["data"]["durable_disclosure"]["events"][0]
             assert "notice" not in baseline_wire["data"]["durable_disclosure"]["events"][0]
+            assert "notice_permit" not in baseline_wire["data"]["durable_disclosure"]
+            permit_wire = json.loads(
+                _research_wire(envelope, "1", include_sec_notice_permit=True).body
+            )["data"]["durable_disclosure"]
+            assert permit_wire["notice_permit"] == {"expires_at": None}
+            assert "notice" not in permit_wire["events"][0]
             assert "research_status" not in opted_in_wire["data"]["durable_disclosure"]["events"][0]
             assert research_wire["research_status"] == "no_receipt"
             assert "notice" not in research_wire
