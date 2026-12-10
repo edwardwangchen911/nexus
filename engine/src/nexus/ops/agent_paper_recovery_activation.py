@@ -95,6 +95,8 @@ class RecoveryActivation:
         self.monitor_replacement: MonitorReplacement | None = None
         self._monitor_synthesis_origin: PublishedMonitorOrigin | None = None
         self._research_only = False
+        self._clean_selector_fixed = False
+        self._selected_clean_parent: dict[str, object] | None = None
 
     def verify_monitor_runtime(self) -> None:
         """Keep the running restricted process bound to its exact managed activation."""
@@ -208,6 +210,13 @@ class RecoveryActivation:
             or manual_host_scope(self.settings) != manual_host_scope(effective)
         ):
             raise ValueError(_BLOCKED)
+        pending_parent = attempt.get("clean_synthesis_parent")
+        if pending_parent is not None:
+            from nexus.paper.clean_synthesis import clean_payload_fields
+
+            clean_payload_fields(pending_parent, attempt.get("clean_monitor_stop"))
+        if self._clean_selector_fixed and pending_parent != self._selected_clean_parent:
+            raise ValueError(_BLOCKED)
         self._checked_clean_stop = None
         clean_stop = attempt.get("clean_monitor_stop")
         seal = attempt.get("clean_monitor_seal")
@@ -239,7 +248,10 @@ class RecoveryActivation:
                 raise ValueError(_BLOCKED)
             lineage = evidence[1].get("verified_clean_synthesis")
             expected_parent = lineage.get("next_parent") if isinstance(lineage, dict) else None
-            if attempt.get("clean_synthesis_parent") != expected_parent:
+            if (
+                attempt.get("clean_synthesis_parent") is not None
+                and attempt.get("clean_synthesis_parent") != expected_parent
+            ):
                 raise ValueError(_BLOCKED)
             self._checked_clean_stop = (*evidence, hold, seal)
         if readiness is not None:
@@ -421,6 +433,23 @@ class RecoveryActivation:
                 )
             else:
                 result = await inspect_recovery_readiness(effective)
+            expected_parent = (
+                replacement.clean_synthesis.source["next_parent"]
+                if replacement is not None and replacement.clean_synthesis is not None
+                else None
+            )
+            restricted_clean = expected_parent is not None
+            if expected_parent is not None and not isinstance(expected_parent, dict):
+                raise ValueError(_BLOCKED)
+            if (
+                _read(self.directory / "recovery.json")["attempt"].get("clean_synthesis_parent")
+                != expected_parent
+            ):
+                raise ValueError(_BLOCKED)
+            self._selected_clean_parent = (
+                dict(expected_parent) if expected_parent is not None else None
+            )
+            self._clean_selector_fixed = True
             if (
                 self._validate(effective) != origin
                 or self._checked_clean_stop != clean_stop
@@ -446,7 +475,7 @@ class RecoveryActivation:
                     )
             started = monotonic_ns()
             try:
-                if research_only or restricted_synthesis:
+                if research_only or restricted_synthesis or restricted_clean:
                     require_research_bark_disabled(self.env_file)
                 require_process_quiet()
             except (OSError, RuntimeError, ValueError):

@@ -145,6 +145,7 @@ class MonitorSynthesisAncestry(NamedTuple):
 class MonitorCleanSynthesis(NamedTuple):
     ancestry: MonitorSynthesisAncestry
     source: dict[str, object]
+    parent_hash: str | None = None
 
 
 class MonitorReplacement(NamedTuple):
@@ -739,7 +740,7 @@ async def inspect_clean_monitor_synthesis(
     exited_at: datetime,
     direct_origin: str,
     clean_stop: str,
-) -> tuple[str, str, "MonitorSynthesisHold"]:
+) -> tuple[str, str, "MonitorSynthesisHold", str]:
     """Recheck the immutable root once, and every actually consumed clean edge."""
     from nexus.paper.clean_synthesis import inspect_clean_lineage
 
@@ -1154,7 +1155,7 @@ async def _publish_monitor_only_start(
                 or replacement.clean_stop is None
             ):
                 raise ValueError(INVALID)
-            origin, seal_hash, observed = await inspect_clean_monitor_synthesis(
+            origin, seal_hash, observed, parent_hash = await inspect_clean_monitor_synthesis(
                 session,
                 account_id=account_id,
                 lineage=clean_lineage,
@@ -1165,7 +1166,11 @@ async def _publish_monitor_only_start(
                 direct_origin=origin,
                 clean_stop=replacement.clean_stop,
             )
-            if observed != synthesis or seal_hash != replacement.sealed_history:
+            if (
+                observed != synthesis
+                or seal_hash != replacement.sealed_history
+                or parent_hash != clean_lineage.parent_hash
+            ):
                 raise ValueError(INVALID)
         elif ancestry is not None:
             if replacement.exited_at is None or replacement.source_schema is None:
@@ -1319,6 +1324,7 @@ def _activation_synthesis_payload(
     if replacement.clean_synthesis is not None:
         from nexus.paper.clean_synthesis import clean_payload_fields
 
+        payload["parent_audit"] = replacement.clean_synthesis.parent_hash
         payload.update(
             clean_payload_fields(
                 replacement.clean_synthesis.source["next_parent"], replacement.clean_stop

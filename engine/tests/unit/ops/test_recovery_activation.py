@@ -614,6 +614,7 @@ async def test_readiness_timeout_provenance_in_durable_rejection(
     "outcome",
     [
         "monitor_only",
+        "v6_without_synthesis",
         "paid",
         "changed_stop",
         "sealed",
@@ -644,6 +645,10 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
     checked = []
     exited_at = datetime(2026, 11, 25, tzinfo=UTC)
     evidence = ("b" * 64, {"runtime_mode": "monitor_only"}, "old-schema", exited_at)
+    if outcome == "v6_without_synthesis":
+        evidence[1]["verified_clean_synthesis"] = {
+            "next_parent": {"candidate": "not-yet-classified"}
+        }
     proofs = iter((evidence, None)) if outcome == "changed_stop" else None
 
     def read_stop(*_args, **options):
@@ -663,9 +668,17 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
         "require_monitor_replacement_process_quiescence",
         lambda: checked.append("monitor"),
     )
-    monkeypatch.setattr(agent_paper_recovery, "require_research_bark_disabled", lambda _: None)
+
+    def bark_disabled(_):
+        assert outcome != "v6_without_synthesis", (
+            "ordinary v6 must not gain a new Bark configuration gate"
+        )
+
+    monkeypatch.setattr(agent_paper_recovery, "require_research_bark_disabled", bark_disabled)
     monkeypatch.setattr(
-        history_seal, "require_aapl_intake_processes_quiescent", lambda: checked.append("research")
+        history_seal,
+        "require_research_intake_processes_quiescent",
+        lambda _: checked.append("research"),
     )
 
     async def inspect(_, *, sealed_monitor=None, research_only=False):
@@ -692,7 +705,8 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
         if outcome in {"sealed", "wrong_seal"} or research:
             assert clean_stop == evidence[0]
             return SimpleNamespace(
-                sealed_history=("d" if outcome in {"sealed", "research_only"} else "e") * 64
+                sealed_history=("d" if outcome in {"sealed", "research_only"} else "e") * 64,
+                clean_synthesis=None,
             )
 
     monkeypatch.setattr(agent_paper_recovery, "inspect_monitor_replacement", original)
@@ -700,7 +714,7 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
         settings, repo_root=tmp_path, env_file=env, generation=generation, attempt_id=attempt
     )
     mode = "research" if research else "monitor"
-    if outcome in {"monitor_only", "sealed", "research_only"}:
+    if outcome in {"monitor_only", "v6_without_synthesis", "sealed", "research_only"}:
         assert await guard(settings) == ("research_only" if research else "monitor_only")
         assert checked == [mode, mode]
     else:
@@ -708,3 +722,27 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
             await guard(settings)
         assert checked == [mode]
         assert json.loads(guard.receipt_path.read_text())["phase"] != "activated"
+
+
+@pytest.mark.parametrize("replacement", [None, {"source_receipt": "0" * 64}])
+def test_fixed_clean_parent_rejects_late_removal_or_change(tmp_path, replacement):
+    activation = importlib.import_module("nexus.ops.agent_paper_recovery_activation")
+    env, generation, attempt, target = state(tmp_path)
+    settings = EngineSettings(release_revision="a" * 40)
+    guard = activation.make_recovery_guard(
+        settings, repo_root=tmp_path, env_file=env, generation=generation, attempt_id=attempt
+    )
+    guard._selected_clean_parent = {
+        "source_attempt": str(uuid4()),
+        "source_receipt": "a" * 64,
+        "root_digest": "b" * 64,
+        "source_exit_ns": 1000000,
+    }
+    guard._clean_selector_fixed = True
+    data = json.loads(target.read_text())
+    data["attempt"]["clean_monitor_stop"] = "c" * 64
+    if replacement is not None:
+        data["attempt"]["clean_synthesis_parent"] = {**guard._selected_clean_parent, **replacement}
+    target.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="AGENT_PAPER"):
+        guard._validate(settings)

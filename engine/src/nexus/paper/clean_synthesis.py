@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.jobs.models import job_input_hash
-from nexus.persistence.models.runtime import IdempotencyRecord, WorkerHeartbeat
+from nexus.persistence.models.runtime import AuditEvent, IdempotencyRecord, WorkerHeartbeat
 
 if TYPE_CHECKING:
     from nexus.paper.host_probe_state import MonitorCleanSynthesis, MonitorOnlyState
@@ -23,6 +23,7 @@ def clean_payload_fields(parent: object, clean_stop: str | None) -> dict[str, ob
         "source_attempt",
         "source_receipt",
         "root_digest",
+        "source_exit_ns",
     }:
         raise ValueError(INVALID)
     if any(
@@ -30,11 +31,14 @@ def clean_payload_fields(parent: object, clean_stop: str | None) -> dict[str, ob
         for v in (parent["source_receipt"], parent["root_digest"], clean_stop)
     ):
         raise ValueError(INVALID)
+    if type(parent["source_exit_ns"]) is not int or parent["source_exit_ns"] <= 0:
+        raise ValueError(INVALID)
     UUID(parent["source_attempt"])
     return {
         "synthesis_root": parent["root_digest"],
         "clean_stop": clean_stop,
         "parent_receipt": parent["source_receipt"],
+        "parent_exit_ns": str(parent["source_exit_ns"]),
     }
 
 
@@ -91,7 +95,7 @@ async def inspect_clean_lineage(
     exited_at: datetime,
     direct_origin: str,
     clean_stop: str,
-) -> tuple[str, str, "MonitorSynthesisHold"]:
+) -> tuple[str, str, "MonitorSynthesisHold", str]:
     from nexus.paper.host_probe_state import (
         _CLEAN_SYNTHESIS_AUDIT,
         _SYNTHESIS_MONITOR_AUDIT,
@@ -103,7 +107,7 @@ async def inspect_clean_lineage(
     source = lineage.source
     base = source["base_attempt"]
     links = source["links"]
-    if not isinstance(base, dict) or not isinstance(links, list) or len(links) > 128:
+    if not isinstance(base, dict) or not isinstance(links, list) or len(links) >= 128:
         raise ValueError(INVALID)
     base_id = UUID(str(base["id"]))
     if base_id != lineage.ancestry.first_activation or lineage.ancestry.root_exit_hash is None:
@@ -142,7 +146,7 @@ async def inspect_clean_lineage(
         before=base_exit,
     )
     previous = str(base_id)
-    previous_time = datetime.fromisoformat(base_state.recorded_at)
+    previous_time = base_exit
     seen = {previous}
     for link in links:
         if (
@@ -160,8 +164,42 @@ async def inspect_clean_lineage(
             raise ValueError(INVALID)
         seen.add(identity)
         state, beat = await _state(session, account_id, identity)
-        if beat.migration_head != source_schema or beat.seen_at > exited_at:
+        own_ns = link.get("exit_ns")
+        if type(own_ns) is not int:
             raise ValueError(INVALID)
+        sec, nano = divmod(own_ns, 1_000_000_000)
+        own_exit = datetime.fromtimestamp(sec, tz=UTC).replace(microsecond=nano // 1000)
+        if (
+            beat.migration_head != source_schema
+            or not previous_time
+            <= beat.started_at
+            <= datetime.fromisoformat(state.recorded_at)
+            <= beat.seen_at
+            <= own_exit
+            <= exited_at
+        ):
+            raise ValueError(INVALID)
+        for gap in link.get("skipped", []):
+            gap_ns = gap.get("receipt_ns")
+            if type(gap_ns) is not int:
+                raise ValueError(INVALID)
+            sec, nano = divmod(gap_ns, 1_000_000_000)
+            gap_time = datetime.fromtimestamp(sec, tz=UTC).replace(microsecond=nano // 1000)
+            if not previous_time <= gap_time <= beat.started_at:
+                raise ValueError(INVALID)
+            gap_worker = "agent-paper-loop-" + str(UUID(gap["attempt"]))
+            probe = select(IdempotencyRecord.id).where(
+                IdempotencyRecord.idempotency_key.startswith(gap_worker)
+            )
+            heartbeat = select(WorkerHeartbeat.id).where(
+                WorkerHeartbeat.worker_id.startswith(gap_worker)
+            )
+            audit = select(AuditEvent.id).where(
+                AuditEvent.payload["activation"].astext == gap["attempt"]
+            )
+            if await session.scalar(select(probe.exists() | heartbeat.exists() | audit.exists())):
+                raise ValueError(INVALID)
+
         payload = _synthesis_monitor_payload(
             hold,
             origin=node["clean_monitor_stop_hold"],
@@ -170,6 +208,7 @@ async def inspect_clean_lineage(
             seal=seal,
         )
         payload.update(clean_payload_fields(parent, node["clean_monitor_stop"]))
+        payload["parent_audit"] = parent_hash
         parent_hash = await _monitor_synthesis_event(
             session,
             account_id=account_id,
@@ -177,9 +216,9 @@ async def inspect_clean_lineage(
             payload=payload,
             worker=state.worker,
             after=previous_time,
-            before=exited_at,
+            before=own_exit,
         )
-        previous, previous_time = identity, datetime.fromisoformat(state.recorded_at)
+        previous, previous_time = identity, own_exit
     parent = source["next_parent"]
     if (
         previous != str(attempt)
@@ -203,4 +242,5 @@ async def inspect_clean_lineage(
         ),
         seal,
         hold,
+        parent_hash,
     )

@@ -381,10 +381,54 @@ async def inspect_monitor_replacement(
                     session, account_id=account, worker=worker, exited_at=exited_at
                 )
                 digest = bind_monitor_synthesis_origin(digest, synthesis)
+            if not source_is_research:
+                from nexus.paper.host_probe_state import (
+                    _CLEAN_SYNTHESIS_AUDIT,
+                    _SYNTHESIS_MONITOR_AUDIT,
+                    _SYNTHESIS_SUCCESSOR_AUDIT,
+                )
+                from nexus.persistence.models.runtime import AuditEvent
+
+                events = list(
+                    await session.scalars(
+                        select(AuditEvent)
+                        .where(
+                            AuditEvent.action.in_(
+                                (
+                                    _CLEAN_SYNTHESIS_AUDIT,
+                                    _SYNTHESIS_MONITOR_AUDIT,
+                                    _SYNTHESIS_SUCCESSOR_AUDIT,
+                                )
+                            ),
+                            AuditEvent.payload["activation"].astext == str(attempt),
+                        )
+                        .limit(2)
+                    )
+                )
+                if events and (
+                    len(events) != 1
+                    or (
+                        clean_lineage is None
+                        and (ancestry is None or events[0].action == _CLEAN_SYNTHESIS_AUDIT)
+                    )
+                ):
+                    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                if not events and clean_lineage is not None:
+                    if clean_lineage.source["links"]:
+                        raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                    root_hold = await inspect_research_exit_synthesis_hold(
+                        session,
+                        account_id=account,
+                        worker=clean_lineage.ancestry.root_worker,
+                        exited_at=clean_lineage.ancestry.root_exited_at,
+                    )
+                    if root_hold is not None:
+                        raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                    clean_lineage = None  # Historical v6 without a synthesis obligation.
             if clean_lineage is not None:
                 if exited_at is None or source_schema is None or clean_stop is None:
                     raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
-                digest, sealed, synthesis = await inspect_clean_monitor_synthesis(
+                digest, sealed, synthesis, parent_hash = await inspect_clean_monitor_synthesis(
                     session,
                     account_id=account,
                     lineage=clean_lineage,
@@ -395,6 +439,7 @@ async def inspect_monitor_replacement(
                     direct_origin=digest,
                     clean_stop=clean_stop,
                 )
+                clean_lineage = clean_lineage._replace(parent_hash=parent_hash)
             if ancestry is not None:
                 if exited_at is None or source_schema is None:
                     raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")

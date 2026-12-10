@@ -1218,22 +1218,74 @@ def clean_synthesis_lineage(root, state, attempt):
             "source_attempt",
             "source_receipt",
             "root_digest",
+            "source_exit_ns",
         }:
+            _reject("BINDING_CHANGED")
+        if type(parent["source_exit_ns"]) is not int or parent["source_exit_ns"] <= 0:
             _reject("BINDING_CHANGED")
         matches = [a for a in state["attempts"] if a["id"] == parent["source_attempt"]]
         if len(matches) != 1:
             _reject("BINDING_CHANGED")
         previous = matches[0]
         history = state["attempts"]
-        if history.index(previous) + 1 != history.index(current):
+        start, end = history.index(previous), history.index(current)
+        if start >= end:
             _reject("BINDING_CHANGED")
+        skipped = []
+        for gap in history[start + 1 : end]:
+            if any(
+                gap.get(key) != current.get(key)
+                for key in (
+                    "clean_monitor_stop",
+                    "clean_monitor_stop_hold",
+                    "clean_monitor_seal",
+                    "old_instance",
+                )
+            ):
+                _reject("BINDING_CHANGED")
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location(
+                "clean_gap_recovery", Path(__file__).with_name("agent-paper-recovery.py")
+            )
+            manager = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(manager)
+            if not manager.monitor_attempt_never_published(
+                root, {**state, "instance": current.get("old_instance")}, gap, state["boot"]
+            ):
+                _reject("BINDING_CHANGED")
+            gap_path = (
+                root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(gap['id'])}.json"
+            )
+            _, gap_hash = _read(gap_path)
+            skipped.append(
+                {
+                    "attempt": gap["id"],
+                    "receipt_hash": gap_hash,
+                    "receipt_ns": gap_path.stat().st_mtime_ns,
+                }
+            )
         path = (
             root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(previous['id'])}.json"
         )
         _, digest = _read(path)
-        if digest != parent["source_receipt"] or current.get("runtime_mode") != "monitor_only":
+        if (
+            digest != parent["source_receipt"]
+            or path.stat().st_mtime_ns != parent["source_exit_ns"]
+            or current.get("runtime_mode") != "monitor_only"
+        ):
             _reject("BINDING_CHANGED")
-        links.append({"attempt": current, "parent": parent})
+        current_path = (
+            root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(current['id'])}.json"
+        )
+        links.append(
+            {
+                "attempt": current,
+                "parent": parent,
+                "exit_ns": current_path.stat().st_mtime_ns,
+                "skipped": skipped,
+            }
+        )
         instance = current.get("old_instance")
         current = previous
     base_state = {**state, "active_attempt": current, "instance": instance}
@@ -1264,6 +1316,7 @@ def clean_synthesis_lineage(root, state, attempt):
         "next_parent": {
             "source_attempt": attempt["id"],
             "source_receipt": source_hash,
+            "source_exit_ns": source.stat().st_mtime_ns,
             "root_digest": ancestry["root_digest"],
         },
     }
