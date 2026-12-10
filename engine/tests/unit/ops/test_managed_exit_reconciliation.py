@@ -137,10 +137,18 @@ def test_monitor_replacement_requires_the_same_origin_and_denied_readiness(
     monkeypatch.setattr(helper, "monitor_replacement_exited_at", lambda *_: 500, raising=False)
 
     async def origin(
-        _settings, prior, *, expected=None, exited_at=None, research_exit=False, source_schema=None
+        _settings,
+        prior,
+        *,
+        expected=None,
+        exited_at=None,
+        research_exit=False,
+        source_schema=None,
+        sealed_monitor_exit=False,
     ):
         assert prior == attempt and exited_at == datetime.fromtimestamp(500, tz=UTC)
         assert research_exit is False and source_schema is None
+        assert sealed_monitor_exit is False
         events.append("old_origin")
         if fault == "changed_origin" and expected is not None:
             raise ValueError("private-origin-detail")
