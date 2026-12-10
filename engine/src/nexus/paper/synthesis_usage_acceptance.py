@@ -1383,7 +1383,6 @@ async def _native_maintenance_source(
         worker_id=f"agent-paper-loop-{attempt_id}",
         account_id=account_id,
     )
-    ancestry = resolve_monitor_synthesis_ancestry(settings, account_id, raw_ancestry)
     origin = await monitor_only_origin_hash(
         session,
         account_id=account_id,
@@ -1393,16 +1392,46 @@ async def _native_maintenance_source(
         exited_at=exited_at,
         source_schema=CURRENT_MIGRATION_HEAD,
     )
-    _, _, hold = await inspect_monitor_synthesis_successor(
-        session,
-        account_id=account_id,
-        worker=worker,
-        attempt=attempt_id,
-        source_schema=CURRENT_MIGRATION_HEAD,
-        ancestry=ancestry,
-        direct_origin=origin,
-        exited_at=exited_at,
-    )
+    if "clean_synthesis" in raw_ancestry:
+        from nexus.paper.host_probe_state import (
+            MonitorCleanSynthesis,
+            inspect_clean_monitor_synthesis,
+        )
+
+        clean = raw_ancestry["clean_synthesis"]
+        if (
+            set(raw_ancestry) != {"clean_synthesis"}
+            or not isinstance(clean, dict)
+            or not isinstance(clean.get("ancestry"), dict)
+        ):
+            raise ValueError(BLOCKED)
+        lineage = MonitorCleanSynthesis(
+            resolve_monitor_synthesis_ancestry(settings, account_id, clean["ancestry"]),
+            clean,
+        )
+        _, _, hold, _ = await inspect_clean_monitor_synthesis(
+            session,
+            account_id=account_id,
+            lineage=lineage,
+            attempt=attempt_id,
+            worker=worker,
+            source_schema=CURRENT_MIGRATION_HEAD,
+            exited_at=exited_at,
+            direct_origin=origin,
+            clean_stop=source[1],
+        )
+    else:
+        ancestry = resolve_monitor_synthesis_ancestry(settings, account_id, raw_ancestry)
+        _, _, hold = await inspect_monitor_synthesis_successor(
+            session,
+            account_id=account_id,
+            worker=worker,
+            attempt=attempt_id,
+            source_schema=CURRENT_MIGRATION_HEAD,
+            ancestry=ancestry,
+            direct_origin=origin,
+            exited_at=exited_at,
+        )
     if (hold.cycle_id, hold.run_id) != (cycle_id, run_id):
         raise ValueError(BLOCKED)
     return source

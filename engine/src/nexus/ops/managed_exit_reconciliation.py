@@ -96,15 +96,23 @@ def archived_synthesis_maintenance_source(
     state = manager.read(repo_root)
     if state is None or not isinstance(attempt := state.get("active_attempt"), dict):
         return None
-    if attempt.get("runtime_mode") != "monitor_only" or not attempt.get(
-        "exit_reconciliation_sha256"
-    ):
+    if attempt.get("runtime_mode") != "monitor_only":
         return None
-    ancestry = service._reconciliation_module().archived_synthesis_ancestry(
-        repo_root,
-        state,
-        attempt,
-    )
+    reconciliation = service._reconciliation_module()
+    if "exit_reconciliation_sha256" in attempt:
+        digest = attempt["exit_reconciliation_sha256"]
+        if (
+            not isinstance(digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or "clean_synthesis_parent" in attempt
+        ):
+            raise ValueError(_PREFIX + "SCOPE_INVALID")
+        ancestry = reconciliation.archived_synthesis_ancestry(repo_root, state, attempt)
+    else:
+        # A normal clean successor has no new abnormal-exit archive. Reuse its
+        # verified chain; the database reader still validates every original edge.
+        lineage = reconciliation.clean_synthesis_lineage(repo_root, state, attempt)
+        ancestry = {"clean_synthesis": lineage} if lineage is not None else None
     if ancestry is None:
         return None
     if (
