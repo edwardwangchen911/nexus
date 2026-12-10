@@ -2,6 +2,8 @@
 
 import re
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from typing import cast
 from uuid import UUID
 
 from sqlalchemy import literal_column, select, text
@@ -11,11 +13,207 @@ from nexus.audit.service import append_audit_event
 from nexus.jobs.models import job_input_hash
 from nexus.paper.sec_capture_close import ACTOR, BLOCKED, CLAIM_ACTION, RESULT_ACTION, _canonical
 from nexus.persistence.models.runtime import AuditEvent, IdempotencyRecord
+from nexus.persistence.models.sec_monitor import SecDiscoveryCheck, SecMonitorRule
 
 ACTION = "research.monitor.capture_execution_quiesced"
 SCHEMA = "sec_capture_quiesced_v2"
 ROUTE = "sec-capture-execution-quiescence"
 CLAIM_SCHEMA = "monitor_disclosure_refresh_v1"
+POLICY = "no_claim_reentry_and_receipt_fence_v1"
+
+
+def check_digest(check: SecDiscoveryCheck) -> str:
+    return job_input_hash(
+        {
+            "id": str(check.id),
+            "capture_id": str(check.capture_id),
+            "rule_id": str(check.rule_id),
+            "scheduled_at": check.scheduled_at.isoformat(),
+            "checked_at": check.checked_at.isoformat(),
+            "result": check.result,
+            "coverage": check.coverage,
+            "observation": check.observation,
+            "reason": check.reason,
+        }
+    )
+
+
+def validate_evidence(claim: AuditEvent, evidence: object, recorded: datetime) -> dict[str, object]:
+    if not isinstance(evidence, dict) or evidence.keys() != {
+        "source_attempt",
+        "source_seal",
+        "exit_at",
+        "exit_hash",
+        "producer",
+        "snapshot_id",
+        "snapshot_revision",
+        "originals",
+        "check_id",
+        "check_hash",
+        "policy",
+    }:
+        raise ValueError(BLOCKED)
+    try:
+        for field in ("source_attempt", "snapshot_id", "check_id"):
+            if evidence[field] != str(UUID(evidence[field])):
+                raise ValueError(BLOCKED)
+        exited = datetime.fromisoformat(evidence["exit_at"])
+        if exited.utcoffset() != timedelta(0) or exited.isoformat() != evidence["exit_at"]:
+            raise ValueError(BLOCKED)
+    except (TypeError, ValueError, AttributeError):
+        raise ValueError(BLOCKED) from None
+    if (
+        evidence["policy"] != POLICY
+        or not claim.occurred_at < exited < recorded
+        or any(
+            not isinstance(evidence[field], str)
+            or re.fullmatch(r"[a-f0-9]{64}", evidence[field]) is None
+            for field in ("source_seal", "exit_hash", "snapshot_revision", "check_hash")
+        )
+        or evidence["producer"] != claim.payload.get("managed_capture", "unattributed")
+    ):
+        raise ValueError(BLOCKED)
+    producer = evidence["producer"]
+    if "managed_capture" in claim.payload:
+        if (
+            not isinstance(producer, dict)
+            or producer.keys()
+            != {
+                "activation",
+                "worker",
+                "started_at",
+                "process_version",
+            }
+            or producer["activation"] != evidence["source_attempt"]
+        ):
+            raise ValueError(BLOCKED)
+        try:
+            started = datetime.fromisoformat(producer["started_at"])
+            if (
+                started.utcoffset() != timedelta(0)
+                or started.isoformat() != producer["started_at"]
+                or started > claim.occurred_at
+                or producer["worker"] != "agent-paper-loop-" + evidence["source_attempt"]
+                or not isinstance(producer["process_version"], str)
+                or not producer["process_version"]
+            ):
+                raise ValueError(BLOCKED)
+        except (TypeError, ValueError):
+            raise ValueError(BLOCKED) from None
+    originals = evidence["originals"]
+    if (
+        not isinstance(originals, dict)
+        or len(originals) != 5
+        or any(
+            not isinstance(name, str)
+            or not isinstance(digest, str)
+            or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+            for name, digest in originals.items()
+        )
+    ):
+        raise ValueError(BLOCKED)
+    source_names = [
+        name for name in originals if re.fullmatch(r"[A-Z0-9.\-]+-submissions.json", name)
+    ]
+    if len(source_names) != 1 or originals.keys() != {
+        "directory.json",
+        "directory-receipt.json",
+        "result.json",
+        source_names[0],
+        source_names[0].removesuffix(".json") + "-receipt.json",
+    }:
+        raise ValueError(BLOCKED)
+    return evidence
+
+
+def require_quiescent_time(slot: datetime, received: datetime, recorded: datetime) -> None:
+    if recorded < max(slot + timedelta(minutes=5), received + timedelta(minutes=5)):
+        raise ValueError(BLOCKED)
+
+
+async def require_evidence_bindings(
+    session: AsyncSession, claim: AuditEvent, evidence: dict[str, object], recorded: datetime
+) -> None:
+    """Recheck immutable DB bindings; source bytes were verified before issuance."""
+    from nexus.persistence.models.data import DataArtifact, DataSnapshot
+    from nexus.research.durable_sec_index_storage import SCHEMA as INDEX_SCHEMA
+    from nexus.research.durable_sec_index_storage import SOURCE, DurableIndexCapture
+
+    check = await session.get(
+        SecDiscoveryCheck, UUID(str(evidence["check_id"])), populate_existing=True
+    )
+    snapshot = await session.get(
+        DataSnapshot, UUID(str(evidence["snapshot_id"])), populate_existing=True
+    )
+    rule = await session.get(
+        SecMonitorRule, UUID(str(claim.payload["rule_id"])), populate_existing=True
+    )
+    slot = ordinary_capture_bucket(claim, UUID(str(claim.payload["account_id"])))
+    exited = datetime.fromisoformat(str(evidence["exit_at"]))
+    if (
+        check is None
+        or snapshot is None
+        or rule is None
+        or (str(rule.account_id), str(rule.instrument_id), rule.issuer_cik)
+        != (
+            claim.payload["account_id"],
+            claim.payload["instrument_id"],
+            claim.payload["issuer_cik"],
+        )
+        or check.rule_id != rule.id
+        or check.capture_id != snapshot.id
+        or check.scheduled_at != slot
+        or check_digest(check) != evidence["check_hash"]
+        or check.result != "unknown"
+        or check.coverage not in {"partial", "unknown"}
+        or "observation_receipt_id" in check.observation
+        or not claim.occurred_at <= check.checked_at < min(slot + timedelta(minutes=5), exited)
+        or (snapshot.source, snapshot.schema_version, snapshot.revision)
+        != (SOURCE, INDEX_SCHEMA, evidence["snapshot_revision"])
+        or max(
+            snapshot.created_at, snapshot.observed_at, snapshot.available_at, snapshot.received_at
+        )
+        > check.checked_at
+    ):
+        raise ValueError(BLOCKED)
+    capture = DurableIndexCapture.model_validate(snapshot.payload)
+    require_quiescent_time(slot, capture.index.received_at, recorded)
+    if (
+        sha256(capture.canonical()).hexdigest() != snapshot.revision
+        or (
+            str(capture.index.instrument_id),
+            str(capture.index.identity_snapshot_id),
+            capture.index.issuer_cik,
+        )
+        != (
+            claim.payload["instrument_id"],
+            claim.payload["identity_snapshot_id"],
+            claim.payload["issuer_cik"],
+        )
+        or not claim.occurred_at <= capture.index.received_at <= check.checked_at
+    ):
+        raise ValueError(BLOCKED)
+    originals = evidence["originals"]
+    assert isinstance(originals, dict)
+    name = next(name for name in originals if name.endswith("-submissions.json"))
+    names = (
+        "directory.json",
+        "directory-receipt.json",
+        name,
+        name.removesuffix(".json") + "-receipt.json",
+    )
+    for name, binding in zip(names, capture.originals, strict=True):
+        artifact = await session.get(DataArtifact, binding.artifact_id, populate_existing=True)
+        if (
+            artifact is None
+            or artifact.source != "sec"
+            or originals[name] != binding.sha256
+            or (artifact.uri, artifact.sha256, artifact.byte_size)
+            != (binding.uri, binding.sha256, binding.byte_size)
+            or max(artifact.created_at, artifact.available_at, artifact.received_at)
+            > snapshot.available_at
+        ):
+            raise ValueError(BLOCKED)
 
 
 class CaptureQuiesced(ValueError):
@@ -32,14 +230,17 @@ async def lock_capture_outcome(session: AsyncSession, operation: str) -> None:
 
 
 async def _receipt(session: AsyncSession, operation: str) -> IdempotencyRecord | None:
-    return await session.scalar(
-        select(IdempotencyRecord)
-        .where(
-            IdempotencyRecord.actor_id == ACTOR,
-            IdempotencyRecord.route == ROUTE,
-            IdempotencyRecord.idempotency_key == operation,
-        )
-        .execution_options(populate_existing=True)
+    return cast(
+        IdempotencyRecord | None,
+        await session.scalar(
+            select(IdempotencyRecord)
+            .where(
+                IdempotencyRecord.actor_id == ACTOR,
+                IdempotencyRecord.route == ROUTE,
+                IdempotencyRecord.idempotency_key == operation,
+            )
+            .execution_options(populate_existing=True)
+        ),
     )
 
 
@@ -164,11 +365,22 @@ async def read_quiescence(session: AsyncSession, claim: AuditEvent) -> AuditEven
         raise ValueError(BLOCKED) from None
     if (
         result is not None
+        or body.keys() != {"audit_id", "audit_hash", "account_id"}
         or current.event_hash != claim.event_hash
         or saved.schema_version != SCHEMA
         or body.get("account_id") != claim.payload["account_id"]
         or event is None
         or (event.actor_id, event.action, event.schema_version) != (ACTOR, ACTION, SCHEMA)
+        or event.payload.keys()
+        != {
+            "claim_id",
+            "claim_hash",
+            "account_id",
+            "operation_id",
+            "execution",
+            "collection_result",
+            "evidence",
+        }
         or event.event_hash != body.get("audit_hash")
         or event.payload.get("claim_id") != str(claim.id)
         or event.payload.get("claim_hash") != claim.event_hash
@@ -182,6 +394,8 @@ async def read_quiescence(session: AsyncSession, claim: AuditEvent) -> AuditEven
     ):
         raise ValueError(BLOCKED)
     await _canonical(session, event)
+    evidence = validate_evidence(current, event.payload.get("evidence"), event.occurred_at)
+    await require_evidence_bindings(session, current, evidence, event.occurred_at)
     return event
 
 
@@ -225,6 +439,8 @@ async def append_quiescence(
     prior = await read_quiescence(session, current)
     if original_result is not None:
         return original_result
+    validate_evidence(current, evidence, now)
+    await require_evidence_bindings(session, current, evidence, now)
     payload = {
         "claim_id": str(current.id),
         "claim_hash": current.event_hash,

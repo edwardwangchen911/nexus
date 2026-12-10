@@ -21,7 +21,9 @@ from nexus.monitoring.storage import lock_security
 from nexus.paper.host_probe_state import ResearchOnlyState, latest_probe_state
 from nexus.paper.sec_capture_close import BLOCKED
 from nexus.paper.sec_capture_quiescence import (
+    POLICY,
     append_quiescence,
+    check_digest,
     lock_capture_outcome,
     ordinary_capture_bucket,
     original_markers,
@@ -215,10 +217,12 @@ async def _source(
             raise ValueError(BLOCKED)
         return claim, result, rule, None
     check = await session.scalar(
-        select(SecDiscoveryCheck).where(
+        select(SecDiscoveryCheck)
+        .where(
             SecDiscoveryCheck.rule_id == rule.id,
             SecDiscoveryCheck.scheduled_at == slot,
         )
+        .execution_options(populate_existing=True)
     )
     if (
         check is None
@@ -362,18 +366,6 @@ async def quiesce_capture(
             prior = await read_quiescence(session, current)
             if terminal is not None:
                 return {"status": "original_capture_result_confirmed", "audit_id": str(terminal.id)}
-            if (
-                result is not None
-                or check is None
-                or current_check is None
-                or _check_facts(current_check) != check_facts
-            ):
-                raise ValueError(BLOCKED)
-            from nexus.persistence.models.data import DataSnapshot
-
-            stored = await session.get(DataSnapshot, snapshot_id, populate_existing=True)
-            if stored is None or stored.revision != snapshot_rev:
-                raise ValueError(BLOCKED)
             for key in (
                 f"sec-index-current:{rule.instrument_id}",
                 f"sec-durable-index:{rule.instrument_id}:{hashes[names[-1]]}",
@@ -386,6 +378,25 @@ async def quiesce_capture(
                     is not True
                 ):
                     raise ValueError(BLOCKED)
+            # Re-read after the final source locks: the earlier ORM object may
+            # predate a writer that committed while these locks were acquired.
+            current, terminal, _, current_check = await _source(
+                session, settings, account, attempt, exited, operation
+            )
+            if terminal is not None or current.event_hash != claim.event_hash:
+                raise ValueError(BLOCKED)
+            if (
+                result is not None
+                or check is None
+                or current_check is None
+                or _check_facts(current_check) != check_facts
+            ):
+                raise ValueError(BLOCKED)
+            from nexus.persistence.models.data import DataSnapshot
+
+            stored = await session.get(DataSnapshot, snapshot_id, populate_existing=True)
+            if stored is None or stored.revision != snapshot_rev:
+                raise ValueError(BLOCKED)
             await _no_other_writes(session)
             _verify_archive_state(folder, identities)
             now = await session.scalar(text("SELECT clock_timestamp()"))
@@ -405,7 +416,8 @@ async def quiesce_capture(
                 "snapshot_revision": snapshot_rev,
                 "originals": hashes,
                 "check_id": str(check.id),
-                "policy": "no_claim_reentry_and_receipt_fence_v1",
+                "check_hash": check_digest(check),
+                "policy": POLICY,
             }
             expected = await append_quiescence(
                 session, current, evidence, now=now, check_only=check_only

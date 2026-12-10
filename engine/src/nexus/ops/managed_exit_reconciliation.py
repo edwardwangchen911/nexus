@@ -481,6 +481,7 @@ def reconcile_managed_exit(
                             source_schema=CURRENT_MIGRATION_HEAD,
                             exited_at=exited_at,
                             research_exit=True,
+                            source_exit_hash=str(capture["producer"]["receipt_sha256"]),
                         )
                     )
                     origin_digest = sealed_monitor.digest
@@ -628,6 +629,9 @@ def reconcile_managed_exit(
                         expected=origin_digest,
                         exited_at=exited_at,
                         research_exit=research_exit,
+                        source_exit_hash=str(capture["producer"]["receipt_sha256"])
+                        if research_exit
+                        else None,
                         source_schema=CURRENT_MIGRATION_HEAD
                         if research_exit or ancestry is not None or sealed_exit is not None
                         else None,

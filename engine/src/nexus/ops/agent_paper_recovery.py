@@ -218,6 +218,7 @@ async def inspect_monitor_replacement(
     source_schema: str | None = None,
     clean_stop: str | None = None,
     research_exit: bool = False,
+    source_exit_hash: str | None = None,
     sealed_monitor_exit: bool = False,
     synthesis_ancestry: dict[str, object] | None = None,
 ) -> MonitorReplacement:
@@ -311,6 +312,7 @@ async def inspect_monitor_replacement(
                 exited_at=exited_at,
                 source_schema=source_schema,
                 clean_stop_hash=clean_stop,
+                source_exit_hash=source_exit_hash,
                 source_is_research=source_is_research,
                 source_seal=str(old_attempt.get("clean_monitor_seal"))
                 if source_is_research
@@ -372,6 +374,7 @@ async def inspect_monitor_replacement(
             synthesis,
             ancestry,
             sealed_monitor_exit,
+            source_exit_hash,
         )
     finally:
         await factory.kw["bind"].dispose()
@@ -390,6 +393,7 @@ async def inspect_published_monitor_replacement(
             source_schema=CURRENT_MIGRATION_HEAD,
             exited_at=datetime.fromtimestamp(origin[2], tz=UTC),
             research_exit=True,
+            source_exit_hash=str(origin[0].get("verified_exit_hash", "")),
         )
     if len(origin) == 5:
         old_attempt, digest, exit_at, seal, sealed_exit = origin

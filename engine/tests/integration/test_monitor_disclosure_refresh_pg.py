@@ -71,11 +71,40 @@ async def test_quiescence_serializes_with_original_result(
             payload={**body, "status": "failed", "provider_requests": 1},
         )
 
+    # This test isolates transaction ordering. Actual source bindings are
+    # exercised against the archived capture in the recovery integration proof.
+    async def source_bindings(_session, _claim, _evidence, _recorded):
+        pass
+
+    monkeypatch.setattr(sec_capture_quiescence, "require_evidence_bindings", source_bindings)
+    evidence = {
+        "source_attempt": str(uuid4()),
+        "source_seal": "a" * 64,
+        "exit_at": (at + timedelta(minutes=10)).isoformat(),
+        "exit_hash": "b" * 64,
+        "producer": "unattributed",
+        "snapshot_id": str(uuid4()),
+        "snapshot_revision": "c" * 64,
+        "check_id": str(uuid4()),
+        "check_hash": "d" * 64,
+        "policy": sec_capture_quiescence.POLICY,
+        "originals": {
+            name: "e" * 64
+            for name in (
+                "directory.json",
+                "directory-receipt.json",
+                "TEST-submissions.json",
+                "TEST-submissions-receipt.json",
+                "result.json",
+            )
+        },
+    }
+
     async def close(session):
         return await append_quiescence(
             session,
             claim,
-            {"producer": "unattributed"},
+            evidence,
             now=at + timedelta(hours=1),
             check_only=False,
         )

@@ -153,6 +153,7 @@ class MonitorReplacement(NamedTuple):
     synthesis_hold: "MonitorSynthesisHold | None" = None
     synthesis_ancestry: MonitorSynthesisAncestry | None = None
     sealed_monitor_exit: bool = False
+    source_exit_hash: str | None = None
 
 
 def _actor(account_id: UUID) -> str:
@@ -318,6 +319,7 @@ async def monitor_only_origin_hash(
     source_is_research: bool = False,
     source_seal: str | None = None,
     clean_stop_hash: str | None = None,
+    source_exit_hash: str | None = None,
 ) -> str:
     """Read the old monitoring denial and its last heartbeat without granting recovery."""
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -392,6 +394,8 @@ async def monitor_only_origin_hash(
             or evidence.get("source_attempt") != str(operation_id)
             or evidence.get("exit_at") != exited_at.astimezone(UTC).isoformat()
             or evidence.get("source_seal") != source_seal
+            or source_exit_hash is None
+            or evidence.get("exit_hash") != source_exit_hash
         ):
             raise ValueError(INVALID)
     outstanding_capture = await has_pending_capture(
@@ -1021,6 +1025,7 @@ async def publish_monitor_only_start(
             source_is_research=replacement.source_is_research,
             source_seal=replacement.sealed_history,
             clean_stop_hash=replacement.clean_stop,
+            source_exit_hash=replacement.source_exit_hash,
         )
         if ancestry is not None:
             if replacement.exited_at is None or replacement.source_schema is None:

@@ -1030,7 +1030,13 @@ def monitor_replacement_origin(root, state, revision, *, attempt=None):
         _reject("BINDING_CHANGED")
     origin = capture["producer"]["active_attempt"], evidence["monitor_only_origin"]
     if evidence["version"] == 6:
-        return (*origin, evidence["monitor_research_exit_at"])
+        # _bound_proof plus original/consumption validation above re-read the
+        # exact exit receipt. Carry its digest separately from business seals.
+        return (
+            {**origin[0], "verified_exit_hash": capture["producer"]["receipt_sha256"]},
+            origin[1],
+            evidence["monitor_research_exit_at"],
+        )
     if evidence["version"] == 7:
         successor = evidence["monitor_synthesis_successor"]
         actual, ancestry = synthesis_successor(root, state, origin[0], successor["exit_at"])

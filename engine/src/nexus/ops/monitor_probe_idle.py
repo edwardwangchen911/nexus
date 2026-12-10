@@ -225,8 +225,6 @@ async def require_monitor_probe_idle(
 
     quiesced = await quiesced_operations(session)
     for operation, events in by_disclosure.items():
-        if len(events) == 1 and acknowledged is not None and events[0].id == acknowledged.id:
-            continue
         if operation in quiesced:
             if (
                 not accept_quiesced_captures
@@ -236,6 +234,8 @@ async def require_monitor_probe_idle(
                 raise ValueError(INVALID)
             if await read_quiescence(session, events[0]) is None:
                 raise ValueError(INVALID)
+            continue
+        if len(events) == 1 and acknowledged is not None and events[0].id == acknowledged.id:
             continue
         if len(events) != 2:
             raise ValueError(INVALID)
