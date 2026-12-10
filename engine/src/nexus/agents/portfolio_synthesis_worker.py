@@ -29,7 +29,6 @@ from nexus.agents.codex_sdk import (
 from nexus.agents.codex_versions import ACTIONABLE_CONFIG_VERSIONS
 from nexus.agents.persistence import load_actionable_research_output
 from nexus.agents.portfolio_synthesis_contracts import (
-    SYNTHESIS_PROMPT_VERSION,
     SYNTHESIS_TOOL_HASH,
     PortfolioSynthesisIntentV1,
     canonical_portfolio_synthesis_hash,
@@ -45,6 +44,7 @@ from nexus.agents.portfolio_synthesis_persistence import (
     persist_portfolio_synthesis_terminal,
     require_frozen_sol_sources,
 )
+from nexus.agents.portfolio_synthesis_prompts import ORDINARY_SYNTHESIS_PROMPT_VERSIONS
 from nexus.agents.responses_budget import UsageSnapshot
 from nexus.agents.synthesis_lifecycle import (
     BOUNDED_SYNTHESIS_JOB,
@@ -725,7 +725,7 @@ async def _run_synthesis_job_once(
             or prompt.role != "portfolio_decision"
             or prompt.version != frozen.prompt_version
             or economic is None
-            and prompt.version != SYNTHESIS_PROMPT_VERSION
+            and prompt.version not in ORDINARY_SYNTHESIS_PROMPT_VERSIONS
             or prompt.content_hash != run.prompt_hash
             or sha256(prompt.content.encode()).hexdigest() != run.prompt_hash
             or prompt.created_at > frozen.admitted_at
