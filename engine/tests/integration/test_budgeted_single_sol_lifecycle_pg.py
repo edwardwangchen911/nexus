@@ -12,6 +12,7 @@ from nexus.ops import manual_paper
 from nexus.ops.manual_paper_host import claim_configured_manual_request
 from nexus.paper.manual_request import read_manual_request, require_manual_account_available
 from nexus.paper.research_request import finish_research_request, prepare_research_request
+from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 from nexus.persistence.models.manual_paper import ManualPaperRequest
 from sqlalchemy import text
 
@@ -634,7 +635,7 @@ async def test_real_v5_admission_serializes_with_downgrade(
             assert (await writer).status == ("queued" if first == "admission" else "active")
             with pytest.raises(DBAPIError, match="ROUTINE_SHARED_SOL_DOWNGRADE_PENDING"):
                 await migration
-            expected_head, expected_keys = "0153_routine_shared_sol_owner", 1
+            expected_head, expected_keys = CURRENT_MIGRATION_HEAD, 1
         else:
             event.listen(Engine, "before_cursor_execute", before_sql)
             migration = asyncio.create_task(downgrade())
@@ -725,7 +726,7 @@ async def test_v5_rollout_reads_committed_result_when_commit_ack_is_lost(
         if operation == "admission":
             from sqlalchemy.exc import DBAPIError
 
-            assert head == "0153_routine_shared_sol_owner"
+            assert head == CURRENT_MIGRATION_HEAD
             assert len(ids_read_back) == 1
             original = await call("read", "--request-id", str(ids_read_back[0]))
             assert original.request_id == ids_read_back[0] and original.status == "queued"
