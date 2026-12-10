@@ -409,6 +409,8 @@ async def recheck_single_sol(
         elif row.contract_version == 5:
             from nexus.paper.budgeted_single_sol import require_budgeted_dispatch_capacity
 
+            if now.date() != frozen.budget_day:
+                raise ValueError("SINGLE_SOL_BUDGET_WINDOW_CLOSED")
             await require_budgeted_dispatch_capacity(
                 session,
                 run_id=run_id,
