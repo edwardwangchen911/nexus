@@ -14,7 +14,7 @@ from nexus.paper.agent_cycle_models import (
     canonical_cycle_event_hash,
     parse_candidate_manifest,
 )
-from nexus.persistence.models.agents import AgentResearchRunRecord
+from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
 from nexus.persistence.models.paper import AgentPaperCycleEventRecord, AgentPaperCycleRecord
 from nexus.settings import EngineSettings
 
@@ -53,7 +53,6 @@ async def capacity_output_mode_qualified(
                 return False
             runs.append(member)
         paired = derive_cycle_members(cycle, events, runs)
-        from nexus.agents.platform_native import native_platform_semantics
         from nexus.agents.platform_profile import SOL_BUSINESS_CONTRACT, sol_business_model_matches
         from nexus.persistence.models.agents import AgentModelConfigRecord
 
@@ -63,7 +62,7 @@ async def capacity_output_mode_qualified(
             if not formal or model is None or not sol_business_model_matches(model):
                 return False
             for member in runs:
-                if not await native_platform_semantics(session, member, model):
+                if not await _verified_native_semantics(session, member, model):
                     return False
             platform = True
         mode = "formal" if formal else "candidate"
@@ -93,6 +92,30 @@ async def capacity_output_mode_qualified(
         )
     except (ValueError, TypeError, KeyError):
         return False
+
+
+async def _verified_native_semantics(
+    session: AsyncSession, run: AgentResearchRunRecord, model: AgentModelConfigRecord
+) -> bool:
+    from nexus.agents.paper_context import _native_semantics_read_slot
+    from nexus.agents.platform_native import native_platform_semantics
+
+    before = _native_semantics_read_slot(session, run, model)
+    key = (run, model)
+    if before is not None and before[0].native_semantics.get(key) == before[1]:
+        return True
+    result = await native_platform_semantics(session, run, model)
+    after = _native_semantics_read_slot(session, run, model)
+    if (
+        result is True
+        and before is not None
+        and after is not None
+        and before[0] is after[0]
+        and before[1] == after[1]
+        and len(before[0].native_semantics) < 32
+    ):
+        before[0].native_semantics[key] = before[1]
+    return result
 
 
 def derive_cycle_members(

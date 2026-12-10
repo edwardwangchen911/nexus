@@ -615,7 +615,7 @@ async def inspect_monitor_synthesis_hold(
             identity_parse_scope(reuse_active=True, reuse_cover_parses=True),
             account_history_evidence_scope(session),
         ):
-            async with verified_paper_context_scope(session):
+            async with verified_paper_context_scope(session, reuse_native_semantics=True):
                 proof = await _collect_proof(
                     session,
                     cycle_id=cycle.id,

@@ -186,6 +186,7 @@ async def test_prepared_orphan_monitor_proof_does_not_accept_paid_usage(
                             **{**options, "expected_owner": (uuid4(), "formal")},
                             monitor_execution_account=cycle.account_id,
                         )
+        await _check_native_semantics_read_scope(factory, members[0].run_id, monkeypatch)
         # A committed authorization of another schema cannot disappear behind a filter.
         async with factory.begin() as session:
             await append_audit_event(
@@ -206,3 +207,125 @@ async def test_prepared_orphan_monitor_proof_does_not_accept_paid_usage(
                 )
     finally:
         await factory.kw["bind"].dispose()
+
+
+async def _check_native_semantics_read_scope(factory, run_id, monkeypatch):
+    from nexus.agents.capacity_cycle import _verified_native_semantics as native_platform_semantics
+    from nexus.agents.paper_context import verified_paper_context_scope
+    from nexus.agents.research_stages import routes
+    from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
+    from sqlalchemy import text
+
+    calls = []
+    original = routes.owner
+
+    async def observed_owner(*args, **kwargs):
+        calls.append(True)
+        return await original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routes, "owner", observed_owner)
+        for mode, reusable in (
+            ("REPEATABLE READ READ ONLY", True),
+            ("READ COMMITTED READ ONLY", False),
+            ("REPEATABLE READ READ WRITE", False),
+        ):
+            async with factory.begin() as session:
+                await session.execute(text(f"SET TRANSACTION ISOLATION LEVEL {mode}"))
+                run = await session.get(AgentResearchRunRecord, run_id)
+                model = await session.get(AgentModelConfigRecord, run.model_config_id)
+                async with verified_paper_context_scope(session, reuse_native_semantics=True):
+                    assert await native_platform_semantics(session, run, model)
+                    after_first = len(calls)
+                    assert await native_platform_semantics(session, run, model)
+                    assert (len(calls) == after_first) is reusable
+                    if reusable:
+                        from copy import deepcopy
+
+                        from nexus.agents.platform_native import (
+                            native_platform_semantics as public_native,
+                        )
+
+                        before_public = len(calls)
+                        assert await public_native(session, run, model)
+                        assert len(calls) > before_public
+
+                        old_profile = deepcopy(model.platform_profile)
+                        model.platform_profile["price_record"]["output_usd_per_million"] = "999"
+                        assert model not in session.dirty
+                        assert not await native_platform_semantics(session, run, model)
+                        model.platform_profile.clear()
+                        model.platform_profile.update(old_profile)
+                        assert model not in session.dirty
+                        assert await native_platform_semantics(session, run, model)
+                        # A changed source identity must take the full verifier again.
+                        session.info["sec_exhibit_store"] = object()
+                        assert await native_platform_semantics(session, run, model)
+                        assert len(calls) > after_first
+                        session.info.pop("sec_exhibit_store")
+                        # Dirty in-memory bindings cannot reuse even within the snapshot.
+                        old_hash = run.model_hash
+                        run.model_hash = "0" * 64
+                        with session.no_autoflush, pytest.raises(ValueError):
+                            await native_platform_semantics(session, run, model)
+                        await session.refresh(run)
+                        assert run.model_hash == old_hash
+                        async with session.begin_nested():
+                            before_nested = len(calls)
+                            assert await native_platform_semantics(session, run, model)
+                            assert len(calls) > before_nested
+                after_scope = len(calls)
+                assert await native_platform_semantics(session, run, model)
+                assert len(calls) > after_scope
+
+        # Even if the context manager outlives a transaction, its proof cannot.
+        async with factory() as session:
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            run = await session.get(AgentResearchRunRecord, run_id)
+            model = await session.get(AgentModelConfigRecord, run.model_config_id)
+            async with verified_paper_context_scope(session, reuse_native_semantics=True):
+                assert await native_platform_semantics(session, run, model)
+                await session.rollback()
+                await session.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                )
+                run = await session.get(AgentResearchRunRecord, run_id)
+                model = await session.get(AgentModelConfigRecord, run.model_config_id)
+                before_new_transaction = len(calls)
+                assert await native_platform_semantics(session, run, model)
+                assert len(calls) > before_new_transaction
+            await session.rollback()
+        async with factory.begin() as session:
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            run = await session.get(AgentResearchRunRecord, run_id)
+            model = await session.get(AgentModelConfigRecord, run.model_config_id)
+            # Default remains disabled, even in an otherwise qualifying snapshot.
+            async with verified_paper_context_scope(session):
+                assert await native_platform_semantics(session, run, model)
+                before_default = len(calls)
+                assert await native_platform_semantics(session, run, model)
+                assert len(calls) > before_default
+
+        from asyncio import CancelledError
+        from unittest.mock import AsyncMock
+
+        from nexus.agents import platform_native
+
+        async with factory.begin() as session:
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            run = await session.get(AgentResearchRunRecord, run_id)
+            model = await session.get(AgentModelConfigRecord, run.model_config_id)
+            probe = AsyncMock(
+                side_effect=[False, ValueError("test-invalid"), CancelledError(), True]
+            )
+            with monkeypatch.context() as failure_patch:
+                failure_patch.setattr(platform_native, "native_platform_semantics", probe)
+                async with verified_paper_context_scope(session, reuse_native_semantics=True):
+                    assert not await native_platform_semantics(session, run, model)
+                    with pytest.raises(ValueError, match="test-invalid"):
+                        await native_platform_semantics(session, run, model)
+                    with pytest.raises(CancelledError):
+                        await native_platform_semantics(session, run, model)
+                    assert await native_platform_semantics(session, run, model)
+                    assert await native_platform_semantics(session, run, model)
+                    assert probe.await_count == 4

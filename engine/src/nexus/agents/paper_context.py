@@ -5,7 +5,7 @@ import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, localcontext
 from enum import StrEnum
@@ -22,10 +22,10 @@ from pydantic import (
     model_serializer,
     model_validator,
 )
-from sqlalchemy import select, text
+from sqlalchemy import inspect, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import SessionTransaction
+from sqlalchemy.orm import InstanceState, SessionTransaction
 
 from nexus.agents.execution_authority import MAX_FROZEN_EVIDENCE
 from nexus.backtest.universe import universe_definition_parse_scope
@@ -42,6 +42,7 @@ from nexus.monitoring.durable_sec_daily import DurableSecPendingContext, Durable
 from nexus.paper.agent_cycle_models import CandidateManifestEntry
 from nexus.persistence.models.agents import (
     AgentDataSnapshotEvidenceRecord,
+    AgentModelConfigRecord,
     AgentResearchRunRecord,
 )
 from nexus.persistence.models.data import (
@@ -459,6 +460,10 @@ class _VerifiedContextRead:
     transaction: SessionTransaction
     store: object
     contexts: dict[tuple[UUID, UUID, str], tuple[AgentPaperResearchContext, UUID]]
+    reuse_native_semantics: bool = False
+    native_semantics: dict[tuple[AgentResearchRunRecord, AgentModelConfigRecord], str] = field(
+        default_factory=dict
+    )
 
 
 _verified_context_read: ContextVar[_VerifiedContextRead | None] = ContextVar(
@@ -467,7 +472,9 @@ _verified_context_read: ContextVar[_VerifiedContextRead | None] = ContextVar(
 
 
 @asynccontextmanager
-async def verified_paper_context_scope(session: AsyncSession) -> AsyncIterator[None]:
+async def verified_paper_context_scope(
+    session: AsyncSession, *, reuse_native_semantics: bool = False
+) -> AsyncIterator[None]:
     """Keep successful context proofs inside one read-only repeatable-read snapshot."""
     transaction = session.sync_session.get_transaction()
     if (
@@ -478,13 +485,62 @@ async def verified_paper_context_scope(session: AsyncSession) -> AsyncIterator[N
     ):
         yield
         return
-    scope = _VerifiedContextRead(session, transaction, session.info.get("sec_exhibit_store"), {})
+    scope = _VerifiedContextRead(
+        session, transaction, session.info.get("sec_exhibit_store"), {}, reuse_native_semantics
+    )
     token = _verified_context_read.set(scope)
     try:
         yield
     finally:
         _verified_context_read.reset(token)
         scope.contexts.clear()
+        scope.native_semantics.clear()
+
+
+def _native_semantics_read_slot(
+    session: AsyncSession, run: AgentResearchRunRecord, model: AgentModelConfigRecord
+) -> tuple[_VerifiedContextRead, str] | None:
+    """One original natural member, never a terminal, balance or send permission."""
+    scope = _verified_context_read.get()
+    if (
+        scope is None
+        or not scope.reuse_native_semantics
+        or scope.session is not session
+        or scope.transaction is not session.sync_session.get_transaction()
+        or not scope.transaction.is_active
+        or not session.is_active
+        or session.in_nested_transaction()
+        or scope.store is not session.info.get("sec_exhibit_store")
+        or session.new
+        or session.dirty
+        or session.deleted
+    ):
+        return None
+    projections = []
+    for row in (run, model):
+        state = inspect(row)
+        if (
+            not isinstance(state, InstanceState)
+            or not state.persistent
+            or state.session is not session.sync_session
+            or state.expired_attributes
+            or state.unloaded
+        ):
+            return None
+        # Hash actual loaded values, including nested JSON, not their declared
+        # hashes. Strong object keys also prevent reuse after object replacement.
+        projections.append(
+            {column.key: state.dict[column.key] for column in state.mapper.column_attrs}
+        )
+    if run.actor_id != "local-agent-paper-cycle":
+        return None
+    try:
+        fingerprint = hashlib.sha256(
+            json.dumps(projections, sort_keys=True, default=str, allow_nan=False).encode()
+        ).hexdigest()
+    except (ValueError, TypeError):
+        return None
+    return scope, fingerprint
 
 
 async def read_agent_paper_research_context(
