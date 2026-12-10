@@ -638,8 +638,23 @@ async def test_five_candidate_cycle_reaches_no_trade_and_replays_exactly_once(
         await engine.dispose()
 
 
+async def fixture_synthesis_prompt_publication(session, prompt, at):
+    from nexus.agents import portfolio_synthesis_prompts as registry
+
+    await append_audit_event(
+        session,
+        actor_id=registry._REGISTRY_ACTOR,
+        action=registry._PUBLICATION_ACTION,
+        schema_version=registry._PUBLICATION_SCHEMA,
+        payload=registry._publication_payload(prompt),
+        occurred_at=at,
+    )
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("registration", ["visible", "future", "corrupt", "after_freeze"])
+@pytest.mark.parametrize(
+    "registration", ["visible", "future", "late_publication", "corrupt", "after_freeze"]
+)
 async def test_ordinary_synthesis_prompt_rollout_preserves_frozen_authority(
     migrated_database_url, monkeypatch, registration
 ):
@@ -669,6 +684,10 @@ async def test_ordinary_synthesis_prompt_rollout_preserves_frozen_authority(
             )
             session.add(row)
             await session.flush()
+            available = (
+                now + timedelta(seconds=1) if registration == "late_publication" else row.created_at
+            )
+            await fixture_synthesis_prompt_publication(session, row, available)
             if registration == "corrupt":
                 with pytest.raises(ValueError, match="PORTFOLIO_SYNTHESIS_PROMPT_INVALID"):
                     await admit_portfolio_synthesis(session, **kwargs)
@@ -719,8 +738,54 @@ async def test_ordinary_synthesis_prompt_rollout_preserves_frozen_authority(
 
 
 @pytest.mark.asyncio
+async def test_guided_prompt_committed_after_cutoff_is_not_backdated(migrated_database_url):
+    from nexus.agents.portfolio_synthesis_prompts import (
+        register_guided_synthesis_prompt,
+        select_ordinary_synthesis_prompt,
+    )
+
+    engine = create_async_engine(migrated_database_url)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions.begin() as session:
+            session.add(
+                AgentPromptVersionRecord(
+                    role="portfolio_decision",
+                    version="portfolio-management-synthesis-v1",
+                    content="Legacy",
+                    content_hash=sha256(b"Legacy").hexdigest(),
+                )
+            )
+        async with sessions.begin() as pending_registration:
+            await register_guided_synthesis_prompt(pending_registration)
+            async with sessions.begin() as reader:
+                cutoff = await reader.scalar(select(func.clock_timestamp()))
+                before = await select_ordinary_synthesis_prompt(reader, as_of=cutoff)
+                assert before is not None and before.version.endswith("-v1")
+        async with sessions.begin() as reader:
+            at_original_cutoff = await select_ordinary_synthesis_prompt(reader, as_of=cutoff)
+            assert at_original_cutoff is not None and at_original_cutoff.version.endswith("-v1")
+        from nexus.agents.portfolio_synthesis_prompts import confirm_guided_synthesis_prompt
+
+        async with sessions.begin() as publisher:
+            await confirm_guided_synthesis_prompt(publisher)
+        async with sessions.begin() as reader:
+            historical = await select_ordinary_synthesis_prompt(reader, as_of=cutoff)
+            fresh_cutoff = await reader.scalar(select(func.clock_timestamp()))
+            fresh = await select_ordinary_synthesis_prompt(reader, as_of=fresh_cutoff)
+            assert historical is not None and historical.version.endswith("-v1")
+            assert fresh is not None and fresh.version.endswith("-v2")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_guided_prompt_registry_is_exact_and_idempotent(migrated_database_url):
-    from nexus.agents.portfolio_synthesis_prompts import register_guided_synthesis_prompt
+    from nexus.agents.portfolio_synthesis_prompts import (
+        _PUBLICATION_ACTION,
+        confirm_guided_synthesis_prompt,
+        register_guided_synthesis_prompt,
+    )
 
     engine = create_async_engine(migrated_database_url)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
@@ -729,12 +794,24 @@ async def test_guided_prompt_registry_is_exact_and_idempotent(migrated_database_
             first = await register_guided_synthesis_prompt(session)
             assert first["registered"] is True
         async with sessions.begin() as session:
+            available = await confirm_guided_synthesis_prompt(session)
+        async with sessions.begin() as session:
             replay = await register_guided_synthesis_prompt(session)
             assert replay == (first | {"registered": False})
             prompt = (await session.scalars(select(AgentPromptVersionRecord))).one()
             assert prompt.content_hash == first["content_hash"]
             assert "stance is watch" in prompt.content
             assert "choice's own security research output" in prompt.content
+        async with sessions.begin() as session:
+            assert await confirm_guided_synthesis_prompt(session) == available
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(AuditEvent)
+                    .where(AuditEvent.action == _PUBLICATION_ACTION)
+                )
+                == 1
+            )
     finally:
         await engine.dispose()
 
