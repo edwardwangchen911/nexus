@@ -73,7 +73,6 @@ async def test_guided_prompt_uses_normal_native_portfolio_lifecycle(
     from nexus.persistence.models.agents import AgentPromptVersionRecord
 
     version = portfolio_synthesis_prompts.GUIDED_SYNTHESIS_PROMPT_VERSION
-    monkeypatch.setattr(portfolio_synthesis_prompts, "DEFAULT_SYNTHESIS_PROMPT_VERSION", version)
     original = agent_cycle.resume_schwab_agent_paper_cycle
     content = (
         Path(portfolio_synthesis_prompts.__file__).parent / "prompts" / f"{version}.md"

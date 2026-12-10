@@ -20,7 +20,7 @@ ORDINARY_SYNTHESIS_PROMPT_VERSIONS: Final = (
     GUIDED_SYNTHESIS_PROMPT_VERSION,
 )
 # Keep readers for both versions when rolling back the default for new work.
-DEFAULT_SYNTHESIS_PROMPT_VERSION = SYNTHESIS_PROMPT_VERSION
+DEFAULT_SYNTHESIS_PROMPT_VERSION = GUIDED_SYNTHESIS_PROMPT_VERSION
 
 
 async def select_ordinary_synthesis_prompt(
