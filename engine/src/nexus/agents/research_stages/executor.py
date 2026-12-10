@@ -35,6 +35,57 @@ from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearc
 from nexus.persistence.models.runtime import JobLease
 
 
+def stage_failure_code(error: Exception, *, phase: str) -> str:
+    """Persist fixed local codes, never arbitrary provider or exception text."""
+    from nexus.paper.research_failure import PRECLAIM_CODES
+
+    if type(error) not in {ValueError, ProtocolRejected}:
+        return "RESEARCH_FAILURE_UNCLASSIFIED"
+    code = str(error)
+    if code in PRECLAIM_CODES | {
+        "DURABLE_SEC_SDK_FENCE_UNSUPPORTED",
+        "RESEARCH_BUDGET_SEND_REFUSED",
+        "PLATFORM_PROFILE_INVALID",
+        "PLATFORM_WIRE_CHANGED",
+        "PLATFORM_COMPACT_INSTRUCTIONS_REQUIRED",
+        "PLATFORM_ALLOCATION_CHANGED",
+        "COMPARISON_INPUT_CHANGED",
+        "PLATFORM_CAPACITY_ENVELOPE_CHANGED",
+        "PLATFORM_INPUT_TOO_LARGE",
+        "PLATFORM_PRIOR_USAGE_INVALID",
+        "PLATFORM_OUTPUT_EXHAUSTED",
+        "PLATFORM_STAGE_INVALID",
+        "PLATFORM_NATIVE_REQUEST_REQUIRED",
+    }:
+        return code
+    if (
+        type(error) is ProtocolRejected
+        and phase == "authorization"
+        and code
+        in {
+            "ORIGIN_STOPPED_OR_UNAVAILABLE",
+            "MONITOR_ORIGINAL_OCCUPANCY_BLOCKED",
+            "STAGED_BINDING_MISSING",
+            "STAGED_JOB_BINDING_INVALID",
+            "ALREADY_AUTHORIZED",
+            "PLATFORM_NATIVE_EXECUTION_REQUIRED",
+            "SINGLE_SOL_GRANT_BLOCKED",
+            "SINGLE_SOL_SUCCESSOR_HISTORY_BLOCKED",
+            "STOPPED_OR_DEADLINE",
+            "FORMAL_SUCCESSOR_HISTORY_BLOCKED",
+            "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN",
+            "SEC_RESEARCH_PERMISSION_INVALID",
+            "SEC_RESEARCH_PERMISSION_BUSY",
+            "PRICING_EXPIRED",
+            "PLATFORM_AUTHORIZATION_BINDING_INVALID",
+            "HOST_READ_PROBE_STATE_INVALID",
+            "MANUAL_HOST_NOT_READY",
+        }
+    ):
+        return code
+    return "RESEARCH_FAILURE_UNCLASSIFIED"
+
+
 class StagedCommitUnconfirmed(BaseException):
     """Durable outcome unknown; never enter generic Job failure/retry."""
 
@@ -540,7 +591,6 @@ async def execute_staged_claim(
         except Exception as error:
             from nexus.agents.research_stages.http_lifecycle import HttpStageFailure
             from nexus.agents.responses_stream import ResponseUsageRejected
-            from nexus.paper.research_failure import PRECLAIM_CODES
 
             stage_failure = {
                 "run_id": str(run_id),
@@ -550,26 +600,7 @@ async def execute_staged_claim(
                 "scope_id": str(scope),
                 "stage": expected_stage,
                 "failure_phase": failure_phase,
-                "failure_code": str(error)
-                if type(error) in {ValueError, ProtocolRejected}
-                and str(error)
-                in PRECLAIM_CODES
-                | {
-                    "DURABLE_SEC_SDK_FENCE_UNSUPPORTED",
-                    "RESEARCH_BUDGET_SEND_REFUSED",
-                    "PLATFORM_PROFILE_INVALID",
-                    "PLATFORM_WIRE_CHANGED",
-                    "PLATFORM_COMPACT_INSTRUCTIONS_REQUIRED",
-                    "PLATFORM_ALLOCATION_CHANGED",
-                    "COMPARISON_INPUT_CHANGED",
-                    "PLATFORM_CAPACITY_ENVELOPE_CHANGED",
-                    "PLATFORM_INPUT_TOO_LARGE",
-                    "PLATFORM_PRIOR_USAGE_INVALID",
-                    "PLATFORM_OUTPUT_EXHAUSTED",
-                    "PLATFORM_STAGE_INVALID",
-                    "PLATFORM_NATIVE_REQUEST_REQUIRED",
-                }
-                else "RESEARCH_FAILURE_UNCLASSIFIED",
+                "failure_code": stage_failure_code(error, phase=failure_phase),
                 "exception_kind": "timeout"
                 if isinstance(error, TimeoutError)
                 else "protocol_rejected"
