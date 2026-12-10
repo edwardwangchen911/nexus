@@ -108,60 +108,84 @@ async def test_prepared_orphan_monitor_proof_does_not_accept_paid_usage(
         from uuid import uuid4
 
         from nexus.agents.research_stages import proof as stage_proof
+        from nexus.paper.history_seal import terminal_proof_read_scope
+        from nexus.paper.manual_request import account_history_evidence_scope
         from nexus.paper.monitor_recovery_idle import _require_sealed_monitor_recovery_idle
         from nexus.persistence.models.paper import AgentPaperCycleRecord
+        from sqlalchemy.exc import IntegrityError
 
         async with factory.begin() as session:
             cycle = await session.get(AgentPaperCycleRecord, run.cycle_id)
             await _require_sealed_monitor_recovery_idle(
                 session, account_id=cycle.account_id, now=now, synthesis_run_id=run.id
             )
-            members = (
-                await session.execute(
-                    text(
-                        "SELECT run_id,job_id FROM research_stage_route "
-                        "WHERE scope_id=:scope AND kind='formal'"
-                    ),
-                    {"scope": run.cycle_id},
-                )
-            ).all()
-            assert len(members) == 3
-            for member in members:
-                options = dict(
-                    run_id=member.run_id,
-                    now=now,
-                    expected_owner=(run.cycle_id, "formal"),
-                    expected_job_id=member.job_id,
-                )
-                original = await stage_proof.read_terminal_proof(session, **options)
-                restricted = await stage_proof._read_terminal_proof(
-                    session, **options, monitor_execution_account=cycle.account_id
-                )
-                assert restricted == original and restricted.cleanup_confirmed
-                with pytest.raises(stage_proof.ProtocolRejected):
-                    await stage_proof._read_terminal_proof(
-                        session, **options, monitor_execution_account=uuid4()
+            with pytest.raises(IntegrityError):
+                async with session.begin_nested():
+                    await session.execute(
+                        text("DELETE FROM research_stage_route WHERE scope_id=:scope"),
+                        {"scope": run.cycle_id},
                     )
-
-            async def unavailable_source(*args, **kwargs):
-                raise ValueError("HISTORICAL_INVESTMENT_SOURCE_UNAVAILABLE")
-
-            with monkeypatch.context() as patch:
-                patch.setattr(stage_proof, "owner", unavailable_source)
-                with pytest.raises(ValueError, match="HISTORICAL_INVESTMENT_SOURCE_UNAVAILABLE"):
-                    await stage_proof.read_terminal_proof(session, **options)
-                assert await stage_proof._read_terminal_proof(
-                    session, **options, monitor_execution_account=cycle.account_id
-                ) == restricted
-                await _require_sealed_monitor_recovery_idle(
-                    session, account_id=cycle.account_id, now=now, synthesis_run_id=run.id
-                )
-                with pytest.raises(stage_proof.ProtocolRejected):
-                    await stage_proof._read_terminal_proof(
-                        session,
-                        **{**options, "expected_owner": (uuid4(), "formal")},
-                        monitor_execution_account=cycle.account_id,
+            with pytest.raises(IntegrityError):
+                async with session.begin_nested():
+                    await session.execute(
+                        text(
+                            "DELETE FROM agent_portfolio_synthesis_budget_reservations "
+                            "WHERE run_id=:run"
+                        ),
+                        {"run": run.id},
                     )
+            with terminal_proof_read_scope(session), account_history_evidence_scope(session):
+                members = (
+                    await session.execute(
+                        text(
+                            "SELECT run_id,job_id FROM research_stage_route "
+                            "WHERE scope_id=:scope AND kind='formal'"
+                        ),
+                        {"scope": run.cycle_id},
+                    )
+                ).all()
+                assert len(members) == 3
+                for member in members:
+                    options = dict(
+                        run_id=member.run_id,
+                        now=now,
+                        expected_owner=(run.cycle_id, "formal"),
+                        expected_job_id=member.job_id,
+                    )
+                    original = await stage_proof.read_terminal_proof(session, **options)
+                    restricted = await stage_proof._read_terminal_proof(
+                        session, **options, monitor_execution_account=cycle.account_id
+                    )
+                    assert restricted == original and restricted.cleanup_confirmed
+                    with pytest.raises(stage_proof.ProtocolRejected):
+                        await stage_proof._read_terminal_proof(
+                            session, **options, monitor_execution_account=uuid4()
+                        )
+
+                async def unavailable_source(*args, **kwargs):
+                    raise ValueError("HISTORICAL_INVESTMENT_SOURCE_UNAVAILABLE")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(stage_proof, "owner", unavailable_source)
+                    with pytest.raises(
+                        ValueError, match="HISTORICAL_INVESTMENT_SOURCE_UNAVAILABLE"
+                    ):
+                        await stage_proof.read_terminal_proof(session, **options)
+                    assert (
+                        await stage_proof._read_terminal_proof(
+                            session, **options, monitor_execution_account=cycle.account_id
+                        )
+                        == restricted
+                    )
+                    await _require_sealed_monitor_recovery_idle(
+                        session, account_id=cycle.account_id, now=now, synthesis_run_id=run.id
+                    )
+                    with pytest.raises(stage_proof.ProtocolRejected):
+                        await stage_proof._read_terminal_proof(
+                            session,
+                            **{**options, "expected_owner": (uuid4(), "formal")},
+                            monitor_execution_account=cycle.account_id,
+                        )
         # A committed authorization of another schema cannot disappear behind a filter.
         async with factory.begin() as session:
             await append_audit_event(
