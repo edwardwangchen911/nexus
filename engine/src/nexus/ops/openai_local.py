@@ -20,7 +20,7 @@ from uuid import UUID
 import httpx
 from dotenv import dotenv_values
 from openai import AsyncOpenAI
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
 
 from nexus.agents import codex_token_budget
@@ -668,6 +668,7 @@ def main() -> int:
         "action",
         choices=(
             "setup",
+            "register-portfolio-synthesis-prompt",
             "save-key",
             "prepare-tokenizer",
             "status",
@@ -939,6 +940,9 @@ def main() -> int:
             return 0
         if not (root / "engine/pyproject.toml").is_file():
             raise ValueError("OPENAI_REPOSITORY_ROOT_REQUIRED")
+        if args.action == "register-portfolio-synthesis-prompt":
+            print(json.dumps(asyncio.run(_register_portfolio_synthesis_prompt(root))))
+            return 0
         if args.action == "save-key":
             if args.backend != "responses" or args.skip_key:
                 raise ValueError("OPENAI_KEY_SAVE_ARGUMENT_INVALID")
@@ -1163,6 +1167,38 @@ def main() -> int:
                 code = "OPENAI_KEY_SAVE_FAILED"
         print(json.dumps({"status": "blocked", "code": code, "execution_locked": True}))
         return 1
+
+
+async def _register_portfolio_synthesis_prompt(root: Path) -> dict[str, object]:
+    from nexus.agents.portfolio_synthesis_prompts import register_guided_synthesis_prompt
+    from nexus.ops.agent_paper_loop import load_local_host_environment
+    from nexus.ops.agent_paper_once import _validate_local_database
+    from nexus.ops.local_stack import _validate_local_env
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+
+    env_file = _validate_local_env(root, root / "infra/.env.local")
+    environment = load_local_host_environment(root, {}, env_file=env_file)
+    settings = EngineSettings.model_validate(
+        {
+            "DATABASE_URL": environment["DATABASE_URL"],
+            "OPENAI_API_KEY": None,
+            "AGENT_RUNTIME_MODE": "fixture",
+        }
+    )
+    _validate_local_database(settings.database_url)
+    factory = session_factory(settings)
+    try:
+        async with factory.begin() as session:
+            await session.execute(text("SET LOCAL lock_timeout='1s'"))
+            await session.execute(text("LOCK TABLE alembic_version IN SHARE MODE NOWAIT"))
+            if await session.scalar(text("SELECT version_num FROM alembic_version")) != (
+                CURRENT_MIGRATION_HEAD
+            ):
+                raise ValueError("OPENAI_PROMPT_REGISTRATION_SCHEMA_INVALID")
+            result = await register_guided_synthesis_prompt(session)
+        return {"status": "registered", **result, "model_requests": 0, "execution_locked": True}
+    finally:
+        await factory.kw["bind"].dispose()
 
 
 if __name__ == "__main__":

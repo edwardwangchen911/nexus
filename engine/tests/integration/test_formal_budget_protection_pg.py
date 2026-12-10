@@ -29,7 +29,9 @@ def controlled_clock(session, monkeypatch, now):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damage", [None, "context", "synthesis", "nonterminal_usage"])
+@pytest.mark.parametrize(
+    "damage", [None, "context", "synthesis", "nonterminal_usage", "prompt_rollover"]
+)
 async def test_normal_three_research_and_full_synthesis_convert_their_own_f_once(
     migrated_database_url,
     monkeypatch,
@@ -92,6 +94,29 @@ async def test_normal_three_research_and_full_synthesis_convert_their_own_f_once
             now=now.replace(hour=13, minute=0),
         )
         applied.append(binding.id)
+        if damage == "prompt_rollover":
+            from nexus.agents import portfolio_synthesis_prompts
+
+            new_version = portfolio_synthesis_prompts.GUIDED_SYNTHESIS_PROMPT_VERSION
+            monkeypatch.setattr(
+                portfolio_synthesis_prompts, "DEFAULT_SYNTHESIS_PROMPT_VERSION", new_version
+            )
+            later_content = "A newly registered version for work without an existing ticket."
+            original_add(
+                session,
+                AgentPromptVersionRecord(
+                    role="portfolio_decision",
+                    version=new_version,
+                    content=later_content,
+                    content_hash=sha256(later_content.encode()).hexdigest(),
+                    created_at=now.replace(hour=13, minute=30),
+                ),
+            )
+            await session.flush()
+            selected = await portfolio_synthesis_prompts.select_ordinary_synthesis_prompt(
+                session, as_of=now
+            )
+            assert selected is not None and selected.version == new_version
         await reserve_schwab_agent_paper_trigger(
             session,
             account_id=kwargs["authority"].account_id,
@@ -184,7 +209,12 @@ async def test_normal_three_research_and_full_synthesis_convert_their_own_f_once
             assert demand.future_usd == 0
             assert admitted.run.cycle_id == args["cycle_id"]
             assert len(tuple(await session.scalars(select(AgentDailyBudgetReservationRecord)))) == 3
-            if damage is not None:
+            if damage == "prompt_rollover":
+                assert (
+                    admitted.run.frozen_input["prompt_version"]
+                    == "portfolio-management-synthesis-v1"
+                )
+            elif damage is not None:
                 if damage == "synthesis":
                     table = "agent_portfolio_synthesis_runs"
                     mutation = (
