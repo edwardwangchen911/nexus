@@ -104,7 +104,7 @@ async def test_new_shared_budget_owner_reuses_the_first_native_routine_scope(
     from nexus.paper.research_request import database_now
     from nexus.paper.routine_budget import remaining, scope
 
-    factory, settings, store, request_id, member, _, _ = await prepared_owner(
+    factory, settings, store, request_id, member, call, offer = await prepared_owner(
         migrated_database_url, tmp_path, monkeypatch, routine=True
     )
     sent, _ = legacy.install_sol_http(monkeypatch, store)
@@ -133,6 +133,24 @@ async def test_new_shared_budget_owner_reuses_the_first_native_routine_scope(
             assert len(left) == 5 and not credits
             state, reserved, settled = await hold(db, member.run_id)
             assert state == "settled" and 0 < settled <= reserved
+
+        same_request = await call(
+            "start-single-sol",
+            "--instrument-id",
+            str(member.instrument_id),
+            "--idempotency-key",
+            "lifecycle-v5",
+            "--expected-intent-hash",
+            offer.intent_hash,
+            "--admission-policy",
+            "shared-budget",
+        )
+        assert same_request.request_id == request_id and same_request.status == "completed"
+        assert sent == ["research", "critique", "synthesis"]
+        async with factory.begin() as db:
+            assert (
+                await db.scalar(text("SELECT count(*) FROM agent_daily_budget_reservations")) == 1
+            )
 
         import asyncio
 
@@ -399,3 +417,112 @@ async def test_late_history_refuses_next_stage_but_retains_observation_and_clean
         assert sent == ["research"]
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stage_index", "fault"), [(0, "wrong_run"), (1, "utc_rollover"), (2, "wrong_run")]
+)
+async def test_routine_dispatch_rechecks_original_owner_at_each_stage(
+    migrated_database_url, tmp_path, monkeypatch, stage_index, fault
+):
+    from uuid import uuid4
+
+    from nexus.agents.research_stages.protocol import StagedProtocol
+    from nexus.paper import single_sol_research
+
+    factory, settings, store, _, member, _, _ = await prepared_owner(
+        migrated_database_url, tmp_path, monkeypatch, routine=True
+    )
+    sent, _ = legacy.install_sol_http(monkeypatch, store)
+    authorize = StagedProtocol._authorize
+    recheck = single_sol_research.recheck_single_sol
+    database_now = single_sol_research.database_now
+    refusal = []
+
+    async def corrupt_stage_binding(protocol, claim, **kwargs):
+        if len(sent) != stage_index:
+            return await authorize(protocol, claim, **kwargs)
+
+        async def recheck_fault(db, settings, row, *, run_id, cleanup_deadline):
+            async def next_utc_day(db):
+                return await database_now(db) + timedelta(days=1)
+
+            with monkeypatch.context() as scoped:
+                if fault == "utc_rollover":
+                    scoped.setattr(single_sol_research, "database_now", next_utc_day)
+                try:
+                    return await recheck(
+                        db,
+                        settings,
+                        row,
+                        run_id=uuid4() if fault == "wrong_run" else run_id,
+                        cleanup_deadline=cleanup_deadline,
+                    )
+                except ValueError as error:
+                    refusal.append(str(error))
+                    raise
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(single_sol_research, "recheck_single_sol", recheck_fault)
+            return await authorize(protocol, claim, **kwargs)
+
+    monkeypatch.setattr(StagedProtocol, "_authorize", corrupt_stage_binding)
+    try:
+        assert await worker.run_agent_worker_once(
+            settings, job_ids=(member.job_id,), formal_stage_capacity=True
+        )
+        assert sent == ["research", "critique"][:stage_index]
+        assert refusal == [
+            "SINGLE_SOL_BUDGET_WINDOW_CLOSED"
+            if fault == "utc_rollover"
+            else "SINGLE_SOL_REQUEST_BINDING_INVALID"
+        ]
+        async with factory.begin() as db:
+            assert (
+                await db.scalar(text("SELECT count(*) FROM research_stage_authorization"))
+                == stage_index
+            )
+            assert await db.scalar(text("SELECT count(*) FROM routine_budget_credits")) == 0
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_routine_v5_owner_migration_preserves_the_rest_of_the_manifest_guard(
+    temporary_database_url,
+    monkeypatch,
+):
+    import asyncio
+    from importlib import import_module
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    migration = import_module("engine.alembic.versions.0153_routine_shared_sol_owner")
+    config = Config("engine/alembic.ini")
+    monkeypatch.setenv("DATABASE_URL", temporary_database_url)
+    engine = create_async_engine(temporary_database_url)
+
+    async def definition():
+        async with engine.connect() as db:
+            return await db.scalar(
+                text(
+                    "SELECT pg_get_functiondef("
+                    "'public.nexus_research_manifest_complete()'::regprocedure)"
+                )
+            )
+
+    try:
+        await asyncio.to_thread(command.upgrade, config, "0152_sec_saved_bucket_index")
+        previous = await definition()
+        await asyncio.to_thread(command.upgrade, config, "head")
+        assert previous.count(migration._V5_OWNER) == 1
+        assert await definition() == previous.replace(
+            migration._V5_OWNER, migration._ROUTINE_OWNER, 1
+        )
+        await asyncio.to_thread(command.downgrade, config, "0152_sec_saved_bucket_index")
+        assert await definition() == previous
+    finally:
+        await engine.dispose()
