@@ -1,4 +1,4 @@
-"""Normal daily native sends honor pause when only legacy typed SEC input is frozen."""
+"""Normal typed daily SEC work preserves pause and reads exact consumption proof."""
 
 import argparse
 import json
@@ -44,8 +44,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pause", [True, False], ids=["pause", "complete"])
 async def test_oldtyped_daily_normal_sol_pause_after_first_stage(
-    migrated_database_url, monkeypatch, tmp_path
+    migrated_database_url, monkeypatch, tmp_path, pause
 ):
     from helpers import disclosure_observations as reader
 
@@ -356,6 +357,28 @@ async def test_oldtyped_daily_normal_sol_pause_after_first_stage(
                                 for item in frozen["trigger_checks"]
                             ],
                         }
+            elif payload["stage"] == "critique" and not pause:
+                for role in body["roles"]:
+                    role["vote"] = "support"
+                    role["daily_pending_review"] = {
+                        "proposal_hash": payload["daily_pending_proposal"]["content_hash"],
+                        "decision": "accepted",
+                        "rationale": "Verified the original filing and the frozen daily judgment.",
+                        "citations": [citation],
+                    }
+            elif payload["stage"] == "synthesis" and not pause:
+                body["daily_pending_adoption_hash"] = payload["daily_pending_proposal"][
+                    "content_hash"
+                ]
+                assessment = body["synthesis_assessment"]
+                assessment.update(review_conclusion="sufficient", uncertainties=[])
+                for review in assessment["reviews"]:
+                    review.update(
+                        resolved=True,
+                        missing_evidence=[],
+                        prevented_conclusion=None,
+                        rationale="The frozen sources support retaining the recorded conclusions.",
+                    )
 
         calls, _ = install_sol_http(monkeypatch, store, model_response=model_response)
         normal_mock = httpx.MockTransport.handle_async_request
@@ -387,11 +410,83 @@ async def test_oldtyped_daily_normal_sol_pause_after_first_stage(
                     )
                 paused.append(ticket)
 
-        monkeypatch.setattr(StagedProtocol, "cleanup", pause_after_cleanup)
+        if pause:
+            monkeypatch.setattr(StagedProtocol, "cleanup", pause_after_cleanup)
         selected = next(job for job in jobs if job.payload["run_id"] == str(target.id))
         assert await synchronized_worker(
             settings, job_ids=(selected.id,), formal_stage_capacity=True
         )
+        if not pause:
+            from uuid import uuid4
+
+            from nexus.api.auth import VerifiedServiceActor
+            from nexus.api.routes.research import get_research_run
+            from nexus.monitoring.reconciliation import reconcile_account_results
+            from nexus.persistence.models.monitoring import MonitorDailyEventReceipt
+
+            assert calls == seen == ["research", "critique", "synthesis"]
+            async with factory() as db:
+                child = await db.get(AgentResearchRunRecord, target.id)
+                assert child.status == "completed"
+                assert not tuple(await db.scalars(select(MonitorDailyEventReceipt)))
+                actor = VerifiedServiceActor("typed-daily-review-test", uuid4(), "local-test")
+                response = await get_research_run(
+                    child.id,
+                    daily_sec_review_view="1",
+                    bound_daily_sec_review_view="1",
+                    actor=actor,
+                    session=db,
+                )
+                data = json.loads(bytes(response.body))["data"]
+                assert data["status"] == "completed", data["abstention_reason"]
+                assert data["intent"] is not None, data["abstention_reason"]
+                assert data["intent"]["daily_pending_proposal"] is not None
+                reviews = data["daily_sec_reviews"]
+                assert reviews is not None
+                assert len(reviews) == len(frozen["trigger_checks"])
+                assert {item["event_key"] for item in reviews} == {
+                    item["event_key"] for item in frozen["trigger_checks"]
+                }
+                assert {
+                    (item["judgment"], item["receipt_status"], item["receipt_at"])
+                    for item in reviews
+                } == {("addressed", "not_recorded", None)}
+
+            async with factory.begin() as db:
+                now = await db.scalar(select(func.clock_timestamp()))
+                result = await reconcile_account_results(
+                    db,
+                    account_id=pointer.account_id,
+                    instrument_ids=(target.instrument_id,),
+                    now=now,
+                )
+                assert result["unverified"] == 0
+            async with factory.begin() as db:
+                proof = {
+                    row.event_key: row for row in await db.scalars(select(MonitorDailyEventReceipt))
+                }
+                assert set(proof) == {item["event_key"] for item in reviews}
+                response = await get_research_run(
+                    child.id,
+                    daily_sec_review_view="1",
+                    bound_daily_sec_review_view="1",
+                    actor=actor,
+                    session=db,
+                )
+                rendered = json.loads(bytes(response.body))["data"]["daily_sec_reviews"]
+                for item in rendered:
+                    assert (item["judgment"], item["receipt_status"]) == ("addressed", "recorded")
+                    assert (
+                        datetime.fromisoformat(item["receipt_at"])
+                        == proof[item["event_key"]].observed_at
+                    )
+                old_client = await get_research_run(
+                    child.id, daily_sec_review_view="1", actor=actor, session=db
+                )
+                assert json.loads(bytes(old_client.body))["data"]["daily_sec_reviews"] is None
+                assert await db.scalar(select(func.count()).select_from(OutboxEvent)) == notices
+            return
+
         assert len(paused) == 1
         assert calls == seen == ["research"]
         assert not await synchronized_worker(

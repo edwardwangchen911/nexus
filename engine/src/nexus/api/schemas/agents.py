@@ -160,7 +160,7 @@ class ResearchRunResponse(_StrictAgentSchema):
     daily_monitoring_gap: DailyEventGap | None = None
     daily_monitoring_partition: DailyMonitoringPartitionView | None = None
     daily_sec_input_gap: DailySecInputGap | None = None
-    daily_sec_reviews: tuple[DailySecReviewItem, ...] | None = Field(default=None, max_length=32)
+    daily_sec_reviews: tuple[DailySecReviewItem, ...] | None = Field(default=None, max_length=64)
     inputs: "ResearchInputsSummary | None" = None
 
 

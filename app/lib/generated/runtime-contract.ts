@@ -16250,7 +16250,7 @@ export const runtimeContractSchemas = {
             "items": {
               "$ref": "#/components/schemas/DailySecReviewItem"
             },
-            "maxItems": 32,
+            "maxItems": 64,
             "type": "array"
           },
           {
