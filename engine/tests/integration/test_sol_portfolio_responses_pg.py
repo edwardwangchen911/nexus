@@ -68,9 +68,17 @@ async def test_guided_prompt_uses_normal_native_portfolio_lifecycle(
     from hashlib import sha256
     from pathlib import Path
 
+    from integration.test_portfolio_synthesis_persistence_pg import (
+        fixture_synthesis_prompt_publication,
+    )
     from nexus.agents import portfolio_synthesis_prompts
+    from nexus.agents.platform_portfolio import compile_request, read_receipt, wire_digest
     from nexus.paper import agent_cycle
-    from nexus.persistence.models.agents import AgentPromptVersionRecord
+    from nexus.persistence.models.agents import (
+        AgentModelConfigRecord,
+        AgentPortfolioSynthesisBudgetReservationRecord,
+        AgentPromptVersionRecord,
+    )
 
     version = portfolio_synthesis_prompts.GUIDED_SYNTHESIS_PROMPT_VERSION
     original = agent_cycle.resume_schwab_agent_paper_cycle
@@ -80,22 +88,42 @@ async def test_guided_prompt_uses_normal_native_portfolio_lifecycle(
 
     async def publish_before_admission(session, **kwargs):
         if kwargs["idempotency_key"] == "sol-formal-portfolio-admit":
-            session.add(
-                AgentPromptVersionRecord(
-                    role="portfolio_decision",
-                    version=version,
-                    content=content,
-                    content_hash=sha256(content.encode()).hexdigest(),
-                    created_at=kwargs["now"],
-                )
+            row = AgentPromptVersionRecord(
+                role="portfolio_decision",
+                version=version,
+                content=content,
+                content_hash=sha256(content.encode()).hexdigest(),
+                created_at=kwargs["now"],
             )
+            session.add(row)
             await session.flush()
+            await fixture_synthesis_prompt_publication(session, row, row.created_at)
         return await original(session, **kwargs)
 
     async def complete(*args):
-        portfolio = args[2]
+        factory, _, portfolio, job, *_ = args
         assert portfolio.frozen_input["prompt_version"] == version
         assert portfolio.prompt_hash == sha256(content.encode()).hexdigest()
+        async with factory() as session:
+            model = await session.get(AgentModelConfigRecord, portfolio.model_config_id)
+            assert model is not None
+            prepared = await read_receipt(session, job.id, "prepared")
+            hold = await session.scalar(
+                select(AgentPortfolioSynthesisBudgetReservationRecord).where(
+                    AgentPortfolioSynthesisBudgetReservationRecord.run_id == portfolio.id
+                )
+            )
+            wire = compile_request(
+                model,
+                {
+                    "input_hash": portfolio.input_hash,
+                    "instructions": content,
+                    "frozen_input": portfolio.frozen_input,
+                },
+            )
+            assert prepared is not None and prepared["body_hash"] == wire_digest(wire)
+            assert hold is not None and hold.state == "reserved"
+            assert hold.reserved_usd == model.worst_case_cost_usd
         await _run_native_portfolio_http(*args)
 
     monkeypatch.setattr(agent_cycle, "resume_schwab_agent_paper_cycle", publish_before_admission)

@@ -1170,7 +1170,10 @@ def main() -> int:
 
 
 async def _register_portfolio_synthesis_prompt(root: Path) -> dict[str, object]:
-    from nexus.agents.portfolio_synthesis_prompts import register_guided_synthesis_prompt
+    from nexus.agents.portfolio_synthesis_prompts import (
+        confirm_guided_synthesis_prompt,
+        register_guided_synthesis_prompt,
+    )
     from nexus.ops.agent_paper_loop import load_local_host_environment
     from nexus.ops.agent_paper_once import _validate_local_database
     from nexus.ops.local_stack import _validate_local_env
@@ -1196,7 +1199,21 @@ async def _register_portfolio_synthesis_prompt(root: Path) -> dict[str, object]:
             ):
                 raise ValueError("OPENAI_PROMPT_REGISTRATION_SCHEMA_INVALID")
             result = await register_guided_synthesis_prompt(session)
-        return {"status": "registered", **result, "model_requests": 0, "execution_locked": True}
+        async with factory.begin() as session:
+            await session.execute(text("SET LOCAL lock_timeout='1s'"))
+            await session.execute(text("LOCK TABLE alembic_version IN SHARE MODE NOWAIT"))
+            if await session.scalar(text("SELECT version_num FROM alembic_version")) != (
+                CURRENT_MIGRATION_HEAD
+            ):
+                raise ValueError("OPENAI_PROMPT_REGISTRATION_SCHEMA_INVALID")
+            available = await confirm_guided_synthesis_prompt(session)
+        return {
+            "status": "registered",
+            **result,
+            "available_at": available.isoformat(),
+            "model_requests": 0,
+            "execution_locked": True,
+        }
     finally:
         await factory.kw["bind"].dispose()
 

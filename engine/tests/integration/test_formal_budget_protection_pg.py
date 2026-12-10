@@ -102,27 +102,27 @@ async def test_normal_three_research_and_full_synthesis_convert_their_own_f_once
                 portfolio_synthesis_prompts, "DEFAULT_SYNTHESIS_PROMPT_VERSION", new_version
             )
             later_content = "A newly registered version for work without an existing ticket."
-            original_add(
-                session,
-                AgentPromptVersionRecord(
-                    role="portfolio_decision",
-                    version=new_version,
-                    content=later_content,
-                    content_hash=sha256(later_content.encode()).hexdigest(),
-                    created_at=now.replace(hour=13, minute=30),
-                ),
+            row = AgentPromptVersionRecord(
+                role="portfolio_decision",
+                version=new_version,
+                content=later_content,
+                content_hash="0" * 64,
+                created_at=now.replace(hour=13, minute=30),
             )
+            original_add(session, row)
             await session.flush()
-            selected = await portfolio_synthesis_prompts.select_ordinary_synthesis_prompt(
-                session, as_of=now
-            )
-            assert selected is not None and selected.version == new_version
+            await seed_module.fixture_synthesis_prompt_publication(session, row, row.created_at)
+            with pytest.raises(ValueError, match="PORTFOLIO_SYNTHESIS_PROMPT_INVALID"):
+                await portfolio_synthesis_prompts.select_ordinary_synthesis_prompt(
+                    session, as_of=now
+                )
         await reserve_schwab_agent_paper_trigger(
             session,
             account_id=kwargs["authority"].account_id,
             candidate_batch_id=kwargs["candidate_batch_id"],
             client_idempotency_key="protected-normal",
             now=now,
+            require_synthesis_prompt=True,
         )
         with pytest.raises(ValueError, match="FORMAL_BUDGET_SLOT_ALREADY_CLAIMED"):
             await apply_protection(
