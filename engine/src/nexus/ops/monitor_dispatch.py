@@ -247,6 +247,7 @@ async def dispatch_configured_once(
     environment: dict[str, str] | None = None,
     prepare_materials_only: bool = False,
     refresh_not_after: datetime | None = None,
+    managed_attempt: UUID | None = None,
 ) -> dict[str, object]:
     """Persist a bounded eligibility check, then consume only the original native Job.
 
@@ -468,6 +469,7 @@ async def dispatch_configured_once(
                         environment=environment or {},
                         repo_root=repo_root,
                         only_instrument=instrument_id,
+                        managed_attempt=managed_attempt,
                     )
                     status = observation["status"]
                     stale = await record_dispatch(
@@ -527,6 +529,7 @@ async def dispatch_host_once(
     env_file: Path | None = None,
     prepared_market_open_at: datetime | None = None,
     prepare_materials_only: bool = False,
+    managed_attempt: UUID | None = None,
 ) -> dict[str, object]:
     from nexus.agents.research_maintenance import require_research_open
 
@@ -624,6 +627,7 @@ async def dispatch_host_once(
         environment=private_context,
         prepare_materials_only=prepare_materials_only,
         refresh_not_after=refresh_not_after,
+        managed_attempt=managed_attempt,
     )
 
 

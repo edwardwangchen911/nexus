@@ -717,6 +717,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-model-config-id")
     parser.add_argument("--record-original-nvda-proof")
     parser.add_argument("--monitor-research-exit-attempt-id")
+    parser.add_argument("--quiesce-sec-capture-id")
     args = parser.parse_args(argv)
     if (
         (
@@ -725,6 +726,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         or (args.acknowledge_unconfirmed and args.action != "stop")
         or (args.resume_research_only and args.action != "start")
+        or (
+            args.quiesce_sec_capture_id is not None
+            and args.monitor_research_exit_attempt_id is None
+        )
         or (
             args.monitor_research_exit_attempt_id is not None
             and (
@@ -780,6 +785,11 @@ def main(argv: list[str] | None = None) -> int:
                             args.monitor_research_exit_attempt_id,
                         ]
                         if args.monitor_research_exit_attempt_id is not None
+                        else []
+                    ),
+                    *(
+                        ["--quiesce-sec-capture-id", args.quiesce_sec_capture_id]
+                        if args.quiesce_sec_capture_id is not None
                         else []
                     ),
                 ],

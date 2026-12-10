@@ -108,7 +108,12 @@ def test_reuse_budget_covers_default_host_preparation_and_scan():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure_point,failure_code",
-    [("scope", "TIMEOUT"), ("claim", "VALIDATION_REJECTED"), ("cleanup", "OS_ERROR")],
+    [
+        ("scope", "TIMEOUT"),
+        ("claim", "VALIDATION_REJECTED"),
+        ("receipt", "TIMEOUT"),
+        ("cleanup", "OS_ERROR"),
+    ],
 )
 async def test_refresh_reports_the_fixed_failure_point(
     tmp_path, monkeypatch, capsys, failure_point, failure_code
@@ -123,7 +128,7 @@ async def test_refresh_reports_the_fixed_failure_point(
         object_store_endpoint="http://127.0.0.1:9000",
     )
     secret = "private-provider-canary"
-    instrument, identity, capture = uuid4(), uuid4(), uuid4()
+    instrument, identity, capture, operation = uuid4(), uuid4(), uuid4(), uuid4()
     receipts = []
 
     async def dispose():
@@ -149,6 +154,7 @@ async def test_refresh_reports_the_fixed_failure_point(
             raise ValueError(secret)
         return {
             "archive_dir": str(tmp_path / "archive"),
+            "operation_id": str(operation),
             "identity_snapshot_id": str(identity),
             "issuer_cik": "0000320193",
         }
@@ -157,6 +163,8 @@ async def test_refresh_reports_the_fixed_failure_point(
         return {"snapshot_id": str(capture), "provider_requests": 2}
 
     async def read_capture(*_args, **_kwargs):
+        if failure_point == "receipt":
+            raise TimeoutError(secret)
         return (
             SimpleNamespace(id=capture, revision="test-hash"),
             SimpleNamespace(
@@ -192,17 +200,22 @@ async def test_refresh_reports_the_fixed_failure_point(
         assert receipts == [(refresh.RESULT, "refreshed", 2)]
     else:
         result = await action
-        assert result["status"] == "unknown"
-        assert result["provider_requests"] == (None if failure_point == "scope" else 0)
+        assert result["status"] == ("blocked" if failure_point == "receipt" else "unknown")
+        assert result["provider_requests"] == (0 if failure_point == "claim" else None)
         assert result["model_requests"] == 0 and result["job_created"] is False
         assert result["execution_locked"] is True
     observed = capsys.readouterr()
     assert secret not in observed.out + observed.err
-    assert [json.loads(line) for line in observed.err.splitlines()] == [
-        {
-            "event": "research.monitor.disclosure_refresh_failed",
-            "scheduled_at": bucket.isoformat(),
-            "failure_point": failure_point,
-            "failure_code": failure_code,
-        }
-    ]
+    (failure,) = (json.loads(line) for line in observed.err.splitlines())
+    if failure_point == "receipt":
+        assert failure.pop("operation_id") == str(operation)
+        assert failure.pop("receipt_phase") == "originals"
+        for field in ("receipt_account_turn_ms", "receipt_db_clock_ms", "receipt_phase_elapsed_ms"):
+            assert failure.pop(field) >= 0
+        assert receipts == [(refresh.RESULT, "failed", None)]
+    assert failure == {
+        "event": "research.monitor.disclosure_refresh_failed",
+        "scheduled_at": bucket.isoformat(),
+        "failure_point": failure_point,
+        "failure_code": failure_code,
+    }

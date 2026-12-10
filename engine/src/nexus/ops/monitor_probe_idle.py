@@ -153,6 +153,7 @@ async def require_monitor_probe_idle(
     *,
     continuation_repo_root: Path | None = None,
     accept_historical_capture_close: bool = False,
+    accept_quiesced_captures: bool = False,
 ) -> dict[str, object] | None:
     acknowledged = None
     if accept_historical_capture_close:
@@ -220,8 +221,19 @@ async def require_monitor_probe_idle(
         ):
             raise ValueError(INVALID)
     reviewed: dict[str, str] = {}
-    for events in by_disclosure.values():
+    quiesced: frozenset[str] = frozenset()
+    if accept_quiesced_captures:
+        from nexus.paper.sec_capture_quiescence import quiesced_operations, read_quiescence
+
+        quiesced = await quiesced_operations(session)
+    for operation, events in by_disclosure.items():
         if len(events) == 1 and acknowledged is not None and events[0].id == acknowledged.id:
+            continue
+        if accept_quiesced_captures and operation in quiesced:
+            if len(events) != 1 or events[0].action != disclosure.CLAIM:
+                raise ValueError(INVALID)
+            if await read_quiescence(session, events[0]) is None:
+                raise ValueError(INVALID)
             continue
         if len(events) != 2:
             raise ValueError(INVALID)

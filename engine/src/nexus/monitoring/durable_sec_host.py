@@ -142,6 +142,7 @@ async def claim_refresh(
     restricted_scope: tuple[str, UUID] | None = None,
     restricted_probe_total: int | None = None,
     reviewed_closure: dict[str, object] | None = None,
+    managed_source: "ResearchOnlyState | None" = None,
 ) -> dict[str, object] | None:
     from nexus.ops.monitor_batch_prepare import _archive_root
     from nexus.ops.monitor_disclosure_refresh import (
@@ -234,6 +235,13 @@ async def claim_refresh(
             claim["restricted_probe_total"] = restricted_probe_total
             if reviewed_closure is not None:
                 claim["reviewed_legacy_closure"] = reviewed_closure
+    if managed_source is not None:
+        claim["managed_capture"] = {
+            "activation": managed_source.operation_id,
+            "worker": managed_source.worker,
+            "started_at": managed_source.started,
+            "process_version": managed_source.version,
+        }
     await append_audit_event(
         session,
         actor_id="research-monitor",

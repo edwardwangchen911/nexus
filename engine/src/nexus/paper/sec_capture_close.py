@@ -92,7 +92,12 @@ def capture_key(claim: AuditEvent) -> str:
 
 
 async def has_pending_capture(
-    session: AsyncSession, account: UUID, started: datetime, *, excluding: str | None
+    session: AsyncSession,
+    account: UUID,
+    started: datetime,
+    *,
+    excluding: str | None,
+    quiesced: tuple[str, ...] = (),
 ) -> bool:
     return (
         await session.scalar(
@@ -103,6 +108,7 @@ async def has_pending_capture(
                   AND claim.payload->>'account_id' = :account
                   AND claim.occurred_at >= :started
                   AND claim.event_hash IS DISTINCT FROM :closed_hash
+                  AND NOT (claim.event_hash = ANY(CAST(:quiesced AS text[])))
                   AND NOT EXISTS (
                       SELECT FROM audit_events result
                       WHERE result.action = 'research.monitor.disclosure_refresh_result'
@@ -112,7 +118,12 @@ async def has_pending_capture(
                   )
             )
             """),
-            {"account": str(account), "started": started, "closed_hash": excluding},
+            {
+                "account": str(account),
+                "started": started,
+                "closed_hash": excluding,
+                "quiesced": list(quiesced),
+            },
         )
         is not False
     )

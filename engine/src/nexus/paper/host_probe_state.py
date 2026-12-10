@@ -369,6 +369,7 @@ async def monitor_only_origin_hash(
     ):
         raise ValueError(INVALID)
     from nexus.paper.sec_capture_close import exact_claim, has_pending_capture, read_capture_close
+    from nexus.paper.sec_capture_quiescence import quiescences_for_origin
 
     claim = await exact_claim(session, account_id, heartbeat)
     closed_capture = None
@@ -376,11 +377,29 @@ async def monitor_only_origin_hash(
         closed_capture = await read_capture_close(
             session, claim, heartbeat, operation_id, exited_at, clean_stop_hash, now=now
         )
+    capture_quiescences = (
+        await quiescences_for_origin(session, account_id, started=heartbeat.started_at)
+        if source_is_research and exited_at is not None and clean_stop_hash is None
+        else ()
+    )
+    for original, close in capture_quiescences:
+        evidence = close.payload.get("evidence")
+        if (
+            not isinstance(evidence, dict)
+            or exited_at is None
+            or original.occurred_at > exited_at
+            or close.occurred_at <= exited_at
+            or evidence.get("source_attempt") != str(operation_id)
+            or evidence.get("exit_at") != exited_at.astimezone(UTC).isoformat()
+            or evidence.get("source_seal") != source_seal
+        ):
+            raise ValueError(INVALID)
     outstanding_capture = await has_pending_capture(
         session,
         account_id,
         heartbeat.started_at,
         excluding=claim.event_hash if closed_capture is not None and claim else None,
+        quiesced=tuple(original.event_hash for original, _ in capture_quiescences),
     )
     if (
         outstanding_capture is not False
@@ -396,6 +415,11 @@ async def monitor_only_origin_hash(
         {
             "denial": state.model_dump(mode="json"),
             "last_heartbeat": heartbeat.seen_at.astimezone(UTC).isoformat(),
+            **(
+                {"capture_quiescences": [close.event_hash for _, close in capture_quiescences]}
+                if capture_quiescences
+                else {}
+            ),
             **(
                 {
                     "capture_close": {
@@ -648,7 +672,7 @@ async def inspect_monitor_synthesis_successor(
     return digest, seal, hold
 
 
-async def require_host_admitting(session: AsyncSession, account_id: UUID) -> None:
+async def require_host_admitting(session: AsyncSession, account_id: UUID) -> ProbeState | None:
     """Caller holds the same account lock as publication, or is a read-only projection."""
     isolation, readonly = (
         await session.execute(
@@ -667,6 +691,7 @@ async def require_host_admitting(session: AsyncSession, account_id: UUID) -> Non
         raise ValueError(PAUSED)
     if isinstance(state, ResearchOnlyState):
         await verify_research_only_binding(session, state)
+    return state
 
 
 async def require_host_send(

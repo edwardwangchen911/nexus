@@ -3318,6 +3318,8 @@ async def run_local_agent_paper_loop(
             async def prepare_monitor(scheduled_at: datetime) -> object:
                 nonlocal monitor_scan_bucket
                 monitor_scan_bucket = scheduled_at
+                if verify_research_activation is not None:
+                    await asyncio.to_thread(verify_research_activation)
                 return await refresh_host_observations(
                     settings,
                     account_id=account_id,
@@ -3325,6 +3327,7 @@ async def run_local_agent_paper_loop(
                     scheduled_at=scheduled_at,
                     repo_root=repo_root,
                     env_file=env_file,
+                    managed_attempt=research_operation_id,
                 )
 
             async def prepare_first_bucket(scheduled_at: datetime, observations: object) -> None:
@@ -3487,14 +3490,27 @@ async def run_local_agent_paper_loop(
                 action: AgentPaperLoopAction, snapshot: AgentPaperLoopSnapshot
             ) -> AgentPaperLoopAction | None:
                 nonlocal host_prepared_market_open_at
-                result = await execute_agent_paper_loop_action(
-                    settings,
-                    account_id=account_id,
-                    repo_root=repo_root,
-                    action=action,
-                    snapshot=snapshot,
-                    **({"env_file": env_file} if env_file is not None else {}),
-                )
+                if research_operation_id is not None:
+                    assert verify_research_activation is not None
+                    await asyncio.to_thread(verify_research_activation)
+                    result = await execute_agent_paper_loop_action(
+                        settings,
+                        account_id=account_id,
+                        repo_root=repo_root,
+                        action=action,
+                        snapshot=snapshot,
+                        env_file=env_file,
+                        managed_attempt=research_operation_id,
+                    )
+                else:
+                    result = await execute_agent_paper_loop_action(
+                        settings,
+                        account_id=account_id,
+                        repo_root=repo_root,
+                        action=action,
+                        snapshot=snapshot,
+                        env_file=env_file,
+                    )
                 if action == AgentPaperLoopAction.PREPARE_INPUTS and result is None:
                     host_prepared_market_open_at = snapshot.market_open_at
                 return result
@@ -3941,6 +3957,7 @@ async def execute_agent_paper_loop_action(
     action: AgentPaperLoopAction,
     snapshot: AgentPaperLoopSnapshot,
     env_file: Path | None = None,
+    managed_attempt: UUID | None = None,
 ) -> AgentPaperLoopAction | None:
     """Execute exactly one planner-approved action through existing product services."""
     if action in {
@@ -3964,6 +3981,7 @@ async def execute_agent_paper_loop_action(
             env_file=env_file,
             prepared_market_open_at=snapshot.host_prepared_market_open_at,
             prepare_materials_only=action == AgentPaperLoopAction.PREPARE_MONITOR_MATERIALS,
+            managed_attempt=managed_attempt,
         )
         return (
             AgentPaperLoopAction.STOP_RESULT_UNKNOWN
@@ -6035,6 +6053,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-model-config-id", type=UUID)
     parser.add_argument("--record-original-nvda-proof")
     parser.add_argument("--monitor-research-exit-attempt-id", type=UUID)
+    parser.add_argument("--quiesce-sec-capture-id", type=UUID)
     parser.add_argument("--repo-root", type=Path)
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--recovery-generation")
@@ -6052,6 +6071,8 @@ def main(argv: list[str] | None = None) -> int:
         or args.record_original_nvda_proof is not None
     ):
         parser.error("--monitor-research-exit-attempt-id requires uncombined service exit")
+    if args.quiesce_sec_capture_id is not None and args.monitor_research_exit_attempt_id is None:
+        parser.error("--quiesce-sec-capture-id requires a research service exit")
     if (
         (
             args.service_exit_reconciliation is not None
@@ -6141,6 +6162,11 @@ def main(argv: list[str] | None = None) -> int:
                     project=args.service_project_name,
                     check_only=args.service_exit_reconciliation == "check",
                     **(
+                        {"quiesce_sec_capture_id": args.quiesce_sec_capture_id}
+                        if args.quiesce_sec_capture_id is not None
+                        else {}
+                    ),
+                    **(
                         {"monitor_research_exit_attempt_id": args.monitor_research_exit_attempt_id}
                         if args.monitor_research_exit_attempt_id is not None
                         else {}
@@ -6168,7 +6194,15 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, sort_keys=True))
             return (
                 0
-                if result["status"] in {"eligible_at_check", "reconciled", "already_reconciled"}
+                if result["status"]
+                in {
+                    "eligible_at_check",
+                    "reconciled",
+                    "already_reconciled",
+                    "capture_quiescence_eligible",
+                    "capture_quiesced",
+                    "original_capture_result_confirmed",
+                }
                 else 1
             )
         if args.service_recovery_check or args.service_research_only_check:

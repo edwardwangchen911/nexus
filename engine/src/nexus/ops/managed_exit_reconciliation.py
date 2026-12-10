@@ -321,12 +321,22 @@ def reconcile_managed_exit(
     target_model_config_id: UUID | None = None,
     record_original_nvda_proof: str | None = None,
     monitor_research_exit_attempt_id: UUID | None = None,
+    quiesce_sec_capture_id: UUID | None = None,
 ) -> dict[str, object]:
     """Hold both locks continuously through committed canonical inspection and proof publish."""
     from nexus.monitoring.original_occupancy import BLOCKED as ORIGINAL_OCCUPANCY_BLOCKED
     from nexus.ops.monitor_occupancy_local import DispositionResultUnknown
+    from nexus.paper.sec_capture_close import BLOCKED as CAPTURE_CLOSE_BLOCKED
 
-    allowed = _CODES | recovery._KNOWN_CODES | {ORIGINAL_OCCUPANCY_BLOCKED}
+    allowed = (
+        _CODES
+        | recovery._KNOWN_CODES
+        | {
+            ORIGINAL_OCCUPANCY_BLOCKED,
+            CAPTURE_CLOSE_BLOCKED,
+            "SEC_CAPTURE_QUIESCENCE_COMMIT_UNCONFIRMED",
+        }
+    )
     failure = _PREFIX + "UNAVAILABLE"
     recorded: dict[str, object] | None = None
 
@@ -346,6 +356,8 @@ def reconcile_managed_exit(
         if (
             type(check_only) is not bool
             or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", project) is None
+            or quiesce_sec_capture_id is not None
+            and (not research_exit or not isinstance(quiesce_sec_capture_id, UUID))
             or (
                 research_exit
                 and (
@@ -417,6 +429,51 @@ def reconcile_managed_exit(
                     recovery.require_research_bark_disabled(env_file)
                     recovery.require_monitor_replacement_process_quiescence()
                     failure = _PREFIX + "BUSINESS_BLOCKED"
+                    if quiesce_sec_capture_id is not None:
+                        from nexus.ops.quiesced_sec_capture import (
+                            quiesce_capture,
+                            require_capture_processes_quiescent,
+                        )
+
+                        old_exit = capture
+                        config = hashlib.sha256(env_file.read_bytes()).hexdigest()
+
+                        def revalidate_capture() -> None:
+                            require_capture_processes_quiescent()
+                            if hashlib.sha256(env_file.read_bytes()).hexdigest() != config:
+                                raise ValueError(CAPTURE_CLOSE_BLOCKED)
+                            recovery.require_research_bark_disabled(env_file)
+                            current_exit = helper.capture_exit(
+                                service, manager, repo_root, env_file, project
+                            )
+                            if (
+                                current_exit != old_exit
+                                or helper.monitor_replacement_exited_at(
+                                    repo_root, current_exit, research_exit=True
+                                )
+                                != source_exit_at
+                            ):
+                                raise ValueError(CAPTURE_CLOSE_BLOCKED)
+
+                        disposition = asyncio.run(
+                            quiesce_capture(
+                                settings,
+                                repo_root,
+                                quiesce_sec_capture_id,
+                                attempt=old_attempt,
+                                exited=exited_at,
+                                exit_hash=str(capture["producer"]["receipt_sha256"]),
+                                revalidate=revalidate_capture,
+                                check_only=check_only,
+                            )
+                        )
+                        return {
+                            **disposition,
+                            "execution_locked": True,
+                            "external_requests": 0,
+                            "check_only": check_only,
+                            "current_eligible": False,
+                        }
                     sealed_monitor = asyncio.run(
                         recovery.inspect_monitor_replacement(
                             settings,

@@ -204,6 +204,7 @@ async def refresh_host_observations(
     scheduled_at: datetime,
     repo_root: Path,
     env_file: Path | None = None,
+    managed_attempt: UUID | None = None,
 ) -> dict[str, object]:
     # Legacy hosts never gain a provider loop merely by loading new code.
     if (
@@ -236,6 +237,7 @@ async def refresh_host_observations(
         scheduled_at=scheduled_at,
         environment=environment,
         repo_root=repo_root,
+        managed_attempt=managed_attempt,
     )
 
 
@@ -338,6 +340,7 @@ async def refresh_configured_observations(
     environment: dict[str, str],
     repo_root: Path,
     scheduled_at: datetime | None = None,
+    managed_attempt: UUID | None = None,
 ) -> dict[str, object]:
     from nexus.domain.time import require_utc
     from nexus.monitoring.host import preparation_deadline
@@ -460,7 +463,11 @@ async def refresh_configured_observations(
                 scheduled_at=bucket,
                 environment=environment,
                 repo_root=repo_root,
-                **({"candidate_hints": candidate_hints} if source == "disclosure" else {}),
+                **(
+                    {"candidate_hints": candidate_hints, "managed_attempt": managed_attempt}
+                    if source == "disclosure"
+                    else {}
+                ),
             )
         except Exception:
             results[source] = {
@@ -709,6 +716,13 @@ async def _durable_index_with_scope(
 
 async def run(settings: EngineSettings, args: argparse.Namespace) -> dict[str, object]:
     from nexus.paper.account_transaction_turn import account_transaction_turn
+
+    if args.action in {"observe", "collect-durable-sec-index", "import-durable-sec-index"}:
+        from nexus.ops.managed_exit_reconciliation import _load_service
+
+        root = getattr(args, "repo_root", Path.cwd())
+        with _load_service(root)._service_control_lock():
+            return await _run(settings, args)
 
     # Mixed admission holds the same account lock as the background observation
     # refresh. Take its host turn before opening SQL, including commit cleanup.

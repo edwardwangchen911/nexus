@@ -1,7 +1,8 @@
 """Exact installed issuer through normal mocked HTTP collector and durable once-only claims."""
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -14,7 +15,7 @@ from nexus.ops.sec_index_local import collect_index
 from nexus.persistence.models.agents import AgentResearchRunRecord
 from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
 from nexus.persistence.models.runtime import AuditEvent, Job
-from sqlalchemy import event, func, select
+from sqlalchemy import event, func, select, text
 
 
 def settings_for_import(factory):
@@ -24,6 +25,105 @@ def settings_for_import(factory):
         database_url=factory.kw["bind"].url.render_as_string(hide_password=False),
         object_store_endpoint="http://127.0.0.1:9000",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result_first", [False, True])
+async def test_quiescence_serializes_with_original_result(migrated_database_url, result_first):
+    from nexus.audit.service import append_audit_event
+    from nexus.paper.sec_capture_quiescence import (
+        CaptureQuiesced,
+        append_quiescence,
+        original_markers,
+        read_quiescence,
+    )
+    from nexus.persistence.session import session_factory
+    from nexus.settings import EngineSettings
+
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    operation = str(uuid4())
+    at = datetime(2026, 1, 1, 15, 0, 30, tzinfo=UTC)
+    body = {
+        "operation_id": operation,
+        "account_id": str(uuid4()),
+        "instrument_id": str(uuid4()),
+        "rule_id": str(uuid4()),
+        "identity_snapshot_id": str(uuid4()),
+        "issuer_cik": "0000999999",
+        "feed": "sec_disclosure_index",
+        "durable_sec": True,
+        "listed_history": False,
+        "scheduled_at": at.replace(second=0).isoformat(),
+        "archive_dir": "/test/immutable-archive",
+    }
+
+    async def result(session):
+        return await append_audit_event(
+            session,
+            actor_id="research-monitor",
+            action=refresh.RESULT,
+            schema_version=refresh.SCHEMA,
+            occurred_at=at + timedelta(seconds=1),
+            payload={**body, "status": "failed", "provider_requests": 1},
+        )
+
+    async def close(session):
+        return await append_quiescence(
+            session,
+            claim,
+            {"producer": "unattributed"},
+            now=at + timedelta(hours=1),
+            check_only=False,
+        )
+
+    async def wait_for_outcome_lock(pid):
+        async with factory.begin() as session, asyncio.timeout(5):
+            while not await session.scalar(
+                text(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE pid=:pid "
+                    "AND locktype='advisory' AND NOT granted)"
+                ),
+                {"pid": pid},
+            ):
+                await asyncio.sleep(0.01)
+
+    try:
+        async with factory.begin() as issuer:
+            claim = await append_audit_event(
+                issuer,
+                actor_id="research-monitor",
+                action=refresh.CLAIM,
+                schema_version=refresh.SCHEMA,
+                occurred_at=at,
+                payload=body,
+            )
+        async with factory() as first, factory() as second:
+            winner = await (result(first) if result_first else close(first))
+            pid = await second.scalar(text("SELECT pg_backend_pid()"))
+            assert pid is not None
+            follower = asyncio.create_task(close(second) if result_first else result(second))
+            try:
+                await wait_for_outcome_lock(pid)
+                await first.commit()
+                if result_first:
+                    assert (await follower).id == winner.id
+                    await second.commit()
+                else:
+                    with pytest.raises(CaptureQuiesced):
+                        await follower
+                    await second.rollback()
+            finally:
+                if not follower.done():
+                    follower.cancel()
+                    await asyncio.gather(follower, return_exceptions=True)
+        async with factory.begin() as reader:
+            original, canonical_result = await original_markers(reader, operation)
+            disposition = await read_quiescence(reader, original)
+            assert (canonical_result is not None) is result_first
+            assert (disposition is not None) is (not result_first)
+            assert (await close(reader)).id == winner.id
+    finally:
+        await factory.kw["bind"].dispose()
 
 
 async def setup(database_url, monkeypatch, root, *, listed_history=False):
