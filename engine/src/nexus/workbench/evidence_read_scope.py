@@ -17,9 +17,15 @@ from nexus.settings import EngineSettings
 
 class _ReadStore:
     def __init__(
-        self, create_store: Callable[[], ExhibitStore], max_bytes: int, max_entries: int
+        self,
+        create_store: Callable[[], ExhibitStore],
+        max_bytes: int,
+        max_entries: int,
+        *,
+        wrapped_store: object,
     ) -> None:
         self.create_store = create_store
+        self.wrapped_store = wrapped_store
         self.source: ExhibitStore | None = None
         self.max_bytes = max_bytes
         self.max_entries = max_entries
@@ -87,7 +93,9 @@ def evidence_read_scope(
     ):
         yield
         return
-    reader = _ReadStore(exhibit_store_factory(session), max_bytes, max_entries)
+    reader = _ReadStore(
+        exhibit_store_factory(session), max_bytes, max_entries, wrapped_store=previous
+    )
     session.info["sec_exhibit_store"] = reader
     try:
         yield
@@ -99,3 +107,11 @@ def evidence_read_scope(
             session.info["sec_exhibit_store"] = previous
         else:
             session.info.pop("sec_exhibit_store", None)
+
+
+def uses_evidence_store(session: AsyncSession, expected: object) -> bool:
+    """Recognize nested byte-cache wrappers around the original store binding."""
+    store = session.info.get("sec_exhibit_store")
+    while isinstance(store, _ReadStore) and store is not expected:
+        store = store.wrapped_store
+    return store is expected
