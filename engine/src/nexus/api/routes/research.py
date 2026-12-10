@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack
 from datetime import datetime
 from re import fullmatch
 from typing import Annotated, Literal, cast
@@ -69,6 +71,7 @@ from nexus.domain.decimal import decimal_to_string
 from nexus.domain.evidence import EvidenceRef
 from nexus.domain.time import require_utc
 from nexus.market.current_identity import identity_parse_scope
+from nexus.monitoring.source_qualification import verified_qualified_source_scope
 from nexus.persistence.models.agents import (
     AgentModelConfigRecord,
     AgentResearchOutputEvidenceRecord,
@@ -317,6 +320,15 @@ async def create_research_run(
     )
 
 
+async def _research_detail_read_session(
+    factory: async_sessionmaker[AsyncSession] = Depends(get_session_factory),
+) -> AsyncIterator[AsyncSession]:
+    # HMAC nonce registration remains in the authentication transaction.
+    async with factory() as session, session.begin():
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        yield session
+
+
 @router.get(
     "/internal/v1/research-runs/{run_id}",
     response_model=ResearchRunEnvelope,
@@ -357,7 +369,7 @@ async def get_research_run(
         str | None, Header(alias="X-Nexus-Daily-SEC-Review-View")
     ] = None,
     actor: VerifiedServiceActor = Depends(require_service_actor),
-    session: AsyncSession = Depends(transactional_session),
+    session: AsyncSession = Depends(_research_detail_read_session),
 ) -> JSONResponse:
     """Return one persisted run and its latest schema-validated immutable output."""
     run = await session.get(AgentResearchRunRecord, run_id)
@@ -371,6 +383,7 @@ async def get_research_run(
                 run,
                 output,
                 window_summary=monitor_view == "1",
+                reuse_qualified_source_proofs=True,
                 include_sec_notices=sec_notice_view == "1",
                 include_sec_notice_permit=sec_notice_permit_view == "1",
                 include_sec_handset=sec_handset_view == "1",
@@ -591,13 +604,15 @@ async def _hydrate_response(
     include_daily_monitoring_partition: bool = False,
     include_daily_sec_input_gap: bool = False,
     include_daily_sec_reviews: bool = False,
+    reuse_qualified_source_proofs: bool = False,
 ) -> ResearchRunResponse:
-    with (
-        identity_parse_scope(),
-        identity_source_parse_scope(),
-        evidence_read_scope(session),
-        artifact_read_scope(session),
-    ):
+    async with AsyncExitStack() as read_scopes:
+        read_scopes.enter_context(identity_parse_scope())
+        read_scopes.enter_context(identity_source_parse_scope())
+        read_scopes.enter_context(evidence_read_scope(session))
+        read_scopes.enter_context(artifact_read_scope(session))
+        if reuse_qualified_source_proofs:
+            await read_scopes.enter_async_context(verified_qualified_source_scope(session))
         from nexus.agents.platform_profile import SOL_BUSINESS_CONTRACT
         from nexus.api.research_failure import verify_original_increment_failure
 
