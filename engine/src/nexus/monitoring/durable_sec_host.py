@@ -519,10 +519,12 @@ async def _first_bucket_discovery(
     bucket: datetime,
     proof: SecRefreshProof,
 ) -> tuple[SecDiscoveryCheck, SecFirstBucketDiscovery] | None:
+    from nexus.monitoring.admission import require_monitor_account_available
     from nexus.monitoring.host import BATCH_PREPARATION_HEADROOM_SECONDS
     from nexus.ops.monitor_disclosure_refresh import _scope
     from nexus.paper.agent_cycle_authority import load_agent_paper_service_calendar_authority
     from nexus.paper.host_probe_state import require_host_admitting
+    from nexus.paper.manual_request import account_history_evidence_scope
     from nexus.paper.single_sol_obligations import original_slot
 
     now, instruments = await _scope(session, settings, account_id, calendar_id, bucket)
@@ -589,6 +591,13 @@ async def _first_bucket_discovery(
     if {event.event_key for event in events} != keys:
         return None
     await _require_confirmed_refresh(session, rule, proof, bucket, now)
+    try:
+        with account_history_evidence_scope(session):
+            await require_monitor_account_available(session, account_id=account_id, now=now)
+    except ValueError as error:
+        if str(error) != "MONITOR_ACCOUNT_BUSY_OR_UNKNOWN":
+            raise
+        raise _BridgeGap(str(error)) from error
     return (
         check,
         SecFirstBucketDiscovery(
@@ -802,8 +811,8 @@ async def prepare_registered_research(
                     if pending is None or not await _has_unconsumed_unsubmitted_event(
                         session, account_id=account_id, instrument_id=instrument_id
                     ):
-                        # A historical event without any remaining work did not
-                        # take this issuer's preparation turn.
+                        # No submittable event was found, so the earlier
+                        # material producer did not run for this issuer.
                         continue
                     # Keep the earlier-bucket wakeup separate. The producer can
                     # also include new events already saved during this bucket.
