@@ -560,19 +560,42 @@ async def inspect_recovery_readiness(
                         raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
                     await require_synthesis_execution_quiescent(session, now=now)
                 with terminal_proof_read_scope(session), account_history_evidence_scope(session):
-                    monitor_only = bool(
-                        await inspect_recovery_terminal_holds(
+                    if (
+                        sealed_monitor is not None
+                        and sealed_monitor.source_is_research
+                        and sealed_monitor.clean_stop is None
+                        and sealed_monitor.exited_at is not None
+                        and sealed_monitor.sealed_history is not None
+                        and sealed_monitor.synthesis_ancestry is None
+                        and synthesis is not None
+                        and not research_only
+                    ):
+                        from nexus.paper.monitor_recovery_idle import (
+                            _require_sealed_monitor_recovery_idle,
+                        )
+
+                        await _require_sealed_monitor_recovery_idle(
                             session,
                             account_id=account.id,
                             now=now,
+                            synthesis_run_id=synthesis.run_id,
                             read_only=True,
-                            **(
-                                {"_monitor_synthesis_run": synthesis.run_id}
-                                if synthesis is not None
-                                else {}
-                            ),
                         )
-                    )
+                        monitor_only = False  # No additional unresolved terminal holds.
+                    else:
+                        monitor_only = bool(
+                            await inspect_recovery_terminal_holds(
+                                session,
+                                account_id=account.id,
+                                now=now,
+                                read_only=True,
+                                **(
+                                    {"_monitor_synthesis_run": synthesis.run_id}
+                                    if synthesis is not None
+                                    else {}
+                                ),
+                            )
+                        )
                     if sealed_monitor is not None:
                         seal = await read_aapl_monitor_seal(
                             session, account_id=account.id, now=now, read_only=True

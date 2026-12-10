@@ -28,7 +28,12 @@ BLOCKED = "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"
 
 
 async def _require_sealed_monitor_recovery_idle(
-    session: AsyncSession, *, account_id: UUID, now: datetime, synthesis_run_id: UUID
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    now: datetime,
+    synthesis_run_id: UUID,
+    read_only: bool = False,
 ) -> None:
     from nexus.monitoring.admission import require_monitor_account_available
     from nexus.paper.preparation_unknown_ack import require_acknowledged_native_claims
@@ -83,7 +88,7 @@ async def _require_sealed_monitor_recovery_idle(
             cycle_id=cycle_id,
             now=now,
             allow_accepted_synthesis=True,
-            read_only=False,
+            read_only=read_only,
             terminal_holds=holds,
             _monitor_synthesis_run=synthesis_run_id,
         )
