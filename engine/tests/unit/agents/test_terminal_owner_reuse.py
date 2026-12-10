@@ -171,10 +171,8 @@ async def test_terminal_reader_resolves_owner_once(monkeypatch, kind, wrong_expe
 
         async def execute(self, statement, *args):
             sql = str(statement)
-            if "JOIN research_stage_scope" in sql:
-                return Rows({"job_id": job_id, "scope_id": scope_id})
-            if "FROM research_stage_terminal" in sql:
-                return Rows({"closed_at": now})
+            if "LEFT JOIN research_stage_terminal" in sql:
+                return Rows({"job_id": job_id, "scope_id": scope_id, "closed_at": now})
             if "FROM research_stage_route" in sql:
                 assert kind != "increment", "increment retains its original no-route branch"
                 return Rows(row)
@@ -294,10 +292,8 @@ async def test_public_member_runs_canonical_owner_validation_once(monkeypatch, k
 
         async def execute(self, statement, *args):
             sql = str(statement)
-            if "JOIN research_stage_scope" in sql:
-                return Rows({"job_id": job_id, "scope_id": scope_id})
-            if "FROM research_stage_terminal" in sql:
-                return Rows({"closed_at": now})
+            if "LEFT JOIN research_stage_terminal" in sql:
+                return Rows({"job_id": job_id, "scope_id": scope_id, "closed_at": now})
             if "FROM research_stage_route" in sql:
                 return Rows(row)
             raise AssertionError(sql)
