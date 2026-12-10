@@ -526,3 +526,140 @@ async def test_routine_v5_owner_migration_preserves_the_rest_of_the_manifest_gua
         assert await definition() == previous
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["admission", "preparation", "migration"])
+async def test_real_v5_admission_serializes_with_downgrade(
+    migrated_database_url, tmp_path, monkeypatch, first
+):
+    import asyncio
+    from threading import Event
+
+    from alembic import command
+    from alembic.config import Config
+    from nexus.paper import manual_request
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    from sqlalchemy.exc import DBAPIError
+
+    factory, settings, store, ids, calendar, _ = await legacy.single_scope(
+        migrated_database_url, tmp_path, monkeypatch
+    )
+
+    async def call(*args):
+        return await manual_paper.run(settings, manual_paper.parser().parse_args(list(args)))
+
+    policy = ("--admission-policy", "shared-budget")
+    selected = str(ids[0])
+    offer = await call("inspect-single-sol-intent", "--instrument-id", selected, *policy)
+
+    async def start():
+        return await call(
+            "start-single-sol",
+            "--instrument-id",
+            selected,
+            "--idempotency-key",
+            "concurrent-v5-admission",
+            "--expected-intent-hash",
+            offer.intent_hash,
+            *policy,
+        )
+
+    async def downgrade():
+        await asyncio.to_thread(
+            command.downgrade, Config("engine/alembic.ini"), "0152_sec_saved_bucket_index"
+        )
+
+    async def wait_for_blocked_lock(mode):
+        async with asyncio.timeout(4):
+            async with factory() as db:
+                while not await db.scalar(
+                    text("""
+                        SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
+                          AND database=(SELECT oid FROM pg_database
+                            WHERE datname=current_database())
+                          AND mode=:mode AND NOT granted)
+                    """),
+                    {"mode": mode},
+                ):
+                    await asyncio.sleep(0.025)
+
+    append_ready = asyncio.Event()
+    allow_writer_commit = asyncio.Event()
+    migration_ready, allow_migration_commit = Event(), Event()
+    admit = manual_request.admit_manual_request
+
+    async def delayed_admit(*args, **kwargs):
+        receipt = await admit(*args, **kwargs)
+        append_ready.set()
+        await allow_writer_commit.wait()
+        return receipt
+
+    def before_sql(_connection, _cursor, statement, _params, _context, _many):
+        if statement.strip() == "DROP VIEW public.nexus_shared_v5_budget_scopes":
+            migration_ready.set()
+            if not allow_migration_commit.wait(timeout=10):
+                raise TimeoutError("isolated migration commit was not released")
+
+    writer = migration = None
+    try:
+        if first != "migration":
+            if first == "admission":
+                monkeypatch.setattr(manual_request, "admit_manual_request", delayed_admit)
+                writer = asyncio.create_task(start())
+            else:
+                receipt = await start()
+                async with factory.begin() as db:
+                    _, claimed = await claim_configured_manual_request(
+                        db, settings, request_id=receipt.request_id, calendar_authority_id=calendar
+                    )
+                    assert claimed
+
+                async def prepare_with_open_transaction():
+                    async with factory.begin() as db:
+                        db.info["sec_exhibit_store"] = store
+                        view = await prepare_research_request(
+                            db, settings, request_id=receipt.request_id
+                        )
+                        append_ready.set()
+                        await allow_writer_commit.wait()
+                        return view
+
+                writer = asyncio.create_task(prepare_with_open_transaction())
+            await asyncio.wait_for(append_ready.wait(), 12)
+            migration = asyncio.create_task(downgrade())
+            await wait_for_blocked_lock("ExclusiveLock")
+            allow_writer_commit.set()
+            assert (await writer).status == ("queued" if first == "admission" else "active")
+            with pytest.raises(DBAPIError, match="ROUTINE_SHARED_SOL_DOWNGRADE_PENDING"):
+                await migration
+            expected_head, expected_keys = "0153_routine_shared_sol_owner", 1
+        else:
+            event.listen(Engine, "before_cursor_execute", before_sql)
+            migration = asyncio.create_task(downgrade())
+            assert await asyncio.to_thread(migration_ready.wait, 5)
+            writer = asyncio.create_task(start())
+            await wait_for_blocked_lock("ShareLock")
+            allow_migration_commit.set()
+            await migration
+            with pytest.raises(ValueError, match="MANUAL_CONFIGURATION_UNAVAILABLE"):
+                await writer
+            expected_head, expected_keys = "0152_sec_saved_bucket_index", 0
+        async with factory() as db:
+            assert await db.scalar(text("SELECT version_num FROM alembic_version")) == expected_head
+            requests = await db.scalar(text("SELECT count(*) FROM manual_paper_requests"))
+            reservations = await db.scalar(
+                text("SELECT count(*) FROM agent_daily_budget_reservations")
+            )
+            assert requests == expected_keys
+            assert reservations == int(first == "preparation")
+    finally:
+        allow_writer_commit.set()
+        allow_migration_commit.set()
+        await asyncio.gather(
+            *(task for task in (writer, migration) if task is not None), return_exceptions=True
+        )
+        if first == "migration":
+            event.remove(Engine, "before_cursor_execute", before_sql)
+        await factory.kw["bind"].dispose()

@@ -17,9 +17,30 @@ from nexus.paper.single_sol_budget import (
 )
 from nexus.paper.single_sol_obligations import original_slot
 from nexus.paper.single_sol_owner import BudgetedSingleSolBinding, binding_for, research_identity
+from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD, SCHEMA_ADMISSION_LOCK_KEY
 from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.persistence.models.manual_paper import ManualPaperRequest
 from nexus.settings import EngineSettings
+
+
+async def require_shared_sol_schema(session: AsyncSession) -> None:
+    """Keep v5 writes and the exact database head in one transaction."""
+    await session.execute(
+        text(
+            "SELECT pg_catalog.pg_advisory_xact_lock_shared(pg_catalog.hashtextextended(:key, 0))"
+        ),
+        {"key": SCHEMA_ADMISSION_LOCK_KEY},
+    )
+    if (
+        await session.scalar(
+            text(
+                "SELECT CASE WHEN count(*) = 1 THEN min(version_num) END "
+                "FROM public.alembic_version"
+            )
+        )
+        != CURRENT_MIGRATION_HEAD
+    ):
+        raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
 
 
 async def protection_context_hash(

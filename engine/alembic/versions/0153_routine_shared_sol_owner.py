@@ -55,9 +55,21 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     _lock_schema_admission()
-    op.execute("LOCK TABLE public.research_request_manifests IN SHARE MODE")
+    op.execute("""
+        LOCK TABLE public.manual_paper_requests, public.manual_paper_request_events,
+                   public.research_request_manifests IN SHARE MODE
+    """)
     op.execute("""
         DO $$ BEGIN
+          IF EXISTS (
+            SELECT FROM public.manual_paper_requests q
+            LEFT JOIN LATERAL (
+              SELECT e.status FROM public.manual_paper_request_events e
+               WHERE e.request_id=q.id ORDER BY e.sequence DESC LIMIT 1
+            ) latest ON true
+            WHERE q.contract_version=5
+              AND (latest.status IS NULL OR latest.status IN ('queued','preparing','active'))
+          ) THEN RAISE EXCEPTION 'ROUTINE_SHARED_SOL_DOWNGRADE_PENDING'; END IF;
           IF EXISTS (
             SELECT FROM public.manual_paper_requests q
             JOIN public.research_request_manifests m ON m.request_id=q.id

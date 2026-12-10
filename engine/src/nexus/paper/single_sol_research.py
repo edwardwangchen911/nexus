@@ -331,6 +331,10 @@ async def recheck_single_sol(
     from nexus.paper.manual_request import require_manual_account_available
     from nexus.paper.single_sol_budget import require_single_sol_capacity
 
+    if row.contract_version == 5:
+        from nexus.paper.budgeted_single_sol import require_shared_sol_schema
+
+        await require_shared_sol_schema(session)
     frozen = binding_for(row)
     current = await single_sol_authority(
         session,
