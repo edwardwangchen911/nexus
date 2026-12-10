@@ -30,6 +30,8 @@ def test_clean_edge_preserves_exact_parent_and_does_not_grant_dispatch():
         ("root_digest", "b" * 63),
         ("root_digest", True),
         ("source_attempt", "not-an-activation"),
+        ("source_exit_ns", 1000000.0),
+        ("source_exit_ns", True),
         ("paid_dispatch_allowed", True),
     ],
 )

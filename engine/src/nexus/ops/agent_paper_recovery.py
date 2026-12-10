@@ -243,7 +243,6 @@ async def inspect_monitor_replacement(
         or research_exit
         or synthesis_ancestry is not None
         or sealed_monitor_exit
-        or source_schema != CURRENT_MIGRATION_HEAD
     ):
         raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
     if (
@@ -426,7 +425,11 @@ async def inspect_monitor_replacement(
                         raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
                     clean_lineage = None  # Historical v6 without a synthesis obligation.
             if clean_lineage is not None:
-                if exited_at is None or source_schema is None or clean_stop is None:
+                if (
+                    exited_at is None
+                    or source_schema != CURRENT_MIGRATION_HEAD
+                    or clean_stop is None
+                ):
                     raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
                 digest, sealed, synthesis, parent_hash = await inspect_clean_monitor_synthesis(
                     session,
