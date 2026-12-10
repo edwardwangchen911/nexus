@@ -49,13 +49,18 @@ from nexus.providers.market.alpaca import MarketProviderPayloadError
 from nexus.providers.market.schwab_oauth import (
     SchwabOAuthError,
     build_schwab_authorization_url,
-    exchange_schwab_authorization_code,
+    exchange_and_install_schwab_authorization,
     fetch_schwab_stream_preferences,
     load_or_refresh_schwab_token,
     load_schwab_app_config,
     parse_schwab_callback,
-    save_schwab_token,
     schwab_http_client,
+)
+from nexus.providers.market.schwab_oauth import (
+    exchange_schwab_authorization_code as exchange_schwab_authorization_code,
+)
+from nexus.providers.market.schwab_oauth import (
+    save_schwab_token as save_schwab_token,
 )
 from nexus.providers.market.schwab_stream import (
     SchwabLevelOneState,
@@ -234,13 +239,15 @@ async def authorize_schwab(
     process_environment: Mapping[str, str] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    config = load_schwab_app_config(repo_root, process_environment or {})
+    environment = process_environment or {}
+    config = load_schwab_app_config(repo_root, environment)
     if not opener(build_schwab_authorization_url(config)):
         raise ProviderMarketStreamError("SCHWAB_OAUTH_BROWSER_OPEN_FAILED")
     callback = callback_reader("完成嘉信授权后，粘贴浏览器地址栏中的完整回调 URL：")
     code = parse_schwab_callback(config, callback)
-    token = await exchange_schwab_authorization_code(config, code, client, now=now)
-    token_path = save_schwab_token(repo_root, token)
+    token, token_path = await exchange_and_install_schwab_authorization(
+        repo_root, config, code, client, process_environment=environment, now=now
+    )
     return {
         "status": "authorized",
         "token_path": str(token_path),
