@@ -152,6 +152,7 @@ class MonitorReplacement(NamedTuple):
     source_is_research: bool = False
     synthesis_hold: "MonitorSynthesisHold | None" = None
     synthesis_ancestry: MonitorSynthesisAncestry | None = None
+    sealed_monitor_exit: bool = False
 
 
 def _actor(account_id: UUID) -> str:
@@ -430,6 +431,12 @@ async def inspect_research_exit_synthesis_hold(
         raise ValueError(INVALID)
     return await inspect_monitor_synthesis_hold(
         session, account_id=account_id, source_started=source_started, exited_at=exited_at, now=now
+    )
+
+
+def sealed_monitor_exit_origin(origin: str, *, seal: str, exited_at: datetime) -> str:
+    return job_input_hash(
+        {"monitor_origin": origin, "seal": seal, "exit_at": exited_at.astimezone(UTC).isoformat()}
     )
 
 
@@ -937,6 +944,20 @@ async def publish_monitor_only_start(
     await require_held_disclosure_closed(session, account_id)
     synthesis = replacement.synthesis_hold if replacement is not None else None
     ancestry = replacement.synthesis_ancestry if replacement is not None else None
+    if replacement is not None and replacement.sealed_monitor_exit:
+        if (
+            replacement.clean_stop is not None
+            or replacement.source_is_research
+            or replacement.sealed_history is None
+            or replacement.exited_at is None
+            or replacement.attempt == operation_id
+            or synthesis is not None
+            or ancestry is not None
+            or verify_synthesis_ancestry is None
+        ):
+            raise ValueError(INVALID)
+        await _require_bark_publication_fence(session)
+        await verify_synthesis_ancestry()
     if ancestry is not None and synthesis is None:
         raise ValueError(INVALID)
     if synthesis is not None:
@@ -1004,6 +1025,11 @@ async def publish_monitor_only_start(
                 raise ValueError(INVALID)
         if ancestry is None:
             origin = bind_monitor_synthesis_origin(origin, synthesis)
+        if replacement is not None and replacement.sealed_monitor_exit:
+            assert replacement.sealed_history is not None and replacement.exited_at is not None
+            origin = sealed_monitor_exit_origin(
+                origin, seal=replacement.sealed_history, exited_at=replacement.exited_at
+            )
         if origin != replacement.digest:
             raise ValueError(INVALID)
     prior = await latest_probe_state(session, account_id)
@@ -1045,7 +1071,13 @@ async def publish_monitor_only_start(
         recorded_at=now.astimezone(UTC).isoformat(),
         admitting=False,
     )
+    if replacement is not None and replacement.sealed_monitor_exit:
+        assert replacement.sealed_history is not None and verify_synthesis_ancestry is not None
+        await verify_synthesis_ancestry()
     await _store_state(session, account_id, state, MONITOR_SCHEMA, same=False, expected=prior)
+    if replacement is not None and replacement.sealed_monitor_exit:
+        assert replacement.sealed_history is not None
+        _append_bark_hold(session, account_id, operation_id, replacement.sealed_history)
     if synthesis is not None:
         assert replacement is not None and replacement.sealed_history is not None
         _append_bark_hold(session, account_id, operation_id, replacement.sealed_history)

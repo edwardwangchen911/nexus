@@ -70,6 +70,7 @@ type PublishedMonitorOrigin = (
     tuple[dict[str, object], str]
     | tuple[dict[str, object], str, float]
     | tuple[dict[str, object], str, float, dict[str, object]]
+    | tuple[dict[str, object], str, float, str, bool]
 )
 
 
@@ -217,6 +218,7 @@ async def inspect_monitor_replacement(
     source_schema: str | None = None,
     clean_stop: str | None = None,
     research_exit: bool = False,
+    sealed_monitor_exit: bool = False,
     synthesis_ancestry: dict[str, object] | None = None,
 ) -> MonitorReplacement:
     from nexus.ops.agent_paper_loop import agent_paper_host_identity
@@ -225,6 +227,7 @@ async def inspect_monitor_replacement(
     account = settings.agent_paper_account_id
     revision = old_attempt.get("revision")
     source_is_research = old_attempt.get("runtime_mode") == "research_only"
+    inherited_seal = old_attempt.get("clean_monitor_seal")
     if (
         account is None
         or not native_runtime_matches(settings)
@@ -244,6 +247,19 @@ async def inspect_monitor_replacement(
                 or clean_stop is not None
                 or exited_at is None
                 or source_schema != CURRENT_MIGRATION_HEAD
+            )
+        )
+        or (
+            sealed_monitor_exit
+            and (
+                old_attempt.get("runtime_mode") != "monitor_only"
+                or clean_stop is not None
+                or research_exit
+                or synthesis_ancestry is not None
+                or exited_at is None
+                or source_schema != CURRENT_MIGRATION_HEAD
+                or not isinstance(inherited_seal, str)
+                or re.fullmatch(r"[0-9a-f]{64}", inherited_seal) is None
             )
         )
         or not isinstance(revision, str)
@@ -300,7 +316,7 @@ async def inspect_monitor_replacement(
                 if source_is_research
                 else None,
             )
-            if clean_stop is not None or research_exit:
+            if clean_stop is not None or research_exit or sealed_monitor_exit:
                 now = await session.scalar(select(func.clock_timestamp()))
                 if not isinstance(now, datetime):
                     raise ValueError("AGENT_PAPER_RECOVERY_UNAVAILABLE")
@@ -315,6 +331,12 @@ async def inspect_monitor_replacement(
                     or old_attempt.get("clean_monitor_seal") == seal.event_hash
                 ):
                     sealed = seal.event_hash
+            if sealed_monitor_exit:
+                from nexus.paper.host_probe_state import sealed_monitor_exit_origin
+
+                if sealed is None or exited_at is None:
+                    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                digest = sealed_monitor_exit_origin(digest, seal=sealed, exited_at=exited_at)
             if research_exit:
                 if sealed is None or exited_at is None:
                     raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
@@ -349,6 +371,7 @@ async def inspect_monitor_replacement(
             source_is_research,
             synthesis,
             ancestry,
+            sealed_monitor_exit,
         )
     finally:
         await factory.kw["bind"].dispose()
@@ -367,6 +390,18 @@ async def inspect_published_monitor_replacement(
             source_schema=CURRENT_MIGRATION_HEAD,
             exited_at=datetime.fromtimestamp(origin[2], tz=UTC),
             research_exit=True,
+        )
+    if len(origin) == 5:
+        old_attempt, digest, exit_at, seal, sealed_exit = origin
+        if sealed_exit is not True or old_attempt.get("clean_monitor_seal") != seal:
+            raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+        return await inspect_monitor_replacement(
+            settings,
+            old_attempt,
+            expected=digest,
+            source_schema=CURRENT_MIGRATION_HEAD,
+            exited_at=datetime.fromtimestamp(exit_at, tz=UTC),
+            sealed_monitor_exit=True,
         )
     return await inspect_monitor_replacement(
         settings,
