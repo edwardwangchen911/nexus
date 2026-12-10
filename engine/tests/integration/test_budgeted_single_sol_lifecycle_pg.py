@@ -16,10 +16,44 @@ from nexus.persistence.models.manual_paper import ManualPaperRequest
 from sqlalchemy import text
 
 
-async def prepared_owner(url, tmp_path, monkeypatch):
+async def prepared_owner(url, tmp_path, monkeypatch, *, routine=False):
     factory, settings, store, ids, calendar, _ = await legacy.single_scope(
         url, tmp_path, monkeypatch
     )
+
+    if routine:
+        from nexus.monitoring.auto_increment_policy import enable_scope
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        async with factory.begin() as db:
+            await db.execute(
+                text("""
+                CREATE FUNCTION fixture_clock.transaction_timestamp() RETURNS timestamptz
+                LANGUAGE sql STABLE AS $$ SELECT fixture_clock.now() $$
+            """)
+            )
+            for guard in ("auto_increment_scope_guard", "routine_budget_scope_guard"):
+                await db.execute(
+                    text(
+                        f"ALTER FUNCTION public.{guard}() "
+                        "SET search_path TO fixture_clock,pg_catalog,public"
+                    )
+                )
+
+            scalar = AsyncSession.scalar
+
+            async def fixture_scope_clock(session, statement, *args, **kwargs):
+                if str(statement) == "SELECT pg_catalog.clock_timestamp()":
+                    statement = text("SELECT clock_timestamp()")
+                return await scalar(session, statement, *args, **kwargs)
+
+            with monkeypatch.context() as clock:
+                clock.setattr(AsyncSession, "scalar", fixture_scope_clock)
+                await enable_scope(
+                    db,
+                    account_id=settings.agent_paper_account_id,
+                    candidate_batch_id=settings.agent_paper_candidate_batch_id,
+                )
 
     async def call(*args):
         return await manual_paper.run(settings, manual_paper.parser().parse_args(list(args)))
@@ -43,6 +77,8 @@ async def prepared_owner(url, tmp_path, monkeypatch):
         assert claimed
     async with factory.begin() as db:
         db.info["sec_exhibit_store"] = store
+        if routine:
+            db.info["engine_settings"] = settings
         view = await prepare_research_request(db, settings, request_id=receipt.request_id)
         assert view.status == "active" and len(view.research.members) == 1
     return factory, settings, store, receipt.request_id, view.research.members[0], call, offer
@@ -58,6 +94,61 @@ async def hold(db, run_id):
             {"run": run_id},
         )
     ).one()
+
+
+@pytest.mark.asyncio
+async def test_new_shared_budget_owner_reuses_the_first_native_routine_scope(
+    migrated_database_url, tmp_path, monkeypatch
+):
+    from nexus.agents.persistence import _shared_daily_budget_used
+    from nexus.paper.research_request import database_now
+    from nexus.paper.routine_budget import remaining, scope
+
+    factory, settings, store, request_id, member, _, _ = await prepared_owner(
+        migrated_database_url, tmp_path, monkeypatch, routine=True
+    )
+    sent, _ = legacy.install_sol_http(monkeypatch, store)
+    try:
+        async with factory.begin() as db:
+            now = await database_now(db)
+            guard = await scope(db, now.date())
+            assert guard is not None
+            assert await db.scalar(text("SELECT count(*) FROM single_sol_budget_scopes")) == 0
+            left, credits = await remaining(db, guard, now=now)
+            assert len(left) == 5 and not credits
+            assert await hold(db, member.run_id) == ("reserved", Decimal("2.12192"), None)
+            assert await _shared_daily_budget_used(db, business_date=now.date()) == Decimal(
+                "2.12192"
+            )
+        assert await worker.run_agent_worker_once(
+            settings, job_ids=(member.job_id,), formal_stage_capacity=True
+        )
+        assert sent == ["research", "critique", "synthesis"]
+        async with factory.begin() as db:
+            row = await db.get(ManualPaperRequest, request_id)
+            view = await finish_research_request(db, row=row)
+            assert view.status == "completed"
+            now = await database_now(db)
+            left, credits = await remaining(db, guard, now=now)
+            assert len(left) == 5 and not credits
+            state, reserved, settled = await hold(db, member.run_id)
+            assert state == "settled" and 0 < settled <= reserved
+
+        import asyncio
+
+        from alembic import command
+        from alembic.config import Config
+        from sqlalchemy.exc import DBAPIError
+
+        with pytest.raises(DBAPIError, match="ROUTINE_SHARED_SOL_DOWNGRADE_FORBIDDEN"):
+            await asyncio.to_thread(
+                command.downgrade, Config("engine/alembic.ini"), "0152_sec_saved_bucket_index"
+            )
+        async with factory.begin() as db:
+            row = await db.get(ManualPaperRequest, request_id)
+            assert (await read_manual_request(db, row)).status == "completed"
+    finally:
+        await factory.kw["bind"].dispose()
 
 
 @pytest.mark.asyncio
