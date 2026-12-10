@@ -3238,6 +3238,7 @@ async def run_local_agent_paper_loop(
                         if replacement is not None
                         and (
                             replacement.synthesis_ancestry is not None
+                            or replacement.clean_synthesis is not None
                             or replacement.sealed_monitor_exit
                         )
                         else {}
@@ -6318,6 +6319,10 @@ def main(argv: list[str] | None = None) -> int:
                             assert clean_replacement is not None
                             result["clean_monitor_stop"] = clean_stop[0]
                             result["clean_monitor_stop_hold"] = clean_replacement.digest
+                            if clean_replacement.clean_synthesis is not None:
+                                result["clean_synthesis_parent"] = (
+                                    clean_replacement.clean_synthesis.source["next_parent"]
+                                )
                             if checked_config_hash is not None:
                                 result["checked_config_hash"] = checked_config_hash
                             if clean_replacement.sealed_history is not None:

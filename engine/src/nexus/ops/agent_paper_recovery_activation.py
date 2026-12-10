@@ -102,6 +102,18 @@ class RecoveryActivation:
 
     def verify_monitor_synthesis_ancestry(self) -> None:
         if (
+            self.monitor_replacement is not None
+            and self.monitor_replacement.clean_synthesis is not None
+        ):
+            expected = self._checked_clean_stop
+            if (
+                expected is None
+                or self._validate(self.settings) is not None
+                or self._checked_clean_stop != expected
+            ):
+                raise ValueError(_BLOCKED)
+            return
+        if (
             self._monitor_synthesis_origin is None
             or self._validate(self.settings) != self._monitor_synthesis_origin
         ):
@@ -224,6 +236,10 @@ class RecoveryActivation:
                 or evidence[0] != clean_stop
                 or not isinstance(hold, str)
             ):
+                raise ValueError(_BLOCKED)
+            lineage = evidence[1].get("verified_clean_synthesis")
+            expected_parent = lineage.get("next_parent") if isinstance(lineage, dict) else None
+            if attempt.get("clean_synthesis_parent") != expected_parent:
                 raise ValueError(_BLOCKED)
             self._checked_clean_stop = (*evidence, hold, seal)
         if readiness is not None:

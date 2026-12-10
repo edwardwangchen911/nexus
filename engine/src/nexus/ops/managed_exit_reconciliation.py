@@ -280,6 +280,12 @@ def read_clean_monitor_stop(
             attempt = {**attempt, "clean_monitor_seal": seal}
     if rejected_monitor is not None:
         attempt = {**attempt, "unpublished_monitor_attempt": rejected_monitor}
+    if not same_boot and attempt.get("runtime_mode") == "monitor_only":
+        lineage = service._reconciliation_module().clean_synthesis_lineage(
+            repo_root, state, state["active_attempt"]
+        )
+        if lineage is not None:
+            attempt = {**attempt, "verified_clean_synthesis": lineage}
     revision = attempt["revision"]
     if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         raise ValueError(_PREFIX + "SCOPE_INVALID")

@@ -1202,6 +1202,73 @@ def synthesis_successor(root, state, attempt, exit_at):
     }, ancestry
 
 
+def clean_synthesis_lineage(root, state, attempt):
+    """A clean successor must retain the consumed root and every successful parent."""
+    current = attempt
+    instance = state.get("instance")
+    links = []
+    seen = set()
+    while current.get("clean_synthesis_parent") is not None:
+        if current["id"] in seen or len(seen) >= 128:
+            _reject("BINDING_CHANGED")
+        seen.add(current["id"])
+        _verify_monitor_activation_instance(root, current, instance, clean_stop=True)
+        parent = current["clean_synthesis_parent"]
+        if not isinstance(parent, dict) or set(parent) != {
+            "source_attempt",
+            "source_receipt",
+            "root_digest",
+        }:
+            _reject("BINDING_CHANGED")
+        matches = [a for a in state["attempts"] if a["id"] == parent["source_attempt"]]
+        if len(matches) != 1:
+            _reject("BINDING_CHANGED")
+        previous = matches[0]
+        history = state["attempts"]
+        if history.index(previous) + 1 != history.index(current):
+            _reject("BINDING_CHANGED")
+        path = (
+            root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(previous['id'])}.json"
+        )
+        _, digest = _read(path)
+        if digest != parent["source_receipt"] or current.get("runtime_mode") != "monitor_only":
+            _reject("BINDING_CHANGED")
+        links.append({"attempt": current, "parent": parent})
+        instance = current.get("old_instance")
+        current = previous
+    base_state = {**state, "active_attempt": current, "instance": instance}
+    archived = _archived_monitor_proof(root, base_state, current, state["boot"])
+    if archived is None:
+        if links:
+            _reject("BINDING_CHANGED")
+        return None
+    # Mixed abnormal successor chains remain on their existing, separate route.
+    if archived[0]["version"] != 6:
+        if links:
+            _reject("BINDING_CHANGED")
+        return None
+    _verify_monitor_activation_instance(root, current, instance, clean_stop=True)
+    ancestry = archived_synthesis_ancestry(root, base_state, current)
+    ancestry["root_exit_hash"] = archived[0]["capture"]["producer"]["receipt_sha256"]
+    if any(link["parent"]["root_digest"] != ancestry["root_digest"] for link in links):
+        _reject("BINDING_CHANGED")
+    path = root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(current['id'])}.json"
+    base_exit_ns = path.stat().st_mtime_ns
+    source = root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(attempt['id'])}.json"
+    _, source_hash = _read(source)
+    return {
+        "ancestry": ancestry,
+        "base_attempt": current,
+        "base_exit_ns": base_exit_ns,
+        "links": list(reversed(links)),
+        "next_parent": {
+            "source_attempt": attempt["id"],
+            "source_receipt": source_hash,
+            "root_digest": ancestry["root_digest"],
+        },
+    }
+
+
 def archived_synthesis_ancestry(root, state, attempt):
     """Read historical ancestry only. The caller must independently verify its active instance."""
     archived = _archived_monitor_proof(root, state, attempt, state["boot"])

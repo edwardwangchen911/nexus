@@ -168,6 +168,7 @@ async def run_monitor_only(
                         if replacement is not None
                         and (
                             replacement.synthesis_ancestry is not None
+                            or replacement.clean_synthesis is not None
                             or replacement.sealed_monitor_exit
                         )
                         else {}

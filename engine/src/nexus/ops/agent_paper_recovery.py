@@ -26,9 +26,11 @@ from nexus.paper.host_probe_state import (
     ROUTE as HOST_PROBE_ROUTE,
 )
 from nexus.paper.host_probe_state import (
+    MonitorCleanSynthesis,
     MonitorReplacement,
     MonitorSynthesisAncestry,
     bind_monitor_synthesis_origin,
+    inspect_clean_monitor_synthesis,
     inspect_monitor_synthesis_successor,
     inspect_research_exit_synthesis_hold,
     monitor_only_origin_hash,
@@ -207,6 +209,9 @@ def resolve_monitor_synthesis_ancestry(
         str(synthesis_ancestry["parent_digest"]),
         str(synthesis_ancestry["parent_origin"]),
         UUID(str(synthesis_ancestry["parent_source"])),
+        str(synthesis_ancestry["root_exit_hash"])
+        if synthesis_ancestry.get("root_exit_hash") is not None
+        else None,
     )
 
 
@@ -230,6 +235,17 @@ async def inspect_monitor_replacement(
     revision = old_attempt.get("revision")
     source_is_research = old_attempt.get("runtime_mode") == "research_only"
     inherited_seal = old_attempt.get("clean_monitor_seal")
+    clean_source = old_attempt.get("verified_clean_synthesis")
+    if clean_source is not None and (
+        not isinstance(clean_source, dict)
+        or clean_stop is None
+        or source_is_research
+        or research_exit
+        or synthesis_ancestry is not None
+        or sealed_monitor_exit
+        or source_schema != CURRENT_MIGRATION_HEAD
+    ):
+        raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
     if (
         account is None
         or not native_runtime_matches(settings)
@@ -283,12 +299,20 @@ async def inspect_monitor_replacement(
         if synthesis_ancestry is not None
         else None
     )
+    clean_lineage = (
+        MonitorCleanSynthesis(
+            resolve_monitor_synthesis_ancestry(settings, account, clean_source["ancestry"]),
+            clean_source,
+        )
+        if isinstance(clean_source, dict)
+        else None
+    )
     try:
         async with asyncio.timeout(5), factory.begin() as session, AsyncExitStack() as sources:
             await session.execute(
                 text(
                     "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
-                    if research_exit
+                    if research_exit or clean_lineage is not None
                     else "SET TRANSACTION READ ONLY"
                 )
             )
@@ -357,6 +381,20 @@ async def inspect_monitor_replacement(
                     session, account_id=account, worker=worker, exited_at=exited_at
                 )
                 digest = bind_monitor_synthesis_origin(digest, synthesis)
+            if clean_lineage is not None:
+                if exited_at is None or source_schema is None or clean_stop is None:
+                    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                digest, sealed, synthesis = await inspect_clean_monitor_synthesis(
+                    session,
+                    account_id=account,
+                    lineage=clean_lineage,
+                    attempt=attempt,
+                    worker=worker,
+                    source_schema=source_schema,
+                    exited_at=exited_at,
+                    direct_origin=digest,
+                    clean_stop=clean_stop,
+                )
             if ancestry is not None:
                 if exited_at is None or source_schema is None:
                     raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
@@ -386,6 +424,7 @@ async def inspect_monitor_replacement(
             ancestry,
             sealed_monitor_exit,
             source_exit_hash,
+            clean_lineage,
         )
     finally:
         await factory.kw["bind"].dispose()
@@ -551,9 +590,15 @@ async def inspect_recovery_readiness(
 
                     if (
                         sealed_monitor is None
-                        or sealed_monitor.source_is_research
-                        == (sealed_monitor.synthesis_ancestry is not None)
-                        or sealed_monitor.clean_stop is not None
+                        or (
+                            sealed_monitor.source_is_research
+                            == (sealed_monitor.synthesis_ancestry is not None)
+                            and sealed_monitor.clean_synthesis is None
+                        )
+                        or (
+                            sealed_monitor.clean_stop is not None
+                            and sealed_monitor.clean_synthesis is None
+                        )
                         or sealed_monitor.exited_at is None
                         or research_only
                     ):
@@ -562,8 +607,13 @@ async def inspect_recovery_readiness(
                 with terminal_proof_read_scope(session), account_history_evidence_scope(session):
                     if (
                         sealed_monitor is not None
-                        and sealed_monitor.source_is_research
-                        and sealed_monitor.clean_stop is None
+                        and (
+                            (
+                                sealed_monitor.source_is_research
+                                and sealed_monitor.clean_stop is None
+                            )
+                            or sealed_monitor.clean_synthesis is not None
+                        )
                         and sealed_monitor.exited_at is not None
                         and sealed_monitor.sealed_history is not None
                         and sealed_monitor.synthesis_ancestry is None
