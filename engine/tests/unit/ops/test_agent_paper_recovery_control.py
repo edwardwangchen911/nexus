@@ -72,10 +72,14 @@ def recovery_root(tmp_path, *, schema=CURRENT_MIGRATION_HEAD):
             "    print(json.dumps({'heartbeat': heartbeat, 'preflight':{'status':'ready'}})); "
             "sys.exit(0)\n"
             "if {'--service-recovery-check','--service-research-only-check'} & set(sys.argv):\n"
+            "    import hashlib\n"
+            "    config_hash = hashlib.sha256((Path(__file__).parents[2] / "
+            "'infra/.env.test').read_bytes()).hexdigest()\n"
             "    print(json.dumps({'status':options.get('recovery_status','ready'), "
             f"'migration_head':{schema!r}, "
             "'blocking_codes':options.get('blocking_codes',[]), "
             "'paid_dispatch_ready':options.get('paid_dispatch_ready'), "
+            "'checked_config_hash':options.get('checked_config_hash',config_hash), "
             "'execution_locked':True, 'external_requests':0, "
             "'clean_monitor_stop':options.get('clean_monitor_stop'), "
             "'clean_monitor_stop_hold':options.get('clean_monitor_stop_hold'), "
@@ -1182,6 +1186,7 @@ def test_prior_boot_reenable_rechecks_evidence_after_external_boundaries(tmp_pat
         "research_missing_seal",
         "research_unpublished",
         "research_commit_unknown",
+        "research_wrong_config",
     ),
 )
 def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, case):
@@ -1220,6 +1225,7 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         "research_missing_seal",
         "research_unpublished",
         "research_commit_unknown",
+        "research_wrong_config",
     }:
         target_boot = state["boot"]
         _executable(tmp_path / "bin/sysctl", f"print({target_boot!r})\n")
@@ -1262,9 +1268,13 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
             "research_other_boot": "d" * 64,
             "research_unpublished": "d" * 64,
             "research_commit_unknown": "d" * 64,
+            "research_wrong_config": "d" * 64,
             "bad_seal": "wrong",
         }.get(case),
     )
+    if case == "research_wrong_config":
+        current = json.loads((root.parent / "control").read_text())
+        options(root, **current, checked_config_hash="f" * 64)
     action = ("start", "--resume-research-only") if research else ("enable-recovery",)
     result = _invoke(root, env, *action, "--project-name", "nexus-fosun-live")
     after = json.loads(target.read_text())
