@@ -68,6 +68,26 @@ async def read_terminal_proof(
     expected_owner: tuple[UUID, str] | None = None,
     expected_job_id: UUID | None = None,
 ) -> TerminalProof | None:
+    return await _read_terminal_proof(
+        session,
+        run_id=run_id,
+        now=now,
+        close_empty_unknown=close_empty_unknown,
+        expected_owner=expected_owner,
+        expected_job_id=expected_job_id,
+    )
+
+
+async def _read_terminal_proof(
+    session: AsyncSession,
+    *,
+    run_id: UUID,
+    now: datetime,
+    close_empty_unknown: bool = False,
+    expected_owner: tuple[UUID, str] | None = None,
+    expected_job_id: UUID | None = None,
+    monitor_execution_account: UUID | None = None,
+) -> TerminalProof | None:
     """Same frozen membership for accounting, closeout, seal inspection and admission.
 
     close_empty_unknown is exclusively for root-status aggregation under the
@@ -106,7 +126,25 @@ async def read_terminal_proof(
     job = jobs[0]
     if expected_job_id is not None and job.id != expected_job_id:
         raise ProtocolRejected(invalid)
-    scope, kind = await owner(session, run, job)
+    if monitor_execution_account is None:
+        scope, kind = await owner(session, run, job)
+    else:
+        # Only the private SEC-only recovery reader uses this branch. It
+        # validates execution ownership, not historical investment usability.
+        from nexus.agents.research_stages.routes import _selected_route_row, stage_send_account
+
+        route = await _selected_route_row(session, job.id)
+        if (
+            route is None
+            or route["kind"] != "formal"
+            or route["run_id"] != run.id
+            or route["job_id"] != job.id
+            or expected_owner != (route["scope_id"], "formal")
+            or run.actor_id != "local-agent-paper-cycle"
+            or await stage_send_account(session, run.id) != monitor_execution_account
+        ):
+            raise ProtocolRejected(invalid)
+        scope, kind = route["scope_id"], "formal"
     if expected_owner is not None and (scope, kind) != expected_owner:
         raise ProtocolRejected(invalid)
     if scope != terminal["scope_id"]:

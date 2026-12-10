@@ -1100,20 +1100,40 @@ async def _publish_monitor_only_start(
     ):
         raise ValueError(INVALID)
     with terminal_proof_read_scope(session), account_history_evidence_scope(session):
-        holds = await inspect_recovery_terminal_holds(
-            session,
-            account_id=account_id,
-            now=now,
-            read_only=False,
-            **({"_monitor_synthesis_run": synthesis.run_id} if synthesis is not None else {}),
+        holds: tuple[UUID, ...] | None = None
+        sealed_research_exit = (
+            replacement is not None
+            and replacement.source_is_research
+            and replacement.clean_stop is None
+            and replacement.exited_at is not None
+            and replacement.sealed_history is not None
+            and synthesis is not None
+            and ancestry is None
         )
+        if sealed_research_exit:
+            from nexus.paper.monitor_recovery_idle import _require_sealed_monitor_recovery_idle
+
+            assert synthesis is not None
+            await _require_sealed_monitor_recovery_idle(
+                session, account_id=account_id, now=now, synthesis_run_id=synthesis.run_id
+            )
+        else:
+            holds = await inspect_recovery_terminal_holds(
+                session,
+                account_id=account_id,
+                now=now,
+                read_only=False,
+                **({"_monitor_synthesis_run": synthesis.run_id} if synthesis is not None else {}),
+            )
+            if replacement is not None and replacement.sealed_history is not None and holds:
+                raise ValueError(INVALID)
         if replacement is not None and replacement.sealed_history is not None:
             seal = await read_aapl_monitor_seal(
                 session, account_id=account_id, now=now, read_only=False
             )
-            if holds or seal is None or seal.event_hash != replacement.sealed_history:
+            if seal is None or seal.event_hash != replacement.sealed_history:
                 raise ValueError(INVALID)
-        elif not holds:
+        elif holds is None or not holds:
             raise ValueError(INVALID)
     if synthesis is not None:
         from nexus.paper.synthesis_usage_acceptance import require_synthesis_execution_quiescent
