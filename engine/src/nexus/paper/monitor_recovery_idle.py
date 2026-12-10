@@ -53,7 +53,13 @@ async def _require_sealed_monitor_recovery_idle(
         raise ValueError(BLOCKED)
     await require_monitor_account_available(session, account_id=account_id, now=now)
     await manual_request.require_manual_request_history(session, account_id=account_id, now=now)
-    await require_acknowledged_native_claims(session, account_id=account_id, now=now)
+    await require_acknowledged_native_claims(
+        session,
+        account_id=account_id,
+        now=now,
+        excluding_request_id=None,
+        read_only=read_only,
+    )
     latest_status = (
         select(AgentPaperCycleEventRecord.to_status)
         .where(AgentPaperCycleEventRecord.cycle_id == AgentPaperCycleRecord.id)
