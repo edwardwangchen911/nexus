@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -494,7 +495,36 @@ async def verified_paper_context_scope(
     finally:
         _verified_context_read.reset(token)
         scope.contexts.clear()
+        scope.reuse_native_semantics = False
         scope.native_semantics.clear()
+
+
+def _semantic_input_value(value: object, *, json_only: bool = False) -> object:
+    """Type-preserving projection; unsupported in-memory values never reuse proof."""
+    if value is None:
+        return ["null"]
+    if type(value) in (str, bool, int):
+        return [type(value).__name__, value]
+    if type(value) is float and math.isfinite(value):
+        return ["float", value.hex()]
+    if type(value) is dict and all(type(key) is str for key in value):
+        return [
+            "dict",
+            [
+                [key, _semantic_input_value(item, json_only=True)]
+                for key, item in sorted(value.items())
+            ],
+        ]
+    if type(value) is list:
+        return ["list", [_semantic_input_value(item, json_only=True) for item in value]]
+    if not json_only:
+        if isinstance(value, UUID):
+            return ["uuid", type(value).__module__, type(value).__qualname__, value.hex]
+        if type(value) is datetime:
+            return ["datetime", value.isoformat()]
+        if type(value) is Decimal and value.is_finite():
+            return ["decimal", str(value)]
+    raise TypeError("NATIVE_SEMANTICS_INPUT_NOT_REUSABLE")
 
 
 def _native_semantics_read_slot(
@@ -527,19 +557,21 @@ def _native_semantics_read_slot(
             or state.unloaded
         ):
             return None
-        # Hash actual loaded values, including nested JSON, not their declared
-        # hashes. Strong object keys also prevent reuse after object replacement.
-        projections.append(
-            {column.key: state.dict[column.key] for column in state.mapper.column_attrs}
-        )
+        # Preserve actual value types, including untracked nested JSON changes.
+        try:
+            projections.append(
+                {
+                    column.key: _semantic_input_value(state.dict[column.key])
+                    for column in state.mapper.column_attrs
+                }
+            )
+        except (ValueError, TypeError):
+            return None
     if run.actor_id != "local-agent-paper-cycle":
         return None
-    try:
-        fingerprint = hashlib.sha256(
-            json.dumps(projections, sort_keys=True, default=str, allow_nan=False).encode()
-        ).hexdigest()
-    except (ValueError, TypeError):
-        return None
+    fingerprint = hashlib.sha256(
+        json.dumps(projections, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
     return scope, fingerprint
 
 

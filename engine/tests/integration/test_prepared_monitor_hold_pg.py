@@ -258,6 +258,22 @@ async def _check_native_semantics_read_scope(factory, run_id, monkeypatch):
                         model.platform_profile.update(old_profile)
                         assert model not in session.dirty
                         assert await native_platform_semantics(session, run, model)
+                        from decimal import Decimal
+
+                        from nexus.agents.paper_context import _native_semantics_read_slot
+
+                        text_value = model.platform_profile["price_record"][
+                            "output_usd_per_million"
+                        ]
+                        model.platform_profile["price_record"]["output_usd_per_million"] = Decimal(
+                            text_value
+                        )
+                        assert model not in session.dirty
+                        assert _native_semantics_read_slot(session, run, model) is None
+                        assert not await native_platform_semantics(session, run, model)
+                        model.platform_profile["price_record"]["output_usd_per_million"] = (
+                            text_value
+                        )
                         # A changed source identity must take the full verifier again.
                         session.info["sec_exhibit_store"] = object()
                         assert await native_platform_semantics(session, run, model)
