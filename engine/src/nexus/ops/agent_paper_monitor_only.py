@@ -165,7 +165,11 @@ async def run_monitor_only(
                     replacement=replacement,
                     **(
                         {"verify_synthesis_ancestry": verify_ancestry}
-                        if replacement is not None and replacement.synthesis_ancestry is not None
+                        if replacement is not None
+                        and (
+                            replacement.synthesis_ancestry is not None
+                            or replacement.sealed_monitor_exit
+                        )
                         else {}
                     ),
                 )
