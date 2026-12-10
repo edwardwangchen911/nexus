@@ -300,6 +300,7 @@ async def single_sol_authority(
                 settings,
                 day=selection.budget_day,
                 calendar_id=calendar.calendar_authority_id,
+                allow_routine=not monitoring,
             ),
         )
     return binding
@@ -405,6 +406,17 @@ async def recheck_single_sol(
             from nexus.paper.off_session_single_sol import require_funded_capacity
 
             capacity = await require_funded_capacity(session, settings, run_id=run_id, now=now)
+        elif row.contract_version == 5:
+            from nexus.paper.budgeted_single_sol import require_budgeted_dispatch_capacity
+
+            await require_budgeted_dispatch_capacity(
+                session,
+                run_id=run_id,
+                now=now,
+                daily_limit_usd=settings.agent_daily_budget_usd,
+                allow_routine=True,
+            )
+            capacity = True
         else:
             capacity = await require_single_sol_capacity(
                 session,
