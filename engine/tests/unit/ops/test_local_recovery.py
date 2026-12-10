@@ -194,6 +194,7 @@ async def test_first_restore_failure_stops_objects_and_still_cleans_owned_target
     write_private(tmp_path / "database.dump", b"synthetic")
     write_private(tmp_path / "manifest.json", b"{}")
     monkeypatch.setattr(local_recovery, "read_backup", lambda _: {"schema": "synthetic"})
+    monkeypatch.setattr(local_recovery, "require_recovery_disk_headroom", lambda _: None)
     recovery = LocalRecovery(tmp_path, tmp_path)
     events = []
 
@@ -311,6 +312,7 @@ async def test_restore_cancel_waits_for_issued_transaction_before_cleanup(
             "source_port": 55439,
         },
     )
+    monkeypatch.setattr(local_recovery, "require_recovery_disk_headroom", lambda _: None)
     recovery = LocalRecovery(tmp_path, tmp_path)
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
@@ -396,3 +398,51 @@ async def test_macos_low_disk_refuses_before_creating_output_or_starting_docker(
         await recovery.execute()
     assert recovery.output is None
     assert sorted(path.name for path in tmp_path.iterdir()) == ["database.dump", "manifest.json"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_cleanup_waits_for_verified_owned_target_removal(tmp_path, monkeypatch):
+    from nexus.ops import local_recovery
+
+    tmp_path.chmod(0o700)
+    write_private(tmp_path / "database.dump", b"synthetic")
+    write_private(tmp_path / "manifest.json", b"{}")
+    monkeypatch.setattr(local_recovery, "read_backup", lambda _: {"schema": "synthetic"})
+    monkeypatch.setattr(local_recovery, "require_recovery_disk_headroom", lambda _: None)
+    recovery = LocalRecovery(tmp_path, tmp_path)
+    stopping = asyncio.Event()
+    release = asyncio.Event()
+    cleaned = []
+
+    async def start():
+        return "unused synthetic target"
+
+    async def restore(*_):
+        return []
+
+    async def objects(*_):
+        return 1
+
+    async def cleanup():
+        stopping.set()
+        await release.wait()
+        cleaned.append(True)
+
+    monkeypatch.setattr(recovery, "start", start)
+    monkeypatch.setattr(recovery, "restore_database", restore)
+    monkeypatch.setattr(recovery, "recover_objects", objects)
+    monkeypatch.setattr(recovery, "cleanup", cleanup)
+    task = asyncio.create_task(recovery.execute())
+    await asyncio.wait_for(stopping.wait(), timeout=5)
+    task.cancel("space guard")
+    await asyncio.sleep(0)
+    release.set()
+    with pytest.raises(CancelledError) as interrupted:
+        await task
+    assert interrupted.value.args == ("space guard",)
+    assert cleaned == [True]
+    assert recovery.output is not None
+    result = json.loads((recovery.output / "result.json").read_bytes())
+    assert result["status"] == "failed"
+    assert result["target_residue"] == 0
+    assert result["object_bindings_verified"] is True

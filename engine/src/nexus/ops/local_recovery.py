@@ -675,16 +675,30 @@ class LocalRecovery:
                 result["error_code"] = str(error)
             raise
         finally:
+            cleanup = asyncio.create_task(self.cleanup())
+            interrupted = None
             try:
-                await self.cleanup()
+                # Cancellation can arrive between ownership inspection and removal.
+                # Keep the entire cleanup joined before reporting the outcome.
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError as error:
+                        if interrupted is None:
+                            interrupted = error
+                cleanup.result()
                 result["target_residue"] = 0
             except BaseException as cleanup_error:
                 result["status"] = "cleanup_failed"
-                if primary_error is not None:
+                if cause := primary_error or interrupted:
                     raise BaseExceptionGroup(
-                        "recovery and cleanup failed", [primary_error, cleanup_error]
+                        "recovery and cleanup failed", [cause, cleanup_error]
                     ) from None
                 raise
+            else:
+                if interrupted is not None and primary_error is None:
+                    result["status"] = "failed"
+                    raise interrupted
             finally:
                 result.update(
                     {
