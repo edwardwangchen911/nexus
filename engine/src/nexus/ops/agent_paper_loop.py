@@ -3272,7 +3272,11 @@ async def run_local_agent_paper_loop(
                                 recovery_guard, "verify_monitor_synthesis_ancestry", None
                             )
                         }
-                        if replacement is not None and replacement.synthesis_ancestry is not None
+                        if replacement is not None
+                        and (
+                            replacement.synthesis_ancestry is not None
+                            or replacement.sealed_monitor_exit
+                        )
                         else {}
                     ),
                     started_at=started_at,
