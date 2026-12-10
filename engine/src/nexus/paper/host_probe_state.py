@@ -959,6 +959,37 @@ async def publish_monitor_only_start(
     replacement: MonitorReplacement | None = None,
     verify_synthesis_ancestry: Callable[[], Awaitable[None]] | None = None,
 ) -> MonitorOnlyState:
+    """Reuse immutable originals only within this locked publication transaction."""
+    from nexus.market.current_identity import identity_parse_scope
+    from nexus.paper.manual_request import account_history_evidence_scope
+
+    with (
+        identity_parse_scope(reuse_active=True, reuse_cover_parses=True),
+        account_history_evidence_scope(session),
+    ):
+        return await _publish_monitor_only_start(
+            session,
+            account_id=account_id,
+            worker=worker,
+            started=started,
+            version=version,
+            operation_id=operation_id,
+            replacement=replacement,
+            verify_synthesis_ancestry=verify_synthesis_ancestry,
+        )
+
+
+async def _publish_monitor_only_start(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    worker: str,
+    started: datetime,
+    version: str,
+    operation_id: UUID,
+    replacement: MonitorReplacement | None = None,
+    verify_synthesis_ancestry: Callable[[], Awaitable[None]] | None = None,
+) -> MonitorOnlyState:
     """Record the capability ceiling in the same transaction as the first heartbeat."""
     from nexus.agents.research_usage import require_research_accounting_clear
     from nexus.ops.monitor_probe_idle import require_held_disclosure_closed

@@ -279,12 +279,8 @@ async def test_reclaim_fences_old_worker_and_finalize_is_one_transaction(
             .select_from(IntegrationStatus)
             .where(IntegrationStatus.provider == "rollback-job-test")
         )
-        audit_count = await session.scalar(
-            select(func.count()).select_from(AuditEvent)
-        )
-        outbox_count = await session.scalar(
-            select(func.count()).select_from(OutboxEvent)
-        )
+        audit_count = await session.scalar(select(func.count()).select_from(AuditEvent))
+        outbox_count = await session.scalar(select(func.count()).select_from(OutboxEvent))
     assert still_running is not None and still_running.status == "running"
     assert (rollback_fact_count, audit_count, outbox_count) == (0, 0, 0)
     async with factory() as session, session.begin():
@@ -443,9 +439,7 @@ async def test_automatic_failures_exhaust_and_worker_heartbeat_is_monotonic(
     assert replayed.id == job.id
     async with factory() as session:
         persisted = await session.get(Job, job.id)
-        heartbeat_count = await session.scalar(
-            select(func.count()).select_from(WorkerHeartbeat)
-        )
+        heartbeat_count = await session.scalar(select(func.count()).select_from(WorkerHeartbeat))
     assert persisted is not None
     assert (persisted.status, persisted.attempt_count, persisted.last_error_code) == (
         "dead_letter",
@@ -453,3 +447,59 @@ async def test_automatic_failures_exhaust_and_worker_heartbeat_is_monotonic(
         "TRANSIENT_FIXTURE",
     )
     assert heartbeat_count == 1
+
+
+@pytest.mark.asyncio
+async def test_final_send_guard_refreshes_claim_after_concurrent_close(migrated_database_url):
+    """A session that read a running claim must not send after waiting on its closer."""
+    from nexus.jobs.repository import _lock_active_claim
+    from nexus.persistence.models.runtime import JobLease
+    from sqlalchemy import text
+
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    try:
+        async with factory.begin() as writer:
+            job = await _enqueue(
+                writer,
+                job_type=JobType.PAPER_PERFORMANCE,
+                payload={"close": "before-final-send"},
+                retry_policy=RetryPolicy.NEVER,
+                max_attempts=1,
+            )
+        async with factory.begin() as writer:
+            claim = await claim_next_job(
+                writer, queue=QueueName.GENERAL, worker_id="old", now=_NOW, lease_seconds=60
+            )
+        assert claim is not None
+        async with factory.begin() as stale:
+            cached_job = await stale.get(Job, job.id)
+            cached_attempt = await stale.scalar(
+                select(JobAttempt).where(JobAttempt.job_id == job.id)
+            )
+            cached_lease = await stale.scalar(select(JobLease).where(JobLease.job_id == job.id))
+            assert cached_job.status == cached_attempt.outcome == "running"
+            assert cached_lease is not None
+            waiter_pid = await stale.scalar(text("SELECT pg_backend_pid()"))
+            async with factory.begin() as closer:
+                await _lock_active_claim(closer, claim=claim, now=_NOW + timedelta(seconds=1))
+                await fail_job(
+                    closer, claim=claim, now=_NOW + timedelta(seconds=2), error_code="CLOSED"
+                )
+                # This task waits on the same DB rows held by the closer. No timing sleep.
+                waiter = asyncio.create_task(
+                    _lock_active_claim(stale, claim=claim, now=_NOW + timedelta(seconds=3))
+                )
+                async with asyncio.timeout(10), factory() as observer:
+                    while not await observer.scalar(
+                        text("SELECT wait_event_type='Lock' FROM pg_stat_activity WHERE pid=:pid"),
+                        {"pid": waiter_pid},
+                    ):
+                        await observer.rollback()
+                        await asyncio.sleep(0)
+                assert not waiter.done()
+            with pytest.raises(LeaseLostError):
+                await waiter
+            assert cached_job.status != "running"
+            assert cached_attempt.outcome != "running"
+    finally:
+        await factory.kw["bind"].dispose()

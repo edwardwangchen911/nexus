@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import subprocess
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic_ns
@@ -283,8 +284,18 @@ async def inspect_monitor_replacement(
         else None
     )
     try:
-        async with asyncio.timeout(5), factory.begin() as session:
-            await session.execute(text("SET TRANSACTION READ ONLY"))
+        async with asyncio.timeout(5), factory.begin() as session, AsyncExitStack() as sources:
+            await session.execute(
+                text(
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                    if research_exit
+                    else "SET TRANSACTION READ ONLY"
+                )
+            )
+            from nexus.market.current_identity import identity_parse_scope
+
+            sources.enter_context(identity_parse_scope(reuse_cover_parses=True))
+            sources.enter_context(account_history_evidence_scope(session))
             if rejected_attempt := old_attempt.get("unpublished_monitor_attempt"):
                 rejected_worker = f"agent-paper-loop-{UUID(str(rejected_attempt))}"
                 heartbeat = select(WorkerHeartbeat.id).where(

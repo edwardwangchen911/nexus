@@ -359,7 +359,7 @@ async def _inputs_with_original_reuse(
     # Keep reuse inside one assembly. Each binding, receipt and cutoff is still verified.
     with (
         identity_parse_scope(reuse_active=True),
-        evidence_read_scope(session),
+        evidence_read_scope(session, reuse_active=True),
         artifact_read_scope(session),
     ):
         return await _inputs(

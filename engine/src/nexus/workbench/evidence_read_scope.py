@@ -61,11 +61,26 @@ class _ReadStore:
 
 @contextmanager
 def evidence_read_scope(
-    session: AsyncSession, *, max_bytes: int = 32 * 1024 * 1024, max_entries: int = 512
+    session: AsyncSession,
+    *,
+    max_bytes: int = 32 * 1024 * 1024,
+    max_entries: int = 512,
+    reuse_active: bool = False,
 ) -> Iterator[None]:
     """Restore the original store on every exit; never persist bytes across reads."""
     present = "sec_exhibit_store" in session.info
     previous = session.info.get("sec_exhibit_store")
+    if (
+        reuse_active
+        and isinstance(previous, _ReadStore)
+        and previous.active
+        and previous.max_bytes <= max_bytes
+        and previous.max_entries <= max_entries
+    ):
+        # Same session/source and no wider budget. Preserve the outer lifetime;
+        # a nested historical assembly still verifies all its own bindings.
+        yield
+        return
     settings = session.info.get("engine_settings")
     if previous is None and (
         not isinstance(settings, EngineSettings) or not settings.object_store_endpoint

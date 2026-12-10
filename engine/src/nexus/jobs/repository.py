@@ -607,6 +607,7 @@ async def _lock_active_claim(
             .join(JobLease, JobLease.job_id == Job.id)
             .where(Job.id == claim.job_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).one_or_none()
     if row is None:
@@ -619,6 +620,7 @@ async def _lock_active_claim(
             JobAttempt.attempt_no == claim.attempt_no,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if (
         job.status != JobStatus.RUNNING.value
