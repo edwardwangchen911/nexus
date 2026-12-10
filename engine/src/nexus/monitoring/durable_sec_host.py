@@ -799,34 +799,34 @@ async def prepare_registered_research(
                         )
                         .limit(1)
                     )
-                    if pending is None:
-                        continue
-                    batch = None
-                    # Keep the earlier-bucket wakeup separate. The producer can
-                    # also include new events already saved during this bucket.
-                    if await _has_unconsumed_unsubmitted_event(
+                    if pending is None or not await _has_unconsumed_unsubmitted_event(
                         session, account_id=account_id, instrument_id=instrument_id
                     ):
-                        proof = proofs.get(instrument_id)
-                        try:
-                            if proof is not None:
-                                await _require_confirmed_refresh(
-                                    session, rule, proof, scheduled_at, now
-                                )
-                            batch = await prepare_durable_sec_research_batch(
-                                session,
-                                account_id=account_id,
-                                rule_id=rule.id,
-                                partial_refresh=(scheduled_at, proof.snapshot_id)
-                                if proof is not None
-                                else None,
+                        # A historical event without any remaining work did not
+                        # take this issuer's preparation turn.
+                        continue
+                    # Keep the earlier-bucket wakeup separate. The producer can
+                    # also include new events already saved during this bucket.
+                    proof = proofs.get(instrument_id)
+                    try:
+                        if proof is not None:
+                            await _require_confirmed_refresh(
+                                session, rule, proof, scheduled_at, now
                             )
-                        except ProviderObjectIOUnavailable as error:
-                            raise _BridgeGap(error.error_code, status="unavailable") from error
-                        except ValueError as error:
-                            if str(error) not in expected_gaps:
-                                raise
-                            raise _BridgeGap(str(error)) from error
+                        batch = await prepare_durable_sec_research_batch(
+                            session,
+                            account_id=account_id,
+                            rule_id=rule.id,
+                            partial_refresh=(scheduled_at, proof.snapshot_id)
+                            if proof is not None
+                            else None,
+                        )
+                    except ProviderObjectIOUnavailable as error:
+                        raise _BridgeGap(error.error_code, status="unavailable") from error
+                    except ValueError as error:
+                        if str(error) not in expected_gaps:
+                            raise
+                        raise _BridgeGap(str(error)) from error
                     result: dict[str, object] = {
                         "instrument_id": str(instrument_id),
                         "rule_id": str(rule.id),
