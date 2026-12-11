@@ -5,6 +5,8 @@ import json
 import re
 import shutil
 import subprocess
+import sys
+import traceback
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -814,6 +816,26 @@ async def inspect_recovery_readiness(
                     safe_code = "RECOVERY_QUERY_CANCELLED"
                 case "55P03":
                     safe_code = "RECOVERY_DB_LOCK_UNAVAILABLE"
+        frames = traceback.extract_tb(error.__traceback__)
+        print(
+            json.dumps(
+                {
+                    "event": "agent_paper.recovery_check_rejected",
+                    "stage": stage,
+                    "safe_code": safe_code,
+                    "checks": [
+                        {
+                            "module": Path(frame.filename).name,
+                            "function": frame.name,
+                            "line": frame.lineno,
+                        }
+                        for frame in frames[-8:]
+                    ],
+                }
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
         diagnostic = {
             "failed_stage": stage,
             "safe_code": safe_code,
