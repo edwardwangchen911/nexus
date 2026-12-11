@@ -713,6 +713,29 @@ describe("engineFetch runtime boundary", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it("bounds full research reads and retains caller cancellation", async () => {
+    setEngineEnvironment();
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const controller = new AbortController();
+    let sentSignal: AbortSignal | undefined;
+    vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sentSignal = init?.signal as AbortSignal;
+      return await new Promise<Response>((_resolve, reject) => {
+        sentSignal?.addEventListener("abort", () => reject(sentSignal?.reason), { once: true });
+      });
+    });
+    const path = `/internal/v1/research-runs/${engineRequestId}`;
+    const pending = engineFetch({ template: "/internal/v1/research-runs/{run_id}", path }, { actor, signal: controller.signal });
+    expect(timeout).toHaveBeenCalledWith(20_000);
+    expect(sentSignal?.aborted).toBe(false);
+    controller.abort();
+    await expectSafeInternalError(await pending);
+    expect(sentSignal?.aborted).toBe(true);
+    expect(timeoutForMethod("POST", path)).toBe(30_000);
+    expect(timeoutForMethod("GET", "/internal/v1/research-runs")).toBe(10_000);
+    expect(timeoutForMethod("GET", `${path}/sec-check`)).toBe(10_000);
+  });
+
   it.each([["GET", 10_000], ["HEAD", 10_000], ["POST", 30_000], ["PUT", 30_000]])("uses %i ms timeout for %s", (method, expected) => {
     expect(timeoutForMethod(method as string)).toBe(expected);
   });
