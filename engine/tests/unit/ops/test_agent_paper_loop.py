@@ -939,6 +939,37 @@ def test_foreground_loop_logs_safe_heartbeat_failure_kind(
     assert "private-" not in captured.err
 
 
+def test_foreground_loop_preserves_heartbeat_phase_across_timeout(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    async def forbidden(*_args):
+        raise AssertionError("timed-out heartbeat must stop before dispatch")
+
+    async def heartbeat(_seen_at: datetime) -> None:
+        async with asyncio.timeout_at(asyncio.get_running_loop().time()):
+            with (
+                loop.heartbeat_phase(loop.HeartbeatPhase.TRANSACTION),
+                loop.heartbeat_phase(loop.HeartbeatPhase.ACCOUNT_LOCK),
+            ):
+                await asyncio.Event().wait()
+
+    result = asyncio.run(
+        loop.run_foreground_loop(
+            inspect=forbidden,
+            execute=forbidden,
+            sleep=asyncio.sleep,
+            heartbeat=heartbeat,
+            clock=lambda: NOW,
+        )
+    )
+
+    assert result is A.STOP_RESULT_UNKNOWN
+    report = json.loads(capsys.readouterr().err)
+    assert report["failure_kind"] == "timeout"
+    assert report["heartbeat_phase"] == "account_lock"
+    assert report["heartbeat_phase_elapsed_ms"] >= 0
+
+
 @pytest.mark.parametrize(
     ("failure", "expected_kind"),
     (
