@@ -18,6 +18,7 @@ from nexus.paper.host_probe_state import (
     publish_research_only_start,
     verify_research_only_binding,
 )
+from nexus.paper.manual_request import RecoveryHistoryReadback
 from nexus.paper.target_service import lock_portfolio_account
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 from nexus.persistence.session import session_factory
@@ -71,6 +72,7 @@ async def start_research_only(
     try:
         try:
             async with asyncio.timeout(15), factory.begin() as session:
+                recovery_history = RecoveryHistoryReadback(session)
                 stage, began = "research_handoff_first_heartbeat", monotonic_ns()
                 await lock_portfolio_account(session, account_id)
                 await upsert_worker_heartbeat(
@@ -92,11 +94,15 @@ async def start_research_only(
                     operation_id=attempt,
                     source=source,
                     model_id=model_id,
+                    recovery_history=recovery_history,
                 )
                 stage, began = "research_handoff_process_recheck", monotonic_ns()
                 await asyncio.to_thread(require_research_intake_processes_quiescent, settings)
                 stage, began = "research_handoff_activation_recheck", monotonic_ns()
                 await asyncio.to_thread(verify_activation)
+                stage, began = "research_handoff_history_recheck", monotonic_ns()
+                with session.no_autoflush:
+                    await recovery_history.verify(session, account_id=account_id)
                 # Only failures after this point can be a lost commit acknowledgment.
                 expected = published
         except Exception as error:
