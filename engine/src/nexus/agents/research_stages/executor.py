@@ -7,6 +7,7 @@ import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import timedelta
+from time import perf_counter
 from typing import Any, cast
 
 from sqlalchemy import select, text
@@ -321,6 +322,7 @@ async def execute_staged_claim(
 
     async def invocation(payload: Any, **options: Any) -> Any:
         nonlocal stage_number, failure_phase
+        preflight_started = perf_counter()
         failure_phase = "compile"
         stage_number += 1
         stage_deadline = wall_anchor + timedelta(
@@ -422,6 +424,9 @@ async def execute_staged_claim(
         except Exception as error:
             await stop_preserving_error(protocol, scope, error)
             raise StagedCommitUnconfirmed("AUTHORIZATION_COMMIT_UNCONFIRMED") from error
+        finally:
+            if native and (timings := options.get("phase_elapsed_ms")) is not None:
+                timings["preflight"] = max(0, int((perf_counter() - preflight_started) * 1000))
         failure_phase = "transport"
         old_guard = options.get("dispatch_guard")
 
@@ -547,22 +552,28 @@ async def execute_staged_claim(
                 )
             from nexus.agents.platform_native import native_http_client
 
-            return await invoke_http_stage(
-                protocol=protocol,
-                scope=scope,
-                ticket=ticket,
-                wire=wire,
-                output_model=options["output_model"],
-                grant=None if native else comparison.grant,
-                clock=clock,
-                wall_anchor=wall_anchor,
-                monotonic_anchor=monotonic_anchor,
-                work_deadline=work,
-                cleanup_deadline=cleanup,
-                client=native_http_client() if native else comparison.client_factory(),
-                dispatch_guard=guard,
-                **platform_options,
-            )
+            transport_started = perf_counter()
+            try:
+                return await invoke_http_stage(
+                    protocol=protocol,
+                    scope=scope,
+                    ticket=ticket,
+                    wire=wire,
+                    output_model=options["output_model"],
+                    grant=None if native else comparison.grant,
+                    clock=clock,
+                    wall_anchor=wall_anchor,
+                    monotonic_anchor=monotonic_anchor,
+                    work_deadline=work,
+                    cleanup_deadline=cleanup,
+                    client=native_http_client() if native else comparison.client_factory(),
+                    dispatch_guard=guard,
+                    **platform_options,
+                )
+            finally:
+                if native and (timings := options.get("phase_elapsed_ms")) is not None:
+                    # Includes final send checks, HTTP and cleanup; not provider-only latency.
+                    timings["turn_run"] = max(0, int((perf_counter() - transport_started) * 1000))
         return await invoke_stage(
             protocol,
             scope,

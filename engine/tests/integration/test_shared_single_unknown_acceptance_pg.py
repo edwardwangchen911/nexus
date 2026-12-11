@@ -51,9 +51,24 @@ async def test_shared_single_unknown_normal_acceptance_keeps_reserve_and_new_que
     )
     install_sol_http(monkeypatch, store)
     sends = []
+    from nexus.agents.research_stages import executor
+    from nexus.agents.research_stages.protocol import StagedProtocol
+
+    # Only the diagnostic stopwatch advances; real deadlines and DB clocks do not.
+    diagnostic_clock = [1000.0]
+    monkeypatch.setattr(executor, "perf_counter", lambda: diagnostic_clock[0], raising=False)
+    original_authorize = StagedProtocol.authorize
+
+    async def measured_authorize(*args, **kwargs):
+        ticket = await original_authorize(*args, **kwargs)
+        diagnostic_clock[0] += 7
+        return ticket
+
+    monkeypatch.setattr(StagedProtocol, "authorize", measured_authorize)
 
     def handle(request):
         sends.append(request.url.path)
+        diagnostic_clock[0] += 11
         raise httpx.ReadTimeout("isolated native response unavailable")
 
     monkeypatch.setattr(
@@ -79,6 +94,17 @@ async def test_shared_single_unknown_normal_acceptance_keeps_reserve_and_new_que
             assert view.status == "unknown"
             original = await hold(db, member.run_id)
             assert original == ("reserved", Decimal("2.12192"), None)
+            diagnostic = await db.scalar(
+                text(
+                    "SELECT payload->'diagnostic' FROM agent_research_outputs "
+                    "WHERE run_id=:run AND status='failed'"
+                ),
+                {"run": member.run_id},
+            )
+            assert diagnostic["timing"]["phase_elapsed_ms"] == {
+                "preflight": 7000,
+                "turn_run": 11000,
+            }
         async with factory.begin() as db:
             with pytest.raises(ValueError):
                 await require_manual_request_history(
