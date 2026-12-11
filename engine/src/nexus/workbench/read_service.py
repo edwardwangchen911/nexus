@@ -132,7 +132,11 @@ class WorkbenchReadService:
         self,
         account_id: UUID,
     ) -> tuple[WorkbenchLoopResponse, WorkbenchCompatibilityResponse]:
-        from nexus.paper.host_probe_state import SynthesisTimeoutResearchHold, latest_probe_state
+        from nexus.paper.host_probe_state import (
+            ManualUnknownResearchHold,
+            SynthesisTimeoutResearchHold,
+            latest_probe_state,
+        )
         from nexus.paper.manual_host_exit import valid_host_exit
         from nexus.paper.synthesis_live_hold import require_synthesis_hold_audit
 
@@ -207,7 +211,13 @@ class WorkbenchReadService:
                     )
             elif classification == "fresh" and state and state.consecutive:
                 classification = "degraded"
-                hold_reason = state.reason
+                if isinstance(state, ManualUnknownResearchHold):
+                    from nexus.paper.manual_unknown_hold import require_manual_hold_audit
+
+                    await require_manual_hold_audit(self._session, account_id, state)
+                    hold_reason = "RESEARCH_SETTLEMENT_HOLD"
+                else:
+                    hold_reason = state.reason
         reasons = {
             "degraded": hold_reason,
             "missing": "HEARTBEAT_MISSING",

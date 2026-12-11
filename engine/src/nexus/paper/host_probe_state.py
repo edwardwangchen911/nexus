@@ -34,6 +34,7 @@ SCHEMA = "host_read_probe_v1"
 DENY_SCHEMA = "host_read_probe_deny_v1"
 MONITOR_SCHEMA = "host_monitor_only_v1"
 RESEARCH_SCHEMA = "host_research_only_v1"
+MANUAL_UNKNOWN_SCHEMA = "host_manual_unknown_hold_v1"
 SYNTHESIS_TIMEOUT_SCHEMA = "host_research_synth_timeout_v1"
 SETTLED_SYNTHESIS_SCHEMA = "host_research_synth_settled_v1"
 SETTLED_SYNTHESIS_REASON = "PORTFOLIO_SYNTHESIS_SETTLED_OUTPUT_FAILED"
@@ -112,6 +113,13 @@ class SaturatedResearchOnlyState(ResearchOnlyState):
     reason: Literal["READ_PROBE_OBJECT_SATURATED"]
     stage: Literal["independent_proof"]
     saturation_probe_id: str
+
+
+class ManualUnknownResearchHold(ResearchOnlyState):
+    reason: Literal["MANUAL_RESEARCH_CLOSED_UNKNOWN"]
+    stage: Literal["manual_unknown"]
+    request_id: str
+    proof_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class SynthesisTimeoutResearchHold(ResearchOnlyState):
@@ -207,6 +215,20 @@ def _validated(record: IdempotencyRecord) -> ProbeState:
                 or record.response_payload.get("admitting") is not False
             ):
                 raise ValueError(INVALID)
+        elif record.schema_version == MANUAL_UNKNOWN_SCHEMA:
+            state = ManualUnknownResearchHold.model_validate(record.response_payload)
+            recorded = datetime.fromisoformat(state.recorded_at)
+            if (
+                state.consecutive != 1
+                or state.pause_outcome is not None
+                or any(
+                    str(UUID(value)) != value for value in (state.operation_id, state.request_id)
+                )
+                or not state.worker.startswith(f"agent-paper-loop-{state.operation_id}:manual:")
+                or recorded.utcoffset() != timedelta()
+                or recorded < datetime.fromisoformat(state.started)
+            ):
+                raise ValueError(INVALID)
         elif record.schema_version == SYNTHESIS_TIMEOUT_SCHEMA:
             state = SynthesisTimeoutResearchHold.model_validate(record.response_payload)
             finished = datetime.fromisoformat(state.transport_finished_at)
@@ -293,7 +315,12 @@ def _validated(record: IdempotencyRecord) -> ProbeState:
         state.worker != record.idempotency_key
         or (
             record.schema_version
-            not in {MONITOR_SCHEMA, SYNTHESIS_TIMEOUT_SCHEMA, SETTLED_SYNTHESIS_SCHEMA}
+            not in {
+                MONITOR_SCHEMA,
+                MANUAL_UNKNOWN_SCHEMA,
+                SYNTHESIS_TIMEOUT_SCHEMA,
+                SETTLED_SYNTHESIS_SCHEMA,
+            }
             and state.stage not in STAGES
             and not (
                 record.schema_version == RESEARCH_SCHEMA
@@ -396,6 +423,10 @@ async def _monitor_only_origin_hash(
         or state.version != version
     ):
         raise ValueError(INVALID)
+    if isinstance(state, ManualUnknownResearchHold):
+        from nexus.paper.manual_unknown_hold import require_manual_hold_audit
+
+        await require_manual_hold_audit(session, account_id, state)
     if isinstance(state, SynthesisTimeoutResearchHold):
         from nexus.paper.synthesis_live_hold import require_synthesis_hold_audit
 
@@ -1061,6 +1092,7 @@ async def publish_probe_state(
         DeniedProbeState
         | MonitorOnlyState
         | SaturatedResearchOnlyState
+        | ManualUnknownResearchHold
         | SynthesisTimeoutResearchHold
         | SettledSynthesisResearchHold,
     ):
@@ -1665,6 +1697,10 @@ async def require_monitor_only_capture(
         await verify_research_only_binding(session, state)
         if isinstance(state, SaturatedResearchOnlyState):
             await require_saturation_audit(session, account_id, state)
+        if isinstance(state, ManualUnknownResearchHold):
+            from nexus.paper.manual_unknown_hold import require_manual_hold_audit
+
+            await require_manual_hold_audit(session, account_id, state, recheck=True)
         if isinstance(state, SynthesisTimeoutResearchHold):
             from nexus.paper.synthesis_live_hold import require_synthesis_hold_audit
 
@@ -1901,6 +1937,7 @@ async def publish_probe_denial(
             old,
             DeniedProbeState
             | SaturatedResearchOnlyState
+            | ManualUnknownResearchHold
             | SynthesisTimeoutResearchHold
             | SettledSynthesisResearchHold,
         )

@@ -916,6 +916,7 @@ async def heartbeat_agent_paper_loop(
         async with factory.begin() as session:
             if expected_hold is not None:
                 from nexus.paper.host_probe_state import (
+                    ManualUnknownResearchHold,
                     MonitorOnlyState,
                     SaturatedResearchOnlyState,
                     SettledSynthesisResearchHold,
@@ -941,6 +942,10 @@ async def heartbeat_agent_paper_loop(
                     await require_monitor_only_capture(
                         session, account_id, worker_id, expected_probe=expected_hold
                     )
+                elif isinstance(expected_hold, ManualUnknownResearchHold):
+                    from nexus.paper.manual_unknown_hold import require_manual_hold_audit
+
+                    await require_manual_hold_audit(session, account_id, expected_hold)
                 elif isinstance(expected_hold, SynthesisTimeoutResearchHold):
                     from nexus.paper.synthesis_live_hold import require_synthesis_hold_audit
 
@@ -3106,6 +3111,7 @@ async def confirm_agent_paper_shutdown(
 
 async def read_initial_probe_pause(settings: EngineSettings, account_id: UUID | None) -> bool:
     from nexus.paper.host_probe_state import (
+        ManualUnknownResearchHold,
         ResearchOnlyState,
         SaturatedResearchOnlyState,
         SynthesisTimeoutResearchHold,
@@ -3123,7 +3129,12 @@ async def read_initial_probe_pause(settings: EngineSettings, account_id: UUID | 
         async with factory.begin() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
             state = await latest_probe_state(session, account_id)
-            if isinstance(state, SaturatedResearchOnlyState | SynthesisTimeoutResearchHold):
+            if isinstance(
+                state,
+                ManualUnknownResearchHold
+                | SaturatedResearchOnlyState
+                | SynthesisTimeoutResearchHold,
+            ):
                 raise ValueError("HOST_READ_PROBE_STATE_INVALID")
             if isinstance(state, ResearchOnlyState):
                 await verify_research_only_binding(session, state)
@@ -6001,6 +6012,7 @@ async def read_agent_paper_service_heartbeat(
                 result = _classify_agent_paper_service_heartbeat(now, heartbeat)
                 if account_id is not None and result["status"] == "fresh":
                     from nexus.paper.host_probe_state import (
+                        ManualUnknownResearchHold,
                         MonitorOnlyState,
                         ResearchOnlyState,
                         SettledSynthesisResearchHold,
@@ -6014,6 +6026,10 @@ async def read_agent_paper_service_heartbeat(
                     result["dispatch_ready"] = not (state and state.consecutive)
                     if isinstance(state, ResearchOnlyState):
                         await verify_research_only_binding(session, state)
+                        if isinstance(state, ManualUnknownResearchHold):
+                            from nexus.paper.manual_unknown_hold import require_manual_hold_audit
+
+                            await require_manual_hold_audit(session, account_id, state)
                         if isinstance(state, SynthesisTimeoutResearchHold):
                             from nexus.paper.synthesis_live_hold import require_synthesis_hold_audit
 
