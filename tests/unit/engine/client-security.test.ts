@@ -717,6 +717,28 @@ describe("engineFetch runtime boundary", () => {
     expect(timeoutForMethod(method as string)).toBe(expected);
   });
 
+  it("gives persisted cycle reads a bounded deadline and keeps caller cancellation", async () => {
+    setEngineEnvironment();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    const controller = new AbortController();
+    let sentSignal: AbortSignal | undefined;
+    vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sentSignal = init?.signal as AbortSignal;
+      return await new Promise<Response>((_resolve, reject) => {
+        sentSignal?.addEventListener("abort", () => reject(sentSignal?.reason), { once: true });
+      });
+    });
+    const path = `/internal/v1/paper/management/cycles/${agentPaperCycle.cycle_id}`;
+    const pending = engineFetch({ template: "/internal/v1/paper/management/cycles/{cycle_id}", path }, { actor, signal: controller.signal });
+    expect(timeoutSpy).toHaveBeenCalledWith(25_000);
+    expect(sentSignal?.aborted).toBe(false);
+    controller.abort();
+    await expectSafeInternalError(await pending);
+    expect(sentSignal?.aborted).toBe(true);
+    expect(timeoutForMethod("POST", path)).toBe(30_000);
+    expect(timeoutForMethod("GET", "/internal/v1/paper/cycles/latest")).toBe(10_000);
+  });
+
   it.each([
     "2026-08-22",
     "2026-08-22T08:00:00+08:00",

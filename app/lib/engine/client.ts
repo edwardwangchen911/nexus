@@ -57,7 +57,7 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
   for (const name of Object.keys(protectedHeaders)) headers.delete(name);
   for (const [name, value] of Object.entries(protectedHeaders)) headers.set(name, value);
   try {
-    const response = await fetch(resolved.url, { ...init, method, headers, body: body.byteLength ? body as unknown as BodyInit : undefined, redirect: "manual", signal: AbortSignal.any([init.signal, AbortSignal.timeout(timeoutForMethod(method))].filter(Boolean) as AbortSignal[]) });
+    const response = await fetch(resolved.url, { ...init, method, headers, body: body.byteLength ? body as unknown as BodyInit : undefined, redirect: "manual", signal: AbortSignal.any([init.signal, AbortSignal.timeout(timeoutForMethod(method, resolved.url.pathname))].filter(Boolean) as AbortSignal[]) });
     return resolved.url.pathname === "/internal/v1/risk-audit/export"
       ? await sanitizeAuditExportResponse<Path>(response, resolved.url.toString(), resolved.url.pathname, method)
       : await sanitizeEngineResponse<Path>(response, resolved.url.toString(), resolved.url.pathname, method);
@@ -197,7 +197,12 @@ async function boundedResponseBytes(response: Response, limit: number): Promise<
 }
 
 function internalFailure<Path extends InternalPath>(): EngineResponse<Path> { return errorResponse(500, "INTERNAL_ERROR", "The request could not be completed.") as EngineResponse<Path>; }
-export function timeoutForMethod(method: string): number { return ["GET", "HEAD"].includes(method.toUpperCase()) ? 10_000 : 30_000; }
+export function timeoutForMethod(method: string, path = ""): number {
+  if (!["GET", "HEAD"].includes(method.toUpperCase())) return 30_000;
+  // Full persisted-cycle evidence takes 14–16s locally; keep a bounded read
+  // deadline below the detail page's 30s deadline, without changing writes.
+  return /^\/internal\/v1\/paper\/management\/cycles\/[^/]+$/.test(path) ? 25_000 : 10_000;
+}
 function allowedTarget<Path extends InternalPath>(target: EngineTarget<Path>, baseUrl: string): { url: URL; pathAndQuery: string } | null {
   const dynamic = typeof target !== "string"
     ? target as { template: InternalPath; path: string; query?: string }
