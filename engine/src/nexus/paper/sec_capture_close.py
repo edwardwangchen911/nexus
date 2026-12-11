@@ -98,6 +98,8 @@ async def has_pending_capture(
     *,
     excluding: str | None,
     quiesced: tuple[str, ...] = (),
+    until: datetime | None = None,
+    worker: str | None = None,
 ) -> bool:
     return (
         await session.scalar(
@@ -107,6 +109,9 @@ async def has_pending_capture(
                 WHERE claim.action = 'research.monitor.disclosure_refresh_claimed'
                   AND claim.payload->>'account_id' = :account
                   AND claim.occurred_at >= :started
+                  AND (CAST(:until AS timestamptz) IS NULL OR claim.occurred_at <= :until
+                       OR claim.payload->>'restricted_worker' = :worker
+                       OR claim.payload->'managed_capture'->>'worker' = :worker)
                   AND claim.event_hash IS DISTINCT FROM :closed_hash
                   AND NOT (claim.event_hash = ANY(CAST(:quiesced AS text[])))
                   AND NOT EXISTS (
@@ -121,6 +126,8 @@ async def has_pending_capture(
             {
                 "account": str(account),
                 "started": started,
+                "until": until,
+                "worker": worker,
                 "closed_hash": excluding,
                 "quiesced": list(quiesced),
             },

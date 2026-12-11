@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,6 +22,11 @@ from nexus.persistence.models.runtime import AuditEvent, IdempotencyRecord, Work
 
 if TYPE_CHECKING:
     from nexus.paper.synthesis_usage_acceptance import MonitorSynthesisHold
+
+
+class _MonitorHistoryOptions(TypedDict, total=False):
+    _monitor_synthesis_run: UUID
+
 
 ROUTE = "agent-paper-host-read-probe-v1"
 SCHEMA = "host_read_probe_v1"
@@ -140,6 +145,7 @@ class MonitorSynthesisAncestry(NamedTuple):
     parent_origin: str
     parent_source: UUID
     root_exit_hash: str | None = None
+    clean_source: dict[str, object] | None = None
 
 
 class MonitorCleanSynthesis(NamedTuple):
@@ -360,6 +366,7 @@ async def _monitor_only_origin_hash(
     source_seal: str | None = None,
     clean_stop_hash: str | None = None,
     source_exit_hash: str | None = None,
+    historical: bool = False,
 ) -> str:
     """Read the old monitoring denial and its last heartbeat without granting recovery."""
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -369,6 +376,15 @@ async def _monitor_only_origin_hash(
         != CURRENT_MIGRATION_HEAD
     ):
         raise ValueError(INVALID)
+    if historical and exited_at is None:
+        raise ValueError(INVALID)
+    if historical:
+        from nexus.paper.sec_capture_quiescence import require_no_capture_after_owner_exits
+
+        assert exited_at is not None
+        await require_no_capture_after_owner_exits(
+            session, account_id, ((worker, operation_id, exited_at),)
+        )
     if (
         not isinstance(state, ResearchOnlyState | MonitorOnlyState)
         or isinstance(state, ResearchOnlyState) != source_is_research
@@ -419,7 +435,13 @@ async def _monitor_only_origin_hash(
             session, claim, heartbeat, operation_id, exited_at, clean_stop_hash, now=now
         )
     capture_quiescences = (
-        await quiescences_for_origin(session, account_id, started=heartbeat.started_at)
+        await quiescences_for_origin(
+            session,
+            account_id,
+            started=heartbeat.started_at,
+            until=exited_at if historical else None,
+            worker=worker if historical else None,
+        )
         if source_is_research and exited_at is not None and clean_stop_hash is None
         else ()
     )
@@ -443,10 +465,13 @@ async def _monitor_only_origin_hash(
         heartbeat.started_at,
         excluding=claim.event_hash if closed_capture is not None and claim else None,
         quiesced=tuple(original.event_hash for original, _ in capture_quiescences),
+        until=exited_at if historical else None,
+        worker=worker if historical else None,
     )
     if (
         outstanding_capture is not False
-        or await session.scalar(
+        or not historical
+        and await session.scalar(
             text(
                 "SELECT EXISTS (SELECT FROM outbox_delivery_attempts WHERE outcome = 'delivering')"
             )
@@ -480,7 +505,12 @@ async def _monitor_only_origin_hash(
 
 
 async def inspect_research_exit_synthesis_hold(
-    session: AsyncSession, *, account_id: UUID, worker: str, exited_at: datetime
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    worker: str,
+    exited_at: datetime,
+    proof_at: datetime | None = None,
 ) -> "MonitorSynthesisHold | None":
     from nexus.paper.synthesis_usage_acceptance import inspect_monitor_synthesis_hold
 
@@ -496,6 +526,10 @@ async def inspect_research_exit_synthesis_hold(
         or not source_started <= exited_at <= now
     ):
         raise ValueError(INVALID)
+    if proof_at is not None:
+        if not exited_at <= proof_at <= now:
+            raise ValueError(INVALID)
+        now = proof_at
     return await inspect_monitor_synthesis_hold(
         session, account_id=account_id, source_started=source_started, exited_at=exited_at, now=now
     )
@@ -632,7 +666,31 @@ async def inspect_monitor_synthesis_successor(
     ancestry: MonitorSynthesisAncestry,
     direct_origin: str,
     exited_at: datetime,
+    historical: bool = False,
+    proof_at: datetime | None = None,
 ) -> tuple[str, str, "MonitorSynthesisHold"]:
+    if ancestry.clean_source is not None:
+        from nexus.paper.clean_synthesis import inspect_clean_lineage
+
+        source = ancestry.clean_source
+        parent = source.get("next_parent")
+        if not isinstance(parent, dict):
+            raise ValueError(INVALID)
+        result = await inspect_clean_lineage(
+            session,
+            account_id=account_id,
+            lineage=MonitorCleanSynthesis(ancestry._replace(clean_source=None), source),
+            attempt=attempt,
+            worker=worker,
+            source_schema=source_schema,
+            exited_at=exited_at,
+            direct_origin=direct_origin,
+            clean_stop=None,
+            abnormal_exit_hash=str(parent["source_receipt"]),
+            historical=historical,
+            proof_at=proof_at,
+        )
+        return result[0], result[1], result[2]
     root_state = await _archived_probe_state(session, account_id, ancestry.root_worker)
     beat = await session.scalar(
         select(WorkerHeartbeat)
@@ -658,6 +716,7 @@ async def inspect_monitor_synthesis_successor(
         account_id=account_id,
         worker=ancestry.root_worker,
         exited_at=ancestry.root_exited_at,
+        proof_at=proof_at,
     )
     root_origin = job_input_hash(
         {
@@ -678,6 +737,7 @@ async def inspect_monitor_synthesis_successor(
             source_is_research=True,
             source_seal=root_state.sealed_history,
             source_exit_hash=ancestry.root_exit_hash,
+            historical=historical,
         )
     if hold is None or bind_monitor_synthesis_origin(root_origin, hold) != ancestry.root_origin:
         raise ValueError(INVALID)
@@ -740,6 +800,8 @@ async def inspect_clean_monitor_synthesis(
     exited_at: datetime,
     direct_origin: str,
     clean_stop: str,
+    historical: bool = False,
+    proof_at: datetime | None = None,
 ) -> tuple[str, str, "MonitorSynthesisHold", str]:
     """Recheck the immutable root once, and every actually consumed clean edge."""
     from nexus.paper.clean_synthesis import inspect_clean_lineage
@@ -754,6 +816,8 @@ async def inspect_clean_monitor_synthesis(
         exited_at=exited_at,
         direct_origin=direct_origin,
         clean_stop=clean_stop,
+        historical=historical,
+        proof_at=proof_at,
     )
 
 
@@ -891,6 +955,18 @@ async def check_host_send_state(
             raise HostSendBlocked(INVALID) from error
     elif isinstance(state, ResearchOnlyState) or (state is not None and state.consecutive):
         raise HostSendHeld(account_id, state)
+    if native_research:
+        from nexus.paper.synthesis_prepared_disposition import (
+            require_prepared_dispositions_for_send,
+        )
+
+        now = await session.scalar(select(func.clock_timestamp()))
+        if not isinstance(now, datetime):
+            raise HostSendBlocked(INVALID)
+        try:
+            await require_prepared_dispositions_for_send(session, account_id, now=now)
+        except ValueError as error:
+            raise HostSendBlocked(PAUSED) from error
 
 
 async def _verified_host(
@@ -1135,78 +1211,7 @@ async def _publish_monitor_only_start(
                 raise ValueError(INVALID)
             await verify_synthesis_ancestry()
     if replacement is not None:
-        origin = await monitor_only_origin_hash(
-            session,
-            account_id=account_id,
-            operation_id=replacement.attempt,
-            worker=replacement.worker,
-            version=replacement.version,
-            source_schema=replacement.source_schema,
-            exited_at=replacement.exited_at,
-            source_is_research=replacement.source_is_research,
-            source_seal=replacement.sealed_history,
-            clean_stop_hash=replacement.clean_stop,
-            source_exit_hash=replacement.source_exit_hash,
-        )
-        if clean_lineage is not None:
-            if (
-                replacement.exited_at is None
-                or replacement.source_schema is None
-                or replacement.clean_stop is None
-            ):
-                raise ValueError(INVALID)
-            origin, seal_hash, observed, parent_hash = await inspect_clean_monitor_synthesis(
-                session,
-                account_id=account_id,
-                lineage=clean_lineage,
-                attempt=replacement.attempt,
-                worker=replacement.worker,
-                source_schema=replacement.source_schema,
-                exited_at=replacement.exited_at,
-                direct_origin=origin,
-                clean_stop=replacement.clean_stop,
-            )
-            if (
-                observed != synthesis
-                or seal_hash != replacement.sealed_history
-                or parent_hash != clean_lineage.parent_hash
-            ):
-                raise ValueError(INVALID)
-        elif ancestry is not None:
-            if replacement.exited_at is None or replacement.source_schema is None:
-                raise ValueError(INVALID)
-            origin, seal_hash, successor_hold = await inspect_monitor_synthesis_successor(
-                session,
-                account_id=account_id,
-                worker=replacement.worker,
-                attempt=replacement.attempt,
-                source_schema=replacement.source_schema,
-                ancestry=ancestry,
-                direct_origin=origin,
-                exited_at=replacement.exited_at,
-            )
-            if successor_hold != synthesis or seal_hash != replacement.sealed_history:
-                raise ValueError(INVALID)
-        elif replacement.source_is_research and replacement.clean_stop is None:
-            if replacement.exited_at is None:
-                raise ValueError(INVALID)
-            original_hold = await inspect_research_exit_synthesis_hold(
-                session,
-                account_id=account_id,
-                worker=replacement.worker,
-                exited_at=replacement.exited_at,
-            )
-            if original_hold != synthesis:
-                raise ValueError(INVALID)
-        if ancestry is None and clean_lineage is None:
-            origin = bind_monitor_synthesis_origin(origin, synthesis)
-        if replacement is not None and replacement.sealed_monitor_exit:
-            assert replacement.sealed_history is not None and replacement.exited_at is not None
-            origin = sealed_monitor_exit_origin(
-                origin, seal=replacement.sealed_history, exited_at=replacement.exited_at
-            )
-        if origin != replacement.digest:
-            raise ValueError(INVALID)
+        await _require_replacement_origin(session, account_id, replacement)
     prior = await latest_probe_state(session, account_id)
     if prior is not None and (
         datetime.fromisoformat(prior.started) >= started
@@ -1232,12 +1237,15 @@ async def _publish_monitor_only_start(
                 session, account_id=account_id, now=now, synthesis_run_id=synthesis.run_id
             )
         else:
+            monitor_options: _MonitorHistoryOptions = {}
+            if synthesis is not None:
+                monitor_options["_monitor_synthesis_run"] = synthesis.run_id
             holds = await inspect_recovery_terminal_holds(
                 session,
                 account_id=account_id,
                 now=now,
                 read_only=False,
-                **({"_monitor_synthesis_run": synthesis.run_id} if synthesis is not None else {}),
+                **monitor_options,
             )
             if replacement is not None and replacement.sealed_history is not None and holds:
                 raise ValueError(INVALID)
@@ -1269,7 +1277,7 @@ async def _publish_monitor_only_start(
     if replacement is not None and replacement.sealed_monitor_exit:
         assert replacement.sealed_history is not None and verify_synthesis_ancestry is not None
         await verify_synthesis_ancestry()
-    if clean_lineage is not None:
+    if clean_lineage is not None or (ancestry is not None and ancestry.clean_source is not None):
         if verify_synthesis_ancestry is None:
             raise ValueError(INVALID)
         await verify_synthesis_ancestry()
@@ -1418,7 +1426,118 @@ async def monitor_activation_bark_hold(
     return hold
 
 
+async def _require_replacement_origin(
+    session: AsyncSession, account_id: UUID, replacement: MonitorReplacement
+) -> None:
+    """Rebuild the current stopped source with its complete immutable ancestry."""
+    synthesis = replacement.synthesis_hold
+    ancestry = replacement.synthesis_ancestry
+    clean_lineage = replacement.clean_synthesis
+    origin = await monitor_only_origin_hash(
+        session,
+        account_id=account_id,
+        operation_id=replacement.attempt,
+        worker=replacement.worker,
+        version=replacement.version,
+        source_schema=replacement.source_schema,
+        exited_at=replacement.exited_at,
+        source_is_research=replacement.source_is_research,
+        source_seal=replacement.sealed_history,
+        clean_stop_hash=replacement.clean_stop,
+        source_exit_hash=replacement.source_exit_hash,
+    )
+    if clean_lineage is not None:
+        if (
+            replacement.exited_at is None
+            or replacement.source_schema is None
+            or replacement.clean_stop is None
+        ):
+            raise ValueError(INVALID)
+        origin, seal_hash, observed, parent_hash = await inspect_clean_monitor_synthesis(
+            session,
+            account_id=account_id,
+            lineage=clean_lineage,
+            attempt=replacement.attempt,
+            worker=replacement.worker,
+            source_schema=replacement.source_schema,
+            exited_at=replacement.exited_at,
+            direct_origin=origin,
+            clean_stop=replacement.clean_stop,
+        )
+        if (
+            observed != synthesis
+            or seal_hash != replacement.sealed_history
+            or parent_hash != clean_lineage.parent_hash
+        ):
+            raise ValueError(INVALID)
+    elif ancestry is not None:
+        if replacement.exited_at is None or replacement.source_schema is None:
+            raise ValueError(INVALID)
+        origin, seal_hash, successor_hold = await inspect_monitor_synthesis_successor(
+            session,
+            account_id=account_id,
+            worker=replacement.worker,
+            attempt=replacement.attempt,
+            source_schema=replacement.source_schema,
+            ancestry=ancestry,
+            direct_origin=origin,
+            exited_at=replacement.exited_at,
+        )
+        if successor_hold != synthesis or seal_hash != replacement.sealed_history:
+            raise ValueError(INVALID)
+    elif replacement.source_is_research and replacement.clean_stop is None:
+        if replacement.exited_at is None:
+            raise ValueError(INVALID)
+        original_hold = await inspect_research_exit_synthesis_hold(
+            session,
+            account_id=account_id,
+            worker=replacement.worker,
+            exited_at=replacement.exited_at,
+        )
+        if original_hold != synthesis:
+            raise ValueError(INVALID)
+    if ancestry is None and clean_lineage is None:
+        origin = bind_monitor_synthesis_origin(origin, synthesis)
+    if replacement is not None and replacement.sealed_monitor_exit:
+        assert replacement.sealed_history is not None and replacement.exited_at is not None
+        origin = sealed_monitor_exit_origin(
+            origin, seal=replacement.sealed_history, exited_at=replacement.exited_at
+        )
+    if origin != replacement.digest:
+        raise ValueError(INVALID)
+
+
 async def publish_research_only_start(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    worker: str,
+    started: datetime,
+    version: str,
+    operation_id: UUID,
+    source: MonitorReplacement,
+    model_id: UUID,
+) -> ResearchOnlyState:
+    from nexus.market.current_identity import identity_parse_scope
+    from nexus.paper.manual_request import account_history_evidence_scope
+
+    with (
+        identity_parse_scope(reuse_active=True, reuse_cover_parses=True),
+        account_history_evidence_scope(session),
+    ):
+        return await _publish_research_only_start(
+            session,
+            account_id=account_id,
+            worker=worker,
+            started=started,
+            version=version,
+            operation_id=operation_id,
+            source=source,
+            model_id=model_id,
+        )
+
+
+async def _publish_research_only_start(
     session: AsyncSession,
     *,
     account_id: UUID,
@@ -1449,21 +1568,23 @@ async def publish_research_only_start(
         or source.sealed_history is None
         or source.exited_at is None
         or source.attempt == operation_id
-        or await monitor_only_origin_hash(
-            session,
-            account_id=account_id,
-            operation_id=source.attempt,
-            worker=source.worker,
-            version=source.version,
-            exited_at=source.exited_at,
-            source_schema=source.source_schema,
-            source_is_research=source.source_is_research,
-            source_seal=source.sealed_history,
-            clean_stop_hash=source.clean_stop,
-        )
-        != source.digest
     ):
         raise ValueError(INVALID)
+    if source.synthesis_hold is not None:
+        if (source.clean_synthesis is None) == (source.synthesis_ancestry is None):
+            raise ValueError(INVALID)
+        for scope, seed in ((_SEND_SCOPE + str(account_id), 0), ("nexus:audit-chain", 2020)):
+            if (
+                await session.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope, :seed))"),
+                    {"scope": scope, "seed": seed},
+                )
+                is not True
+            ):
+                raise ValueError(INVALID)
+    elif source.clean_synthesis is not None or source.synthesis_ancestry is not None:
+        raise ValueError(INVALID)
+    await _require_replacement_origin(session, account_id, source)
     with terminal_proof_read_scope(session), account_history_evidence_scope(session):
         seal = await read_aapl_monitor_seal(
             session, account_id=account_id, now=now, read_only=False
@@ -1476,10 +1597,17 @@ async def publish_research_only_start(
                 account_id=account_id,
                 now=now,
                 read_only=False,
+                _required_disposed_hold=source.synthesis_hold,
             )
         ):
             raise ValueError(INVALID)
     await require_research_accounting_clear(session)
+    if source.synthesis_hold is not None:
+        from nexus.paper.synthesis_usage_acceptance import require_synthesis_execution_quiescent
+
+        # Readiness is only an observation. Recheck global execution in this
+        # writable publication transaction, not only the enumerated cycle jobs.
+        await require_synthesis_execution_quiescent(session, now=now)
     await require_sol_paid_price(session, model_id=model_id, now=now)
     await _require_bark_publication_fence(session)
     if (

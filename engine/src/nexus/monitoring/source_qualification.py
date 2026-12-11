@@ -2,14 +2,12 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import SessionTransaction
 
 from nexus.agents.actionable_research import (
     _all_nested_evidence_bound,
@@ -46,11 +44,10 @@ from nexus.api.research_stages import validate_stage_trace
 from nexus.domain.evidence import EvidenceRef
 from nexus.domain.time import require_utc
 from nexus.jobs.repository import job_lease_consumed
-from nexus.monitoring.admission import require_increment_binding
+from nexus.monitoring.admission import _require_increment_bound_context
 from nexus.monitoring.context import (
     MonitorResearchContext,
     is_monitor_snapshot,
-    read_monitor_context,
 )
 from nexus.monitoring.independent_context import IndependentMonitorContext, is_independent_snapshot
 from nexus.monitoring.independent_storage import require_independent_run
@@ -68,7 +65,6 @@ from nexus.persistence.models.paper import AgentPaperCycleRecord
 from nexus.persistence.models.research import ResearchEvidenceRef
 from nexus.persistence.models.runtime import Job, JobLease
 from nexus.strategy.intents import ResearchIntent
-from nexus.workbench.evidence_read_scope import uses_evidence_store
 
 
 async def _qualify_source(
@@ -103,17 +99,10 @@ async def _qualify_source(
     )
     paper = None
     if is_monitor_snapshot(snapshot):
-        member = await require_increment_binding(session, run)
-        monitor = await read_monitor_context(
-            session,
-            snapshot_id=run.data_snapshot_id,
-            instrument_id=run.instrument_id,
-            as_of=run.decision_time,
-        )
+        member, monitor = await _require_increment_bound_context(session, run)
         trigger = await session.get(MonitorTrigger, member.trigger_id)
         if (
-            monitor is None
-            or member.account_id != account_id
+            member.account_id != account_id
             or trigger is None
             or (trigger.kind != "price" and member.batch_id is None)
             or trigger.status == "unknown"
@@ -343,70 +332,24 @@ class QualifiedSource:
     role_outputs: tuple[CommitteeRoleOutput, ...]
 
 
-@dataclass(frozen=True)
-class _QualifiedSourceRead:
-    session: AsyncSession
-    transaction: SessionTransaction
-    store: object
-    sources: dict[tuple[UUID, UUID, datetime], QualifiedSource]
-
-
-_qualified_source_read: ContextVar[_QualifiedSourceRead | None] = ContextVar(
-    "qualified_source_read", default=None
-)
-
-
 @asynccontextmanager
 async def verified_qualified_source_scope(session: AsyncSession) -> AsyncIterator[None]:
-    """Reuse successful source proofs within one read-only database snapshot."""
-    transaction = session.sync_session.get_transaction()
-    if (
-        transaction is None
-        or session.in_nested_transaction()
-        or await session.scalar(text("SHOW transaction_isolation")) != "repeatable read"
-        or await session.scalar(text("SHOW transaction_read_only")) != "on"
-    ):
-        yield
-        return
-    scope = _QualifiedSourceRead(session, transaction, session.info.get("sec_exhibit_store"), {})
-    token = _qualified_source_read.set(scope)
-    try:
-        yield
-    finally:
-        _qualified_source_read.reset(token)
-        scope.sources.clear()
+    """Compatibility boundary; successful source eligibility is never cached.
+
+    Even a frozen leaf uses formal_stage_output_qualified's actual clock and
+    whole-cycle member checks. A repeatable database snapshot cannot freeze
+    those decisions. Lower-level immutable evidence reuse stays independent.
+    """
+    yield
 
 
 async def load_qualified_source(
     session: AsyncSession, *, account_id: UUID, output_id: UUID, now: datetime
 ) -> QualifiedSource:
-    """Verify original complete/partial research facts without approving a proposal."""
-    now = require_utc(now)
-    scope = _qualified_source_read.get()
-    if (
-        scope is None
-        or scope.session is not session
-        or scope.transaction is not session.sync_session.get_transaction()
-        or not scope.transaction.is_active
-        or not session.is_active
-        or session.in_nested_transaction()
-        or not uses_evidence_store(session, scope.store)
-        or session.new
-        or session.dirty
-        or session.deleted
-    ):
-        return await _load_qualified_source(
-            session, account_id=account_id, output_id=output_id, now=now
-        )
-    key = (account_id, output_id, now)
-    if (source := scope.sources.get(key)) is not None:
-        return source
-    source = await _load_qualified_source(
-        session, account_id=account_id, output_id=output_id, now=now
+    """Verify original facts and all current eligibility checks on every use."""
+    return await _load_qualified_source(
+        session, account_id=account_id, output_id=output_id, now=require_utc(now)
     )
-    if len(scope.sources) < 32:
-        scope.sources[key] = source
-    return source
 
 
 async def _load_qualified_source(

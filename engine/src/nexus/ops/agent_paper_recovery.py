@@ -9,7 +9,7 @@ from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic_ns
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import UUID
 
 from sqlalchemy import func, or_, select, text
@@ -48,6 +48,16 @@ from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.persistence.models.runtime import IdempotencyRecord, WorkerHeartbeat
 from nexus.persistence.session import session_factory
 from nexus.settings import AgentRuntimeMode, EngineSettings
+
+if TYPE_CHECKING:
+    from nexus.paper.synthesis_usage_acceptance import MonitorSynthesisHold
+
+
+class _HistoryObservationOptions(TypedDict, total=False):
+    _snapshot_observation: bool
+    _required_disposed_hold: "MonitorSynthesisHold"
+    _monitor_synthesis_run: UUID
+
 
 _KNOWN_CODES = frozenset(
     {
@@ -188,6 +198,9 @@ def resolve_monitor_synthesis_ancestry(
 ) -> MonitorSynthesisAncestry:
     from nexus.ops.agent_paper_loop import agent_paper_host_identity
 
+    clean_source = synthesis_ancestry.get("clean_source")
+    if clean_source is not None and not isinstance(clean_source, dict):
+        raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
     original = synthesis_ancestry["root_attempt"]
     root_at = synthesis_ancestry["root_exited_at"]
     if not isinstance(original, dict) or type(root_at) is not float:
@@ -212,6 +225,7 @@ def resolve_monitor_synthesis_ancestry(
         str(synthesis_ancestry["root_exit_hash"])
         if synthesis_ancestry.get("root_exit_hash") is not None
         else None,
+        clean_source,
     )
 
 
@@ -307,7 +321,12 @@ async def inspect_monitor_replacement(
         else None
     )
     try:
-        async with asyncio.timeout(5), factory.begin() as session, AsyncExitStack() as sources:
+        timeout_seconds = 15 if ancestry is not None or clean_lineage is not None else 5
+        async with (
+            asyncio.timeout(timeout_seconds),
+            factory.begin() as session,
+            AsyncExitStack() as sources,
+        ):
             await session.execute(
                 text(
                     "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
@@ -408,7 +427,11 @@ async def inspect_monitor_replacement(
                     len(events) != 1
                     or (
                         clean_lineage is None
-                        and (ancestry is None or events[0].action == _CLEAN_SYNTHESIS_AUDIT)
+                        and (
+                            ancestry is None
+                            or events[0].action == _CLEAN_SYNTHESIS_AUDIT
+                            and ancestry.clean_source is None
+                        )
                     )
                 ):
                     raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
@@ -567,13 +590,43 @@ async def inspect_recovery_readiness(
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
         stage, started = "database_session", monotonic_ns()
         factory = session_factory(settings)
-        deadline = asyncio.timeout(10)
+        # Full default history precheck measured 18.05s; bounded 25% headroom.
+        deadline = asyncio.timeout(23)
         async with deadline:
-            async with factory() as session, session.begin():
+            async with factory() as session, session.begin(), AsyncExitStack() as sources:
                 synthesis = sealed_monitor.synthesis_hold if sealed_monitor is not None else None
-                await session.execute(text("SET TRANSACTION READ ONLY"))
+                disposition_precheck = (
+                    research_only is True
+                    and sealed_monitor is not None
+                    and synthesis is not None
+                    and (sealed_monitor.clean_synthesis is not None)
+                    != (sealed_monitor.synthesis_ancestry is not None)
+                )
+                await session.execute(
+                    text(
+                        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                        if disposition_precheck
+                        else "SET TRANSACTION READ ONLY"
+                    )
+                )
                 await session.execute(text("SET LOCAL statement_timeout='5s'"))
                 await session.execute(text("SET LOCAL lock_timeout='1s'"))
+                from nexus.market.current_identity import identity_parse_scope
+
+                sources.enter_context(
+                    identity_parse_scope(reuse_active=True, reuse_cover_parses=True)
+                )
+                sources.enter_context(account_history_evidence_scope(session))
+                if disposition_precheck:
+                    from nexus.agents.paper_context import verified_paper_context_scope
+                    from nexus.monitoring.source_qualification import (
+                        verified_qualified_source_scope,
+                    )
+
+                    await sources.enter_async_context(
+                        verified_paper_context_scope(session, reuse_native_semantics=True)
+                    )
+                    await sources.enter_async_context(verified_qualified_source_scope(session))
                 stage, started = "database_clock", monotonic_ns()
                 now = await session.scalar(select(func.clock_timestamp()))
                 if not isinstance(now, datetime) or now.utcoffset() is None:
@@ -639,6 +692,11 @@ async def inspect_recovery_readiness(
                     if (
                         sealed_monitor is None
                         or (
+                            research_only
+                            and (sealed_monitor.clean_synthesis is None)
+                            == (sealed_monitor.synthesis_ancestry is None)
+                        )
+                        or (
                             sealed_monitor.source_is_research
                             == (sealed_monitor.synthesis_ancestry is not None)
                             and sealed_monitor.clean_synthesis is None
@@ -648,7 +706,6 @@ async def inspect_recovery_readiness(
                             and sealed_monitor.clean_synthesis is None
                         )
                         or sealed_monitor.exited_at is None
-                        or research_only
                     ):
                         raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
                     await require_synthesis_execution_quiescent(session, now=now)
@@ -681,17 +738,20 @@ async def inspect_recovery_readiness(
                         )
                         monitor_only = False  # No additional unresolved terminal holds.
                     else:
+                        history_options: _HistoryObservationOptions = {}
+                        if disposition_precheck:
+                            history_options["_snapshot_observation"] = True
+                        if synthesis is not None and research_only:
+                            history_options["_required_disposed_hold"] = synthesis
+                        if synthesis is not None and not research_only:
+                            history_options["_monitor_synthesis_run"] = synthesis.run_id
                         monitor_only = bool(
                             await inspect_recovery_terminal_holds(
                                 session,
                                 account_id=account.id,
                                 now=now,
                                 read_only=True,
-                                **(
-                                    {"_monitor_synthesis_run": synthesis.run_id}
-                                    if synthesis is not None
-                                    else {}
-                                ),
+                                **history_options,
                             )
                         )
                     if sealed_monitor is not None:

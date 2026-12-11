@@ -3276,6 +3276,9 @@ async def run_local_agent_paper_loop(
                     attempt=research_operation_id,
                     source=source,
                     verify_activation=verify_research_activation,
+                    verify_synthesis_ancestry=getattr(
+                        recovery_guard, "verify_monitor_synthesis_ancestry", None
+                    ),
                 )
 
             from nexus.monitoring.host import PriceMonitorCoordinator

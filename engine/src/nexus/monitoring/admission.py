@@ -23,6 +23,7 @@ from nexus.persistence.models.agents import (
 )
 from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.monitoring import MonitorIncrement, MonitorTrigger
+from nexus.persistence.models.research import ResearchEvidenceRef
 from nexus.persistence.models.runtime import Job, JobLease
 
 
@@ -58,8 +59,16 @@ def increment_manifest_hash(member: MonitorIncrement, run: AgentResearchRunRecor
 async def require_increment_binding(
     session: AsyncSession, run: AgentResearchRunRecord
 ) -> MonitorIncrement:
-    from nexus.agents.codex_formal_stage import _formal_stage_job_hash
+    member, _ = await _require_increment_bound_context(session, run)
+    return member
 
+
+async def _require_increment_bound_context(
+    session: AsyncSession, run: AgentResearchRunRecord
+) -> tuple[
+    MonitorIncrement, tuple[MonitorResearchContext | MixedMonitorContext, ResearchEvidenceRef]
+]:
+    """Return the context checked by this invocation; never a cached qualification."""
     invalid = "MONITOR_INCREMENT_BINDING_INVALID"
     member = await session.scalar(select(MonitorIncrement).where(MonitorIncrement.run_id == run.id))
     if member is None:
@@ -72,6 +81,27 @@ async def require_increment_binding(
         instrument_id=run.instrument_id,
         as_of=run.decision_time,
     )
+    if bound is None:
+        raise ValueError(invalid)
+    verified = await _require_increment_binding_identity(
+        session, run, member=member, job=job, trigger=trigger, bound=bound
+    )
+    return verified, bound
+
+
+async def _require_increment_binding_identity(
+    session: AsyncSession,
+    run: AgentResearchRunRecord,
+    *,
+    member: MonitorIncrement,
+    job: Job | None,
+    trigger: MonitorTrigger | None,
+    bound: tuple[MonitorResearchContext | MixedMonitorContext, ResearchEvidenceRef] | None,
+) -> MonitorIncrement:
+    """Exact persisted execution links; the caller separately validates source use."""
+    from nexus.agents.codex_formal_stage import _formal_stage_job_hash
+
+    invalid = "MONITOR_INCREMENT_BINDING_INVALID"
     if (
         job is None
         or trigger is None
@@ -127,7 +157,10 @@ async def require_increment_binding(
 
 
 async def require_monitor_account_available(
-    session: AsyncSession, *, account_id: UUID, now: datetime
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    now: datetime,
 ) -> None:
     """Shared by manual, scheduled, and monitor admission; unknown remains occupied."""
 

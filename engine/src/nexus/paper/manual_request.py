@@ -3,11 +3,11 @@
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from hashlib import sha256
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -34,6 +34,19 @@ from nexus.persistence.models.manual_paper import ManualPaperRequest, ManualPape
 from nexus.persistence.models.paper import AgentPaperCycleEventRecord, AgentPaperCycleRecord
 from nexus.persistence.models.runtime import Job, JobLease
 from nexus.settings import EngineSettings
+
+if TYPE_CHECKING:
+    from nexus.paper.synthesis_usage_acceptance import MonitorSynthesisHold
+
+
+@dataclass
+class _RequiredDisposition:
+    """A requirement owned by one full history traversal, never a cached permission."""
+
+    account_id: UUID
+    hold: "MonitorSynthesisHold"
+    consumed: bool = field(default=False, init=False)
+
 
 ManualMode = Literal["research_only", "research_and_paper", "research_and_monitor"]
 ManualStatus = Literal["queued", "preparing", "active", "completed", "unavailable", "unknown"]
@@ -449,6 +462,8 @@ async def _require_account_state(
     read_only: bool,
     terminal_holds: list[UUID] | None = None,
     _monitor_synthesis_run: UUID | None = None,
+    _snapshot_observation: bool = False,
+    _required_disposed_hold: "MonitorSynthesisHold | None" = None,
 ) -> None:
     await lock_portfolio_account(session, account_id)
     from nexus.monitoring.admission import require_monitor_account_available
@@ -456,7 +471,11 @@ async def _require_account_state(
     with account_history_evidence_scope(session):
         await require_monitor_account_available(session, account_id=account_id, now=now)
         await require_manual_request_history(
-            session, account_id=account_id, now=now, excluding_request_id=excluding_request_id
+            session,
+            account_id=account_id,
+            now=now,
+            excluding_request_id=excluding_request_id,
+            **({"_snapshot_observation": True} if _snapshot_observation else {}),
         )
         await require_settled_account_cycle_history(
             session,
@@ -466,6 +485,7 @@ async def _require_account_state(
             read_only=read_only,
             _terminal_holds=terminal_holds,
             _monitor_synthesis_run=_monitor_synthesis_run,
+            _required_disposed_hold=_required_disposed_hold,
         )
     projection = await load_paper_projection(session, account_id=account_id, as_of=now)
     await require_no_unknown_cancel_requests(session, account_id=account_id, as_of=now)
@@ -480,8 +500,15 @@ async def require_manual_request_history(
     account_id: UUID,
     now: datetime,
     excluding_request_id: UUID | None = None,
+    _snapshot_observation: bool = False,
 ) -> None:
     """Shared request-history check; no cycle usage exemption is implied."""
+    if _snapshot_observation:
+        from nexus.paper.independent_unknown_acceptance import (
+            _require_snapshot_observation_transaction,
+        )
+
+        await _require_snapshot_observation_transaction(session)
     requests = (
         await session.scalars(
             select(ManualPaperRequest).where(ManualPaperRequest.account_id == account_id)
@@ -492,9 +519,17 @@ async def require_manual_request_history(
             continue
         view = await read_manual_request(session, request)
         if request.contract_version in {3, 4} and view.status == "unknown":
-            from nexus.paper.independent_unknown_acceptance import independent_unknown_accepted
+            from nexus.paper.independent_unknown_acceptance import (
+                _independent_unknown_snapshot_accepted,
+                independent_unknown_accepted,
+            )
 
-            if await independent_unknown_accepted(session, request, now=now):
+            reader = (
+                _independent_unknown_snapshot_accepted
+                if _snapshot_observation
+                else independent_unknown_accepted
+            )
+            if await reader(session, request, now=now):
                 continue
         if (
             request.contract_version in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}
@@ -627,8 +662,16 @@ async def require_settled_account_cycle_history(
     read_only: bool = False,
     _terminal_holds: list[UUID] | None = None,
     _monitor_synthesis_run: UUID | None = None,
+    _required_disposed_hold: "MonitorSynthesisHold | None" = None,
 ) -> None:
     """Share historical research safety without changing entry scheduling priority."""
+    if _monitor_synthesis_run is not None and _required_disposed_hold is not None:
+        raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+    required = (
+        _RequiredDisposition(account_id, _required_disposed_hold)
+        if _required_disposed_hold is not None
+        else None
+    )
     await lock_portfolio_account(session, account_id)
     if now is None:
         now = await _database_now(session)
@@ -694,7 +737,10 @@ async def require_settled_account_cycle_history(
                 _monitor_synthesis_run=_monitor_synthesis_run,
                 _terminal_event_facts=terminal_facts.get(cycle_id),
                 _terminal_runs=terminal_runs.get(cycle_id),
+                _required_disposition=required,
             )
+    if required is not None and not required.consumed:
+        raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
 
 
 async def inspect_recovery_terminal_holds(
@@ -704,10 +750,23 @@ async def inspect_recovery_terminal_holds(
     now: datetime,
     read_only: bool,
     _monitor_synthesis_run: UUID | None = None,
+    _snapshot_observation: bool = False,
+    _required_disposed_hold: "MonitorSynthesisHold | None" = None,
 ) -> tuple[UUID, ...]:
     """Classify only a stopped natural execution. This grants no paid permission."""
     from nexus.paper.preparation_unknown_ack import require_acknowledged_native_claims
 
+    if _required_disposed_hold is not None and _monitor_synthesis_run is not None:
+        raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+    if _snapshot_observation:
+        from nexus.paper.independent_unknown_acceptance import (
+            BLOCKED,
+            _require_snapshot_observation_transaction,
+        )
+
+        if read_only is not True or _monitor_synthesis_run is not None:
+            raise ValueError(BLOCKED)
+        await _require_snapshot_observation_transaction(session)
     await lock_portfolio_account(session, account_id)
     holds: list[UUID] = []
     with account_history_evidence_scope(session):
@@ -719,6 +778,8 @@ async def inspect_recovery_terminal_holds(
             read_only=read_only,
             terminal_holds=holds,
             _monitor_synthesis_run=_monitor_synthesis_run,
+            _required_disposed_hold=_required_disposed_hold,
+            _snapshot_observation=_snapshot_observation,
         )
         await require_acknowledged_native_claims(
             session, account_id=account_id, now=now, excluding_request_id=None, read_only=read_only
@@ -974,6 +1035,7 @@ async def _legacy_require_cycle_jobs_settled(
     _monitor_synthesis_run: UUID | None = None,
     _terminal_event_facts: list[dict[str, object]] | None = None,
     _terminal_runs: _TerminalCycleRuns | None = None,
+    _required_disposition: _RequiredDisposition | None = None,
 ) -> set[UUID]:
     """A terminal cycle cannot hide a queued job, lease, or unknown model usage."""
     if _terminal_runs is not None:
@@ -1012,9 +1074,34 @@ async def _legacy_require_cycle_jobs_settled(
         raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
     for candidate_run in runs:
         if isinstance(candidate_run, AgentPortfolioSynthesisRunRecord):
+            # This exact SEC-only root was independently verified by its caller.
+            # It must not acquire a new scheduling-disposition dependency. The
+            # original job/lease/stage checks below still run for every member.
+            if terminal_holds is not None and candidate_run.id == _monitor_synthesis_run:
+                continue
+            from nexus.paper.synthesis_prepared_disposition import prepared_synthesis_disposed
             from nexus.paper.synthesis_usage_acceptance import synthesis_usage_accepted
 
-            if await synthesis_usage_accepted(
+            required = _required_disposition
+            required_match = required is not None and required.hold.run_id == candidate_run.id
+            if required_match:
+                assert required is not None
+                disposed = await prepared_synthesis_disposed(
+                    session,
+                    cycle_id=cycle_id,
+                    run_id=candidate_run.id,
+                    now=now,
+                    _required_hold=required.hold,
+                    _required_account=required.account_id,
+                )
+                if not disposed:
+                    raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+                required.consumed = True
+            else:
+                disposed = await prepared_synthesis_disposed(
+                    session, cycle_id=cycle_id, run_id=candidate_run.id, now=now
+                )
+            if disposed or await synthesis_usage_accepted(
                 session, cycle_id=cycle_id, run_id=candidate_run.id, now=now
             ):
                 if not allow_accepted_synthesis:
@@ -1030,10 +1117,6 @@ async def _legacy_require_cycle_jobs_settled(
         from nexus.paper.history_seal import legacy_research_sealed
 
         if isinstance(candidate_run, AgentPortfolioSynthesisRunRecord):
-            # Only recovery supplies this exact, independently revalidated run.
-            # Keep going through the ordinary job/lease/stage checks below.
-            if terminal_holds is not None and candidate_run.id == _monitor_synthesis_run:
-                continue
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
         if not await legacy_research_sealed(
             session, cycle_id=cycle_id, run_id=candidate_run.id, now=now, read_only=read_only
@@ -1474,6 +1557,7 @@ async def _require_cycle_jobs_settled(
     _monitor_synthesis_run: UUID | None = None,
     _terminal_event_facts: list[dict[str, object]] | None = None,
     _terminal_runs: _TerminalCycleRuns | None = None,
+    _required_disposition: _RequiredDisposition | None = None,
 ) -> None:
     from nexus.agents.research_stages.public import _cycle_settled
 
@@ -1485,6 +1569,7 @@ async def _require_cycle_jobs_settled(
         allow_accepted_synthesis=allow_accepted_synthesis,
         read_only=read_only,
         _terminal_event_facts=_terminal_event_facts,
+        _required_disposition=_required_disposition,
         **({"_terminal_runs": _terminal_runs} if _terminal_runs is not None else {}),
         **({"terminal_holds": terminal_holds} if terminal_holds is not None else {}),
         **(

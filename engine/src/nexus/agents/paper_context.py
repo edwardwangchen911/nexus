@@ -462,6 +462,7 @@ class _VerifiedContextRead:
     store: object
     contexts: dict[tuple[UUID, UUID, str], tuple[AgentPaperResearchContext, UUID]]
     reuse_native_semantics: bool = False
+    active: bool = True
     native_semantics: dict[tuple[AgentResearchRunRecord, AgentModelConfigRecord], str] = field(
         default_factory=dict
     )
@@ -474,7 +475,10 @@ _verified_context_read: ContextVar[_VerifiedContextRead | None] = ContextVar(
 
 @asynccontextmanager
 async def verified_paper_context_scope(
-    session: AsyncSession, *, reuse_native_semantics: bool = False
+    session: AsyncSession,
+    *,
+    reuse_native_semantics: bool = False,
+    reuse_active: bool = False,
 ) -> AsyncIterator[None]:
     """Keep successful context proofs inside one read-only repeatable-read snapshot."""
     transaction = session.sync_session.get_transaction()
@@ -486,13 +490,33 @@ async def verified_paper_context_scope(
     ):
         yield
         return
+    current = _verified_context_read.get()
+    if (
+        reuse_active
+        and current is not None
+        and current.active
+        and current.session is session
+        and current.transaction is transaction
+        and transaction.is_active
+        and session.is_active
+        and current.store is session.info.get("sec_exhibit_store")
+        and current.reuse_native_semantics is reuse_native_semantics
+        and not (session.new or session.dirty or session.deleted)
+    ):
+        yield
+        return
     scope = _VerifiedContextRead(
-        session, transaction, session.info.get("sec_exhibit_store"), {}, reuse_native_semantics
+        session,
+        transaction,
+        session.info.get("sec_exhibit_store"),
+        {},
+        reuse_native_semantics,
     )
     token = _verified_context_read.set(scope)
     try:
         yield
     finally:
+        scope.active = False
         _verified_context_read.reset(token)
         scope.contexts.clear()
         scope.reuse_native_semantics = False
@@ -534,6 +558,7 @@ def _native_semantics_read_slot(
     scope = _verified_context_read.get()
     if (
         scope is None
+        or not scope.active
         or not scope.reuse_native_semantics
         or scope.session is not session
         or scope.transaction is not session.sync_session.get_transaction()
@@ -545,6 +570,12 @@ def _native_semantics_read_slot(
         or session.dirty
         or session.deleted
     ):
+        return None
+    # Native ownership can expand the same historical monitoring dependencies.
+    # Only a material proof eligible for snapshot reuse can support this cache.
+    material_key = (run.data_snapshot_id, run.instrument_id, run.decision_time.isoformat())
+    material = scope.contexts.get(material_key)
+    if material is None or _has_dynamic_source_dependencies(material[0]):
         return None
     projections = []
     for row in (run, model):
@@ -586,6 +617,7 @@ async def read_agent_paper_research_context(
     key = (snapshot_id, instrument_id, as_of.isoformat())
     if (
         scope is None
+        or not scope.active
         or scope.session is not session
         or scope.transaction is not session.sync_session.get_transaction()
         or not scope.transaction.is_active
@@ -599,17 +631,37 @@ async def read_agent_paper_research_context(
         scope = None
     if scope is not None and (verified := scope.contexts.get(key)) is not None:
         context, evidence_id = verified
+        if _has_dynamic_source_dependencies(context):
+            scope.contexts.pop(key)
+            return await _read_agent_paper_research_context(
+                session, snapshot_id=snapshot_id, instrument_id=instrument_id, as_of=as_of
+            )
         evidence = await session.get(ResearchEvidenceRef, evidence_id)
         if evidence is not None:
+            if scope.active and scope.contexts.get(key) is verified:
+                # Retain the same 32-entry bound, but do not permanently pin
+                # the first historical members of a long account read.
+                scope.contexts.pop(key)
+                scope.contexts[key] = verified
             return context.model_copy(deep=True), evidence
     with universe_definition_parse_scope():
         result = await _read_agent_paper_research_context(
             session, snapshot_id=snapshot_id, instrument_id=instrument_id, as_of=as_of
         )
-    if scope is not None and result is not None and len(scope.contexts) < 32:
+    if scope is not None and scope.active and result is not None:
         context, evidence = result
+        if _has_dynamic_source_dependencies(context):
+            return result
+        if key not in scope.contexts and len(scope.contexts) >= 32:
+            scope.contexts.pop(next(iter(scope.contexts)))
         scope.contexts[key] = (context.model_copy(deep=True), evidence.id)
     return result
+
+
+def _has_dynamic_source_dependencies(context: AgentPaperResearchContext) -> bool:
+    # These readers recheck ancestor pricing against clock_timestamp(), which
+    # is not frozen by REPEATABLE READ. Cache syntax, never that live decision.
+    return context.pending_monitoring is not None or context.pending_monitoring_v2 is not None
 
 
 def _parse_frozen_snapshot_context(

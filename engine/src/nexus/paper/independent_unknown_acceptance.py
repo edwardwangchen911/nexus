@@ -164,6 +164,28 @@ async def read_independent_disposition(
     return "unknown_acknowledged"
 
 
+async def _require_snapshot_observation_transaction(session: AsyncSession) -> None:
+    if (
+        await session.scalar(text("SHOW transaction_isolation")) != "repeatable read"
+        or await session.scalar(text("SHOW transaction_read_only")) != "on"
+    ):
+        raise ValueError(BLOCKED)
+
+
+async def _independent_unknown_snapshot_accepted(
+    session: AsyncSession, row: ManualPaperRequest, *, now: datetime
+) -> bool:
+    """Complete original proof in a precheck snapshot; grants no execution permission."""
+    await _require_snapshot_observation_transaction(session)
+    audits = await _audits(session, row.id)
+    if not audits:
+        return False
+    if len(audits) != 1:
+        raise ValueError(BLOCKED)
+    await _validate(session, row=row, audit=audits[0], now=now, admission=False)
+    return True
+
+
 async def independent_unknown_accepted(
     session: AsyncSession, row: ManualPaperRequest, *, now: datetime
 ) -> bool:

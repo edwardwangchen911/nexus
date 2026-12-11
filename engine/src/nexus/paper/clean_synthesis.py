@@ -94,11 +94,15 @@ async def inspect_clean_lineage(
     source_schema: str,
     exited_at: datetime,
     direct_origin: str,
-    clean_stop: str,
+    clean_stop: str | None,
+    abnormal_exit_hash: str | None = None,
+    historical: bool = False,
+    proof_at: datetime | None = None,
 ) -> tuple[str, str, "MonitorSynthesisHold", str]:
     from nexus.paper.host_probe_state import (
         _CLEAN_SYNTHESIS_AUDIT,
         _SYNTHESIS_MONITOR_AUDIT,
+        _SYNTHESIS_SUCCESSOR_AUDIT,
         _monitor_synthesis_event,
         _synthesis_monitor_payload,
         inspect_monitor_synthesis_successor,
@@ -110,7 +114,7 @@ async def inspect_clean_lineage(
     if not isinstance(base, dict) or not isinstance(links, list) or len(links) >= 128:
         raise ValueError(INVALID)
     base_id = UUID(str(base["id"]))
-    if base_id != lineage.ancestry.first_activation or lineage.ancestry.root_exit_hash is None:
+    if lineage.ancestry.root_exit_hash is None:
         raise ValueError(INVALID)
     base_state, base_beat = await _state(session, account_id, str(base_id))
     ns = source["base_exit_ns"]
@@ -129,22 +133,42 @@ async def inspect_clean_lineage(
         ancestry=lineage.ancestry,
         direct_origin=direct_origin,
         exited_at=base_exit,
+        historical=historical,
+        proof_at=proof_at,
     )
     parent_hash = await _monitor_synthesis_event(
         session,
         account_id=account_id,
-        action=_SYNTHESIS_MONITOR_AUDIT,
+        action=(
+            _SYNTHESIS_MONITOR_AUDIT
+            if base_id == lineage.ancestry.first_activation
+            else _SYNTHESIS_SUCCESSOR_AUDIT
+        ),
         payload=_synthesis_monitor_payload(
             hold,
-            origin=lineage.ancestry.root_origin,
-            source=lineage.ancestry.root_attempt,
+            origin=(
+                lineage.ancestry.root_origin
+                if base_id == lineage.ancestry.first_activation
+                else lineage.ancestry.parent_origin
+            ),
+            source=(
+                lineage.ancestry.root_attempt
+                if base_id == lineage.ancestry.first_activation
+                else lineage.ancestry.parent_source
+            ),
             activation=base_id,
             seal=seal,
+            **(
+                {"root_digest": lineage.ancestry.root_digest}
+                if base_id != lineage.ancestry.first_activation
+                else {}
+            ),
         ),
         worker=base_state.worker,
         after=lineage.ancestry.root_exited_at,
         before=base_exit,
     )
+    owners = [(base_state.worker, base_id, base_exit)]
     previous = str(base_id)
     previous_time = base_exit
     seen = {previous}
@@ -218,6 +242,7 @@ async def inspect_clean_lineage(
             after=previous_time,
             before=own_exit,
         )
+        owners.append((state.worker, UUID(identity), own_exit))
         previous, previous_time = identity, own_exit
     parent = source["next_parent"]
     if (
@@ -225,12 +250,28 @@ async def inspect_clean_lineage(
         or not isinstance(parent, dict)
         or parent.get("source_attempt") != previous
         or parent.get("root_digest") != lineage.ancestry.root_digest
+        or parent.get("source_exit_ns") != (links[-1]["exit_ns"] if links else ns)
     ):
         raise ValueError(INVALID)
     state, _ = await _state(session, account_id, previous)
     if state.worker != worker:
         raise ValueError(INVALID)
-    fields = clean_payload_fields(parent, clean_stop)
+    if historical:
+        from nexus.paper.sec_capture_quiescence import require_no_capture_after_owner_exits
+
+        await require_no_capture_after_owner_exits(session, account_id, tuple(owners))
+    if abnormal_exit_hash is None:
+        fields = clean_payload_fields(parent, clean_stop)
+    else:
+        fields = abnormal_payload_fields(
+            parent,
+            attempt=attempt,
+            worker=worker,
+            version=state.version,
+            exited_at=exited_at,
+            exit_hash=abnormal_exit_hash,
+            clean_stop=clean_stop,
+        )
     return (
         job_input_hash(
             {
@@ -244,3 +285,41 @@ async def inspect_clean_lineage(
         hold,
         parent_hash,
     )
+
+
+def abnormal_payload_fields(
+    parent: object,
+    *,
+    attempt: UUID,
+    worker: str,
+    version: str,
+    exited_at: datetime,
+    exit_hash: str,
+    clean_stop: str | None,
+) -> dict[str, object]:
+    """Bind the real abnormal endpoint without manufacturing a clean stop."""
+    if clean_stop is not None or not isinstance(parent, dict):
+        raise ValueError(INVALID)
+    # Validate the common parent structure; do not publish a clean-stop field.
+    fields = clean_payload_fields(parent, exit_hash)
+    if (
+        parent["source_receipt"] != exit_hash
+        or parent["source_attempt"] != str(attempt)
+        or not worker.startswith(f"agent-paper-loop-{attempt}:manual:")
+        or not version
+        or exited_at.utcoffset() != UTC.utcoffset(exited_at)
+    ):
+        raise ValueError(INVALID)
+    seconds, nanos = divmod(parent["source_exit_ns"], 1_000_000_000)
+    expected = datetime.fromtimestamp(seconds, tz=UTC).replace(microsecond=nanos // 1000)
+    if expected != exited_at:
+        raise ValueError(INVALID)
+    del fields["clean_stop"]
+    return {
+        **fields,
+        "abnormal_exit_receipt": exit_hash,
+        "source_attempt": str(attempt),
+        "source_worker": worker,
+        "source_version": version,
+        "exited_at": exited_at.isoformat(),
+    }

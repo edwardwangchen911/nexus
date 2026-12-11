@@ -73,7 +73,14 @@ def _reject(suffix):
 
 
 def _valid_monitor_successor(value):
-    if not isinstance(value, dict) or set(value) != {
+    if not isinstance(value, dict):
+        return False
+    fields = set(value)
+    if "clean_root" in fields:
+        if value["clean_root"] is not True:
+            return False
+        fields.remove("clean_root")
+    if fields != {
         "exit_at",
         "first_activation",
         "root_attempt",
@@ -1190,7 +1197,13 @@ def synthesis_successor(root, state, attempt, exit_at):
     """Read the predecessor's successful activation and its separately anchored v6 root."""
     if state["active_attempt"] != attempt:
         _reject("BINDING_CHANGED")
-    ancestry = archived_synthesis_ancestry(root, state, attempt)
+    if attempt.get("clean_synthesis_parent") is not None:
+        source = clean_synthesis_lineage(root, state, attempt, abnormal_exit=True)
+        if source is None:
+            _reject("BINDING_CHANGED")
+        ancestry = {**source["ancestry"], "clean_source": source, "clean_root": True}
+    else:
+        ancestry = archived_synthesis_ancestry(root, state, attempt)
     if ancestry is None:
         return None, None
     _verify_monitor_activation_instance(root, attempt, state.get("instance"))
@@ -1199,11 +1212,14 @@ def synthesis_successor(root, state, attempt, exit_at):
         "first_activation": ancestry["first_activation"],
         "root_attempt": ancestry["root_attempt"]["id"],
         "root_digest": ancestry["root_digest"],
+        **({"clean_root": True} if ancestry.get("clean_root") else {}),
     }, ancestry
 
 
-def clean_synthesis_lineage(root, state, attempt):
+def clean_synthesis_lineage(root, state, attempt, *, abnormal_exit=False):
     """A clean successor must retain the consumed root and every successful parent."""
+    if type(abnormal_exit) is not bool:
+        _reject("BINDING_CHANGED")
     current = attempt
     instance = state.get("instance")
     links = []
@@ -1212,7 +1228,12 @@ def clean_synthesis_lineage(root, state, attempt):
         if current["id"] in seen or len(seen) >= 128:
             _reject("BINDING_CHANGED")
         seen.add(current["id"])
-        _verify_monitor_activation_instance(root, current, instance, clean_stop=True)
+        _verify_monitor_activation_instance(
+            root,
+            current,
+            instance,
+            clean_stop=not (abnormal_exit and current["id"] == attempt["id"]),
+        )
         parent = current["clean_synthesis_parent"]
         if not isinstance(parent, dict) or set(parent) != {
             "source_attempt",
@@ -1294,14 +1315,14 @@ def clean_synthesis_lineage(root, state, attempt):
         if links:
             _reject("BINDING_CHANGED")
         return None
-    # Mixed abnormal successor chains remain on their existing, separate route.
-    if archived[0]["version"] != 6:
+    if archived[0]["version"] not in (6, 7):
         if links:
             _reject("BINDING_CHANGED")
         return None
     _verify_monitor_activation_instance(root, current, instance, clean_stop=True)
     ancestry = archived_synthesis_ancestry(root, base_state, current)
-    ancestry["root_exit_hash"] = archived[0]["capture"]["producer"]["receipt_sha256"]
+    if archived[0]["version"] == 6:
+        ancestry["root_exit_hash"] = archived[0]["capture"]["producer"]["receipt_sha256"]
     if any(link["parent"]["root_digest"] != ancestry["root_digest"] for link in links):
         _reject("BINDING_CHANGED")
     path = root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(current['id'])}.json"
@@ -1354,7 +1375,12 @@ def archived_synthesis_ancestry(root, state, attempt):
         first_archive = _archived_monitor_proof(root, first_state, first_attempt, state["boot"])
         if first_archive is None:
             _reject("BINDING_CHANGED")
-        _verify_monitor_activation_instance(root, first_attempt, first_state["instance"])
+        _verify_monitor_activation_instance(
+            root,
+            first_attempt,
+            first_state["instance"],
+            clean_stop=link.get("clean_root") is True,
+        )
         root_proof, root_digest = first_archive
         if (
             root_proof["version"] != 6
@@ -1372,6 +1398,16 @@ def archived_synthesis_ancestry(root, state, attempt):
         "parent_digest": parent_digest,
         "parent_origin": parent["monitor_only_origin"],
         "parent_source": parent["capture"]["producer"]["active_attempt"]["id"],
+        **(
+            {"root_exit_hash": root_proof["capture"]["producer"]["receipt_sha256"]}
+            if parent.get("monitor_synthesis_successor", {}).get("clean_root")
+            else {}
+        ),
+        **(
+            {"clean_root": True}
+            if parent.get("monitor_synthesis_successor", {}).get("clean_root")
+            else {}
+        ),
     }
 
 

@@ -76,6 +76,7 @@ from nexus.paper.scheduled_unknown_acceptance import (
 )
 from nexus.paper.single_sol_owner import SingleSolOffer
 from nexus.paper.single_sol_research import SingleSolSelection, inspect_single_sol
+from nexus.paper.synthesis_prepared_disposition import DispositionReceipt
 from nexus.paper.synthesis_usage_acceptance import (
     SynthesisUsageDiagnosticError,
     SynthesisUsageReceipt,
@@ -321,7 +322,12 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use native lost-attempt proof with --same-day; never infer SDK usage",
     )
-    for action in ("check-synthesis-acceptance", "accept-failed-synthesis-usage"):
+    for action in (
+        "check-synthesis-acceptance",
+        "accept-failed-synthesis-usage",
+        "check-prepared-synthesis-disposition",
+        "dispose-prepared-synthesis",
+    ):
         synthesis = commands.add_parser(action)
         synthesis.add_argument("--cycle-id", type=UUID, required=True)
         synthesis.add_argument("--run-id", type=UUID, required=True)
@@ -329,6 +335,8 @@ def parser() -> argparse.ArgumentParser:
         synthesis.add_argument("--recovery-producer-env-file", type=Path)
         if action == "accept-failed-synthesis-usage":
             synthesis.add_argument("--accept-unknown-usage", action="store_true", required=True)
+        if action == "dispose-prepared-synthesis":
+            synthesis.add_argument("--preserve-unknown-reserve", action="store_true", required=True)
     for action in ("check-scheduled-acceptance", "accept-scheduled-unknown"):
         scheduled = commands.add_parser(action)
         scheduled.add_argument("--claim-id", type=UUID, required=True)
@@ -361,6 +369,7 @@ async def run(
     | PreparationAcceptanceReceipt
     | PreparationAcceptanceCheck
     | SynthesisUsageReceipt
+    | DispositionReceipt
     | ScheduledAcceptanceCheck
     | ScheduledAcceptanceReceipt
     | IndependentAcceptanceCheck
@@ -560,6 +569,8 @@ async def run(
         ) or args.action in {
             "check-synthesis-acceptance",
             "accept-failed-synthesis-usage",
+            "check-prepared-synthesis-disposition",
+            "dispose-prepared-synthesis",
             "check-preparation-acceptance",
             "check-scheduled-acceptance",
             "accept-scheduled-unknown",
@@ -596,6 +607,8 @@ async def run(
             if args.action in {
                 "check-synthesis-acceptance",
                 "accept-failed-synthesis-usage",
+                "check-prepared-synthesis-disposition",
+                "dispose-prepared-synthesis",
                 "check-preparation-acceptance",
                 "check-scheduled-acceptance",
                 "accept-scheduled-unknown",
@@ -653,7 +666,12 @@ async def run(
                     )
                     _require_maintenance_code(args.repo_root, settings.release_revision)
                     return scheduled_receipt
-                if args.action in {"check-synthesis-acceptance", "accept-failed-synthesis-usage"}:
+                if args.action in {
+                    "check-synthesis-acceptance",
+                    "accept-failed-synthesis-usage",
+                    "check-prepared-synthesis-disposition",
+                    "dispose-prepared-synthesis",
+                }:
                     from nexus.agents.platform_native import native_runtime_matches
                     from nexus.market.current_identity import identity_parse_scope
                     from nexus.research.artifact_read_scope import artifact_read_scope
@@ -676,6 +694,29 @@ async def run(
                     # Multiple original histories can refer to the same frozen
                     # bytes. Keep qualification and ownership checks live.
                     with identity_parse_scope(reuse_active=True), artifact_read_scope(session):
+                        if args.action in {
+                            "check-prepared-synthesis-disposition",
+                            "dispose-prepared-synthesis",
+                        }:
+                            from nexus.paper.synthesis_prepared_disposition import (
+                                check_prepared_synthesis_disposition,
+                                dispose_prepared_synthesis,
+                            )
+
+                            if args.action == "check-prepared-synthesis-disposition":
+                                prepared_receipt = await check_prepared_synthesis_disposition(
+                                    session, **options
+                                )
+                            else:
+                                prepared_receipt = await dispose_prepared_synthesis(
+                                    session,
+                                    **options,
+                                    preserve_unknown_reserve=args.preserve_unknown_reserve,
+                                )
+                            _require_maintenance_code(args.repo_root, settings.release_revision)
+                            if recovery is not None:
+                                await recovery.verify(session)
+                            return prepared_receipt
                         if args.action == "check-synthesis-acceptance":
                             synthesis_receipt = await check_failed_synthesis_usage(
                                 session, **options

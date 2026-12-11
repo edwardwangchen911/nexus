@@ -10,6 +10,63 @@ from nexus.agents.portfolio_context import PortfolioResearchContext, _bytes, rea
 from pydantic import ValidationError
 
 
+@pytest.mark.asyncio
+async def test_verified_context_bound_keeps_recent_proofs_without_growing(monkeypatch):
+    """A long account read must not permanently exclude every context after slot 32."""
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    transaction = SimpleNamespace(is_active=True)
+    evidence = SimpleNamespace(id=uuid4())
+    session = SimpleNamespace(
+        sync_session=SimpleNamespace(get_transaction=lambda: transaction),
+        is_active=True,
+        in_nested_transaction=lambda: False,
+        info={},
+        new=(),
+        dirty=(),
+        deleted=(),
+        get=AsyncMock(return_value=evidence),
+    )
+    context = _context("a" * 64)
+    reader = AsyncMock(return_value=(context, evidence))
+    monkeypatch.setattr(paper_context, "_read_agent_paper_research_context", reader)
+    scope = paper_context._VerifiedContextRead(session, transaction, None, {})
+    token = paper_context._verified_context_read.set(scope)
+    keys = [uuid4() for _ in range(34)]
+
+    async def read(identifier):
+        return await paper_context.read_agent_paper_research_context(
+            session,
+            snapshot_id=identifier,
+            instrument_id=context.instrument_id,
+            as_of=context.decision_time,
+        )
+
+    try:
+        for identifier in keys[:32]:
+            await read(identifier)
+        assert reader.await_count == 32
+        # An actual hit makes the oldest item recent before the next insertion.
+        await read(keys[0])
+        await read(keys[32])
+        await read(keys[32])
+        assert reader.await_count == 33
+        assert len(scope.contexts) == 32
+        await read(keys[0])
+        assert reader.await_count == 33
+        await read(keys[1])
+        assert reader.await_count == 34  # evicted proof gets fully checked again
+        assert len(scope.contexts) == 32
+        reader.return_value = None
+        await read(keys[33])
+        await read(keys[33])
+        assert reader.await_count == 36  # missing/error proofs never replace a valid entry
+        assert len(scope.contexts) == 32
+    finally:
+        paper_context._verified_context_read.reset(token)
+
+
 def _context(projection_hash: str) -> paper_context.AgentPaperResearchContext:
     return paper_context.AgentPaperResearchContext.model_validate(
         {
@@ -128,3 +185,40 @@ async def test_paper_snapshot_never_exposes_inherited_real_portfolio_context() -
             return SimpleNamespace()
 
     assert await read_portfolio_context(Session(), UUID(int=5), instrument_id, at) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["pending_monitoring", "pending_monitoring_v2"])
+async def test_snapshot_reuse_does_not_cache_dynamic_source_validation(monkeypatch, field):
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    transaction = SimpleNamespace(is_active=True)
+    evidence = SimpleNamespace(id=uuid4())
+    session = SimpleNamespace(
+        sync_session=SimpleNamespace(get_transaction=lambda: transaction),
+        is_active=True,
+        in_nested_transaction=lambda: False,
+        info={},
+        new=(),
+        dirty=(),
+        deleted=(),
+        get=AsyncMock(return_value=evidence),
+    )
+    # The full reader is a boundary substitute; the archived PostgreSQL case
+    # independently proves a real ancestor-clock change rejects its next read.
+    context = _context("a" * 64).model_copy(update={field: object()})
+    reader = AsyncMock(side_effect=[(context, evidence), None])
+    monkeypatch.setattr(paper_context, "_read_agent_paper_research_context", reader)
+    scope = paper_context._VerifiedContextRead(session, transaction, None, {})
+    token = paper_context._verified_context_read.set(scope)
+    try:
+        args = dict(
+            snapshot_id=uuid4(), instrument_id=context.instrument_id, as_of=context.decision_time
+        )
+        assert await paper_context.read_agent_paper_research_context(session, **args) is not None
+        assert await paper_context.read_agent_paper_research_context(session, **args) is None
+        assert reader.await_count == 2
+        assert not scope.contexts
+    finally:
+        paper_context._verified_context_read.reset(token)

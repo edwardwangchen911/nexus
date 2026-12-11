@@ -244,3 +244,38 @@ uv run --project engine nexus-engine-manual-paper --repo-root "$PWD" --env-file 
 认领未确认、非终态组合（即使没有活跃 Job）、额外 terminal hold 均拒绝。
 该路径只发布 MonitorOnlyState 与禁发记录，不产生普通研究接受或付费恢复资格。
 普通研究恢复、接单和最终发送继续执行原完整检查。专用分支不是超时后的降级重试。
+
+### prepared-only 执行占用处置（隔离候选，正式用途尚待明确授权）
+
+这项候选与上面的监控恢复及普通费用接受分开。只有已合法收尾、唯一 prepared、
+没有任何 authorized 或其他发送事件的原生组合，才能通过完整原宿主退出、每代接替、
+Job/Attempt/Lease、冻结原件、原 once 和预留核验。显式处置仅追加独立调度审计；
+原 Run、原发送 actor、失败证据、未知费用、原 UTC 账日和全额预留均不改变。
+不得以“没有 HTTP 回执”自动推断符合该形态，不能对 orphan_running 使用此入口。
+
+候选正常入口如下；正式操作须另有覆盖该处置用途及对象的授权，并先通过实施复核。
+
+```bash
+uv run --project engine nexus-engine-manual-paper --repo-root <候选仓库> --env-file <隔离配置> check-prepared-synthesis-disposition --cycle-id <UUID> --run-id <UUID>
+uv run --project engine nexus-engine-manual-paper --repo-root <候选仓库> --env-file <隔离配置> dispose-prepared-synthesis --cycle-id <UUID> --run-id <UUID> --preserve-unknown-reserve
+```
+
+入口复用管理源码身份、生命周期锁、schema 门和停止/进程静止检查。写事务持账户锁、
+审计锁及关联表围栏，重读动态事实；只有正常账户检查和最终来源重核全部通过才提交。
+确认丢失只能沿同一 cycle/run 检查，不能自动重提；已处置返回原记录，冲突则拒绝。
+后续普通调度每次重新核验处置事实。迟到授权、原账本或来源冲突会使资格失效，但不会
+删除处置或恢复旧执行权。原监控根证明仍保留，不通过 synthesis_usage_accepted 隐藏它。
+
+此操作不切换宿主模式，不开放付费、Bark 或交易，不产生新 credit 或重发旧通知。
+无迁移；正式首次处置前可回退原源码。正式使用后应保留理解该处置及旧执行禁发的
+兼容版本和原审计，不把回退解释为重新领取旧 Job 的许可。
+
+### 启动期限与完整核验
+
+默认完整历史入口在隔离真实副本上测得预检 15.41–18.05 秒、首心跳 22.54 秒。
+据此分别设有限截止 23 秒和 29 秒（约25%余量取整），独立读回5秒、心跳新鲜度30秒、
+管理器单次检查45秒保持不变；管理器检查在启动子进程前完成，两段不共享45秒计时器。
+超时仍回滚未提交的首心跳；提交确认不明沿原编号读回，不能重试或声明已恢复。
+最终进程、原来源和活动任务核验、预算及发送保护保留。
+已删除额外行缓存及未启用的历史执行读取分支；不保留多套实验产品路径。
+隔离通过不表示正式 prepared-only 处置已获授权或已恢复接单。

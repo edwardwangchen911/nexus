@@ -21,6 +21,202 @@ from sqlalchemy import func, select, text
 
 
 @pytest.mark.asyncio
+async def test_disposed_research_handoff_rejects_late_unrelated_queued_execution(
+    migrated_database_url, monkeypatch
+):
+    """A fresh RC publication must see work committed after the earlier idle check."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nexus.agents import research_usage, sol_price_authority
+    from nexus.ops import monitor_probe_idle
+    from nexus.paper import history_seal, manual_request
+    from nexus.paper import host_probe_state as host
+    from nexus.paper import synthesis_usage_acceptance as usage
+    from nexus.persistence.models.runtime import Job
+
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    try:
+        async with factory.begin() as session:
+            now = await session.scalar(select(func.clock_timestamp()))
+            await usage.require_synthesis_execution_quiescent(session, now=now)
+        async with factory.begin() as writer:
+            writer.add(
+                Job(
+                    job_key=f"late-execution:{uuid4()}",
+                    input_hash="d" * 64,
+                    status="queued",
+                    schema_version="isolated_v1",
+                    payload={"run_id": str(uuid4())},
+                    job_type="agent.research",
+                    queue="strategy_rnd",
+                    scope_kind="portfolio",
+                    scope_id=str(uuid4()),
+                    effective_at=now,
+                    priority=0,
+                    retry_policy="never",
+                    max_attempts=1,
+                    available_at=now,
+                )
+            )
+        source = SimpleNamespace(
+            clean_stop="a" * 64,
+            sealed_history="b" * 64,
+            exited_at=now,
+            attempt=uuid4(),
+            synthesis_hold=object(),
+            clean_synthesis=object(),
+            synthesis_ancestry=None,
+        )
+        monkeypatch.setattr(host, "lock_portfolio_account", AsyncMock())
+        monkeypatch.setattr(host, "_verified_host", AsyncMock(return_value=now))
+        monkeypatch.setattr(monitor_probe_idle, "require_held_disclosure_closed", AsyncMock())
+        monkeypatch.setattr(
+            host,
+            "latest_probe_state",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    started=(now - timedelta(minutes=1)).isoformat(),
+                )
+            ),
+        )
+        monkeypatch.setattr(host, "_require_replacement_origin", AsyncMock())
+        monkeypatch.setattr(history_seal, "terminal_proof_read_scope", lambda _: nullcontext())
+        monkeypatch.setattr(
+            manual_request, "account_history_evidence_scope", lambda _: nullcontext()
+        )
+        monkeypatch.setattr(
+            history_seal,
+            "read_aapl_monitor_seal",
+            AsyncMock(
+                return_value=SimpleNamespace(event_hash=source.sealed_history),
+            ),
+        )
+        monkeypatch.setattr(
+            manual_request, "inspect_recovery_terminal_holds", AsyncMock(return_value=[])
+        )
+        monkeypatch.setattr(research_usage, "require_research_accounting_clear", AsyncMock())
+        price, publish = AsyncMock(), AsyncMock()
+        monkeypatch.setattr(sol_price_authority, "require_sol_paid_price", price)
+        monkeypatch.setattr(host, "_store_state", publish)
+        async with factory.begin() as session:
+            with pytest.raises(usage.SynthesisUsageDiagnosticError):
+                await host._publish_research_only_start(
+                    session,
+                    account_id=uuid4(),
+                    worker="isolated",
+                    started=now,
+                    version="isolated",
+                    operation_id=uuid4(),
+                    source=source,
+                    model_id=uuid4(),
+                )
+        price.assert_not_awaited()
+        publish.assert_not_awaited()
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["source", "deadline"])
+async def test_research_handoff_final_source_failure_rolls_back_first_heartbeat(
+    migrated_database_url, monkeypatch, failure
+):
+    """Exercise the real transaction boundary; ancestry data is verified separately."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nexus.ops import agent_paper_research_only as handoff
+    from nexus.paper import history_seal
+    from pydantic import SecretStr
+
+    account, attempt = uuid4(), uuid4()
+    settings = EngineSettings(
+        database_url=migrated_database_url,
+        release_revision="a" * 40,
+        agent_paper_account_id=account,
+        agent_paper_formal_model_config_id=uuid4(),
+        agent_paper_candidate_batch_id=uuid4(),
+        agent_paper_cycle_enabled=True,
+        agent_paper_manual_enabled=True,
+        agent_runtime_mode="responses",
+        agent_daily_budget_usd=13,
+        openai_api_key=SecretStr("sk-proj-" + "synthetic-only" * 5),
+        openai_extraction_model="gpt-6.1-sol",
+        openai_reasoning_model="gpt-6.1-sol",
+    )
+    factory = session_factory(settings)
+    source = SimpleNamespace(clean_synthesis=object(), synthesis_ancestry=None)
+    callbacks = []
+
+    def verify_parent():
+        callbacks.append(source)
+        if len(callbacks) == 2:
+            raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+
+    if failure == "deadline":
+        import asyncio
+        from contextlib import asynccontextmanager
+
+        native_timeout = asyncio.timeout
+        deadlines = []
+
+        @asynccontextmanager
+        async def controlled_deadline(seconds):
+            async with native_timeout(seconds) as deadline:
+                deadlines.append(deadline)
+                yield deadline
+
+        async def expire_after_heartbeat(*args, **kwargs):
+            deadlines[-1].reschedule(asyncio.get_running_loop().time() - 1)
+            await asyncio.sleep(0)
+            raise AssertionError("expired handoff was not cancelled")
+
+        monkeypatch.setattr(asyncio, "timeout", controlled_deadline)
+        monkeypatch.setattr(handoff, "publish_research_only_start", expire_after_heartbeat)
+    else:
+        monkeypatch.setattr(
+            handoff, "publish_research_only_start", AsyncMock(return_value=object())
+        )
+    monkeypatch.setattr(history_seal, "require_research_intake_processes_quiescent", lambda _: None)
+    readback = AsyncMock()
+    monkeypatch.setattr(handoff, "latest_probe_state", readback)
+    try:
+        async with factory.begin() as session:
+            now = await session.scalar(select(func.clock_timestamp()))
+        with pytest.raises(handoff.ResearchHandoffUnpublished) as failed:
+            await handoff.start_research_only(
+                settings,
+                account_id=account,
+                worker_id=f"agent-paper-loop-{attempt}",
+                started_at=now,
+                seen_at=now,
+                attempt=attempt,
+                source=source,
+                verify_activation=lambda: None,
+                verify_synthesis_ancestry=verify_parent,
+            )
+        assert failed.value.diagnostic["failed_stage"] == (
+            "research_handoff_source_recheck" if failure == "source"
+            else "research_handoff_database_proof"
+        )
+        assert callbacks == ([source, source] if failure == "source" else [source])
+        readback.assert_not_awaited()
+        async with factory.begin() as session:
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(WorkerHeartbeat)
+                    .where(WorkerHeartbeat.worker_id.like(f"agent-paper-loop-{attempt}%"))
+                )
+                == 0
+            )
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
 async def test_existing_reader_rechecks_pause_at_claim_and_new_instance_cannot_erase_it(
     migrated_database_url,
 ):
@@ -349,6 +545,10 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
             old_attempt, old_worker, version, digest, CURRENT_MIGRATION_HEAD, now, seal, "d" * 64
         )
         monkeypatch.setattr(agent_paper_research_only, "session_factory", lambda _: Factory())
+
+        def unrelated_ancestry_check():
+            raise AssertionError("ordinary source must not consume synthesis ancestry")
+
         await agent_paper_research_only.start_research_only(
             settings,
             account_id=account,
@@ -358,6 +558,7 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
             attempt=attempt,
             source=source,
             verify_activation=lambda: None,
+            verify_synthesis_ancestry=unrelated_ancestry_check,
         )
         async with factory.begin() as session:
             state = await latest_probe_state(session, account)
