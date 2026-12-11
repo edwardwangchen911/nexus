@@ -5,6 +5,7 @@ import { integrationNextActionLabel } from "../lib/display-labels";
 import { formatDisplayTime } from "../lib/display-format";
 
 import { useEffect, useRef } from "react";
+import { usePathname } from "next/navigation";
 import { Activity, ChevronDown, RefreshCw } from "lucide-react";
 import { dataStateLabels, type DataStateKind } from "./data-state";
 import { classifyIntegrationState, useIntegrationStatuses } from "../lib/integrations/browser";
@@ -18,9 +19,12 @@ type GlobalSystemStatusViewProps = {
   refreshing: boolean;
   onRefresh: () => void;
   notice?: string | null;
+  compact?: boolean;
 };
 
 export function GlobalSystemStatus(): React.ReactElement {
+  const pathname = usePathname();
+  const compact = pathname === "/workspace" || pathname === "/workspace/";
   const resource = useIntegrationStatuses();
   const selected = resource.integrations.find((integration) => integration.provider === "fosun") ?? resource.integrations[0];
   const state = selected && ["ready", "partial", "stale"].includes(resource.state)
@@ -33,50 +37,61 @@ export function GlobalSystemStatus(): React.ReactElement {
       refreshing={resource.refreshing}
       onRefresh={() => void resource.refresh()}
       notice={resource.notice?.text}
+      compact={compact}
     />
   );
 }
 
-export function GlobalSystemStatusView({ state, integrations, refreshing, onRefresh, notice = null }: GlobalSystemStatusViewProps): React.ReactElement {
+export function GlobalSystemStatusView({ state, integrations, refreshing, onRefresh, notice = null, compact = false }: GlobalSystemStatusViewProps): React.ReactElement {
   const selected = integrations.find((integration) => integration.provider === "fosun") ?? integrations[0];
   const sourceCode = selected ? `${selected.provider.toUpperCase()} · ${selected.mode.toUpperCase()}` : "NO SOURCE";
   const sourceLabel = selected ? `${providerLabel(selected.provider)} · ${modeLabel(selected.mode)}` : "尚未连接数据源";
   const evidenceTimeLabel = selected?.mode === "fixture" ? "样例时间" : "最近成功核验";
-  const shouldOpenEvidence = state === "error" || state === "forbidden" || Boolean(notice);
+  const shouldOpenEvidence = !compact && (state === "error" || state === "forbidden" || Boolean(notice));
   const detailsRef = useRef<HTMLDetailsElement>(null);
 
   useEffect(() => {
     if (shouldOpenEvidence && detailsRef.current) detailsRef.current.open = true;
   }, [shouldOpenEvidence]);
 
+  const source = (
+    <p className="global-status__source">
+      <span>{sourceLabel}</span>
+      <code>{sourceCode}</code>
+    </p>
+  );
+  const notices = <>
+    {state === "stale" ? <p className="global-status__scope">数据源证据已过期；页面仍可展示已存快照，不代表当前决策条件已满足。</p> : null}
+    {notice ? <p className="inline-notice inline-notice--error">{notice}</p> : null}
+  </>;
+
   return (
     <section
-      className="global-status"
+      className={compact ? "global-status global-status--compact" : "global-status"}
       role="status"
       aria-label="全局系统状态"
       aria-live="polite"
       aria-atomic="true"
       data-state={state}
     >
-      <div className="global-status__summary">
-        <div className="global-status__identity">
-          <span className="global-status__indicator" aria-hidden="true"><Activity size={17} strokeWidth={2} /></span>
-          <div>
-            <p className="eyebrow">数据源证据</p>
-            <p className="global-status__source">
-              <span>{sourceLabel}</span>
-              <code>{sourceCode}</code>
-            </p>
+      {compact ? null : <>
+        <div className="global-status__summary">
+          <div className="global-status__identity">
+            <span className="global-status__indicator" aria-hidden="true"><Activity size={17} strokeWidth={2} /></span>
+            <div>
+              <p className="eyebrow">数据源证据</p>
+              {source}
+            </div>
+          </div>
+          <div className="global-status__headline-facts">
+            <span className="state-chip" data-state={state}>数据源：{dataStateLabels[state]}</span>
+            <span>{evidenceTimeLabel} {formatTimestamp(selected?.as_of)}</span>
           </div>
         </div>
-        <div className="global-status__headline-facts">
-          <span className="state-chip" data-state={state}>数据源：{dataStateLabels[state]}</span>
-          <span>{evidenceTimeLabel} {formatTimestamp(selected?.as_of)}</span>
-        </div>
-      </div>
-      {state === "stale" ? <p className="global-status__scope">数据源证据已过期；页面仍可展示已存快照，不代表当前决策条件已满足。</p> : null}
-      {notice ? <p className="inline-notice inline-notice--error">{notice}</p> : null}
+        {notices}
+      </>}
       <details
+        key={compact ? "compact" : "full"}
         ref={detailsRef}
         className="global-status__details"
         suppressHydrationWarning
@@ -87,10 +102,12 @@ export function GlobalSystemStatusView({ state, integrations, refreshing, onRefr
         }}
       >
         <summary>
-          <span>查看系统证据</span>
+          <span>{compact ? "数据源证据" : "查看系统证据"}</span>
+          {compact ? <span className="state-chip" data-state={state}>{dataStateLabels[state]}</span> : null}
           <ChevronDown aria-hidden="true" size={17} strokeWidth={1.8} />
         </summary>
         <div className="global-status__details-body">
+          {compact ? <>{source}{notices}</> : null}
           <p>此处显示当前数据源状态；其他来源在设置与运行页面单独查看。该时间不是行情或账户快照截止。资产快照质量与决策准入在具体页面单独标明。</p>
           <div className="global-status__details-heading">
             <p>状态证据与权限边界</p>
