@@ -96,6 +96,8 @@ async def inspect_clean_lineage(
     direct_origin: str,
     clean_stop: str | None,
     abnormal_exit_hash: str | None = None,
+    historical: bool = False,
+    proof_at: datetime | None = None,
 ) -> tuple[str, str, "MonitorSynthesisHold", str]:
     from nexus.paper.host_probe_state import (
         _CLEAN_SYNTHESIS_AUDIT,
@@ -131,6 +133,8 @@ async def inspect_clean_lineage(
         ancestry=lineage.ancestry,
         direct_origin=direct_origin,
         exited_at=base_exit,
+        historical=historical,
+        proof_at=proof_at,
     )
     parent_hash = await _monitor_synthesis_event(
         session,
@@ -164,6 +168,7 @@ async def inspect_clean_lineage(
         after=lineage.ancestry.root_exited_at,
         before=base_exit,
     )
+    owners = [(base_state.worker, base_id, base_exit)]
     previous = str(base_id)
     previous_time = base_exit
     seen = {previous}
@@ -237,6 +242,7 @@ async def inspect_clean_lineage(
             after=previous_time,
             before=own_exit,
         )
+        owners.append((state.worker, UUID(identity), own_exit))
         previous, previous_time = identity, own_exit
     parent = source["next_parent"]
     if (
@@ -250,6 +256,10 @@ async def inspect_clean_lineage(
     state, _ = await _state(session, account_id, previous)
     if state.worker != worker:
         raise ValueError(INVALID)
+    if historical:
+        from nexus.paper.sec_capture_quiescence import require_no_capture_after_owner_exits
+
+        await require_no_capture_after_owner_exits(session, account_id, tuple(owners))
     if abnormal_exit_hash is None:
         fields = clean_payload_fields(parent, clean_stop)
     else:

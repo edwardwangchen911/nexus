@@ -261,6 +261,7 @@ async def setup(database_url, monkeypatch, root, *, listed_history=False):
         *,
         calendar_id=CALENDAR_ID,
         restricted_worker=None,
+        expected_probe=None,
         prepare_tick=False,
     ):
         if prepare_tick:
@@ -283,6 +284,7 @@ async def setup(database_url, monkeypatch, root, *, listed_history=False):
             else environment,
             repo_root=root,
             restricted_worker=restricted_worker,
+            expected_probe=expected_probe,
         )
 
     return factory, store, captured, pointer, calls, client, invoke

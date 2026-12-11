@@ -24,6 +24,9 @@ from nexus.persistence.session import session_factory
 from nexus.settings import EngineSettings
 
 _BLOCKED = "AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED"
+# Full default-history handoff measured 22.55s; 25% headroom rounded up.
+# Keep the separate 5s readback and 30s heartbeat freshness checks unchanged.
+_RESEARCH_HANDOFF_SECONDS = 29
 
 
 class ResearchHandoffUnpublished(ValueError):
@@ -48,29 +51,36 @@ async def start_research_only(
     attempt: UUID,
     source: MonitorReplacement,
     verify_activation: Callable[[], None],
+    verify_synthesis_ancestry: Callable[[], None] | None = None,
 ) -> None:
     from nexus.ops.agent_paper_loop import agent_paper_host_identity
     from nexus.paper.history_seal import require_research_intake_processes_quiescent
 
     model_id = settings.agent_paper_formal_model_config_id
+    requires_ancestry = source.clean_synthesis is not None or source.synthesis_ancestry is not None
     if (
         model_id is None
         or settings.agent_paper_account_id != account_id
         or settings.agent_daily_budget_usd != 13
         or not native_runtime_matches(settings)
         or worker_id != f"agent-paper-loop-{attempt}"
+        or requires_ancestry
+        and verify_synthesis_ancestry is None
     ):
         raise ValueError(_BLOCKED)
     worker, version = agent_paper_host_identity(
         settings, worker_id=worker_id, account_id=account_id
     )
     await asyncio.to_thread(verify_activation)
+    if requires_ancestry:
+        assert verify_synthesis_ancestry is not None
+        await asyncio.to_thread(verify_synthesis_ancestry)
     factory = session_factory(settings)
     expected = None
     stage, began = "research_handoff_transaction", monotonic_ns()
     try:
         try:
-            async with asyncio.timeout(15), factory.begin() as session:
+            async with asyncio.timeout(_RESEARCH_HANDOFF_SECONDS), factory.begin() as session:
                 stage, began = "research_handoff_first_heartbeat", monotonic_ns()
                 await lock_portfolio_account(session, account_id)
                 await upsert_worker_heartbeat(
@@ -97,6 +107,10 @@ async def start_research_only(
                 await asyncio.to_thread(require_research_intake_processes_quiescent, settings)
                 stage, began = "research_handoff_activation_recheck", monotonic_ns()
                 await asyncio.to_thread(verify_activation)
+                if requires_ancestry:
+                    assert verify_synthesis_ancestry is not None
+                    stage, began = "research_handoff_source_recheck", monotonic_ns()
+                    await asyncio.to_thread(verify_synthesis_ancestry)
                 # Only failures after this point can be a lost commit acknowledgment.
                 expected = published
         except Exception as error:

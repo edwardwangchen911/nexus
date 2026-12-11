@@ -9,7 +9,7 @@ from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic_ns
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypedDict
 from uuid import UUID
 
 from sqlalchemy import func, or_, select, text
@@ -48,6 +48,17 @@ from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.persistence.models.runtime import IdempotencyRecord, WorkerHeartbeat
 from nexus.persistence.session import session_factory
 from nexus.settings import AgentRuntimeMode, EngineSettings
+
+if TYPE_CHECKING:
+    from nexus.paper.synthesis_usage_acceptance import MonitorSynthesisHold
+
+
+class _HistoryObservationOptions(TypedDict, total=False):
+    _monitor_stopped_manual_execution: bool
+    _snapshot_observation: bool
+    _required_disposed_hold: "MonitorSynthesisHold"
+    _monitor_synthesis_run: UUID
+
 
 _KNOWN_CODES = frozenset(
     {
@@ -580,13 +591,43 @@ async def inspect_recovery_readiness(
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
         stage, started = "database_session", monotonic_ns()
         factory = session_factory(settings)
+        # Full default history precheck measured 18.05s; bounded 25% headroom.
         deadline = asyncio.timeout(23)
         async with deadline:
-            async with factory() as session, session.begin():
+            async with factory() as session, session.begin(), AsyncExitStack() as sources:
                 synthesis = sealed_monitor.synthesis_hold if sealed_monitor is not None else None
-                await session.execute(text("SET TRANSACTION READ ONLY"))
+                disposition_precheck = (
+                    research_only is True
+                    and sealed_monitor is not None
+                    and synthesis is not None
+                    and (sealed_monitor.clean_synthesis is not None)
+                    != (sealed_monitor.synthesis_ancestry is not None)
+                )
+                await session.execute(
+                    text(
+                        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                        if disposition_precheck
+                        else "SET TRANSACTION READ ONLY"
+                    )
+                )
                 await session.execute(text("SET LOCAL statement_timeout='5s'"))
                 await session.execute(text("SET LOCAL lock_timeout='1s'"))
+                from nexus.market.current_identity import identity_parse_scope
+
+                sources.enter_context(
+                    identity_parse_scope(reuse_active=True, reuse_cover_parses=True)
+                )
+                sources.enter_context(account_history_evidence_scope(session))
+                if disposition_precheck:
+                    from nexus.agents.paper_context import verified_paper_context_scope
+                    from nexus.monitoring.source_qualification import (
+                        verified_qualified_source_scope,
+                    )
+
+                    await sources.enter_async_context(
+                        verified_paper_context_scope(session, reuse_native_semantics=True)
+                    )
+                    await sources.enter_async_context(verified_qualified_source_scope(session))
                 stage, started = "database_clock", monotonic_ns()
                 now = await session.scalar(select(func.clock_timestamp()))
                 if not isinstance(now, datetime) or now.utcoffset() is None:
@@ -652,6 +693,11 @@ async def inspect_recovery_readiness(
                     if (
                         sealed_monitor is None
                         or (
+                            research_only
+                            and (sealed_monitor.clean_synthesis is None)
+                            == (sealed_monitor.synthesis_ancestry is None)
+                        )
+                        or (
                             sealed_monitor.source_is_research
                             == (sealed_monitor.synthesis_ancestry is not None)
                             and sealed_monitor.clean_synthesis is None
@@ -661,7 +707,6 @@ async def inspect_recovery_readiness(
                             and sealed_monitor.clean_synthesis is None
                         )
                         or sealed_monitor.exited_at is None
-                        or research_only
                     ):
                         raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
                     await require_synthesis_execution_quiescent(session, now=now)
@@ -694,17 +739,27 @@ async def inspect_recovery_readiness(
                         )
                         monitor_only = False  # No additional unresolved terminal holds.
                     else:
+                        history_options: _HistoryObservationOptions = {}
+                        if (
+                            sealed_monitor is not None
+                            and sealed_monitor.exited_at is not None
+                            and sealed_monitor.sealed_history is not None
+                            and not research_only
+                        ):
+                            history_options["_monitor_stopped_manual_execution"] = True
+                        if disposition_precheck:
+                            history_options["_snapshot_observation"] = True
+                        if synthesis is not None and research_only:
+                            history_options["_required_disposed_hold"] = synthesis
+                        if synthesis is not None and not research_only:
+                            history_options["_monitor_synthesis_run"] = synthesis.run_id
                         monitor_only = bool(
                             await inspect_recovery_terminal_holds(
                                 session,
                                 account_id=account.id,
                                 now=now,
                                 read_only=True,
-                                **(
-                                    {"_monitor_synthesis_run": synthesis.run_id}
-                                    if synthesis is not None
-                                    else {}
-                                ),
+                                **history_options,
                             )
                         )
                     if sealed_monitor is not None:

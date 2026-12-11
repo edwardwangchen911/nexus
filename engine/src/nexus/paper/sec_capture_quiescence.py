@@ -1,5 +1,6 @@
 """Execution disposition of a durable SEC capture, separate from its result."""
 
+import json
 import re
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -399,8 +400,55 @@ async def read_quiescence(session: AsyncSession, claim: AuditEvent) -> AuditEven
     return event
 
 
+async def require_no_capture_after_owner_exits(
+    session: AsyncSession,
+    account: UUID,
+    owners: tuple[tuple[str, UUID, datetime], ...],
+) -> None:
+    """A completed late claim still contradicts its exact owner's recorded exit."""
+    from nexus.domain.time import require_utc
+
+    for _, _, exited in owners:
+        require_utc(exited)
+    conflict = await session.scalar(
+        text("""
+        SELECT EXISTS (
+            SELECT FROM audit_events claim,
+            jsonb_to_recordset(CAST(:owners AS jsonb))
+                AS owner(worker text, activation text, exited_at timestamptz)
+            WHERE claim.action = 'research.monitor.disclosure_refresh_claimed'
+              AND claim.payload->>'account_id' = :account
+              AND claim.occurred_at > owner.exited_at
+              AND (claim.payload->>'restricted_worker' = owner.worker
+                   OR claim.payload->'managed_capture'->>'worker' = owner.worker
+                   OR claim.payload->'managed_capture'->>'activation' = owner.activation)
+        )
+        """),
+        {
+            "account": str(account),
+            "owners": json.dumps(
+                [
+                    {
+                        "worker": worker,
+                        "activation": str(activation),
+                        "exited_at": exited.isoformat(),
+                    }
+                    for worker, activation, exited in owners
+                ]
+            ),
+        },
+    )
+    if conflict is not False:
+        raise ValueError(BLOCKED)
+
+
 async def quiescences_for_origin(
-    session: AsyncSession, account: UUID, *, started: datetime
+    session: AsyncSession,
+    account: UUID,
+    *,
+    started: datetime,
+    until: datetime | None = None,
+    worker: str | None = None,
 ) -> tuple[tuple[AuditEvent, AuditEvent], ...]:
     receipts = await session.scalars(
         select(IdempotencyRecord).where(
@@ -413,7 +461,19 @@ async def quiescences_for_origin(
     found = []
     for saved in receipts:
         claim, _ = await original_markers(session, saved.idempotency_key)
-        if claim.payload.get("account_id") == str(account) and claim.occurred_at >= started:
+        if (
+            claim.payload.get("account_id") == str(account)
+            and claim.occurred_at >= started
+            and (
+                until is None
+                or claim.occurred_at <= until
+                or claim.payload.get("restricted_worker") == worker
+                or (
+                    isinstance(producer := claim.payload.get("managed_capture"), dict)
+                    and producer.get("worker") == worker
+                )
+            )
+        ):
             close = await read_quiescence(session, claim)
             if close is None:
                 raise ValueError(BLOCKED)

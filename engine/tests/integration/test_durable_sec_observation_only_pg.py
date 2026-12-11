@@ -34,6 +34,7 @@ async def test_observation_only_has_database_fences(migrated_database_url):
     "source",
     [
         "new",
+        "manual_unknown",
         "failed",
         "no_proven_cutoff",
         "closed",
@@ -93,6 +94,10 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         return await collect_durable(settings, **kwargs, store=store)
 
     monkeypatch.setattr(durable_sec_index_local, "collect_durable_index", collect)
+    manual_unknown = source == "manual_unknown"
+    if manual_unknown:
+        source = "new"
+    expected_probe = None
     operation = uuid4()
     worker = f"agent-paper-loop-{operation}:manual:test"
     calendar_id = uuid4()
@@ -165,10 +170,75 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 recorded_at=now.isoformat(),
                 admitting=False,
             )
+            if manual_unknown:
+                state = probe.ResearchOnlyState(
+                    **state.model_dump(
+                        exclude={"reason", "stage", "consecutive", "total", "admitting"}
+                    ),
+                    reason="RESEARCH_ONLY_ACTIVE",
+                    stage="research_only_startup",
+                    consecutive=0,
+                    total=0,
+                    clean_stop="a" * 64,
+                    source_hold="b" * 64,
+                    sealed_history="c" * 64,
+                    notifications_allowed=False,
+                )
+                probe._append_bark_hold(
+                    session, pointer.account_id, operation, state.sealed_history
+                )
             await probe._store_state(
-                session, pointer.account_id, state, probe.MONITOR_SCHEMA, same=False, expected=None
+                session,
+                pointer.account_id,
+                state,
+                probe.RESEARCH_SCHEMA if manual_unknown else probe.MONITOR_SCHEMA,
+                same=False,
+                expected=None,
             )
             job_count = await session.scalar(select(func.count()).select_from(Job))
+        if manual_unknown:
+            from unittest.mock import AsyncMock
+
+            from nexus.paper import manual_unknown_hold
+
+            # Full original native proof is covered separately against the real archive.
+            # Keep the real publisher, account/send locks, audit and SEC entry here.
+            monkeypatch.setattr(
+                manual_unknown_hold, "closed_manual_proof", AsyncMock(return_value="d" * 64)
+            )
+            expected_probe = await manual_unknown_hold.publish_manual_unknown_hold(
+                factory,
+                account_id=pointer.account_id,
+                request_id=uuid4(),
+                operation_id=operation,
+                worker=worker,
+                repo_root=tmp_path,
+            )
+            clock = DisposableClock(migrated_database_url)
+            bucket += timedelta(minutes=5)
+            async with factory.begin() as session:
+                now = await clock.set(session, bucket + timedelta(seconds=2))
+                heartbeat = await session.scalar(
+                    select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == worker)
+                )
+                heartbeat.seen_at = now
+                for gate in (
+                    probe.require_host_admitting,
+                    lambda db, account: probe.require_host_send(db, account, native_research=True),
+                ):
+                    with pytest.raises(ValueError):
+                        await gate(session, pointer.account_id)
+                with pytest.raises(ValueError):
+                    await probe.require_bark_send(session)
+                assert await probe.latest_probe_state(session, pointer.account_id) == expected_probe
+
+            class ManualClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return clock.now().astimezone(tz)
+
+            monkeypatch.setattr("nexus.research.sec_disclosure_index.datetime", ManualClock)
+            monkeypatch.setattr("nexus.ops.research_identity_local.datetime", ManualClock)
         captured["clock"][0] = now
 
         if source in {"missing_event", "mismatched_event"}:
@@ -225,7 +295,10 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             refresh, "_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(serve))
         )
         result = await invoke(
-            scheduled_at=bucket, calendar_id=calendar_id, restricted_worker=worker
+            scheduled_at=bucket,
+            calendar_id=calendar_id,
+            restricted_worker=worker,
+            expected_probe=expected_probe,
         )
         if source == "closed":
             assert result["status"] == "market_closed"
@@ -247,7 +320,10 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         assert "check_id" in result["items"][0], result
         captured_requests = len(calls)
         repeat = await invoke(
-            scheduled_at=bucket, calendar_id=calendar_id, restricted_worker=worker
+            scheduled_at=bucket,
+            calendar_id=calendar_id,
+            restricted_worker=worker,
+            expected_probe=expected_probe,
         )
         assert repeat["items"] == [{"status": "already_claimed"}]
         assert len(calls) == captured_requests
@@ -337,6 +413,59 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 )
                 assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
             return
+        if manual_unknown:
+            # Exercise the installed production trigger directly. Corrupt inputs are
+            # confined to a disposable database and rolled back after each rejection.
+            mutations = (
+                "UPDATE public.idempotency_records SET response_payload="
+                "jsonb_set(response_payload,'{operation_id}','\"%\"') "
+                "WHERE schema_version='host_manual_unknown_hold_v1'",
+                "UPDATE public.audit_events SET payload=payload-'scheduled_at' "
+                "WHERE action='research.monitor.disclosure_refresh_result'",
+                "UPDATE public.audit_events SET payload=jsonb_set(payload,'{scheduled_at}',"
+                "to_jsonb((clock_timestamp()+interval '1 hour')::text)) "
+                "WHERE action='research.monitor.disclosure_refresh_result'",
+                "UPDATE public.audit_events SET payload=jsonb_set(payload,'{scheduled_at}',"
+                "(SELECT to_jsonb(occurred_at::text) FROM public.audit_events "
+                "WHERE action='paper.host.manual_unknown_hold')) "
+                "WHERE action='research.monitor.disclosure_refresh_result'",
+                "UPDATE public.audit_events SET payload=jsonb_set(payload,'{scheduled_at}',"
+                "to_jsonb((clock_timestamp()-interval '1 day')::text)) "
+                "WHERE action='research.monitor.disclosure_refresh_result'",
+                "UPDATE public.idempotency_records SET schema_version='unknown-hold' "
+                "WHERE schema_version='host_manual_unknown_hold_v1'",
+            )
+
+            async def trigger_insert(session):
+                await session.execute(
+                    text(
+                        "CREATE TEMP TABLE sec_discovery_checks "
+                        "(LIKE public.sec_discovery_checks) ON COMMIT DROP"
+                    )
+                )
+                await session.execute(
+                    text(
+                        "CREATE TRIGGER verify_manual_hold BEFORE INSERT ON "
+                        "pg_temp.sec_discovery_checks FOR EACH ROW EXECUTE FUNCTION "
+                        "public.sec_observation_origin_guard()"
+                    )
+                )
+                await session.execute(
+                    text(
+                        "INSERT INTO pg_temp.sec_discovery_checks "
+                        "SELECT * FROM public.sec_discovery_checks"
+                    )
+                )
+
+            async with factory.begin() as session:
+                await trigger_insert(session)
+            for mutation in mutations:
+                with pytest.raises(IntegrityError, match="SEC_OBSERVATION_ORIGIN_INVALID"):
+                    async with factory.begin() as session:
+                        await session.execute(text("SET LOCAL session_replication_role=replica"))
+                        await session.execute(text(mutation))
+                        await session.execute(text("SET LOCAL session_replication_role=origin"))
+                        await trigger_insert(session)
         if source != "new":
             return
         async with factory.begin() as session:

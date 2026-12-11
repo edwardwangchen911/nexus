@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -141,7 +141,9 @@ async def _audits(session: AsyncSession, run_id: UUID) -> list[AuditEvent]:
 
 async def require_synthesis_not_accepted(session: AsyncSession, run_id: UUID) -> None:
     # A damaged disposition still cannot resurrect the original execution identity.
-    if await _audits(session, run_id):
+    from nexus.paper.synthesis_prepared_disposition import _records
+
+    if await _audits(session, run_id) or await _records(session, run_id):
         raise ValueError(BLOCKED)
 
 
@@ -557,10 +559,22 @@ async def _require_canonical_audit_event(session: AsyncSession, event: AuditEven
 
 
 @dataclass(frozen=True)
+class MonitorSynthesisEvidence:
+    """Ephemeral result of this invocation, never a persisted or reusable permit."""
+
+    account_id: UUID
+    proof_at: datetime
+    fact_hash: str
+    once_hash: str
+    prepared_only: bool
+
+
+@dataclass(frozen=True)
 class MonitorSynthesisHold:
     cycle_id: UUID
     run_id: UUID
     fact_hash: str
+    evidence: MonitorSynthesisEvidence | None = field(default=None, compare=False, repr=False)
 
     def payload(self) -> dict[str, str]:
         return {
@@ -615,7 +629,9 @@ async def inspect_monitor_synthesis_hold(
             identity_parse_scope(reuse_active=True, reuse_cover_parses=True),
             account_history_evidence_scope(session),
         ):
-            async with verified_paper_context_scope(session, reuse_native_semantics=True):
+            async with verified_paper_context_scope(
+                session, reuse_native_semantics=True, reuse_active=True
+            ):
                 proof = await _collect_proof(
                     session,
                     cycle_id=cycle.id,
@@ -626,8 +642,18 @@ async def inspect_monitor_synthesis_hold(
                 )
     except ValueError:
         raise ValueError(BLOCKED) from None
+    once_hash = _row_hash(claim)
     return MonitorSynthesisHold(
-        cycle.id, run.id, job_input_hash({"facts": proof["fact_hash"], "once": _row_hash(claim)})
+        cycle.id,
+        run.id,
+        job_input_hash({"facts": proof["fact_hash"], "once": once_hash}),
+        MonitorSynthesisEvidence(
+            UUID(cast(str, proof["account_id"])),
+            now,
+            cast(str, proof["fact_hash"]),
+            once_hash,
+            proof["disposition"] == "monitor_only_without_usage_settlement",
+        ),
     )
 
 
@@ -1196,6 +1222,18 @@ async def _settled_synthesis_lease_boundary(
 async def _eligibility(
     session: AsyncSession, *, account_id: UUID, cycle_id: UUID, run_id: UUID, now: datetime
 ) -> dict[str, object]:
+    proof = await _proof(session, cycle_id=cycle_id, run_id=run_id, now=now)
+    if proof["account_id"] != str(account_id):
+        raise SynthesisUsageDiagnosticError("synthesis_occupancy", "ACCOUNT_NOT_IDLE")
+    await require_other_synthesis_maintenance_history(
+        session, account_id=account_id, cycle_id=cycle_id, now=now
+    )
+    return proof
+
+
+async def require_other_synthesis_maintenance_history(
+    session: AsyncSession, *, account_id: UUID, cycle_id: UUID, now: datetime
+) -> None:
     from nexus.paper.manual_request import (
         _require_cycle_jobs_settled,
         require_manual_request_history,
@@ -1207,9 +1245,6 @@ async def _eligibility(
         require_no_unknown_cancel_requests,
     )
 
-    proof = await _proof(session, cycle_id=cycle_id, run_id=run_id, now=now)
-    if proof["account_id"] != str(account_id):
-        raise SynthesisUsageDiagnosticError("synthesis_occupancy", "ACCOUNT_NOT_IDLE")
     await require_manual_request_history(session, account_id=account_id, now=now)
     await require_acknowledged_native_claims(session, account_id=account_id, now=now)
     cycles = list(
@@ -1237,7 +1272,6 @@ async def _eligibility(
     await require_activation_projection_unoccupied(
         session, account_id=account_id, projection=projection
     )
-    return proof
 
 
 @dataclass(frozen=True)
@@ -1383,7 +1417,6 @@ async def _native_maintenance_source(
         worker_id=f"agent-paper-loop-{attempt_id}",
         account_id=account_id,
     )
-    ancestry = resolve_monitor_synthesis_ancestry(settings, account_id, raw_ancestry)
     origin = await monitor_only_origin_hash(
         session,
         account_id=account_id,
@@ -1393,16 +1426,46 @@ async def _native_maintenance_source(
         exited_at=exited_at,
         source_schema=CURRENT_MIGRATION_HEAD,
     )
-    _, _, hold = await inspect_monitor_synthesis_successor(
-        session,
-        account_id=account_id,
-        worker=worker,
-        attempt=attempt_id,
-        source_schema=CURRENT_MIGRATION_HEAD,
-        ancestry=ancestry,
-        direct_origin=origin,
-        exited_at=exited_at,
-    )
+    if "clean_synthesis" in raw_ancestry:
+        from nexus.paper.host_probe_state import (
+            MonitorCleanSynthesis,
+            inspect_clean_monitor_synthesis,
+        )
+
+        clean = raw_ancestry["clean_synthesis"]
+        if (
+            set(raw_ancestry) != {"clean_synthesis"}
+            or not isinstance(clean, dict)
+            or not isinstance(clean.get("ancestry"), dict)
+        ):
+            raise ValueError(BLOCKED)
+        lineage = MonitorCleanSynthesis(
+            resolve_monitor_synthesis_ancestry(settings, account_id, clean["ancestry"]),
+            clean,
+        )
+        _, _, hold, _ = await inspect_clean_monitor_synthesis(
+            session,
+            account_id=account_id,
+            lineage=lineage,
+            attempt=attempt_id,
+            worker=worker,
+            source_schema=CURRENT_MIGRATION_HEAD,
+            exited_at=exited_at,
+            direct_origin=origin,
+            clean_stop=source[1],
+        )
+    else:
+        ancestry = resolve_monitor_synthesis_ancestry(settings, account_id, raw_ancestry)
+        _, _, hold = await inspect_monitor_synthesis_successor(
+            session,
+            account_id=account_id,
+            worker=worker,
+            attempt=attempt_id,
+            source_schema=CURRENT_MIGRATION_HEAD,
+            ancestry=ancestry,
+            direct_origin=origin,
+            exited_at=exited_at,
+        )
     if (hold.cycle_id, hold.run_id) != (cycle_id, run_id):
         raise ValueError(BLOCKED)
     return source
@@ -1504,6 +1567,10 @@ async def accept_failed_synthesis_usage(
     await lock_portfolio_account(session, account_id)
     cycle = await session.get(AgentPaperCycleRecord, cycle_id)
     if cycle is None or cycle.account_id != account_id:
+        raise ValueError(BLOCKED)
+    from nexus.paper.synthesis_prepared_disposition import _records
+
+    if await _records(session, run_id):
         raise ValueError(BLOCKED)
     if await synthesis_usage_accepted(session, cycle_id=cycle_id, run_id=run_id, now=now):
         return SynthesisUsageReceipt(

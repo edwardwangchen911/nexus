@@ -211,7 +211,10 @@ async def test_prepared_orphan_monitor_proof_does_not_accept_paid_usage(
 
 async def _check_native_semantics_read_scope(factory, run_id, monkeypatch):
     from nexus.agents.capacity_cycle import _verified_native_semantics as native_platform_semantics
-    from nexus.agents.paper_context import verified_paper_context_scope
+    from nexus.agents.paper_context import (
+        read_agent_paper_research_context,
+        verified_paper_context_scope,
+    )
     from nexus.agents.research_stages import routes
     from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
     from sqlalchemy import text
@@ -235,11 +238,54 @@ async def _check_native_semantics_read_scope(factory, run_id, monkeypatch):
                 run = await session.get(AgentResearchRunRecord, run_id)
                 model = await session.get(AgentModelConfigRecord, run.model_config_id)
                 async with verified_paper_context_scope(session, reuse_native_semantics=True):
+                    # Reuse now requires a separately validated leaf material proof.
+                    assert (
+                        await read_agent_paper_research_context(
+                            session,
+                            snapshot_id=run.data_snapshot_id,
+                            instrument_id=run.instrument_id,
+                            as_of=run.decision_time,
+                        )
+                        is not None
+                    )
                     assert await native_platform_semantics(session, run, model)
                     after_first = len(calls)
                     assert await native_platform_semantics(session, run, model)
                     assert (len(calls) == after_first) is reusable
                     if reusable:
+                        # The inner D/source proof may borrow only this same clean snapshot.
+                        before_inner = len(calls)
+                        async with verified_paper_context_scope(
+                            session, reuse_native_semantics=True, reuse_active=True
+                        ):
+                            assert await native_platform_semantics(session, run, model)
+                        assert await native_platform_semantics(session, run, model)
+                        assert len(calls) == before_inner
+                        # An ordinary nested scope still has independent lifetime.
+                        async with verified_paper_context_scope(
+                            session, reuse_native_semantics=True
+                        ):
+                            assert await native_platform_semantics(session, run, model)
+                        assert len(calls) > before_inner
+                        after_independent = len(calls)
+                        assert await native_platform_semantics(session, run, model)
+                        assert len(calls) == after_independent
+                        # A different session never borrows the outer proof.
+                        async with factory.begin() as other:
+                            await other.execute(
+                                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                            )
+                            other_run = await other.get(AgentResearchRunRecord, run_id)
+                            other_model = await other.get(
+                                AgentModelConfigRecord, other_run.model_config_id
+                            )
+                            async with verified_paper_context_scope(
+                                other, reuse_native_semantics=True, reuse_active=True
+                            ):
+                                assert await native_platform_semantics(
+                                    other, other_run, other_model
+                                )
+                        assert len(calls) > after_independent
                         from copy import deepcopy
 
                         from nexus.agents.platform_native import (
@@ -337,6 +383,15 @@ async def _check_native_semantics_read_scope(factory, run_id, monkeypatch):
             with monkeypatch.context() as failure_patch:
                 failure_patch.setattr(platform_native, "native_platform_semantics", probe)
                 async with verified_paper_context_scope(session, reuse_native_semantics=True):
+                    assert (
+                        await read_agent_paper_research_context(
+                            session,
+                            snapshot_id=run.data_snapshot_id,
+                            instrument_id=run.instrument_id,
+                            as_of=run.decision_time,
+                        )
+                        is not None
+                    )
                     assert not await native_platform_semantics(session, run, model)
                     with pytest.raises(ValueError, match="test-invalid"):
                         await native_platform_semantics(session, run, model)
@@ -345,3 +400,45 @@ async def _check_native_semantics_read_scope(factory, run_id, monkeypatch):
                     assert await native_platform_semantics(session, run, model)
                     assert await native_platform_semantics(session, run, model)
                     assert probe.await_count == 4
+
+    # A child inherits ContextVars, but cannot retain a proof after its owner exits.
+    import asyncio
+
+    from nexus.agents.paper_context import (
+        _verified_context_read,
+        read_agent_paper_research_context,
+    )
+
+    async with factory.begin() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        run = await session.get(AgentResearchRunRecord, run_id)
+        released = asyncio.Event()
+
+        async def inherited_reader():
+            inherited = _verified_context_read.get()
+            await released.wait()
+            assert inherited is not None and not inherited.active
+            assert (
+                await read_agent_paper_research_context(
+                    session,
+                    snapshot_id=run.data_snapshot_id,
+                    instrument_id=run.instrument_id,
+                    as_of=run.decision_time,
+                )
+                is not None
+            )
+            assert inherited.contexts == {} and inherited.native_semantics == {}
+
+        async with verified_paper_context_scope(session, reuse_native_semantics=True):
+            assert (
+                await read_agent_paper_research_context(
+                    session,
+                    snapshot_id=run.data_snapshot_id,
+                    instrument_id=run.instrument_id,
+                    as_of=run.decision_time,
+                )
+                is not None
+            )
+            child = asyncio.create_task(inherited_reader())
+        released.set()
+        await child

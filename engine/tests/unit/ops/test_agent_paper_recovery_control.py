@@ -83,7 +83,8 @@ def recovery_root(tmp_path, *, schema=CURRENT_MIGRATION_HEAD):
             "'execution_locked':True, 'external_requests':0, "
             "'clean_monitor_stop':options.get('clean_monitor_stop'), "
             "'clean_monitor_stop_hold':options.get('clean_monitor_stop_hold'), "
-            "'clean_monitor_seal':options.get('clean_monitor_seal')})); sys.exit(0)\n"
+            "'clean_monitor_seal':options.get('clean_monitor_seal'), "
+            "'clean_synthesis_parent':options.get('clean_synthesis_parent')})); sys.exit(0)\n"
             "if '--service-startup-preflight' in sys.argv:",
         )
     )
@@ -1092,11 +1093,12 @@ def test_prior_boot_reenable_upgrade_and_reentry_keep_original_authority(tmp_pat
             )
         )
     elif pause == "business":
+        gate = "if {'--service-recovery-check','--service-research-only-check'} & set(sys.argv):\n"
+        assert gate in saved_engine
         engine.write_text(
             saved_engine.replace(
-                "if '--service-recovery-check' in sys.argv:\n",
-                "if '--service-recovery-check' in sys.argv:\n"
-                "    if options.get('seen_ready'): options['recovery_status'] = 'blocked'\n"
+                gate,
+                gate + "    if options.get('seen_ready'): options['recovery_status'] = 'blocked'\n"
                 "    else: control.write_text(json.dumps({'seen_ready':True}))\n",
             )
         )
@@ -1140,10 +1142,12 @@ def test_prior_boot_reenable_rechecks_evidence_after_external_boundaries(tmp_pat
     mutation = f"Path({str(receipt.with_suffix('.write-pending'))!r}).write_text('unknown')"
     if boundary == "admission":
         engine = root / ".venv/bin/nexus-engine-agent-paper-loop"
+        gate = "if {'--service-recovery-check','--service-research-only-check'} & set(sys.argv):\n"
+        assert gate in engine.read_text()
         engine.write_text(
             engine.read_text().replace(
-                "if '--service-recovery-check' in sys.argv:\n",
-                "if '--service-recovery-check' in sys.argv:\n    " + mutation + "\n",
+                gate,
+                gate + "    " + mutation + "\n",
             )
         )
     else:
@@ -1187,6 +1191,7 @@ def test_prior_boot_reenable_rechecks_evidence_after_external_boundaries(tmp_pat
         "research_unpublished",
         "research_commit_unknown",
         "research_wrong_config",
+        "research_clean_parent",
     ),
 )
 def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, case):
@@ -1226,6 +1231,7 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         "research_unpublished",
         "research_commit_unknown",
         "research_wrong_config",
+        "research_clean_parent",
     }:
         target_boot = state["boot"]
         _executable(tmp_path / "bin/sysctl", f"print({target_boot!r})\n")
@@ -1269,9 +1275,19 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
             "research_unpublished": "d" * 64,
             "research_commit_unknown": "d" * 64,
             "research_wrong_config": "d" * 64,
+            "research_clean_parent": "d" * 64,
             "bad_seal": "wrong",
         }.get(case),
     )
+    parent = {
+        "source_attempt": old["id"],
+        "source_receipt": "e" * 64,
+        "root_digest": "f" * 64,
+        "source_exit_ns": 123456,
+    }
+    if case == "research_clean_parent":
+        current = json.loads((root.parent / "control").read_text())
+        options(root, **current, clean_synthesis_parent=parent)
     if case == "research_wrong_config":
         current = json.loads((root.parent / "control").read_text())
         options(root, **current, checked_config_hash="f" * 64)
@@ -1328,15 +1344,25 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         else:
             assert final["reason"] == "START_RESULT_UNKNOWN"
             assert final["attempt"] == failed
-    elif case in {"valid", "reused_pid", "verified_seal", "explicit_research"}:
+    elif case in {
+        "valid",
+        "reused_pid",
+        "verified_seal",
+        "explicit_research",
+        "research_clean_parent",
+    }:
         assert len(starts(root)) == 1, result.stdout + result.stderr
         assert after["attempt"]["runtime_mode"] == ("research_only" if research else "monitor_only")
         assert after["attempt"]["boot"] == target_boot
         assert after["attempt"]["clean_monitor_stop"] == digest
         assert after["attempt"]["clean_monitor_stop_hold"] == "b" * 64
         assert after["attempt"].get("clean_monitor_seal") == (
-            "d" * 64 if case in {"verified_seal", "explicit_research"} else None
+            "d" * 64
+            if case in {"verified_seal", "explicit_research", "research_clean_parent"}
+            else None
         )
+        if case == "research_clean_parent":
+            assert after["attempt"]["clean_synthesis_parent"] == parent
         _invoke(root, env, "recover", "--project-name", "nexus-fosun-live")
         assert len(starts(root)) == 1
         # A second reboot with the newly dispatched activation still pending

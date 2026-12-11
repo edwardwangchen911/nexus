@@ -289,3 +289,68 @@ def test_inspector_rejects_changed_source_at_pinned_revision(tmp_path, changed):
     with pytest.raises(close.PreparationCloseDiagnosticError) as caught:
         close.require_synthesis_archive_sources(tmp_path, revision)
     assert caught.value.code == "SOURCE_IDENTITY_INVALID"
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("host_running", [False, True])
+def test_native_producer_guard_preserves_stop_and_identity_selection(
+    tmp_path, monkeypatch, native, host_running
+):
+    from nexus.paper import manual_preparation_close as close
+    from nexus.settings import EngineSettings
+
+    settings = EngineSettings() if native else None
+    calls = []
+
+    def host(*args, **kwargs):
+        calls.append("host")
+        if host_running:
+            raise close.PreparationCloseDiagnosticError("host_status", "HOST_NOT_INACTIVE")
+
+    monkeypatch.setattr(close, "require_preparation_host_stopped", host)
+    monkeypatch.setattr(close, "require_research_processes_quiescent", lambda: calls.append("old"))
+    monkeypatch.setattr(
+        close,
+        "require_research_intake_processes_quiescent",
+        lambda actual: calls.append("native") if actual is settings else pytest.fail("settings"),
+    )
+    if host_running:
+        with pytest.raises(close.PreparationCloseDiagnosticError):
+            close.require_preparation_producers_stopped(
+                tmp_path, tmp_path / "env", native_synthesis_settings=settings
+            )
+        assert calls == ["host"]
+    else:
+        close.require_preparation_producers_stopped(
+            tmp_path, tmp_path / "env", native_synthesis_settings=settings
+        )
+        assert calls == ["host", "native" if native else "old"]
+
+
+def test_native_maintenance_rejects_non_native_configuration():
+    from nexus.paper.history_seal import (
+        ResearchProcessDiagnosticError,
+        require_research_intake_processes_quiescent,
+    )
+    from nexus.settings import EngineSettings
+
+    with pytest.raises(ResearchProcessDiagnosticError):
+        require_research_intake_processes_quiescent(EngineSettings())
+
+
+def test_native_maintenance_identity_failure_has_no_fallback(monkeypatch):
+    from nexus.agents import platform_native
+    from nexus.paper import history_seal
+    from nexus.settings import EngineSettings
+
+    monkeypatch.setattr(platform_native, "native_runtime_matches", lambda _: True)
+    calls = []
+
+    def reject(**kwargs):
+        calls.append(kwargs)
+        raise history_seal.ResearchProcessDiagnosticError("HOST_IDENTITY_UNCONFIRMED")
+
+    monkeypatch.setattr(history_seal, "_require_research_processes_quiescent", reject)
+    with pytest.raises(history_seal.ResearchProcessDiagnosticError):
+        history_seal.require_research_intake_processes_quiescent(EngineSettings())
+    assert calls == [{"formal_recovery": False, "native_research_intake": True}]

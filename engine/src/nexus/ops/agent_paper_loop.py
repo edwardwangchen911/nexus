@@ -271,6 +271,7 @@ class AgentPaperLoopAction(StrEnum):
     WAIT_FOR_SLOT = "wait_for_slot"
     WAIT_FOR_MARKET = "wait_for_market"
     WAIT_FOR_SESSION = "wait_for_session"
+    HOLD_MANUAL_UNKNOWN = "hold_manual_unknown"
     STOP_RESULT_UNKNOWN = "stop_result_unknown"
     STOP_CYCLE_UNAVAILABLE = "stop_cycle_unavailable"
     STOP_ORDER_UNAVAILABLE = "stop_order_unavailable"
@@ -916,6 +917,7 @@ async def heartbeat_agent_paper_loop(
         async with factory.begin() as session:
             if expected_hold is not None:
                 from nexus.paper.host_probe_state import (
+                    ManualUnknownResearchHold,
                     MonitorOnlyState,
                     SaturatedResearchOnlyState,
                     SettledSynthesisResearchHold,
@@ -941,6 +943,10 @@ async def heartbeat_agent_paper_loop(
                     await require_monitor_only_capture(
                         session, account_id, worker_id, expected_probe=expected_hold
                     )
+                elif isinstance(expected_hold, ManualUnknownResearchHold):
+                    from nexus.paper.manual_unknown_hold import require_manual_hold_audit
+
+                    await require_manual_hold_audit(session, account_id, expected_hold)
                 elif isinstance(expected_hold, SynthesisTimeoutResearchHold):
                     from nexus.paper.synthesis_live_hold import require_synthesis_hold_audit
 
@@ -2024,6 +2030,12 @@ def choose_loop_action(
                     return ordinary
             return AgentPaperLoopAction.RUN_MONITOR_INCREMENT
         return ordinary
+    if (
+        snapshot.manual_pending_status == "unknown"
+        and snapshot.manual_research_only
+        and snapshot.manual_pending_request_id is not None
+    ):
+        return AgentPaperLoopAction.HOLD_MANUAL_UNKNOWN
     if snapshot.manual_pending_status in {"preparing", "unknown"}:
         return AgentPaperLoopAction.STOP_RESULT_UNKNOWN
     if snapshot.manual_research_only and snapshot.manual_pending_request_id is not None:
@@ -2454,6 +2466,7 @@ async def run_foreground_loop(
     kick_restricted_monitor: Callable[[datetime], None] = lambda _: None,
     record_probe: Callable[[ReadProbeDeadline | None], Awaitable[bool | None]] | None = None,
     record_saturation_hold: Callable[[ReadProbeSaturation], Awaitable[None]] | None = None,
+    record_manual_unknown_hold: Callable[[UUID], Awaitable[None]] | None = None,
     record_synthesis_hold: Callable[[UUID], Awaitable[None]] | None = None,
     advance_synthesis_hold: Callable[[datetime], Awaitable[bool]] | None = None,
     record_settled_synthesis_hold: Callable[["SettledSynthesisOutputFailure"], Awaitable[bool]]
@@ -2699,6 +2712,23 @@ async def run_foreground_loop(
             snapshot = resume
             deferred = None
         action = choose_loop_action(snapshot)
+        if action == AgentPaperLoopAction.HOLD_MANUAL_UNKNOWN:
+            if record_manual_unknown_hold is None or snapshot.manual_pending_request_id is None:
+                return stop_unknown("planner")
+            try:
+                if monitor_busy() or not monitor_confirmed():
+                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                seen_at = await persist_heartbeat()
+                async with asyncio.timeout(interval_seconds):
+                    await record_manual_unknown_hold(snapshot.manual_pending_request_id)
+            except Exception as error:
+                return stop_unknown("inspect", error=error)
+            restricted_hold_confirmed = paused = True
+            stopped = await wait_before_reinspection(
+                snapshot_now=seen_at, wait_until=seen_at, elapsed_by_monotonic=False
+            )
+            assert stopped is not None
+            return stopped
         if action in {
             AgentPaperLoopAction.STOP_RESULT_UNKNOWN,
             AgentPaperLoopAction.STOP_CYCLE_UNAVAILABLE,
@@ -3106,6 +3136,7 @@ async def confirm_agent_paper_shutdown(
 
 async def read_initial_probe_pause(settings: EngineSettings, account_id: UUID | None) -> bool:
     from nexus.paper.host_probe_state import (
+        ManualUnknownResearchHold,
         ResearchOnlyState,
         SaturatedResearchOnlyState,
         SynthesisTimeoutResearchHold,
@@ -3123,7 +3154,12 @@ async def read_initial_probe_pause(settings: EngineSettings, account_id: UUID | 
         async with factory.begin() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
             state = await latest_probe_state(session, account_id)
-            if isinstance(state, SaturatedResearchOnlyState | SynthesisTimeoutResearchHold):
+            if isinstance(
+                state,
+                ManualUnknownResearchHold
+                | SaturatedResearchOnlyState
+                | SynthesisTimeoutResearchHold,
+            ):
                 raise ValueError("HOST_READ_PROBE_STATE_INVALID")
             if isinstance(state, ResearchOnlyState):
                 await verify_research_only_binding(session, state)
@@ -3276,6 +3312,9 @@ async def run_local_agent_paper_loop(
                     attempt=research_operation_id,
                     source=source,
                     verify_activation=verify_research_activation,
+                    verify_synthesis_ancestry=getattr(
+                        recovery_guard, "verify_monitor_synthesis_ancestry", None
+                    ),
                 )
 
             from nexus.monitoring.host import PriceMonitorCoordinator
@@ -3663,6 +3702,35 @@ async def run_local_agent_paper_loop(
                     await factory.kw["bind"].dispose()
                 first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
 
+            async def record_manual_unknown_hold(request_id: UUID) -> None:
+                nonlocal confirmed_hold, first_restricted_bucket
+                from nexus.paper.manual_unknown_hold import publish_manual_unknown_hold
+
+                if (
+                    account_id is None
+                    or research_operation_id is None
+                    or verify_research_activation is None
+                    or env_file is None
+                ):
+                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                await asyncio.to_thread(verify_research_activation)
+                worker, _ = agent_paper_host_identity(
+                    settings, worker_id=worker_id, account_id=account_id
+                )
+                factory = session_factory(settings)
+                try:
+                    confirmed_hold = await publish_manual_unknown_hold(
+                        factory,
+                        account_id=account_id,
+                        request_id=request_id,
+                        operation_id=research_operation_id,
+                        worker=worker,
+                        repo_root=repo_root,
+                    )
+                finally:
+                    await factory.kw["bind"].dispose()
+                first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
+
             async def record_synthesis_hold(cycle_id: UUID) -> None:
                 nonlocal confirmed_hold
                 from nexus.paper.synthesis_live_hold import publish_synthesis_timeout_hold
@@ -3795,6 +3863,9 @@ async def run_local_agent_paper_loop(
                     kick_restricted_monitor=kick_restricted_monitor,
                     record_probe=record_probe,
                     record_saturation_hold=record_saturation_hold,
+                    record_manual_unknown_hold=record_manual_unknown_hold
+                    if runtime_mode == "research_only"
+                    else None,
                     record_synthesis_hold=record_synthesis_hold
                     if runtime_mode == "research_only"
                     else None,
@@ -5998,6 +6069,7 @@ async def read_agent_paper_service_heartbeat(
                 result = _classify_agent_paper_service_heartbeat(now, heartbeat)
                 if account_id is not None and result["status"] == "fresh":
                     from nexus.paper.host_probe_state import (
+                        ManualUnknownResearchHold,
                         MonitorOnlyState,
                         ResearchOnlyState,
                         SettledSynthesisResearchHold,
@@ -6011,6 +6083,10 @@ async def read_agent_paper_service_heartbeat(
                     result["dispatch_ready"] = not (state and state.consecutive)
                     if isinstance(state, ResearchOnlyState):
                         await verify_research_only_binding(session, state)
+                        if isinstance(state, ManualUnknownResearchHold):
+                            from nexus.paper.manual_unknown_hold import require_manual_hold_audit
+
+                            await require_manual_hold_audit(session, account_id, state)
                         if isinstance(state, SynthesisTimeoutResearchHold):
                             from nexus.paper.synthesis_live_hold import require_synthesis_hold_audit
 

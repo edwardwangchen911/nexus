@@ -6623,3 +6623,67 @@ def test_pending_work_failure_has_safe_inspection_site(capsys, failure):
         "timeout" if isinstance(failure, TimeoutError) else "unexpected_exception"
     )
     assert "private-wake" not in str(data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["closed", "proof_rejected", "preparing", "monitor_busy"])
+async def test_closed_manual_unknown_keeps_only_restricted_monitoring(case):
+    request = UUID(int=55)
+    now = NOW
+    pulses, ordinary, restricted, holds, dispatched = [], [], [], [], []
+
+    async def inspect():
+        return snapshot(
+            now=now,
+            manual_research_only=True,
+            manual_pending_request_id=request,
+            manual_pending_status="preparing" if case == "preparing" else "unknown",
+        )
+
+    async def execute(*args):
+        dispatched.append(args)
+        raise AssertionError("Unknown request must never be dispatched")
+
+    async def hold(identity):
+        holds.append(identity)
+        if case == "proof_rejected":
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+
+    async def heartbeat(seen_at):
+        pulses.append(seen_at)
+
+    async def sleep(seconds):
+        nonlocal now
+        now += timedelta(seconds=seconds)
+
+    result = await loop.run_foreground_loop(
+        inspect=inspect,
+        execute=execute,
+        sleep=sleep,
+        heartbeat=heartbeat,
+        clock=lambda: now,
+        kick_monitor=ordinary.append,
+        kick_restricted_monitor=restricted.append,
+        record_manual_unknown_hold=hold,
+        monitor_busy=lambda: case == "monitor_busy",
+        shutdown_requested=lambda: len(restricted) == 3,
+    )
+    assert not dispatched and ordinary == [NOW]
+    if case == "closed":
+        assert result == A.STOP_REQUESTED and holds == [request]
+        assert len(pulses) >= 5 and len(restricted) == 3
+        assert pulses == sorted(pulses)
+    else:
+        assert result == A.STOP_RESULT_UNKNOWN and not restricted
+        assert holds == ([request] if case == "proof_rejected" else [])
+
+
+def test_unrelated_monitor_unknown_keeps_priority_over_manual_hold():
+    current = snapshot(
+        manual_research_only=True,
+        manual_pending_request_id=UUID(int=55),
+        manual_pending_status="unknown",
+        monitor_trigger_id=UUID(int=56),
+        monitor_trigger_status="unknown",
+    )
+    assert loop.choose_loop_action(current) == A.STOP_RESULT_UNKNOWN

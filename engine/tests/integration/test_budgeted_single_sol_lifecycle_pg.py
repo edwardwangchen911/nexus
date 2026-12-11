@@ -10,7 +10,11 @@ from integration import test_single_sol_request_pg as legacy
 from nexus import worker
 from nexus.ops import manual_paper
 from nexus.ops.manual_paper_host import claim_configured_manual_request
-from nexus.paper.manual_request import read_manual_request, require_manual_account_available
+from nexus.paper.manual_request import (
+    read_manual_request,
+    require_manual_account_available,
+    require_no_running_manual_request,
+)
 from nexus.paper.research_request import finish_research_request, prepare_research_request
 from nexus.persistence.models.manual_paper import ManualPaperRequest
 from sqlalchemy import text
@@ -128,6 +132,7 @@ async def test_new_shared_budget_owner_reuses_the_first_native_routine_scope(
             row = await db.get(ManualPaperRequest, request_id)
             view = await finish_research_request(db, row=row)
             assert view.status == "completed"
+            await require_no_running_manual_request(db, account_id=settings.agent_paper_account_id)
             now = await database_now(db)
             left, credits = await remaining(db, guard, now=now)
             assert len(left) == 5 and not credits
@@ -182,6 +187,7 @@ async def test_unused_cancellation_releases_only_own_reserve_and_allows_new_inte
             row = await db.get(ManualPaperRequest, request_id)
             view = await finish_research_request(db, row=row, cancel_unused=True)
             assert view.status == "unavailable" and view.research.members[0].usage_known
+            await require_no_running_manual_request(db, account_id=settings.agent_paper_account_id)
             assert await hold(db, member.run_id) == ("released", Decimal("2.12192"), None)
             assert await db.scalar(text("SELECT count(*) FROM research_stage_authorization")) == 0
             assert await db.scalar(text("SELECT count(*) FROM single_sol_budget_credits")) == 0

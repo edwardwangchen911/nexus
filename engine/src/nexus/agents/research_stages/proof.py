@@ -87,6 +87,7 @@ async def _read_terminal_proof(
     expected_owner: tuple[UUID, str] | None = None,
     expected_job_id: UUID | None = None,
     monitor_execution_account: UUID | None = None,
+    closed_formal_account: UUID | None = None,
 ) -> TerminalProof | None:
     """Same frozen membership for accounting, closeout, seal inspection and admission.
 
@@ -126,7 +127,25 @@ async def _read_terminal_proof(
     job = jobs[0]
     if expected_job_id is not None and job.id != expected_job_id:
         raise ProtocolRejected(invalid)
-    if monitor_execution_account is None:
+    if closed_formal_account is not None:
+        from nexus.agents.research_stages.closed_formal import _closed_formal_owner
+
+        if (
+            monitor_execution_account is not None
+            or expected_owner is None
+            or expected_owner[1] != "formal"
+            or expected_job_id is None
+            or close_empty_unknown
+        ):
+            raise ProtocolRejected(invalid)
+        scope, kind = await _closed_formal_owner(
+            session,
+            run=run,
+            job=job,
+            account_id=closed_formal_account,
+            cycle_id=expected_owner[0],
+        )
+    elif monitor_execution_account is None:
         scope, kind = await owner(session, run, job)
     else:
         # Only the private SEC-only recovery reader uses this branch. It

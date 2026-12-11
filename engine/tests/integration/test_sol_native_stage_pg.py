@@ -1204,6 +1204,7 @@ async def test_normal_sol_formal_research_reconciles_monitor_plans_once(
     portfolio_case="orphan",
     after_admission=None,
     all_approved=False,
+    after_finished=None,
 ):
     from unittest.mock import AsyncMock
 
@@ -1387,6 +1388,8 @@ async def test_normal_sol_formal_research_reconciles_monitor_plans_once(
             after_admission,
         )
         assert len(requests) == 9
+        if after_finished is not None:
+            await after_finished(factory, host, cycle_id)
 
     await prepare(migrated_database_url, monkeypatch, after_prepared=validate, monitoring=True)
 

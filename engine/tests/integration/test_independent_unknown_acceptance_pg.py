@@ -63,6 +63,8 @@ def test_independent_acceptance_cli_requires_explicit_proof_and_consent():
         "concurrent_history_writer",
         "settled_consumer",
         "readonly_recovery",
+        "snapshot_observation",
+        "snapshot_observation_late",
         "readonly_activity",
         "readonly_activity_late",
         "readonly_manual_queue",
@@ -829,6 +831,56 @@ async def test_independent_acceptance_preserves_native_facts_and_history_gates(
             # New qualified plans do not rewrite or invalidate accepted root facts.
             repeated = await manual_paper.run(settings, args)
             assert repeated.replayed
+        if case in {"snapshot_observation", "snapshot_observation_late"}:
+            from nexus.paper.independent_unknown_acceptance import (
+                _independent_unknown_snapshot_accepted,
+                independent_unknown_accepted,
+            )
+            from nexus.paper.manual_request import require_manual_request_history
+
+            for transaction in (
+                "READ ONLY",
+                "READ WRITE",
+                "ISOLATION LEVEL REPEATABLE READ READ WRITE",
+            ):
+                async with factory.begin() as session:
+                    await session.execute(text(f"SET TRANSACTION {transaction}"))
+                    with pytest.raises(ValueError, match="INDEPENDENT_UNKNOWN_ACCEPTANCE_BLOCKED"):
+                        await _independent_unknown_snapshot_accepted(
+                            session, row, now=captured["clock"][0]
+                        )
+            async with factory.begin() as session:
+                await session.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                )
+                assert await _independent_unknown_snapshot_accepted(
+                    session, row, now=captured["clock"][0]
+                )
+                with pytest.raises(ValueError, match="INDEPENDENT_UNKNOWN_ACCEPTANCE_BLOCKED"):
+                    await independent_unknown_accepted(session, row, now=captured["clock"][0])
+                await require_manual_request_history(
+                    session,
+                    account_id=row.account_id,
+                    now=captured["clock"][0],
+                    _snapshot_observation=True,
+                )
+                if case == "snapshot_observation_late":
+                    await late_observation()
+                    # The established snapshot remains a historical observation only.
+                    assert await _independent_unknown_snapshot_accepted(
+                        session, row, now=captured["clock"][0]
+                    )
+            async with factory.begin() as session:
+                if case == "snapshot_observation_late":
+                    with pytest.raises(ValueError, match="INDEPENDENT_UNKNOWN_ACCEPTANCE_BLOCKED"):
+                        await require_manual_account_available(
+                            session, account_id=row.account_id, now=captured["clock"][0]
+                        )
+                else:
+                    await require_manual_account_available(
+                        session, account_id=row.account_id, now=captured["clock"][0]
+                    )
+            raise Observed
         if case == "readonly_recovery":
             async with factory.begin() as session:
                 await session.execute(text("SET TRANSACTION READ ONLY"))

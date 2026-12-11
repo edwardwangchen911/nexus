@@ -1597,7 +1597,9 @@ class StagedCodexCommittee(CodexCommittee):
                     ),
                     elapsed_ms=max(0, int((perf_counter() - invocation_started) * 1000)),
                     phase_elapsed_ms=(
-                        error.phase_elapsed_ms if isinstance(error, CodexInvocationError) else {}
+                        {**phase_elapsed_ms, **error.phase_elapsed_ms}
+                        if isinstance(error, CodexInvocationError)
+                        else phase_elapsed_ms
                     ),
                     stream_progress=stream_observer.snapshot() if stream_observer else None,
                 )

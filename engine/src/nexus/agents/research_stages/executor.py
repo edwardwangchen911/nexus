@@ -7,6 +7,7 @@ import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import timedelta
+from time import perf_counter
 from typing import Any, cast
 
 from sqlalchemy import select, text
@@ -33,6 +34,57 @@ from nexus.agents.tools import ReadOnlyTools
 from nexus.jobs.repository import LeaseLostError, _lock_active_claim, execute_and_finalize_job
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
 from nexus.persistence.models.runtime import JobLease
+
+
+def stage_failure_code(error: Exception, *, phase: str) -> str:
+    """Persist fixed local codes, never arbitrary provider or exception text."""
+    from nexus.paper.research_failure import PRECLAIM_CODES
+
+    if type(error) not in {ValueError, ProtocolRejected}:
+        return "RESEARCH_FAILURE_UNCLASSIFIED"
+    code = str(error)
+    if code in PRECLAIM_CODES | {
+        "DURABLE_SEC_SDK_FENCE_UNSUPPORTED",
+        "RESEARCH_BUDGET_SEND_REFUSED",
+        "PLATFORM_PROFILE_INVALID",
+        "PLATFORM_WIRE_CHANGED",
+        "PLATFORM_COMPACT_INSTRUCTIONS_REQUIRED",
+        "PLATFORM_ALLOCATION_CHANGED",
+        "COMPARISON_INPUT_CHANGED",
+        "PLATFORM_CAPACITY_ENVELOPE_CHANGED",
+        "PLATFORM_INPUT_TOO_LARGE",
+        "PLATFORM_PRIOR_USAGE_INVALID",
+        "PLATFORM_OUTPUT_EXHAUSTED",
+        "PLATFORM_STAGE_INVALID",
+        "PLATFORM_NATIVE_REQUEST_REQUIRED",
+    }:
+        return code
+    if (
+        type(error) is ProtocolRejected
+        and phase == "authorization"
+        and code
+        in {
+            "ORIGIN_STOPPED_OR_UNAVAILABLE",
+            "MONITOR_ORIGINAL_OCCUPANCY_BLOCKED",
+            "STAGED_BINDING_MISSING",
+            "STAGED_JOB_BINDING_INVALID",
+            "ALREADY_AUTHORIZED",
+            "PLATFORM_NATIVE_EXECUTION_REQUIRED",
+            "SINGLE_SOL_GRANT_BLOCKED",
+            "SINGLE_SOL_SUCCESSOR_HISTORY_BLOCKED",
+            "STOPPED_OR_DEADLINE",
+            "FORMAL_SUCCESSOR_HISTORY_BLOCKED",
+            "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN",
+            "SEC_RESEARCH_PERMISSION_INVALID",
+            "SEC_RESEARCH_PERMISSION_BUSY",
+            "PRICING_EXPIRED",
+            "PLATFORM_AUTHORIZATION_BINDING_INVALID",
+            "HOST_READ_PROBE_STATE_INVALID",
+            "MANUAL_HOST_NOT_READY",
+        }
+    ):
+        return code
+    return "RESEARCH_FAILURE_UNCLASSIFIED"
 
 
 class StagedCommitUnconfirmed(BaseException):
@@ -270,6 +322,7 @@ async def execute_staged_claim(
 
     async def invocation(payload: Any, **options: Any) -> Any:
         nonlocal stage_number, failure_phase
+        preflight_started = perf_counter()
         failure_phase = "compile"
         stage_number += 1
         stage_deadline = wall_anchor + timedelta(
@@ -371,6 +424,9 @@ async def execute_staged_claim(
         except Exception as error:
             await stop_preserving_error(protocol, scope, error)
             raise StagedCommitUnconfirmed("AUTHORIZATION_COMMIT_UNCONFIRMED") from error
+        finally:
+            if native and (timings := options.get("phase_elapsed_ms")) is not None:
+                timings["preflight"] = max(0, int((perf_counter() - preflight_started) * 1000))
         failure_phase = "transport"
         old_guard = options.get("dispatch_guard")
 
@@ -496,22 +552,28 @@ async def execute_staged_claim(
                 )
             from nexus.agents.platform_native import native_http_client
 
-            return await invoke_http_stage(
-                protocol=protocol,
-                scope=scope,
-                ticket=ticket,
-                wire=wire,
-                output_model=options["output_model"],
-                grant=None if native else comparison.grant,
-                clock=clock,
-                wall_anchor=wall_anchor,
-                monotonic_anchor=monotonic_anchor,
-                work_deadline=work,
-                cleanup_deadline=cleanup,
-                client=native_http_client() if native else comparison.client_factory(),
-                dispatch_guard=guard,
-                **platform_options,
-            )
+            transport_started = perf_counter()
+            try:
+                return await invoke_http_stage(
+                    protocol=protocol,
+                    scope=scope,
+                    ticket=ticket,
+                    wire=wire,
+                    output_model=options["output_model"],
+                    grant=None if native else comparison.grant,
+                    clock=clock,
+                    wall_anchor=wall_anchor,
+                    monotonic_anchor=monotonic_anchor,
+                    work_deadline=work,
+                    cleanup_deadline=cleanup,
+                    client=native_http_client() if native else comparison.client_factory(),
+                    dispatch_guard=guard,
+                    **platform_options,
+                )
+            finally:
+                if native and (timings := options.get("phase_elapsed_ms")) is not None:
+                    # Includes final send checks, HTTP and cleanup; not provider-only latency.
+                    timings["turn_run"] = max(0, int((perf_counter() - transport_started) * 1000))
         return await invoke_stage(
             protocol,
             scope,
@@ -540,7 +602,6 @@ async def execute_staged_claim(
         except Exception as error:
             from nexus.agents.research_stages.http_lifecycle import HttpStageFailure
             from nexus.agents.responses_stream import ResponseUsageRejected
-            from nexus.paper.research_failure import PRECLAIM_CODES
 
             stage_failure = {
                 "run_id": str(run_id),
@@ -550,26 +611,7 @@ async def execute_staged_claim(
                 "scope_id": str(scope),
                 "stage": expected_stage,
                 "failure_phase": failure_phase,
-                "failure_code": str(error)
-                if type(error) in {ValueError, ProtocolRejected}
-                and str(error)
-                in PRECLAIM_CODES
-                | {
-                    "DURABLE_SEC_SDK_FENCE_UNSUPPORTED",
-                    "RESEARCH_BUDGET_SEND_REFUSED",
-                    "PLATFORM_PROFILE_INVALID",
-                    "PLATFORM_WIRE_CHANGED",
-                    "PLATFORM_COMPACT_INSTRUCTIONS_REQUIRED",
-                    "PLATFORM_ALLOCATION_CHANGED",
-                    "COMPARISON_INPUT_CHANGED",
-                    "PLATFORM_CAPACITY_ENVELOPE_CHANGED",
-                    "PLATFORM_INPUT_TOO_LARGE",
-                    "PLATFORM_PRIOR_USAGE_INVALID",
-                    "PLATFORM_OUTPUT_EXHAUSTED",
-                    "PLATFORM_STAGE_INVALID",
-                    "PLATFORM_NATIVE_REQUEST_REQUIRED",
-                }
-                else "RESEARCH_FAILURE_UNCLASSIFIED",
+                "failure_code": stage_failure_code(error, phase=failure_phase),
                 "exception_kind": "timeout"
                 if isinstance(error, TimeoutError)
                 else "protocol_rejected"

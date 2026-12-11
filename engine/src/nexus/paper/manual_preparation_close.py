@@ -285,6 +285,7 @@ def require_preparation_producers_stopped(
     inspector_repo_root: Path | None = None,
     inspector_revision: str | None = None,
     reviewed_aapl: bool = False,
+    native_synthesis_settings: EngineSettings | None = None,
 ) -> None:
     require_preparation_host_stopped(
         repo_root,
@@ -292,7 +293,9 @@ def require_preparation_producers_stopped(
         inspector_repo_root=inspector_repo_root,
         inspector_revision=inspector_revision,
     )
-    require_preparation_processes_quiescent(reviewed_aapl=reviewed_aapl)
+    require_preparation_processes_quiescent(
+        reviewed_aapl=reviewed_aapl, native_synthesis_settings=native_synthesis_settings
+    )
 
 
 async def _proof(

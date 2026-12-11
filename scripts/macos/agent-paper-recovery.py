@@ -1476,7 +1476,10 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
         attempt["clean_monitor_stop"] = clean_stop[0]
         attempt["clean_monitor_stop_hold"] = check["clean_monitor_stop_hold"]
         if check.get("clean_synthesis_parent") is not None:
-            if check.get("status") != "monitor_only" or research_only:
+            if (
+                check.get("status") != ("research_only" if research_only else "monitor_only")
+                or check.get("paid_dispatch_ready") is not research_only
+            ):
                 return start_blocked("clean_synthesis_mode")
             attempt["clean_synthesis_parent"] = check["clean_synthesis_parent"]
         if check.get("clean_monitor_seal") is not None:

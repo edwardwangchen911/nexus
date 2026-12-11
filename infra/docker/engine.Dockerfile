@@ -17,10 +17,14 @@ ARG NEXUS_RESEARCH_MAINTENANCE=false
 RUN case "$NEXUS_RESEARCH_MAINTENANCE" in true) sed -i "s/^IMAGE_MAINTENANCE = False$/IMAGE_MAINTENANCE = True/" engine/src/nexus/agents/research_maintenance.py ;; false) ;; *) exit 2 ;; esac
 COPY engine/alembic.ini engine/alembic.ini
 COPY engine/alembic engine/alembic
+# Dedicated local workers run as the owner of their mounted private config.
+# Source archives may preserve a restrictive host umask; code is not secret.
 RUN uv sync --frozen --no-dev --package nexus-engine \
     && groupadd --system nexus \
     && useradd --system --gid nexus --home-dir /app --shell /usr/sbin/nologin nexus \
-    && chown --recursive nexus:nexus /app
+    && chown --recursive nexus:nexus /app \
+    && chmod --recursive a+rX engine/src engine/alembic contracts \
+    && chmod a+r engine/alembic.ini
 
 ENV PATH="/app/.venv/bin:$PATH"
 USER nexus

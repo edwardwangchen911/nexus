@@ -1143,6 +1143,10 @@ def _archived_monitor_proof(root, state, attempt, current_boot):
     # Validate the immutable producer receipt against the original instance.
     # The live management state and archived consumer remain unchanged.
     original_state = {**state, "active_attempt": original, "instance": original_instance}
+    if _target(evidence) is None:
+        # This is the already-consumed producer, not a new schema admission.
+        # Current readiness separately checks the running database version.
+        original_state["schema"] = producer["schema"]
     _validate_original(root, original_state, pointer)
     return evidence, observed_digest
 

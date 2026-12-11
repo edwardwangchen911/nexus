@@ -37,7 +37,7 @@ from sqlalchemy.exc import DBAPIError
 
 @pytest.mark.asyncio
 async def test_secondary_only_v6_root_rejects_another_increment(
-    migrated_database_url, tmp_path, monkeypatch
+    migrated_database_url, tmp_path, monkeypatch, after_admitted=None
 ):
     factory, settings, store, ids, _, _ = await legacy.single_scope(
         migrated_database_url, tmp_path, monkeypatch
@@ -260,6 +260,9 @@ async def test_secondary_only_v6_root_rejects_another_increment(
                 {"p": primary_id, "s": first.snapshot_id},
             ) == [root.request_id]
             first_id, first_run = first.id, first.run_id
+
+        if after_admitted is not None:
+            await after_admitted(factory, settings, store, first, clock)
 
         async def custody():
             async with factory() as db:

@@ -717,6 +717,27 @@ describe("engineFetch runtime boundary", () => {
     expect(timeoutForMethod(method as string)).toBe(expected);
   });
 
+  it("bounds workbench reads without weakening caller cancellation", async () => {
+    setEngineEnvironment();
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const controller = new AbortController();
+    let sentSignal: AbortSignal | undefined;
+    vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+      sentSignal = init?.signal as AbortSignal;
+      return await new Promise<Response>((_resolve, reject) => {
+        sentSignal?.addEventListener("abort", () => reject(sentSignal?.reason), { once: true });
+      });
+    });
+    const pending = engineFetch("/internal/v1/workbench", { actor, signal: controller.signal });
+    expect(timeout).toHaveBeenCalledWith(20_000);
+    expect(sentSignal?.aborted).toBe(false);
+    controller.abort();
+    await expectSafeInternalError(await pending);
+    expect(sentSignal?.aborted).toBe(true);
+    expect(timeoutForMethod("POST", "/internal/v1/workbench")).toBe(30_000);
+    expect(timeoutForMethod("GET", "/internal/v1/paper/cycles/latest")).toBe(10_000);
+  });
+
   it.each([
     "2026-08-22",
     "2026-08-22T08:00:00+08:00",

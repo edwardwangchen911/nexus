@@ -112,7 +112,7 @@ async def test_terminal_reader_resolves_owner_once(monkeypatch, kind, wrong_expe
         async def execute(self, statement, *args):
             sql = str(statement)
             if "JOIN research_stage_scope" in sql:
-                return Rows({"job_id": job_id, "scope_id": scope_id})
+                return Rows({"job_id": job_id, "scope_id": scope_id, "closed_at": now})
             if "FROM research_stage_terminal" in sql:
                 return Rows({"closed_at": now})
             if "FROM research_stage_route" in sql:
@@ -130,7 +130,6 @@ async def test_terminal_reader_resolves_owner_once(monkeypatch, kind, wrong_expe
     owner = AsyncMock(return_value=(scope_id, kind))
     monkeypatch.setattr(proof, "owner", owner)
     monkeypatch.setattr(routes, "owner", owner)
-    monkeypatch.setattr(proof.admission, "require_increment_binding", AsyncMock())
     monkeypatch.setattr(
         platform_stage_accounting,
         "read_stage_accounting_model",
@@ -226,7 +225,7 @@ async def test_public_member_runs_canonical_owner_validation_once(monkeypatch, k
         async def execute(self, statement, *args):
             sql = str(statement)
             if "JOIN research_stage_scope" in sql:
-                return Rows({"job_id": job_id, "scope_id": scope_id})
+                return Rows({"job_id": job_id, "scope_id": scope_id, "closed_at": now})
             if "FROM research_stage_terminal" in sql:
                 return Rows({"closed_at": now})
             if "FROM research_stage_route" in sql:
@@ -520,3 +519,56 @@ async def test_historical_proof_uses_native_closure_with_no_legacy_fallback(monk
         allow_unknown_usage=True,
     )
     duplicate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["default", "selected", "invalid"])
+async def test_account_history_selects_closed_proof_without_changing_other_members(
+    monkeypatch, mode
+):
+    from nexus.agents.research_stages import closed_formal, public
+    from nexus.agents.research_stages.protocol import ProtocolRejected
+
+    cycle_id, account_id = uuid4(), uuid4()
+    run_ids = [uuid4(), uuid4()]
+    jobs = [SimpleNamespace(id=uuid4(), payload={"run_id": str(run)}) for run in run_ids]
+    now = datetime(2026, 12, 11, tzinfo=UTC)
+    session = SimpleNamespace(execute=AsyncMock(return_value=[(job, False) for job in jobs]))
+    legacy = AsyncMock(return_value=run_ids)
+    full = AsyncMock()
+    classify = AsyncMock(side_effect=lambda *a, **kw: kw["run_id"] == run_ids[0])
+    closed = AsyncMock(
+        side_effect=ProtocolRejected("CLOSED_FORMAL_EXECUTION_INVALID")
+        if mode == "invalid"
+        else None
+    )
+    monkeypatch.setattr(public.manual_request, "_legacy_require_cycle_jobs_settled", legacy)
+    monkeypatch.setattr(public, "uses_current_stage_schema", AsyncMock(return_value=True))
+    monkeypatch.setattr(public, "_selected_member_settled", full)
+    monkeypatch.setattr(closed_formal, "closed_formal_execution_applicable", classify)
+    monkeypatch.setattr(closed_formal, "read_closed_formal_execution", closed)
+    kwargs = dict(cycle_id=cycle_id, now=now)
+    if mode != "default":
+        kwargs["_closed_execution_account"] = account_id
+    if mode == "invalid":
+        with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
+            await public._cycle_settled(session, **kwargs)
+        full.assert_not_awaited()
+    else:
+        await public._cycle_settled(session, **kwargs)
+        assert [call.kwargs["member"].run_id for call in full.await_args_list] == (
+            run_ids if mode == "default" else run_ids[1:]
+        )
+    legacy.assert_awaited_once_with(session, cycle_id=cycle_id, now=now)
+    if mode == "default":
+        classify.assert_not_awaited()
+        closed.assert_not_awaited()
+    else:
+        closed.assert_awaited_once_with(
+            session,
+            account_id=account_id,
+            cycle_id=cycle_id,
+            run_id=run_ids[0],
+            job_id=jobs[0].id,
+            now=now,
+        )

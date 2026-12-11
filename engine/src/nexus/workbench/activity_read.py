@@ -273,7 +273,7 @@ async def _scope(
             raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
         disposition = (
             await read_independent_disposition(session, row, now=now)
-            if row.contract_version in {3, 4}
+            if row.contract_version in {3, 4, 5}
             and view.status == "unknown"
             and view.research is not None
             else None

@@ -710,6 +710,11 @@ def test_unpublished_monitor_source_requires_successful_recheck(
     )
     monkeypatch.setattr(service, "_recovery_module", lambda: manager)
     monkeypatch.setattr(
+        service,
+        "_reconciliation_module",
+        lambda: SimpleNamespace(clean_synthesis_lineage=lambda *_: None),
+    )
+    monkeypatch.setattr(
         adapter.subprocess,
         "check_output",
         lambda *args, **kwargs: f"CURRENT_MIGRATION_HEAD = {CURRENT_MIGRATION_HEAD!r}",
@@ -722,6 +727,61 @@ def test_unpublished_monitor_source_requires_successful_recheck(
     else:
         assert result is None
     assert "unpublished_monitor_attempt" not in active
+
+
+@pytest.mark.parametrize("same_boot", [False, True])
+@pytest.mark.parametrize("valid_lineage", [False, True])
+def test_clean_monitor_source_keeps_lineage_for_research_handoff(
+    monkeypatch, tmp_path, same_boot, valid_lineage
+):
+    import hashlib
+
+    from nexus.ops import managed_exit_reconciliation as adapter
+
+    env = tmp_path / "env"
+    env.write_bytes(b"test")
+    registry = tmp_path / ".secrets/nexus-agent-paper/recovery.json"
+    registry.parent.mkdir(parents=True)
+    registry.touch()
+    active = {"id": "active", "revision": "a" * 40, "runtime_mode": "monitor_only"}
+    state = {
+        "root": str(tmp_path),
+        "env_file": str(env),
+        "boot": "boot",
+        "config_hash": hashlib.sha256(env.read_bytes()).hexdigest(),
+        "active_attempt": active,
+    }
+    lineage = {"original": "verified"}
+
+    def verify_lineage(root, observed, attempt):
+        assert (root, observed, attempt) == (tmp_path, state, active)
+        if not valid_lineage:
+            raise ValueError("ORIGINAL_LINEAGE_INVALID")
+        return lineage
+
+    service = SimpleNamespace(
+        _recovery_module=lambda: SimpleNamespace(
+            read=lambda _: state,
+            boot_id=lambda: "boot",
+            stopped_monitor_proof=lambda *_: ("d" * 64, 500_000_000_000),
+        ),
+        _reconciliation_module=lambda: SimpleNamespace(clean_synthesis_lineage=verify_lineage),
+        _launchctl_inspection=lambda *_: ("stopped", None),
+    )
+    monkeypatch.setattr(adapter, "_load_service", lambda _: service)
+    monkeypatch.setattr(adapter.subprocess, "run", lambda *_a, **_k: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(
+        adapter.subprocess,
+        "check_output",
+        lambda *_a, **_k: f"CURRENT_MIGRATION_HEAD = {CURRENT_MIGRATION_HEAD!r}",
+    )
+    if valid_lineage:
+        result = adapter.read_clean_monitor_stop(tmp_path, env, same_boot=same_boot)
+        assert result is not None and result[1]["verified_clean_synthesis"] == lineage
+        assert "verified_clean_synthesis" not in active
+    else:
+        with pytest.raises(ValueError, match="ORIGINAL_LINEAGE_INVALID"):
+            adapter.read_clean_monitor_stop(tmp_path, env, same_boot=same_boot)
 
 
 @pytest.mark.parametrize("verified_seal", [True, False])

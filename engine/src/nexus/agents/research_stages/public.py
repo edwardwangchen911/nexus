@@ -377,6 +377,7 @@ async def _selected_member_settled(
 
 
 async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
+    execution_account = kwargs.pop("_closed_execution_account", None)
     run_ids = await manual_request._legacy_require_cycle_jobs_settled(session, **kwargs)
     if not run_ids:
         return
@@ -406,6 +407,27 @@ async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
         job, closed_without_route = matched[0]
         if closed_without_route:
             continue
+        if execution_account is not None:
+            from nexus.agents.research_stages.closed_formal import (
+                closed_formal_execution_applicable,
+                read_closed_formal_execution,
+            )
+
+            if await closed_formal_execution_applicable(
+                session, cycle_id=kwargs["cycle_id"], run_id=run_id, job_id=job.id
+            ):
+                try:
+                    await read_closed_formal_execution(
+                        session,
+                        account_id=execution_account,
+                        cycle_id=kwargs["cycle_id"],
+                        run_id=run_id,
+                        job_id=job.id,
+                        now=kwargs["now"],
+                    )
+                except ProtocolRejected:
+                    raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN") from None
+                continue
         await _selected_member_settled(
             session,
             owner_id=kwargs["cycle_id"],
