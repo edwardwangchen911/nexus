@@ -430,7 +430,7 @@ async def test_routine_dispatch_rechecks_original_owner_at_each_stage(
     from uuid import uuid4
 
     from nexus.agents.research_stages.protocol import StagedProtocol
-    from nexus.paper import single_sol_research
+    from nexus.paper import manual_entry, single_sol_research
 
     factory, settings, store, _, member, _, _ = await prepared_owner(
         migrated_database_url, tmp_path, monkeypatch, routine=True
@@ -439,6 +439,7 @@ async def test_routine_dispatch_rechecks_original_owner_at_each_stage(
     authorize = StagedProtocol._authorize
     recheck = single_sol_research.recheck_single_sol
     database_now = single_sol_research.database_now
+    require_host = manual_entry.require_configured_manual_host
     refusal = []
 
     async def corrupt_stage_binding(protocol, claim, **kwargs):
@@ -446,12 +447,29 @@ async def test_routine_dispatch_rechecks_original_owner_at_each_stage(
             return await authorize(protocol, claim, **kwargs)
 
         async def recheck_fault(db, settings, row, *, run_id, cleanup_deadline):
-            async def next_utc_day(db):
-                return await database_now(db) + timedelta(days=1)
+            rolled_over = False
+
+            async def check_host_then_roll_over(session, host_settings, *, now):
+                nonlocal rolled_over
+                result = await require_host(session, host_settings, now=now)
+                rolled_over = True
+                return result
+
+            async def stage_clock(session):
+                now = await database_now(session)
+                if rolled_over:
+                    return now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(
+                        days=1
+                    )
+                return now
 
             with monkeypatch.context() as scoped:
                 if fault == "utc_rollover":
-                    scoped.setattr(single_sol_research, "database_now", next_utc_day)
+                    # The host and natural window were valid before the UTC budget rolled over.
+                    scoped.setattr(
+                        manual_entry, "require_configured_manual_host", check_host_then_roll_over
+                    )
+                    scoped.setattr(single_sol_research, "database_now", stage_clock)
                 try:
                     return await recheck(
                         db,
