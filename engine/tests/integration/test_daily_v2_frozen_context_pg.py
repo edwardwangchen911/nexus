@@ -69,12 +69,23 @@ async def new_daily(factory, settings, captured, pointer):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", [None, "corrupt", "overflow", "legacy"])
+@pytest.mark.parametrize("fault", [None, "corrupt", "overflow", "legacy", "transport"])
 async def test_normal_daily_freezes_typed_package_or_explicit_gap(
     migrated_database_url, monkeypatch, tmp_path, fault
 ):
+    if fault == "transport":
+        from helpers import monitor_materials
+
+        archive = monitor_materials.archive
+
+        def complete_submission(root, entry, **kwargs):
+            return archive(
+                root, entry, **kwargs, submission=entry["accession_number"].endswith("000002")
+            )
+
+        monkeypatch.setattr(monitor_materials, "archive", complete_submission)
     factory, settings, store, captured, pointer, batch_id, material_id = await prepared_materials(
-        migrated_database_url, monkeypatch, tmp_path
+        migrated_database_url, monkeypatch, tmp_path, sec_only=fault == "transport"
     )
     if fault is None:
         # The positive case follows the supported daily route. The legacy case
@@ -162,8 +173,15 @@ async def test_normal_daily_freezes_typed_package_or_explicit_gap(
                     frozen = context.pending_monitoring_v2
                 assert frozen is not None, context.pending_monitoring_v2_gap
                 assert frozen.materials[0].snapshot_id == material_id
-                assert len(frozen.trigger_checks) == (4 if fault == "legacy" else 3)
+                assert len(frozen.trigger_checks) == {"legacy": 4, "transport": 2}.get(fault, 3)
                 assert len(frozen.materials[0].payload.contents) == 2
+                if fault == "transport":
+                    original, other = (
+                        filing.archive for filing in frozen.materials[0].payload.contents
+                    )
+                    assert original.schema_version == "sec_monitor_filing_v2"
+                    assert f"{original.entry.accession_number}.txt" in original.originals
+                    assert other.schema_version == "sec_monitor_filing_v1"
                 assert (frozen.legacy is not None) == (fault == "legacy")
                 assert all(
                     row.original_run_id is None and row.batch_id in (None, batch_id)
@@ -203,7 +221,7 @@ async def test_normal_daily_freezes_typed_package_or_explicit_gap(
                     select(MonitorTrigger).where(MonitorTrigger.batch_id == batch_id)
                 )
             )
-            assert len(originals) == 3 and all(
+            assert len(originals) == (2 if fault == "transport" else 3) and all(
                 row.research_run_id is None and row.status == "pending" for row in originals
             )
     finally:
