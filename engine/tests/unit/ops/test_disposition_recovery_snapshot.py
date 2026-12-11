@@ -130,4 +130,3 @@ async def test_snapshot_observation_cannot_mix_with_writes_or_sec_only_exception
         )
     session.scalar.assert_not_awaited()
     session.execute.assert_not_awaited()
-
