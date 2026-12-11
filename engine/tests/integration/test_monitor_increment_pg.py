@@ -118,7 +118,11 @@ async def ready_trigger(database_url, monkeypatch, *, monitoring_lifetime_days=N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unknown", [False, True], ids=["settled", "unknown"])
 async def test_normal_trigger_admission_is_single_stock_idempotent_and_blocks_competing_entry(
-    migrated_database_url, monkeypatch, unknown
+    migrated_database_url,
+    monkeypatch,
+    unknown,
+    *,
+    downgrade_rejection="RESEARCH_STAGE_DOWNGRADE_FORBIDDEN",
 ):
     from nexus.monitoring.admission import require_increment_binding
     from nexus.monitoring.context import read_monitor_context
@@ -442,7 +446,7 @@ async def test_normal_trigger_admission_is_single_stock_idempotent_and_blocks_co
 
         monkeypatch.setenv("DATABASE_URL", migrated_database_url)
         config = Config(str(Path(__file__).parents[2] / "alembic.ini"))
-        with pytest.raises(Exception, match="RESEARCH_STAGE_DOWNGRADE_FORBIDDEN"):
+        with pytest.raises(Exception, match=downgrade_rejection):
             await asyncio.to_thread(command.downgrade, config, "0088_monitor_increments")
 
         # The new outer fence must not mask the original evidence fence.
