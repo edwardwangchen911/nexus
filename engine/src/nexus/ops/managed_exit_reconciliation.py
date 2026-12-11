@@ -288,7 +288,7 @@ def read_clean_monitor_stop(
             attempt = {**attempt, "clean_monitor_seal": seal}
     if rejected_monitor is not None:
         attempt = {**attempt, "unpublished_monitor_attempt": rejected_monitor}
-    if not same_boot and attempt.get("runtime_mode") == "monitor_only":
+    if attempt.get("runtime_mode") == "monitor_only":
         lineage = service._reconciliation_module().clean_synthesis_lineage(
             repo_root, state, state["active_attempt"]
         )
