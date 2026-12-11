@@ -28,6 +28,7 @@ from nexus.paper.sec_capture_quiescence import (
     ordinary_capture_bucket,
     original_markers,
     read_quiescence,
+    unique_unprojected_snapshot,
 )
 from nexus.paper.target_service import try_lock_portfolio_account
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD, SCHEMA_ADMISSION_LOCK_KEY
@@ -224,9 +225,8 @@ async def _source(
         )
         .execution_options(populate_existing=True)
     )
-    if (
-        check is None
-        or check.capture_id is None
+    if check is not None and (
+        check.capture_id is None
         or not (claim.occurred_at <= check.checked_at < min(slot + timedelta(minutes=5), exited))
     ):
         raise ValueError(BLOCKED)
@@ -286,14 +286,13 @@ async def quiesce_capture(
                 reader, settings, account, attempt, exited, operation
             )
             if result is None:
-                if (
-                    check is None
-                    or check.result != "unknown"
+                if check is not None and (
+                    check.result != "unknown"
                     or check.coverage not in {"partial", "unknown"}
                     or check.capture_id is None
                 ):
                     raise ValueError(BLOCKED)
-                check_facts = _check_facts(check)
+                check_facts = None if check is None else _check_facts(check)
                 now = await reader.scalar(text("SELECT clock_timestamp()"))
                 if not isinstance(now, datetime):
                     raise ValueError(BLOCKED)
@@ -305,20 +304,52 @@ async def quiesce_capture(
                 if claim.payload["archive_dir"] != str(folder):
                     raise ValueError(BLOCKED)
                 store = configured_exhibit_store(reader)
+                if check is None:
+                    sources = [
+                        p.name
+                        for p in folder.iterdir()
+                        if re.fullmatch(r"[A-Z0-9.\-]+-submissions.json", p.name)
+                    ]
+                    if len(sources) != 1:
+                        raise ValueError(BLOCKED)
+                    raw_names = (
+                        "directory.json",
+                        "directory-receipt.json",
+                        sources[0],
+                        sources[0].removesuffix(".json") + "-receipt.json",
+                    )
+                    _, raw_hashes = _archive(folder, (*raw_names, "result.json"))
+                    original = await unique_unprojected_snapshot(reader, claim, raw_hashes, exited)
+                    snapshot_id = original.id
+                else:
+                    assert check.capture_id is not None
+                    snapshot_id = check.capture_id
                 _, capture = await read_durable_index_capture(
                     reader,
                     store,
-                    snapshot_id=check.capture_id,
+                    snapshot_id=snapshot_id,
                     as_of=now,
                 )
-                snapshot_id = check.capture_id
                 snapshot_rev = sha256(capture.canonical()).hexdigest()
                 if (
                     capture.index.issuer_cik != rule.issuer_cik
                     or capture.index.instrument_id != rule.instrument_id
                     or str(capture.index.identity_snapshot_id)
                     != claim.payload["identity_snapshot_id"]
-                    or not claim.occurred_at <= capture.index.received_at <= check.checked_at
+                    or (
+                        check is None
+                        and capture.index.received_at
+                        >= min(
+                            ordinary_capture_bucket(claim, account) + timedelta(minutes=5), exited
+                        )
+                    )
+                    or not claim.occurred_at
+                    <= capture.index.received_at
+                    <= (
+                        min(ordinary_capture_bucket(claim, account) + timedelta(minutes=5), exited)
+                        if check is None
+                        else check.checked_at
+                    )
                 ):
                     raise ValueError(BLOCKED)
                 identity = await _read_identity(
@@ -387,9 +418,7 @@ async def quiesce_capture(
                 raise ValueError(BLOCKED)
             if (
                 result is not None
-                or check is None
-                or current_check is None
-                or _check_facts(current_check) != check_facts
+                or (None if current_check is None else _check_facts(current_check)) != check_facts
             ):
                 raise ValueError(BLOCKED)
             from nexus.persistence.models.data import DataSnapshot
@@ -402,7 +431,7 @@ async def quiesce_capture(
             now = await session.scalar(text("SELECT clock_timestamp()"))
             if not isinstance(now, datetime) or now < max(
                 exited,
-                check.scheduled_at + timedelta(minutes=5),
+                ordinary_capture_bucket(claim, account) + timedelta(minutes=5),
                 capture.index.received_at + timedelta(minutes=5),
             ):
                 raise ValueError(BLOCKED)
@@ -415,8 +444,11 @@ async def quiesce_capture(
                 "snapshot_id": str(snapshot_id),
                 "snapshot_revision": snapshot_rev,
                 "originals": hashes,
-                "check_id": str(check.id),
-                "check_hash": check_digest(check),
+                **(
+                    {"projection": "absent"}
+                    if check is None
+                    else {"check_id": str(check.id), "check_hash": check_digest(check)}
+                ),
                 "policy": POLICY,
             }
             expected = await append_quiescence(

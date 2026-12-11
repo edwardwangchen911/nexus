@@ -795,7 +795,7 @@ def main(argv: list[str] | None = None) -> int:
                 ],
                 cwd=root,
                 env=_engine_environment(root),
-                timeout=45,
+                timeout=120 if args.monitor_research_exit_attempt_id is not None else 45,
                 capture_output=True,
                 text=True,
                 check=False,

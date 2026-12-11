@@ -113,7 +113,7 @@ class StartDependencyBlocked(ValueError):
         if isinstance(code, str) and code in _READINESS_DETAIL_CODES:
             self.diagnostic["safe_code"] = code
         elapsed = result.get("stage_elapsed_ms")
-        if type(elapsed) is int and 0 <= elapsed <= 45_000:
+        if type(elapsed) is int and 0 <= elapsed <= 100_000:
             self.diagnostic["stage_elapsed_ms"] = elapsed
 
 
@@ -297,7 +297,7 @@ def engine_check(service, root, env_file, argument):
         env=service._engine_environment(root),
         capture_output=True,
         text=True,
-        timeout=45,
+        timeout=120 if argument == "--service-recovery-check" else 45,
         check=False,
     )
     value = json.loads(result.stdout)

@@ -591,8 +591,15 @@ async def inspect_recovery_readiness(
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
         stage, started = "database_session", monotonic_ns()
         factory = session_factory(settings)
-        # Full default history precheck measured 18.05s; bounded 25% headroom.
-        deadline = asyncio.timeout(23)
+        # Stopped natural holds add full historical proof work (49.82s on the
+        # current archive; a contended repeat exceeded 65s). Keep a finite bound
+        # only for this explicitly denied, monitor-only recovery.
+        natural_monitor = (
+            not research_only
+            and sealed_monitor is not None
+            and sealed_monitor.allows_proven_natural_monitor_holds
+        )
+        deadline = asyncio.timeout(90 if natural_monitor else 23)
         async with deadline:
             async with factory() as session, session.begin(), AsyncExitStack() as sources:
                 synthesis = sealed_monitor.synthesis_hold if sealed_monitor is not None else None
@@ -767,7 +774,13 @@ async def inspect_recovery_readiness(
                             session, account_id=account.id, now=now, read_only=True
                         )
                         if (
-                            monitor_only
+                            (
+                                monitor_only
+                                and (
+                                    research_only
+                                    or not sealed_monitor.allows_proven_natural_monitor_holds
+                                )
+                            )
                             or sealed_monitor.sealed_history is None
                             or seal is None
                             or seal.event_hash != sealed_monitor.sealed_history
