@@ -21,6 +21,7 @@ from nexus.paper.target_service import lock_portfolio_account
 from nexus.persistence.models.runtime import AuditEvent, IdempotencyRecord, WorkerHeartbeat
 
 if TYPE_CHECKING:
+    from nexus.paper.manual_request import RecoveryHistoryReadback
     from nexus.paper.synthesis_usage_acceptance import MonitorSynthesisHold
 
 ROUTE = "agent-paper-host-read-probe-v1"
@@ -1066,7 +1067,7 @@ async def publish_monitor_only_start(
             account_id=account_id,
             now=now,
             read_only=False,
-            **({"_monitor_synthesis_run": synthesis.run_id} if synthesis is not None else {}),
+            _monitor_synthesis_run=synthesis.run_id if synthesis is not None else None,
         )
         if replacement is not None and replacement.sealed_history is not None:
             seal = await read_aapl_monitor_seal(
@@ -1211,6 +1212,7 @@ async def publish_research_only_start(
     operation_id: UUID,
     source: MonitorReplacement,
     model_id: UUID,
+    recovery_history: "RecoveryHistoryReadback | None" = None,
 ) -> ResearchOnlyState:
     from nexus.agents.research_usage import require_research_accounting_clear
     from nexus.agents.sol_price_authority import require_sol_paid_price
@@ -1258,6 +1260,7 @@ async def publish_research_only_start(
                 account_id=account_id,
                 now=now,
                 read_only=False,
+                _recovery_history=recovery_history,
             )
         ):
             raise ValueError(INVALID)

@@ -588,11 +588,9 @@ async def inspect_recovery_readiness(
                             account_id=account.id,
                             now=now,
                             read_only=True,
-                            **(
-                                {"_monitor_synthesis_run": synthesis.run_id}
-                                if synthesis is not None
-                                else {}
-                            ),
+                            _monitor_synthesis_run=synthesis.run_id
+                            if synthesis is not None
+                            else None,
                         )
                     )
                     if sealed_monitor is not None:
