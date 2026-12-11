@@ -141,7 +141,7 @@ async def run_monitor_only(
 
     try:
         try:
-            async with asyncio.timeout(15), factory.begin() as db:
+            async with asyncio.timeout(29), factory.begin() as db:
                 head = await db.scalar(text("SELECT version_num FROM alembic_version"))
                 if head != CURRENT_MIGRATION_HEAD:
                     raise ValueError("AGENT_PAPER_RECOVERY_SCHEMA_MISMATCH")

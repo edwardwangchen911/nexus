@@ -94,7 +94,8 @@ async def inspect_clean_lineage(
     source_schema: str,
     exited_at: datetime,
     direct_origin: str,
-    clean_stop: str,
+    clean_stop: str | None,
+    abnormal_exit_hash: str | None = None,
 ) -> tuple[str, str, "MonitorSynthesisHold", str]:
     from nexus.paper.host_probe_state import (
         _CLEAN_SYNTHESIS_AUDIT,
@@ -230,7 +231,18 @@ async def inspect_clean_lineage(
     state, _ = await _state(session, account_id, previous)
     if state.worker != worker:
         raise ValueError(INVALID)
-    fields = clean_payload_fields(parent, clean_stop)
+    if abnormal_exit_hash is None:
+        fields = clean_payload_fields(parent, clean_stop)
+    else:
+        fields = abnormal_payload_fields(
+            parent,
+            attempt=attempt,
+            worker=worker,
+            version=state.version,
+            exited_at=exited_at,
+            exit_hash=abnormal_exit_hash,
+            clean_stop=clean_stop,
+        )
     return (
         job_input_hash(
             {
@@ -244,3 +256,41 @@ async def inspect_clean_lineage(
         hold,
         parent_hash,
     )
+
+
+def abnormal_payload_fields(
+    parent: object,
+    *,
+    attempt: UUID,
+    worker: str,
+    version: str,
+    exited_at: datetime,
+    exit_hash: str,
+    clean_stop: str | None,
+) -> dict[str, object]:
+    """Bind the real abnormal endpoint without manufacturing a clean stop."""
+    if clean_stop is not None or not isinstance(parent, dict):
+        raise ValueError(INVALID)
+    # Validate the common parent structure; do not publish a clean-stop field.
+    fields = clean_payload_fields(parent, exit_hash)
+    if (
+        parent["source_receipt"] != exit_hash
+        or parent["source_attempt"] != str(attempt)
+        or not worker.startswith(f"agent-paper-loop-{attempt}:manual:")
+        or not version
+        or exited_at.utcoffset() != UTC.utcoffset(exited_at)
+    ):
+        raise ValueError(INVALID)
+    seconds, nanos = divmod(parent["source_exit_ns"], 1_000_000_000)
+    expected = datetime.fromtimestamp(seconds, tz=UTC).replace(microsecond=nanos // 1000)
+    if expected != exited_at:
+        raise ValueError(INVALID)
+    del fields["clean_stop"]
+    return {
+        **fields,
+        "abnormal_exit_receipt": exit_hash,
+        "source_attempt": str(attempt),
+        "source_worker": worker,
+        "source_version": version,
+        "exited_at": exited_at.isoformat(),
+    }
