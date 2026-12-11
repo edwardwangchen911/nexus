@@ -17,12 +17,30 @@ def module():
     return value
 
 
+def publish_original_proof(control, root, attempt_id):
+    path = control._proof_path(root, attempt_id)
+    path.parent.mkdir(parents=True, mode=0o700)
+    control._publish(
+        path,
+        {
+            "version": 1,
+            "historical_effects": "not_determined",
+            "business_disposition": "unchanged",
+            "execution_locked": True,
+            "replay_authorized": False,
+        },
+    )
+    _, digest = control._read(path)
+    return digest
+
+
 def test_distinct_consumers_archive_without_rewriting_old_history(tmp_path, monkeypatch):
     control = module()
     original, first, second = (str(uuid4()) for _ in range(3))
-    pointer = {"attempt_id": original, "consumed_by": first, "evidence_sha256": "a" * 64}
+    digest = publish_original_proof(control, tmp_path, original)
+    pointer = {"attempt_id": original, "consumed_by": first, "evidence_sha256": digest}
     prior = {"id": first, "generation": str(uuid4()), "boot": str(uuid4()), "revision": "a" * 40}
-    prior["exit_reconciliation_sha256"] = "a" * 64
+    prior["exit_reconciliation_sha256"] = digest
     pointer["enable_generation"] = prior["generation"]
     state = {
         "exit_reconciliation": pointer,
@@ -32,7 +50,6 @@ def test_distinct_consumers_archive_without_rewriting_old_history(tmp_path, monk
         ],
     }
     directory = tmp_path / ".secrets/nexus-agent-paper"
-    directory.mkdir(parents=True)
     receipt = {
         "version": 1,
         "attempt_id": first,
@@ -176,18 +193,19 @@ def test_normal_reconcile_after_rejected_consumer_reaches_healthy(tmp_path):
 def test_prior_rejection_corruption_never_archives(tmp_path, monkeypatch, fault):
     control = module()
     first, second, producer, generation, boot = (str(uuid4()) for _ in range(5))
+    digest = publish_original_proof(control, tmp_path, producer)
     attempt = {
         "id": first,
         "generation": generation,
         "boot": boot,
         "revision": "a" * 40,
-        "exit_reconciliation_sha256": "a" * 64,
+        "exit_reconciliation_sha256": digest,
     }
     old = {
         "attempt_id": producer,
         "consumed_by": first,
         "enable_generation": generation,
-        "evidence_sha256": "a" * 64,
+        "evidence_sha256": digest,
         "consumer_attempt": attempt,
         "archive_reason": "REVOKED_BEFORE_ACTIVATION",
     }
@@ -222,7 +240,6 @@ def test_prior_rejection_corruption_never_archives(tmp_path, monkeypatch, fault)
     elif fault == "prior_hash":
         attempt["exit_reconciliation_sha256"] = "b" * 64
     directory = tmp_path / ".secrets/nexus-agent-paper"
-    directory.mkdir(parents=True)
     path = directory / f"recovery-activation-{first}.json"
     path.write_text(json.dumps(receipt))
     path.chmod(0o600)
