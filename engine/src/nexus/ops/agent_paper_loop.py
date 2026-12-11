@@ -2459,6 +2459,7 @@ async def run_foreground_loop(
     kick_restricted_monitor: Callable[[datetime], None] = lambda _: None,
     record_probe: Callable[[ReadProbeDeadline | None], Awaitable[bool | None]] | None = None,
     record_saturation_hold: Callable[[ReadProbeSaturation], Awaitable[None]] | None = None,
+    record_manual_unknown_hold: Callable[[UUID], Awaitable[None]] | None = None,
     record_synthesis_hold: Callable[[UUID], Awaitable[None]] | None = None,
     advance_synthesis_hold: Callable[[datetime], Awaitable[bool]] | None = None,
     record_settled_synthesis_hold: Callable[["SettledSynthesisOutputFailure"], Awaitable[bool]]
@@ -2704,6 +2705,27 @@ async def run_foreground_loop(
             snapshot = resume
             deferred = None
         action = choose_loop_action(snapshot)
+        if (
+            action == AgentPaperLoopAction.STOP_RESULT_UNKNOWN
+            and snapshot.manual_research_only
+            and snapshot.manual_pending_status == "unknown"
+            and snapshot.manual_pending_request_id is not None
+            and record_manual_unknown_hold is not None
+        ):
+            try:
+                if monitor_busy() or not monitor_confirmed():
+                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                seen_at = await persist_heartbeat()
+                async with asyncio.timeout(interval_seconds):
+                    await record_manual_unknown_hold(snapshot.manual_pending_request_id)
+            except Exception as error:
+                return stop_unknown("inspect", error=error)
+            restricted_hold_confirmed = paused = True
+            stopped = await wait_before_reinspection(
+                snapshot_now=seen_at, wait_until=seen_at, elapsed_by_monotonic=False
+            )
+            assert stopped is not None
+            return stopped
         if action in {
             AgentPaperLoopAction.STOP_RESULT_UNKNOWN,
             AgentPaperLoopAction.STOP_CYCLE_UNAVAILABLE,
@@ -3677,6 +3699,35 @@ async def run_local_agent_paper_loop(
                     await factory.kw["bind"].dispose()
                 first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
 
+            async def record_manual_unknown_hold(request_id: UUID) -> None:
+                nonlocal confirmed_hold, first_restricted_bucket
+                from nexus.paper.manual_unknown_hold import publish_manual_unknown_hold
+
+                if (
+                    account_id is None
+                    or research_operation_id is None
+                    or verify_research_activation is None
+                    or env_file is None
+                ):
+                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                await asyncio.to_thread(verify_research_activation)
+                worker, _ = agent_paper_host_identity(
+                    settings, worker_id=worker_id, account_id=account_id
+                )
+                factory = session_factory(settings)
+                try:
+                    confirmed_hold = await publish_manual_unknown_hold(
+                        factory,
+                        account_id=account_id,
+                        request_id=request_id,
+                        operation_id=research_operation_id,
+                        worker=worker,
+                        repo_root=repo_root,
+                    )
+                finally:
+                    await factory.kw["bind"].dispose()
+                first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
+
             async def record_synthesis_hold(cycle_id: UUID) -> None:
                 nonlocal confirmed_hold
                 from nexus.paper.synthesis_live_hold import publish_synthesis_timeout_hold
@@ -3809,6 +3860,9 @@ async def run_local_agent_paper_loop(
                     kick_restricted_monitor=kick_restricted_monitor,
                     record_probe=record_probe,
                     record_saturation_hold=record_saturation_hold,
+                    record_manual_unknown_hold=record_manual_unknown_hold
+                    if runtime_mode == "research_only"
+                    else None,
                     record_synthesis_hold=record_synthesis_hold
                     if runtime_mode == "research_only"
                     else None,
