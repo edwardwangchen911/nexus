@@ -1,6 +1,7 @@
 """Actual-current normal ordinary research binds a new SEC event without another notice."""
 
 import argparse
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -12,7 +13,7 @@ from sqlalchemy import func, select, text
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("notice_result", ["published", "dead_letter"])
+@pytest.mark.parametrize("notice_result", ["published", "dead_letter", "automatic_overlap"])
 async def test_ordinary_current_source_reaches_research_only_material_batch(
     migrated_database_url, monkeypatch, tmp_path, notice_result
 ):
@@ -32,6 +33,9 @@ async def test_ordinary_current_source_reaches_research_only_material_batch(
     from nexus.research.durable_sec_index_storage import persist_durable_index_archive
     from sqlalchemy.ext.asyncio import AsyncSession
 
+    automatic_overlap = notice_result == "automatic_overlap"
+    if automatic_overlap:
+        notice_result = "published"
     original_scalar = AsyncSession.scalar
     now = datetime.now(UTC)
     at = now.replace(hour=15, minute=0, second=0, microsecond=0)
@@ -126,6 +130,69 @@ async def test_ordinary_current_source_reaches_research_only_material_batch(
                 select(func.count()).select_from(AgentResearchRunRecord)
             )
             original_jobs = await session.scalar(select(func.count()).select_from(Job))
+        if automatic_overlap:
+            from nexus.ops.filing_collection_once import AutomaticFilingOrigin
+            from nexus.ops.monitor_content_local import collect_filing_content
+
+            async with factory() as session:
+                original_event = (await session.scalars(select(bridge.SecDiscoveryEvent))).one()
+            original = filing_fixture.archive(tmp_path / "automatic-fixture", original_event.entry)
+            private = tmp_path / "automatic-custody"
+            private.mkdir(mode=0o700)
+            first = asyncio.Event()
+            continue_reading = asyncio.Event()
+            requests = []
+
+            async def transport(request):
+                name = request.url.path.rsplit("/", 1)[-1]
+                requests.append(name)
+                if len(requests) == 1:
+                    first.set()
+                    await continue_reading.wait()
+                return httpx.Response(200, content=(original / name).read_bytes())
+
+            async def automatic_owner(db):
+                # Represent the already-authorized automatic owner across a
+                # successor becoming usable; keep actual lease, lock and HTTP.
+                await durable._lock(db, rule)
+                return AutomaticFilingOrigin(pointer.account_id, original_event.id, now.date(), now)
+
+            async def before_request():
+                return None
+
+            async def before_import(db):
+                assert not await db.scalar(select(SecEventResearchBinding.id))
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+                collection = asyncio.create_task(
+                    collect_filing_content(
+                        settings,
+                        index_snapshot_id=capture.id,
+                        accession=accession,
+                        archive_dir=private / "original",
+                        contact="fixture@example.invalid",
+                        http_client=client,
+                        store=store,
+                        authorize_automatic=automatic_owner,
+                        before_request=before_request,
+                        before_import=before_import,
+                    )
+                )
+                try:
+                    await asyncio.wait_for(first.wait(), timeout=10)
+                    async with factory.begin() as session:
+                        assert (
+                            await bridge.prepare_durable_sec_research_batch(
+                                session, account_id=pointer.account_id, rule_id=rule.id
+                            )
+                            is None
+                        )
+                        assert not await session.scalar(select(SecEventResearchBinding.id))
+                finally:
+                    continue_reading.set()
+                    archived = await asyncio.wait_for(collection, timeout=15)
+                assert archived["status"] == "created" and archived["provider_requests"] == 3
+                assert requests == [f"{accession}-index.html", "new.htm", "ex99.htm"]
         captured["clock"][0] = datetime.now(UTC)
         async with factory() as session, session.begin():
             batch = await bridge.prepare_durable_sec_research_batch(
@@ -232,18 +299,19 @@ async def test_ordinary_current_source_reaches_research_only_material_batch(
                 else:
                     assert original.preparation_rejection is None
                 await trial.rollback()
-        monkeypatch.setattr(filing_fixture, "AT", datetime.now(UTC) - timedelta(seconds=8))
-        archive = filing_fixture.archive(tmp_path / "filing", event.entry)
-        captured["clock"][0] = datetime.now(UTC)
-        await run(
-            settings,
-            argparse.Namespace(
-                action="import-content",
-                index_snapshot_id=capture.id,
-                accession=event.entry["accession_number"],
-                archive_dir=archive,
-            ),
-        )
+        if not automatic_overlap:
+            monkeypatch.setattr(filing_fixture, "AT", datetime.now(UTC) - timedelta(seconds=8))
+            archive = filing_fixture.archive(tmp_path / "filing", event.entry)
+            captured["clock"][0] = datetime.now(UTC)
+            await run(
+                settings,
+                argparse.Namespace(
+                    action="import-content",
+                    index_snapshot_id=capture.id,
+                    accession=event.entry["accession_number"],
+                    archive_dir=archive,
+                ),
+            )
         captured["clock"][0] = datetime.now(UTC)
         material = await run(
             settings, argparse.Namespace(action="prepare-batch", batch_id=batch_id)

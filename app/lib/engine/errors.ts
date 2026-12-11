@@ -37,6 +37,7 @@ import {
   readinessRuntimeSchema,
   researchAdmissionRuntimeSchema,
   researchRunRuntimeSchema,
+  savedSecBucketRuntimeSchema,
   riskAuditPageRuntimeSchema,
   runtimeContractSchemas,
   strategySummaryRuntimeSchema,
@@ -614,6 +615,13 @@ function allowedSuccessData(data: unknown, requestUrl?: string, schemaPath?: str
       ? data
       : INVALID_DATA;
   }
+  const savedSecBucket = /^\/internal\/v1\/research-runs\/([^/]+)\/sec-check$/.exec(pathname);
+  if (savedSecBucket && validateUuid(savedSecBucket[1])) {
+    return requestMethod?.toUpperCase() === "GET" && isPlain(data)
+      && matchesRuntimeSchema(data, savedSecBucketRuntimeSchema) && data.execution_locked === true
+      ? data
+      : INVALID_DATA;
+  }
   const researchRun = /^\/internal\/v1\/research-runs\/([^/]+)$/.exec(pathname);
   if (researchRun && validateUuid(researchRun[1])) {
     return matchesRuntimeSchema(data, researchRunRuntimeSchema) && isPlain(data) && researchAuthorityValid(data)
@@ -911,6 +919,8 @@ function managementCycleSemanticsValid(value: Record<string, unknown>): boolean 
     || target === undefined || activation === undefined || blocker === undefined
     || blockingPlan === undefined || plan === undefined) return false;
   const cycle = plainOrNull(value.cycle);
+  const usageDisposition = plainOrNull(value.synthesis_usage_disposition);
+  if (usageDisposition?.reservation != null && usageDisposition.status !== "accepted") return false;
   if (value.synthesis_usage_disposition != null
     && (!["failed", "unavailable"].includes(String(cycle?.status)) || synthesis?.status !== "failed"
       || cycle?.decision !== null || !Array.isArray(value.orders) || value.orders.length !== 0
@@ -1770,6 +1780,14 @@ function responseIdentityValid(data: unknown, meta: Record<string, unknown>, req
   if (!requestUrl) return true;
   try {
     const url = new URL(requestUrl);
+    if (/^\/(?:api|internal)\/v1\/research-runs\/[^/]+\/sec-check$/.test(url.pathname)) {
+      const values = url.searchParams.getAll("scheduled_at");
+      const requested = values.length === 1 ? comparableUtcInstant(values[0]) : null;
+      if (!isPlain(data) || requested === null || comparableUtcInstant(data.scheduled_at) !== requested
+        || comparableUtcInstant(data.observed_at) !== comparableUtcInstant(meta.as_of)) return false;
+      return [data.check, data.collection].every((part) =>
+        part === null || isPlain(part) && comparableUtcInstant(part.scheduled_at) === requested);
+    }
     if (/^\/(?:api|internal)\/v1\/instruments\/[^/]+\/research(?:-admission)?$/.test(url.pathname)) {
       const values = url.searchParams.getAll("as_of");
       const requested = values.length === 1 ? comparableUtcInstant(values[0]) : null;

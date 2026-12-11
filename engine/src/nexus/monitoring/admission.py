@@ -4,6 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from nexus.paper.host_probe_state import require_host_admitting
 
@@ -554,6 +555,7 @@ async def _freeze_increment_snapshot(
     from nexus.persistence.models.agents import AgentDataSnapshotEvidenceRecord
     from nexus.persistence.models.data import DataSnapshot
     from nexus.persistence.models.research import ResearchEvidenceRef
+    from nexus.research.current_identity_storage import SOURCE as CURRENT_IDENTITY_SOURCE
 
     base = await session.get(DataSnapshot, context.candidate.research_snapshot_id)
     if base is None:
@@ -570,6 +572,17 @@ async def _freeze_increment_snapshot(
     )
     if not rows or len(rows) >= 100:
         raise ValueError("MONITOR_EVIDENCE_SCOPE_INVALID")
+    # A previously valid research snapshot can still be the latest one when a
+    # new session opens. Its session-bound SEC identity cannot be copied to a
+    # new increment. Defer before writing, until normal preparation refreshes it.
+    new_york = ZoneInfo("America/New_York")
+    decision_day = context.decision_time.astimezone(new_york).date()
+    if any(
+        row.source == CURRENT_IDENTITY_SOURCE
+        and row.available_at.astimezone(new_york).date() != decision_day
+        for row in rows
+    ):
+        raise ValueError("MONITOR_CURRENT_INPUTS_UNAVAILABLE")
     raw = content(context)
     digest = hashlib.sha256(raw).hexdigest()
     evidence = ResearchEvidenceRef(

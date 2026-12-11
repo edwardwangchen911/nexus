@@ -132,6 +132,10 @@ class WorkbenchReadService:
         self,
         account_id: UUID,
     ) -> tuple[WorkbenchLoopResponse, WorkbenchCompatibilityResponse]:
+        from nexus.paper.host_probe_state import SynthesisTimeoutResearchHold, latest_probe_state
+        from nexus.paper.manual_host_exit import valid_host_exit
+        from nexus.paper.synthesis_live_hold import require_synthesis_hold_audit
+
         heads = tuple(
             await self._session.scalars(
                 text("SELECT version_num FROM alembic_version ORDER BY version_num LIMIT 11")
@@ -139,7 +143,7 @@ class WorkbenchReadService:
         )
         row = (
             await self._session.execute(
-                select(func.clock_timestamp(), WorkerHeartbeat)
+                select(func.clock_timestamp(), WorkerHeartbeat, valid_host_exit())
                 .where(WorkerHeartbeat.queue == "agent_paper")
                 .order_by(WorkerHeartbeat.seen_at.desc(), WorkerHeartbeat.id.desc())
                 .limit(1)
@@ -186,11 +190,22 @@ class WorkbenchReadService:
             compatibility.status = "incompatible"
             classification = "incompatible"
         hold_reason = None
-        if classification == "fresh":
-            from nexus.paper.host_probe_state import latest_probe_state
-
+        if classification == "fresh" or (row is not None and row[2] and classification == "stale"):
             state = await latest_probe_state(self._session, account_id)
-            if state and state.consecutive:
+            if isinstance(state, SynthesisTimeoutResearchHold) and (
+                heartbeat is not None and heartbeat.worker_id == state.worker
+            ):
+                await require_synthesis_hold_audit(self._session, account_id, state)
+                if row is not None and row[2]:
+                    classification = "stopped_synthesis"
+                else:
+                    classification = "degraded"
+                    hold_reason = (
+                        "SYNTHESIS_TIMEOUT_SEC_ONLY"
+                        if state.phase == "sec_ready"
+                        else "SYNTHESIS_TIMEOUT_WAITING"
+                    )
+            elif classification == "fresh" and state and state.consecutive:
                 classification = "degraded"
                 hold_reason = state.reason
         reasons = {
@@ -199,6 +214,7 @@ class WorkbenchReadService:
             "unavailable": "HEARTBEAT_INVALID",
             "stale": "HEARTBEAT_STALE",
             "incompatible": "HEARTBEAT_INCOMPATIBLE",
+            "stopped_synthesis": "SYNTHESIS_TIMEOUT_STOPPED",
         }
         loop = WorkbenchLoopResponse.model_validate(
             {
@@ -206,7 +222,11 @@ class WorkbenchReadService:
                 if classification == "fresh"
                 else "degraded"
                 if classification == "degraded"
-                else ("offline" if classification in {"stale", "incompatible"} else "unknown"),
+                else (
+                    "offline"
+                    if classification in {"stale", "incompatible", "stopped_synthesis"}
+                    else "unknown"
+                ),
                 "reason_code": reasons.get(str(classification)),
                 "started_at": heartbeat.started_at if heartbeat else None,
                 "last_seen_at": heartbeat.seen_at if heartbeat else None,

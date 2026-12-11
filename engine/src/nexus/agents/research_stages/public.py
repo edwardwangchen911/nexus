@@ -3,7 +3,7 @@
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import column, select, table, text
+from sqlalchemy import ColumnElement, column, select, table, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from nexus.agents.research_stages.catalog import uses_current_stage_schema
@@ -25,6 +25,15 @@ from nexus.persistence.models.monitoring import MonitorTrigger
 from nexus.persistence.models.runtime import Job
 
 _STAGE_ROUTE = table("research_stage_route", column("job_id"), schema="public")
+
+
+def _terminal_job_without_stage() -> ColumnElement[bool]:
+    # The route can only be inserted for a newly prepared, queued job.
+    # Selected and nonterminal jobs still need the normal closeout reader.
+    has_route = select(_STAGE_ROUTE.c.job_id).where(_STAGE_ROUTE.c.job_id == Job.id).exists()
+    return ~has_route & Job.status.in_(
+        (JobStatus.SUCCEEDED, JobStatus.SKIPPED, JobStatus.FAILED, JobStatus.DEAD_LETTER)
+    )
 
 
 async def _zero_call_increment(session: Any, *, run_id: Any, now: Any) -> bool:
@@ -380,15 +389,11 @@ async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
     from types import SimpleNamespace
 
     query = select(Job).where(Job.payload["run_id"].astext.in_([str(run_id) for run_id in run_ids]))
-    if current:
-        # A route can only be inserted for a newly prepared, queued job. Read
-        # this negative fact together with terminal Job identity. Every selected
-        # or nonterminal job still enters the normal route and closeout reader.
-        has_route = select(_STAGE_ROUTE.c.job_id).where(_STAGE_ROUTE.c.job_id == Job.id).exists()
-        unselected_terminal = ~has_route & Job.status.in_(
-            (JobStatus.SUCCEEDED, JobStatus.SKIPPED, JobStatus.FAILED, JobStatus.DEAD_LETTER)
-        )
-        rows = await session.execute(query.add_columns(unselected_terminal))
+    prefetched = kwargs.get("_terminal_runs")
+    if current and prefetched is not None and prefetched.stage_jobs is not None:
+        rows = prefetched.stage_jobs
+    elif current:
+        rows = await session.execute(query.add_columns(_terminal_job_without_stage()))
     else:
         rows = [(job, False) for job in await session.scalars(query)]
     by_run: dict[str, list[tuple[Job, bool]]] = {}

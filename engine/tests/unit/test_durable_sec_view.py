@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
+from nexus.api import durable_sec_collection, saved_sec_bucket
 from nexus.api.durable_sec import project_check, project_event, read_event_research_status
 from nexus.api.routes.research import _research_wire
 from nexus.api.schemas.agents import ResearchRunEnvelope, ResearchRunResponse
@@ -14,10 +15,53 @@ from nexus.api.schemas.durable_sec import (
 )
 from nexus.api.schemas.integrations import SuccessMetaResponse
 from nexus.monitoring.durable_sec_contracts import DurableSecPolicy
+from nexus.persistence.models.agents import AgentResearchRunRecord
+from nexus.persistence.models.runtime import AuditEvent
 from nexus.persistence.models.sec_daily import SecDurableDailyEventReceipt
-from nexus.persistence.models.sec_monitor import SecDiscoveryCheck, SecDiscoveryEvent
+from nexus.persistence.models.sec_monitor import (
+    SecDiscoveryCheck,
+    SecDiscoveryEvent,
+    SecMonitorRule,
+)
 
 NOW = datetime(2026, 11, 17, 4, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+async def test_saved_collection_queries_only_the_exact_bucket():
+    rule = SecMonitorRule(
+        id=uuid4(),
+        account_id=uuid4(),
+        instrument_id=uuid4(),
+        issuer_cik="0001045810",
+        effective_at=NOW,
+    )
+    slot = NOW + timedelta(minutes=5)
+    session = AsyncMock()
+    session.scalars.return_value = Mock()
+    session.scalars.return_value.all.return_value = []
+
+    assert (
+        await durable_sec_collection.read_saved_sec_collection(
+            session, rule, now=NOW + timedelta(minutes=30), scheduled_at=slot
+        )
+        is None
+    )
+    query = session.scalars.await_args.args[0]
+    assert slot.isoformat() in query.compile().params.values()
+    assert "audit_events.payload->>'scheduled_at'" in str(query)
+    session.scalars.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slot", [NOW + timedelta(minutes=1), NOW + timedelta(minutes=10)])
+async def test_saved_collection_rejects_invalid_bucket_before_querying(slot):
+    session = AsyncMock()
+    with pytest.raises(ValueError, match="DURABLE_SEC_BUCKET_INVALID"):
+        await durable_sec_collection.read_saved_sec_collection(
+            session, Mock(spec=SecMonitorRule), now=NOW + timedelta(minutes=5), scheduled_at=slot
+        )
+    session.scalars.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -262,6 +306,91 @@ async def test_research_status_cannot_be_read_before_event_visibility():
         await read_event_research_status(session, row, NOW - timedelta(seconds=1)) == "unverified"
     )
     assert not session.mock_calls
+
+
+@pytest.mark.asyncio
+async def test_saved_ordinary_collection_keeps_late_terminal_time():
+    from nexus.ops.monitor_disclosure_refresh import CLAIM, RESULT
+
+    rule = SecMonitorRule(
+        id=uuid4(),
+        account_id=uuid4(),
+        instrument_id=uuid4(),
+        issuer_cik="0001045810",
+        effective_at=NOW,
+    )
+    slot = NOW + timedelta(minutes=5)
+    terminal_at = slot + timedelta(minutes=7)
+    claim = AuditEvent(
+        id=uuid4(),
+        action=CLAIM,
+        occurred_at=slot + timedelta(seconds=3),
+        payload={
+            "scheduled_at": slot.isoformat(),
+            "durable_sec": True,
+            "operation_id": str(uuid4()),
+            "identity_snapshot_id": str(uuid4()),
+        },
+    )
+    receipt = AuditEvent(
+        id=uuid4(),
+        action=RESULT,
+        occurred_at=terminal_at,
+        payload={**claim.payload, "status": "failed", "reason": "SEC_INDEX_REFRESH_FAILED"},
+    )
+    selected, original = Mock(), Mock()
+    selected.all.return_value = [claim]
+    original.all.return_value = [claim, receipt]
+    session = AsyncMock()
+    session.scalars.side_effect = [selected, original]
+
+    actual = await durable_sec_collection.read_saved_sec_collection(
+        session, rule, now=terminal_at + timedelta(seconds=2), scheduled_at=slot
+    )
+    assert actual is not None
+    assert actual.view.scheduled_at == slot and actual.view.finished_at == terminal_at
+    assert actual.view.status == "failed" and actual.restricted_receipt_id is None
+    operation_query = session.scalars.await_args.args[0]
+    assert "audit_events.payload->>'operation_id'" in str(operation_query)
+    assert claim.payload["operation_id"] in operation_query.compile().params.values()
+
+
+@pytest.mark.asyncio
+async def test_saved_restricted_check_across_its_bucket_remains_unverified(monkeypatch):
+    deadline = NOW + timedelta(minutes=5)
+    rule = SecMonitorRule(id=uuid4(), created_at=NOW)
+    run = AgentResearchRunRecord(created_at=NOW, decision_time=NOW, instrument_id=uuid4())
+    receipt_marker = uuid4()
+    check = SecDiscoveryCheck(
+        id=uuid4(),
+        scheduled_at=NOW,
+        checked_at=deadline,
+        result="unknown",
+        observation={"observation_receipt_id": str(receipt_marker)},
+    )
+    collection = durable_sec_collection.SavedSecCollection(
+        DurableSecCollectionView(
+            scheduled_at=NOW, claimed_at=NOW, finished_at=deadline, status="failed"
+        ),
+        restricted_receipt_id=receipt_marker,
+        restricted_calendar_id=uuid4(),
+    )
+    session = AsyncMock()
+    session.scalar.side_effect = [rule, check]
+    monkeypatch.setattr(saved_sec_bucket, "_account", AsyncMock(return_value=uuid4()))
+    monkeypatch.setattr(saved_sec_bucket, "_audited", AsyncMock(return_value=True))
+    monkeypatch.setattr(saved_sec_bucket, "_verified_window", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        saved_sec_bucket, "read_saved_sec_collection", AsyncMock(return_value=collection)
+    )
+
+    actual = await saved_sec_bucket.read_saved_sec_bucket(
+        session, run, now=deadline + timedelta(minutes=2), scheduled_at=NOW
+    )
+    assert actual is not None
+    assert actual.check is None and actual.check_origin is None
+    assert actual.check_status == "unverified"
+    assert actual.collection is not None and actual.collection.status == "failed"
 
 
 @pytest.mark.parametrize("failure", ["scope", "key", "old", "future"])

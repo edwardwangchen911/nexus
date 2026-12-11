@@ -54,7 +54,7 @@ describe("SEC saved monitoring readback", () => {
     expect(screen.getByRole("link", { name: "查看本次事件的研究" })).toHaveAttribute("href", `/research/${instrumentId}?run_id=${disclosureRunId}`);
     expect(screen.getByText("0000320193-26-000001")).toBeVisible();
     expect(screen.queryByRole("link", { name: /正文/ })).not.toBeInTheDocument();
-    expect(screen.getByText(/设备送达状态未知/)).toBeVisible();
+    expect(screen.getByText(/手机实收以单独的确认记录为准/)).toBeVisible();
   });
   it("groups the visible subset by sealed batch, retaining the total without implying new work", () => {
     const triggers = Array.from({ length: 7 }, (_, index) => disclosureTrigger({ trigger_id: `trigger-${index}`, event_key: `sec:0000320193:0000320193-26-00000${index}`, checked_at: `2026-10-24T11:3${index}:00Z`, batch_id: index > 3 ? disclosureBatch : null }));
@@ -81,7 +81,8 @@ describe("SEC saved monitoring readback", () => {
     expect(within(second).getByText("发送尝试已过期，结果尚未确认。")).toBeVisible();
     expect(within(first).queryByText("发送尝试已过期，结果尚未确认。")).not.toBeInTheDocument();
     expect(within(second).queryByText("等待 Bark 响应超时")).not.toBeInTheDocument();
-    expect(within(first).getByText(/设备送达状态未知/)).toBeVisible();
+    expect(screen.getAllByText(/手机实收以单独的确认记录为准/)).toHaveLength(1);
+    expect(screen.queryByText("用户确认收到")).not.toBeInTheDocument();
   });
   it("preserves unknown budget without fetching, writing, or mutating the response", () => {
     const fetch = vi.spyOn(globalThis, "fetch");

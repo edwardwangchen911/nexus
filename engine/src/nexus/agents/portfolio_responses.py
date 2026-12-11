@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -55,6 +56,8 @@ from nexus.persistence.models.agents import (
 from nexus.persistence.models.runtime import Job
 from nexus.settings import EngineSettings
 
+_logger = logging.getLogger(__name__)
+
 # Incomplete cleanup retains ownership even after the Worker returns. A later
 # task exit never upgrades the original receipt or releases the held budget.
 _PENDING_CLEANUP: set[asyncio.Task[object]] = set()
@@ -85,7 +88,7 @@ class _Terminal:
 
 
 def _observe_terminal(
-    value: dict[str, Any], facts: ResponsesStreamFacts, price: SolPriceRecord
+    value: dict[str, Any], facts: ResponsesStreamFacts, price: SolPriceRecord, *, run_id: UUID
 ) -> _Terminal:
     raw_usage = value.get("usage")
     charged = price_platform_usage(
@@ -112,8 +115,11 @@ def _observe_terminal(
     intent_hash: str | None = None
     error: ValueError | None = None
     if measured is not None and value.get("status") == "completed":
+        validation_step = "response_envelope"
         try:
-            normalized = normalize_response(Response.model_validate(value))
+            response = Response.model_validate(value)
+            validation_step = "response_output"
+            normalized = normalize_response(response)
             if (
                 not normalized.output_text
                 or len(normalized.output_text.encode()) > _MAX_OUTPUT_BYTES
@@ -122,11 +128,15 @@ def _observe_terminal(
                 )
             ):
                 raise ValueError("PORTFOLIO_PLATFORM_OUTPUT_INVALID")
+            validation_step = "synthesis_intent"
             candidate = PortfolioSynthesisIntentV1.model_validate_json(normalized.output_text)
             intent_hash = canonical_portfolio_synthesis_hash(candidate)
             output = normalized.output_text
         except ValueError as invalid:
             error = invalid
+            _logger.warning(
+                "portfolio_output_rejected run_id=%s validation_step=%s", run_id, validation_step
+            )
     return _Terminal(
         dict(
             model=value.get("model") if value.get("model") == "gpt-6.1-sol" else None,
@@ -383,7 +393,7 @@ class NativePortfolioTransport:
             nonlocal result, publication
             if not accepting_terminal or publication is not None:
                 raise ValueError(INVALID_PROOF)
-            result = _observe_terminal(value, facts, price)
+            result = _observe_terminal(value, facts, price, run_id=run.id)
             publication = asyncio.create_task(
                 record("terminal", result.evidence | {"identity": identity})
             )
