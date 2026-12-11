@@ -9,7 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import case, false, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.audit.canonical import AuditChainInput, audit_event_hash, canonical_audit_event
@@ -164,20 +164,25 @@ async def require_monitor_probe_idle(
         session, account_id=account, now=now
     ):
         raise ValueError(INVALID)
+    actions = (
+        price._ACTION,
+        market._ACTION,
+        material.CLAIM,
+        material.RESULT,
+        disclosure.CLAIM,
+        disclosure.RESULT,
+    )
     items = await session.scalars(
         select(AuditEvent)
         .where(
-            AuditEvent.payload["account_id"].astext == str(account),
-            AuditEvent.action.in_(
+            # Check the narrow action column before reading the potentially large payload.
+            case(
                 (
-                    price._ACTION,
-                    market._ACTION,
-                    material.CLAIM,
-                    material.RESULT,
-                    disclosure.CLAIM,
-                    disclosure.RESULT,
-                )
-            ),
+                    AuditEvent.action.in_(actions),
+                    AuditEvent.payload["account_id"].astext == str(account),
+                ),
+                else_=false(),
+            )
         )
         .order_by(AuditEvent.event_seq)
     )

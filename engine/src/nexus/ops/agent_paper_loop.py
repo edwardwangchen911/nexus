@@ -85,9 +85,11 @@ from nexus.ops.paper_once import run_once as run_paper_once
 from nexus.ops.pending_probe import (
     READ_PHASES,
     STAGES,
+    PauseWriteTrace,
     ReadProbeDeadline,
     ReadProbeSaturation,
     bounded_probe,
+    pause_write_trace,
 )
 from nexus.ops.preparation_diagnostics import (
     PHASES,
@@ -2317,6 +2319,7 @@ def _emit_agent_paper_unknown_failure(
     inspection_site: str | None = None,
     pending_probe_step: _PendingProbeStep | None = None,
     pending_read_deadline: ReadProbeDeadline | None = None,
+    pending_pause_write: PauseWriteTrace | None = None,
 ) -> None:
     """Best-effort safe stage evidence for one fail-closed unknown result."""
     if stage not in {"execute", "heartbeat", "inspect", "planner"}:
@@ -2372,6 +2375,10 @@ def _emit_agent_paper_unknown_failure(
                     ):
                         deadline_detail["terminal_proof_step"] = terminal_step
                 payload["pending_read_deadline"] = deadline_detail
+            if pending_probe_step is _PendingProbeStep.PAUSE_RECORD and pending_pause_write:
+                pause_detail = pending_pause_write.diagnostic()
+                if pause_detail is not None:
+                    payload["pending_pause_write"] = pause_detail
             if (
                 pending_probe_step
                 in {
@@ -2540,6 +2547,7 @@ async def run_foreground_loop(
         inspection_site: str | None = None,
         pending_probe_step: _PendingProbeStep | None = None,
         pending_read_deadline: ReadProbeDeadline | None = None,
+        pending_pause_write: PauseWriteTrace | None = None,
     ) -> AgentPaperLoopAction:
         _emit_agent_paper_unknown_failure(
             stage,
@@ -2548,6 +2556,7 @@ async def run_foreground_loop(
             inspection_site=inspection_site,
             pending_probe_step=pending_probe_step,
             pending_read_deadline=pending_read_deadline,
+            pending_pause_write=pending_pause_write,
         )
         return AgentPaperLoopAction.STOP_RESULT_UNKNOWN
 
@@ -2599,6 +2608,7 @@ async def run_foreground_loop(
                     continue
                 probe_step = None
                 read_deadline = None
+                pause_trace = None
                 try:
                     result = await bounded_probe(
                         wake_for_pending_work, asyncio.timeout(interval_seconds)
@@ -2627,8 +2637,13 @@ async def run_foreground_loop(
                         probe_step = _PendingProbeStep.PAUSE_HEARTBEAT
                         await persist_heartbeat()
                         probe_step = _PendingProbeStep.PAUSE_RECORD
-                        async with asyncio.timeout(interval_seconds):
-                            restricted_hold_confirmed = await record_probe(result) is True
+                        pause_trace = PauseWriteTrace()
+                        trace_token = pause_write_trace.set(pause_trace)
+                        try:
+                            async with asyncio.timeout(interval_seconds):
+                                restricted_hold_confirmed = await record_probe(result) is True
+                        finally:
+                            pause_write_trace.reset(trace_token)
                         probe_step = _PendingProbeStep.PAUSE_HEARTBEAT
                         await persist_heartbeat()
                         _emit_pending_read_deadline(result)
@@ -2658,6 +2673,7 @@ async def run_foreground_loop(
                         inspection_site="pending_work",
                         pending_probe_step=probe_step,
                         pending_read_deadline=read_deadline,
+                        pending_pause_write=pause_trace,
                     )
             if (
                 wall_started_at is not None

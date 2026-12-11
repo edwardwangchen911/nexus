@@ -6692,7 +6692,7 @@ def test_object_saturation_hold_cannot_resume_normal_dispatch(monkeypatch, confi
 
 @pytest.mark.parametrize("durable", [True, False])
 def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatch, capsys, durable):
-    from nexus.ops.pending_probe import ReadProbeDeadline
+    from nexus.ops.pending_probe import PauseWritePhase, ReadProbeDeadline, mark_pause_write
 
     start = NOW
     current = start
@@ -6735,7 +6735,8 @@ def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatc
     async def publish(value):
         assert value is deadline
         if not durable:
-            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+            mark_pause_write(PauseWritePhase.DENIAL_READBACK)
+            raise TimeoutError("diagnostic private payload")
         return True
 
     monkeypatch.setattr(loop, "bounded_probe", read)
@@ -6757,9 +6758,10 @@ def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatc
     )
     assert inspections == [start]
     assert original_monitor == [start]
+    logs = capsys.readouterr().err
     timing = [
         json.loads(line)
-        for line in capsys.readouterr().err.splitlines()
+        for line in logs.splitlines()
         if '"event": "agent_paper_pending_read_deadline"' in line
     ]
     assert len(timing) == 1
@@ -6774,3 +6776,16 @@ def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatc
     else:
         assert action is A.STOP_RESULT_UNKNOWN
         assert not restricted
+        (diagnostic,) = [
+            json.loads(line)
+            for line in logs.splitlines()
+            if '"event": "agent_paper_loop_failure"' in line
+        ]
+        assert diagnostic["failure_kind"] == "timeout"
+        assert diagnostic["pending_pause_write"]["phase"] == "denial_readback"
+        assert (
+            0
+            <= diagnostic["pending_pause_write"]["phase_ms"]
+            <= (diagnostic["pending_pause_write"]["elapsed_ms"])
+        )
+        assert "diagnostic private payload" not in logs
