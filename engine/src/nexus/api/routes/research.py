@@ -756,10 +756,10 @@ async def _hydrate_response(
                 now=reader.read_at,
             )
         if (
-            daily_context is not None
-            and daily_context.pending_monitoring_v2 is not None
-            and bound_sec_proposal is not None
+            bound_sec_proposal is not None
             and output is not None
+            and daily_context is not None
+            and daily_context.pending_monitoring_v2 is not None
         ):
             bound_sec_reviews = await read_bound_daily_sec_reviews(
                 session,
