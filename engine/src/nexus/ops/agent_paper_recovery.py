@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
 
 class _HistoryObservationOptions(TypedDict, total=False):
+    _monitor_stopped_manual_execution: bool
     _snapshot_observation: bool
     _required_disposed_hold: "MonitorSynthesisHold"
     _monitor_synthesis_run: UUID
@@ -739,6 +740,13 @@ async def inspect_recovery_readiness(
                         monitor_only = False  # No additional unresolved terminal holds.
                     else:
                         history_options: _HistoryObservationOptions = {}
+                        if (
+                            sealed_monitor is not None
+                            and sealed_monitor.exited_at is not None
+                            and sealed_monitor.sealed_history is not None
+                            and not research_only
+                        ):
+                            history_options["_monitor_stopped_manual_execution"] = True
                         if disposition_precheck:
                             history_options["_snapshot_observation"] = True
                         if synthesis is not None and research_only:

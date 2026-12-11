@@ -1,7 +1,8 @@
 """Execution-only natural history for an already verified sealed SEC successor.
 
-This private publication check grants no research eligibility. Manual requests,
-increments, original unknown dispositions, financial facts and pending claims
+This private publication check grants no research eligibility. Stopped native
+manual requests preserve unknown usage and reservations.
+Increments, original unknown dispositions, financial facts and pending claims
 keep their existing guards. Only closed natural research stops rebuilding its
 investment sources; its complete execution/usage/cleanup proof remains required.
 """
@@ -52,7 +53,9 @@ async def _require_sealed_monitor_recovery_idle(
     ):
         raise ValueError(BLOCKED)
     await require_monitor_account_available(session, account_id=account_id, now=now)
-    await manual_request.require_manual_request_history(session, account_id=account_id, now=now)
+    await manual_request.require_manual_request_history(
+        session, account_id=account_id, now=now, _monitor_stopped_manual_execution=True
+    )
     await require_acknowledged_native_claims(
         session,
         account_id=account_id,

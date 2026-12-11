@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.codex_formal_stage import require_formal_stage_model_profile
@@ -464,6 +464,7 @@ async def _require_account_state(
     _monitor_synthesis_run: UUID | None = None,
     _snapshot_observation: bool = False,
     _required_disposed_hold: "MonitorSynthesisHold | None" = None,
+    _monitor_stopped_manual_execution: bool = False,
 ) -> None:
     await lock_portfolio_account(session, account_id)
     from nexus.monitoring.admission import require_monitor_account_available
@@ -476,6 +477,11 @@ async def _require_account_state(
             now=now,
             excluding_request_id=excluding_request_id,
             **({"_snapshot_observation": True} if _snapshot_observation else {}),
+            **(
+                {"_monitor_stopped_manual_execution": True}
+                if _monitor_stopped_manual_execution
+                else {}
+            ),
         )
         await require_settled_account_cycle_history(
             session,
@@ -501,6 +507,7 @@ async def require_manual_request_history(
     now: datetime,
     excluding_request_id: UUID | None = None,
     _snapshot_observation: bool = False,
+    _monitor_stopped_manual_execution: bool = False,
 ) -> None:
     """Shared request-history check; no cycle usage exemption is implied."""
     if _snapshot_observation:
@@ -532,6 +539,14 @@ async def require_manual_request_history(
             if await reader(session, request, now=now):
                 continue
         if (
+            _monitor_stopped_manual_execution
+            and view.status == "unknown"
+            and view.research is not None
+            and any(not member.usage_known for member in view.research.members)
+        ):
+            await _require_stopped_manual_monitor_execution(session, request, view, now=now)
+            continue
+        if (
             request.contract_version in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}
             and view.research is not None
         ):
@@ -551,6 +566,58 @@ async def require_manual_request_history(
                 continue
         if view.status not in _TERMINAL or view.status == "unknown":
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+
+
+async def _require_stopped_manual_monitor_execution(
+    session: AsyncSession, row: ManualPaperRequest, view: ManualRequestView, *, now: datetime
+) -> None:
+    """Execution proof only for verified SEC-only recovery; never paid acceptance."""
+    from nexus.agents.research_stages.proof import read_terminal_proof
+    from nexus.agents.research_stages.routes import _selected_route_row
+    from nexus.paper.research_request import require_research_jobs_settled
+
+    invalid = "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"
+    if (
+        row.contract_version not in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}
+        or not isinstance(row.research_profile, dict)
+        or row.research_profile.get("runtime_mode") != "responses"
+        or view.status != "unknown"
+        or view.research is None
+        or not view.research.members
+        or not any(not member.usage_known for member in view.research.members)
+    ):
+        raise ValueError(invalid)
+    # Preserve every known member's ordinary settlement check and the full manifest.
+    await require_research_jobs_settled(
+        session, row=row, view=view.research, now=now, allow_unknown_usage=True
+    )
+    for member in view.research.members:
+        if member.usage_known:
+            continue
+        route = await _selected_route_row(session, member.job_id)
+        if route is None or not route.get("platform_binding"):
+            raise ValueError(invalid)
+        proof = await read_terminal_proof(
+            session,
+            run_id=member.run_id,
+            now=now,
+            expected_owner=(row.id, "independent"),
+            expected_job_id=member.job_id,
+        )
+        if (
+            proof is None
+            or proof.known
+            or proof.budget_settled
+            or not proof.cleanup_confirmed
+            or proof.empty_authorizations
+            or proof.orphan
+            or await session.scalar(
+                text("SELECT stopped FROM research_stage_scope WHERE id=:scope"),
+                {"scope": row.id},
+            )
+            is not True
+        ):
+            raise ValueError(invalid)
 
 
 def _cycle_research_ids(facts: list[dict[str, object]]) -> set[UUID]:
@@ -752,6 +819,7 @@ async def inspect_recovery_terminal_holds(
     _monitor_synthesis_run: UUID | None = None,
     _snapshot_observation: bool = False,
     _required_disposed_hold: "MonitorSynthesisHold | None" = None,
+    _monitor_stopped_manual_execution: bool = False,
 ) -> tuple[UUID, ...]:
     """Classify only a stopped natural execution. This grants no paid permission."""
     from nexus.paper.preparation_unknown_ack import require_acknowledged_native_claims
@@ -777,6 +845,7 @@ async def inspect_recovery_terminal_holds(
             allow_scheduled_completion=True,
             read_only=read_only,
             terminal_holds=holds,
+            _monitor_stopped_manual_execution=_monitor_stopped_manual_execution,
             _monitor_synthesis_run=_monitor_synthesis_run,
             _required_disposed_hold=_required_disposed_hold,
             _snapshot_observation=_snapshot_observation,

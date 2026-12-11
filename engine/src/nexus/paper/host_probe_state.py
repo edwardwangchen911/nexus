@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 
 class _MonitorHistoryOptions(TypedDict, total=False):
+    _monitor_stopped_manual_execution: bool
     _monitor_synthesis_run: UUID
 
 
@@ -1238,6 +1239,12 @@ async def _publish_monitor_only_start(
             )
         else:
             monitor_options: _MonitorHistoryOptions = {}
+            if (
+                replacement is not None
+                and replacement.exited_at is not None
+                and replacement.sealed_history is not None
+            ):
+                monitor_options["_monitor_stopped_manual_execution"] = True
             if synthesis is not None:
                 monitor_options["_monitor_synthesis_run"] = synthesis.run_id
             holds = await inspect_recovery_terminal_holds(
