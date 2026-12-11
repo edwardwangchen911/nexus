@@ -98,3 +98,47 @@ async def test_existing_preparation_close_keeps_its_own_proof(monkeypatch):
     )
     native.assert_not_called()
     prior.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("known_route, known_proof", [(True, True), (False, True), (True, False)])
+async def test_mixed_manifest_checks_known_member_native_proof(
+    monkeypatch, known_route, known_proof
+):
+    from nexus.agents.research_stages import proof as proofs
+    from nexus.agents.research_stages import routes
+
+    members = [
+        SimpleNamespace(run_id=UUID(int=n), job_id=UUID(int=n + 10), usage_known=n == 2)
+        for n in (1, 2)
+    ]
+    row = SimpleNamespace(
+        id=UUID(int=20), contract_version=3, research_profile={"runtime_mode": "responses"}
+    )
+    view = SimpleNamespace(status="unknown", research=SimpleNamespace(members=members))
+    session = SimpleNamespace(scalar=AsyncMock(return_value=True))
+    monkeypatch.setattr(research_request, "require_research_jobs_settled", AsyncMock())
+
+    async def route(_session, job_id):
+        return {"platform_binding": job_id == members[0].job_id or known_route}
+
+    async def proof(_session, *, run_id, **kwargs):
+        known = run_id == members[1].run_id and known_proof
+        return SimpleNamespace(
+            known=known,
+            budget_settled=known,
+            cleanup_confirmed=True,
+            empty_authorizations=False,
+            orphan=False,
+        )
+
+    monkeypatch.setattr(routes, "_selected_route_row", route)
+    monkeypatch.setattr(proofs, "read_terminal_proof", proof)
+    call = manual_request._require_stopped_manual_monitor_execution(
+        session, row, view, now=datetime(2026, 12, 11, tzinfo=UTC)
+    )
+    if known_route and known_proof:
+        await call
+    else:
+        with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
+            await call

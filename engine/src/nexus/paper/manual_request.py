@@ -592,8 +592,6 @@ async def _require_stopped_manual_monitor_execution(
         session, row=row, view=view.research, now=now, allow_unknown_usage=True
     )
     for member in view.research.members:
-        if member.usage_known:
-            continue
         route = await _selected_route_row(session, member.job_id)
         if route is None or not route.get("platform_binding"):
             raise ValueError(invalid)
@@ -606,8 +604,8 @@ async def _require_stopped_manual_monitor_execution(
         )
         if (
             proof is None
-            or proof.known
-            or proof.budget_settled
+            or proof.known != member.usage_known
+            or proof.budget_settled != member.usage_known
             or not proof.cleanup_confirmed
             or proof.empty_authorizations
             or proof.orphan
