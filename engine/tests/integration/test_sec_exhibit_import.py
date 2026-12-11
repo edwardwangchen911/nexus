@@ -210,8 +210,9 @@ async def test_normal_exhibit_import_readback_verifies_originals_and_old_cutoff(
             replayed=True,
         )
 
-        def configured_store(supplied):
+        def configured_store(supplied, *, disable_environment_proxies):
             assert supplied is trigger_settings
+            assert disable_environment_proxies is True
             return store
 
         async def reservation_with_archived_evidence(session, **kwargs):

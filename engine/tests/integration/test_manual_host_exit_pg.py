@@ -1,6 +1,7 @@
 """A stopped local host is auditable and cannot revive or hide live work."""
 
 import asyncio
+from functools import partial
 
 import pytest
 from nexus.jobs.models import QueueName
@@ -11,6 +12,17 @@ from nexus.persistence.session import session_factory
 from nexus.settings import EngineSettings
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
+
+
+@pytest.fixture
+def isolated_host_lock(tmp_path, monkeypatch):
+    from nexus.ops import agent_paper_loop
+
+    monkeypatch.setattr(
+        agent_paper_loop,
+        "acquire_agent_paper_lock",
+        partial(agent_paper_loop.acquire_agent_paper_lock, runtime_root=tmp_path / "runtime"),
+    )
 
 
 async def seed_host(factory):
@@ -235,7 +247,7 @@ async def test_old_snapshot_cannot_revive_exited_host(migrated_database_url, iso
 
 @pytest.mark.asyncio
 async def test_normal_research_exit_allows_immediate_next_preparation(
-    migrated_database_url, tmp_path, monkeypatch
+    migrated_database_url, tmp_path, monkeypatch, isolated_host_lock
 ):
     import json
 
@@ -261,9 +273,12 @@ async def test_normal_research_exit_allows_immediate_next_preparation(
         return json.dumps(body), UsageSnapshot(input_tokens=300, output_tokens=80, provider_calls=1)
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
-    monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
-    )
+
+    def local_store(_settings, *, disable_environment_proxies):
+        assert disable_environment_proxies is True
+        return store
+
+    monkeypatch.setattr("nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", local_store)
     try:
         first = await run_pure_research_once(settings, idempotency_key="first-complete")
         assert first.status == "completed" and len(calls) == 9
@@ -299,7 +314,7 @@ async def test_normal_research_exit_allows_immediate_next_preparation(
 
 @pytest.mark.asyncio
 async def test_exited_host_does_not_release_unknown_usage(
-    migrated_database_url, tmp_path, monkeypatch
+    migrated_database_url, tmp_path, monkeypatch, isolated_host_lock
 ):
     from integration.test_research_request_pg import prepare_scope
     from nexus.agents.codex_sdk import CodexInvocationError
@@ -316,9 +331,12 @@ async def test_exited_host_does_not_release_unknown_usage(
         raise CodexInvocationError("CODEX_TIMEOUT", provider_call_started=True, usage=None)
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", unknown)
-    monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", lambda *_: store
-    )
+
+    def local_store(_settings, *, disable_environment_proxies):
+        assert disable_environment_proxies is True
+        return store
+
+    monkeypatch.setattr("nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", local_store)
     try:
         with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
             await run_pure_research_once(settings, idempotency_key="unknown-first")
