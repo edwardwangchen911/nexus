@@ -4,6 +4,22 @@ import { sanitizeEngineResponse } from "../../../app/lib/engine/client";
 import { briefEnvelope, decisionTime, fundObservationInputs, instrumentId, researchAdmissionData, researchAdmissionEnvelope, researchData, researchEnvelope, runId, sessionDate } from "./fixtures";
 
 describe("research Engine response boundary", () => {
+  it("preserves bounded SEC notice permission without accepting unknown permission fields", async () => {
+    const path = `/internal/v1/research-runs/${runId}`;
+    const noticePermit = { expires_at: decisionTime };
+    const discovery = {
+      observed_at: decisionTime, rule_id: runId, state: "active",
+      effective_at: decisionTime, forms: ["8-K"], execution_locked: true,
+      latest_check: null, event_count: 0, events: [], notice_permit: noticePermit,
+    };
+    const response = await sanitizeEngineResponse(json(researchEnvelope(researchData({ durable_disclosure: discovery }))), undefined, path);
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.durable_disclosure.notice_permit).toEqual(noticePermit);
+    Object.assign(noticePermit, { device_key: "private-canary" });
+    const rejected = await sanitizeEngineResponse(json(researchEnvelope(researchData({ durable_disclosure: discovery }))), undefined, path);
+    expect(rejected.status).toBe(500);
+    expect(await rejected.text()).not.toContain("private-canary");
+  });
   it("preserves an optional frozen monitoring gap and rejects unrecognized evidence", async () => {
     const path = `/internal/v1/research-runs/${runId}`;
     const gap = {
