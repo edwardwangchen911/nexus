@@ -336,7 +336,12 @@ async def inspect_or_accept_independent_unknown(
         from nexus.agents.research_maintenance import require_research_open
 
         require_research_open()
-    require_preparation_producers_stopped(repo_root, env_file)
+    if row.contract_version == 5:
+        require_preparation_producers_stopped(
+            repo_root, env_file, native_synthesis_settings=settings
+        )
+    else:
+        require_preparation_producers_stopped(repo_root, env_file)
     try:
         await session.execute(
             text("SELECT id FROM research_stage_scope WHERE id=:id FOR UPDATE NOWAIT"),
@@ -425,7 +430,12 @@ async def inspect_or_accept_independent_unknown(
             raise ValueError(BLOCKED)
         require_designated_proof(repo_root, digest)
         await require_current_capacity(session, row, now)
-    require_preparation_producers_stopped(repo_root, env_file)
+    if row.contract_version == 5:
+        require_preparation_producers_stopped(
+            repo_root, env_file, native_synthesis_settings=settings
+        )
+    else:
+        require_preparation_producers_stopped(repo_root, env_file)
     if not accept:
         return IndependentAcceptanceCheck(
             request_id=request_id, checked_at=now, proof_hash=digest, status="eligible_at_check"

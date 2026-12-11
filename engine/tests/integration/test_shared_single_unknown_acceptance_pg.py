@@ -81,7 +81,27 @@ async def test_shared_single_unknown_normal_acceptance_keeps_reserve_and_new_que
     monkeypatch.setattr(manual_paper, "_require_maintenance_code", lambda *_: None)
     monkeypatch.setattr(manual_paper, "preparation_service_control_lock", lambda *_: nullcontext())
     monkeypatch.setattr(
-        manual_preparation_close, "require_preparation_producers_stopped", lambda *_: None
+        manual_preparation_close, "require_preparation_host_stopped", lambda *_a, **_kw: None
+    )
+    identity_checks = []
+    reject_identity_at = [None]
+
+    def check_identity(actual):
+        identity_checks.append(actual)
+        if len(identity_checks) == reject_identity_at[0]:
+            from nexus.paper.history_seal import ResearchProcessDiagnosticError
+
+            raise ResearchProcessDiagnosticError("HOST_IDENTITY_UNCONFIRMED")
+
+    monkeypatch.setattr(
+        manual_preparation_close,
+        "require_research_intake_processes_quiescent",
+        check_identity,
+    )
+    monkeypatch.setattr(
+        manual_preparation_close,
+        "require_research_processes_quiescent",
+        lambda: pytest.fail("v5 must use the existing native identity guard"),
     )
     try:
         assert await worker.run_agent_worker_once(
@@ -121,9 +141,20 @@ async def test_shared_single_unknown_normal_acceptance_keeps_reserve_and_new_que
             "--expected-proof-hash",
             checked.proof_hash,
         )
+        # The second pre-commit identity check must roll back the whole acceptance.
+        reject_identity_at[0] = 4
+        with pytest.raises(ValueError, match="MANUAL_PREPARATION_CLOSE_BLOCKED"):
+            await call(*args)
+        from nexus.paper.independent_unknown_acceptance import _audits
+
+        async with factory.begin() as db:
+            assert not await _audits(db, request_id)
+            assert await hold(db, member.run_id) == original
+        reject_identity_at[0] = None
         receipt = await call(*args)
         assert not receipt.replayed
         assert (await call(*args)).replayed
+        assert identity_checks == [settings] * 6
         from nexus.monitoring.durable_sec_permission import SecRequestFence
 
         fence = SecRequestFence(factory, member.run_id, native_research=True)
