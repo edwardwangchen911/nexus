@@ -186,6 +186,7 @@ from nexus.settings import AgentRuntimeMode, EngineSettings
 
 if TYPE_CHECKING:
     from nexus.paper.host_probe_state import ProbeState
+    from nexus.paper.synthesis_usage_acceptance import SettledSynthesisOutputFailure
 from nexus.worker import run_agent_worker_once
 
 
@@ -292,6 +293,20 @@ class AgentPaperLoopAction(StrEnum):
     STOP_SESSION_CLOSED = "stop_session_closed"
     STOP_REQUESTED = "stop_requested"
     STOP_UNCONFIRMED = "stop_unconfirmed"
+
+
+class ClosedSynthesisTimeout(ValueError):
+    """The cycle returned a terminal failure. Its transport still needs proof."""
+
+    def __init__(self, cycle_id: UUID) -> None:
+        super().__init__("PORTFOLIO_SYNTHESIS_UNAVAILABLE")
+        self.cycle_id = cycle_id
+
+
+class SettledSynthesisLeasePending(ValueError):
+    def __init__(self, proof: "SettledSynthesisOutputFailure") -> None:
+        super().__init__("PORTFOLIO_SYNTHESIS_SETTLED_LEASE_PENDING")
+        self.proof = proof
 
 
 @dataclass(frozen=True)
@@ -839,6 +854,8 @@ def agent_paper_service_preflight(
     if authentication.get("reason_code") in {
         "SCHWAB_OAUTH_REFRESH_PREVIOUSLY_REJECTED",
         "SCHWAB_OAUTH_REFRESH_REJECTION_STORE_INVALID",
+        "SCHWAB_OAUTH_REFRESH_OUTCOME_UNKNOWN",
+        "SCHWAB_OAUTH_REFRESH_ATTEMPT_STORE_INVALID",
     }:
         optional_codes.append(str(authentication["reason_code"]))
     if not _agent_paper_output_directory_valid(repo_root):
@@ -913,6 +930,8 @@ async def heartbeat_agent_paper_loop(
                     from nexus.paper.host_probe_state import (
                         MonitorOnlyState,
                         SaturatedResearchOnlyState,
+                        SettledSynthesisResearchHold,
+                        SynthesisTimeoutResearchHold,
                         latest_probe_state,
                         require_monitor_only_capture,
                     )
@@ -925,10 +944,6 @@ async def heartbeat_agent_paper_loop(
                         or expected_hold.version != process_version
                     ):
                         raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-                with heartbeat_phase(HeartbeatPhase.DATABASE_CONNECTION):
-                    await session.connection()
-                if expected_hold is not None:
-                    assert account_id is not None
                     with heartbeat_phase(HeartbeatPhase.ACCOUNT_LOCK):
                         await lock_portfolio_account(session, account_id)
                     with heartbeat_phase(HeartbeatPhase.HOLD_VALIDATION):
@@ -940,6 +955,16 @@ async def heartbeat_agent_paper_loop(
                             await require_monitor_only_capture(
                                 session, account_id, worker_id, expected_probe=expected_hold
                             )
+                        elif isinstance(expected_hold, SynthesisTimeoutResearchHold):
+                            from nexus.paper.synthesis_live_hold import require_synthesis_hold_audit
+
+                            await require_synthesis_hold_audit(session, account_id, expected_hold)
+                        elif isinstance(expected_hold, SettledSynthesisResearchHold):
+                            from nexus.paper.settled_synthesis_hold import (
+                                require_settled_synthesis_wait,
+                            )
+
+                            await require_settled_synthesis_wait(session, account_id, expected_hold)
                 with heartbeat_phase(HeartbeatPhase.WRITE):
                     await upsert_worker_heartbeat(
                         session,
@@ -2412,7 +2437,8 @@ def _emit_agent_paper_unknown_failure(
                 if isinstance(error, SQLAlchemyError)
                 else "unexpected_exception"
             )
-        payload.update(heartbeat_failure_fields(error))
+        if stage == "heartbeat":
+            payload.update(heartbeat_failure_fields(error))
         phase = getattr(error, "_nexus_agent_paper_failure_phase", None)
         if phase in _SAFE_PREPARATION_FAILURE_PHASES:
             payload["failure_phase"] = phase
@@ -2478,6 +2504,11 @@ async def run_foreground_loop(
     kick_restricted_monitor: Callable[[datetime], None] = lambda _: None,
     record_probe: Callable[[ReadProbeDeadline | None], Awaitable[bool | None]] | None = None,
     record_saturation_hold: Callable[[ReadProbeSaturation], Awaitable[None]] | None = None,
+    record_synthesis_hold: Callable[[UUID], Awaitable[None]] | None = None,
+    advance_synthesis_hold: Callable[[datetime], Awaitable[bool]] | None = None,
+    record_settled_synthesis_hold: Callable[["SettledSynthesisOutputFailure"], Awaitable[bool]]
+    | None = None,
+    release_settled_synthesis_hold: Callable[[], Awaitable[bool]] | None = None,
     read_initial_pause: Callable[[], Awaitable[bool]] | None = None,
     monitor_confirmed: Callable[[], bool] = lambda: True,
     deferred_lease_remaining: Callable[[FormalStageGrantBusy], Awaitable[float]] | None = None,
@@ -2537,6 +2568,7 @@ async def run_foreground_loop(
     recovery_inspect = False
     paused = False
     restricted_hold_confirmed = False
+    synthesis_held = False
 
     async def wait_before_reinspection(
         *,
@@ -2561,7 +2593,17 @@ async def run_foreground_loop(
                 return stop_unknown("heartbeat", error=error)
             if restricted_hold_confirmed:
                 # A confirmed denial or saturation hold cannot resume ordinary dispatch.
-                kick_restricted_monitor(seen_at)
+                if synthesis_held:
+                    assert advance_synthesis_hold is not None
+                    try:
+                        async with asyncio.timeout(interval_seconds):
+                            sec_available = await advance_synthesis_hold(seen_at)
+                    except Exception as error:
+                        return stop_unknown("inspect", error=error)
+                else:
+                    sec_available = True
+                if sec_available:
+                    kick_restricted_monitor(seen_at)
                 continue
             if wake_for_pending_work is not None:
                 # Already-started monitoring retains its original bounds. A deferred
@@ -2850,6 +2892,64 @@ async def run_foreground_loop(
             deferred = action_error
             action_error = None
             stop = None
+        if (
+            isinstance(action_error, SettledSynthesisLeasePending)
+            and action == AgentPaperLoopAction.RESUME
+            and action_error.proof.cycle_id == snapshot.cycle_id
+            and heartbeat_error is None
+            and record_settled_synthesis_hold is not None
+            and release_settled_synthesis_hold is not None
+        ):
+            try:
+                seen_at = await persist_heartbeat()
+                async with asyncio.timeout(interval_seconds):
+                    wait = await record_settled_synthesis_hold(action_error.proof)
+                expiry = action_error.proof.lease_expires_at
+                remaining = max(0.0, (expiry - seen_at).total_seconds())
+                deadline = monotonic() + remaining + interval_seconds
+                while wait:
+                    if shutdown_requested():
+                        return AgentPaperLoopAction.STOP_REQUESTED
+                    # Keep the same host alive without calling either monitor or
+                    # the ordinary pending-work dispatcher while the hold is current.
+                    delay = min(interval_seconds, max(0.0, (expiry - seen_at).total_seconds()))
+                    if delay > 0:
+                        await (wait_sleep or sleep)(delay)
+                        seen_at = await persist_heartbeat()
+                    if seen_at >= expiry:
+                        async with asyncio.timeout(interval_seconds):
+                            released = await release_settled_synthesis_hold()
+                        if released:
+                            break
+                        if monotonic() >= deadline:
+                            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                        await (wait_sleep or sleep)(min(1.0, interval_seconds))
+                        seen_at = await persist_heartbeat()
+                    if monotonic() >= deadline:
+                        raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                continue
+            except Exception as error:
+                return stop_unknown("execute", error=error)
+        if (
+            isinstance(action_error, ClosedSynthesisTimeout)
+            and action == AgentPaperLoopAction.RESUME
+            and action_error.cycle_id == snapshot.cycle_id
+            and heartbeat_error is None
+            and record_synthesis_hold is not None
+            and advance_synthesis_hold is not None
+        ):
+            try:
+                seen_at = await persist_heartbeat()
+                async with asyncio.timeout(interval_seconds):
+                    await record_synthesis_hold(action_error.cycle_id)
+            except Exception as error:
+                return stop_unknown("execute", error=error)
+            synthesis_held = restricted_hold_confirmed = paused = True
+            stopped = await wait_before_reinspection(
+                snapshot_now=seen_at, wait_until=seen_at, elapsed_by_monotonic=False
+            )
+            assert stopped is not None
+            return stopped
         if action_error is not None:
             _emit_agent_paper_unknown_failure("execute", clock(), action=action, error=action_error)
             raise action_error
@@ -3061,6 +3161,7 @@ async def read_initial_probe_pause(settings: EngineSettings, account_id: UUID | 
     from nexus.paper.host_probe_state import (
         ResearchOnlyState,
         SaturatedResearchOnlyState,
+        SynthesisTimeoutResearchHold,
         latest_probe_state,
         verify_research_only_binding,
     )
@@ -3075,7 +3176,7 @@ async def read_initial_probe_pause(settings: EngineSettings, account_id: UUID | 
         async with factory.begin() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
             state = await latest_probe_state(session, account_id)
-            if isinstance(state, SaturatedResearchOnlyState):
+            if isinstance(state, SaturatedResearchOnlyState | SynthesisTimeoutResearchHold):
                 raise ValueError("HOST_READ_PROBE_STATE_INVALID")
             if isinstance(state, ResearchOnlyState):
                 await verify_research_only_binding(session, state)
@@ -3171,6 +3272,7 @@ async def run_local_agent_paper_loop(
 
             if runtime_mode == "monitor_only":
                 attempt = getattr(recovery_guard, "attempt_id", None)
+                replacement = getattr(recovery_guard, "monitor_replacement", None)
                 return await run_monitor_only(
                     settings,
                     account_id=account_id,
@@ -3179,10 +3281,18 @@ async def run_local_agent_paper_loop(
                     env_file=env_file,
                     operation_id=UUID(attempt) if isinstance(attempt, str) else None,
                     verify_activation=getattr(recovery_guard, "verify_monitor_runtime", None),
+                    **({"replacement": replacement} if replacement is not None else {}),
                     **(
-                        {"replacement": replacement}
-                        if (replacement := getattr(recovery_guard, "monitor_replacement", None))
-                        is not None
+                        {
+                            "verify_synthesis_ancestry": getattr(
+                                recovery_guard, "verify_monitor_synthesis_ancestry", None
+                            )
+                        }
+                        if replacement is not None
+                        and (
+                            replacement.synthesis_ancestry is not None
+                            or replacement.sealed_monitor_exit
+                        )
                         else {}
                     ),
                     started_at=started_at,
@@ -3223,6 +3333,7 @@ async def run_local_agent_paper_loop(
             from nexus.monitoring.host import PriceMonitorCoordinator
             from nexus.ops.research_monitor import (
                 load_host_settings,
+                prepare_host_first_bucket_research,
                 refresh_host_observations,
                 scan_host_once,
             )
@@ -3269,11 +3380,23 @@ async def run_local_agent_paper_loop(
                     env_file=env_file,
                 )
 
+            async def prepare_first_bucket(scheduled_at: datetime, observations: object) -> None:
+                await prepare_host_first_bucket_research(
+                    settings,
+                    scheduled_at=scheduled_at,
+                    account_id=account_id,
+                    calendar_authority_id=calendar_authority_id,
+                    repo_root=repo_root,
+                    env_file=env_file,
+                    observations=observations,
+                )
+
             from nexus.paper.account_transaction_turn import account_transaction_turn
 
             monitor = PriceMonitorCoordinator(
                 scan_monitor,
                 prepare=prepare_monitor,
+                after_scan=prepare_first_bucket,
                 scan_turn=lambda: account_transaction_turn(settings, account_id=account_id),
             )
             reported_monitor_bucket: datetime | None = None
@@ -3440,6 +3563,8 @@ async def run_local_agent_paper_loop(
             )
             from nexus.paper.host_probe_state import (
                 ResearchOnlyState,
+                SettledSynthesisResearchHold,
+                SynthesisTimeoutResearchHold,
                 publish_and_confirm_probe_state,
                 publish_and_confirm_saturation_hold,
             )
@@ -3575,6 +3700,116 @@ async def run_local_agent_paper_loop(
                     await factory.kw["bind"].dispose()
                 first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
 
+            async def record_synthesis_hold(cycle_id: UUID) -> None:
+                nonlocal confirmed_hold
+                from nexus.paper.synthesis_live_hold import publish_synthesis_timeout_hold
+
+                if (
+                    account_id is None
+                    or research_operation_id is None
+                    or verify_research_activation is None
+                    or env_file is None
+                ):
+                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                await asyncio.to_thread(verify_research_activation)
+                worker, _ = agent_paper_host_identity(
+                    settings, worker_id=worker_id, account_id=account_id
+                )
+                factory = session_factory(settings)
+                try:
+                    confirmed_hold = await publish_synthesis_timeout_hold(
+                        factory,
+                        account_id=account_id,
+                        cycle_id=cycle_id,
+                        operation_id=research_operation_id,
+                        worker=worker,
+                    )
+                finally:
+                    await factory.kw["bind"].dispose()
+
+            async def advance_synthesis_hold(seen_at: datetime) -> bool:
+                nonlocal confirmed_hold, first_restricted_bucket
+                from nexus.paper.synthesis_live_hold import publish_synthesis_sec_ready
+
+                if (
+                    account_id is None
+                    or verify_research_activation is None
+                    or not isinstance(confirmed_hold, SynthesisTimeoutResearchHold)
+                ):
+                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                if confirmed_hold.phase == "sec_ready":
+                    return True
+                if monitor.busy or seen_at < datetime.fromisoformat(
+                    confirmed_hold.lease_expires_at
+                ):
+                    return False
+                await asyncio.to_thread(verify_research_activation)
+                factory = session_factory(settings)
+                try:
+                    ready = await publish_synthesis_sec_ready(
+                        factory, account_id=account_id, waiting=confirmed_hold, repo_root=repo_root
+                    )
+                finally:
+                    await factory.kw["bind"].dispose()
+                if ready is None:
+                    return False
+                confirmed_hold = ready
+                first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
+                return True
+
+            async def record_settled_hold(proof: "SettledSynthesisOutputFailure") -> bool:
+                nonlocal confirmed_hold
+                from nexus.paper.settled_synthesis_hold import publish_settled_synthesis_wait
+
+                if (
+                    account_id is None
+                    or research_operation_id is None
+                    or verify_research_activation is None
+                    or env_file is None
+                    or confirmed_hold is not None
+                ):
+                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                await asyncio.to_thread(verify_research_activation)
+                worker, _ = agent_paper_host_identity(
+                    settings, worker_id=worker_id, account_id=account_id
+                )
+                factory = session_factory(settings)
+                try:
+                    confirmed_hold = await publish_settled_synthesis_wait(
+                        factory,
+                        account_id=account_id,
+                        proof=proof,
+                        operation_id=research_operation_id,
+                        worker=worker,
+                    )
+                finally:
+                    await factory.kw["bind"].dispose()
+                return confirmed_hold is not None
+
+            async def release_settled_hold() -> bool:
+                nonlocal confirmed_hold
+                from nexus.paper.settled_synthesis_hold import release_settled_synthesis_wait
+
+                if (
+                    account_id is None
+                    or verify_research_activation is None
+                    or not isinstance(confirmed_hold, SettledSynthesisResearchHold)
+                ):
+                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                if monitor.busy:
+                    return False
+                await asyncio.to_thread(verify_research_activation)
+                factory = session_factory(settings)
+                try:
+                    released = await release_settled_synthesis_wait(
+                        factory, account_id=account_id, waiting=confirmed_hold, repo_root=repo_root
+                    )
+                finally:
+                    await factory.kw["bind"].dispose()
+                if released:
+                    confirmed_hold = None
+                return released
+
             async def confirm_shutdown(
                 action: AgentPaperLoopAction,
                 before_snapshot: AgentPaperLoopSnapshot,
@@ -3597,6 +3832,18 @@ async def run_local_agent_paper_loop(
                     kick_restricted_monitor=kick_restricted_monitor,
                     record_probe=record_probe,
                     record_saturation_hold=record_saturation_hold,
+                    record_synthesis_hold=record_synthesis_hold
+                    if runtime_mode == "research_only"
+                    else None,
+                    advance_synthesis_hold=advance_synthesis_hold
+                    if runtime_mode == "research_only"
+                    else None,
+                    record_settled_synthesis_hold=record_settled_hold
+                    if runtime_mode == "research_only"
+                    else None,
+                    release_settled_synthesis_hold=release_settled_hold
+                    if runtime_mode == "research_only"
+                    else None,
                     read_initial_pause=lambda: read_initial_probe_pause(settings, account_id),
                     monitor_confirmed=lambda: not monitor.busy and monitor.last_diagnostic is None,
                     execute=execute,
@@ -4425,12 +4672,24 @@ async def execute_agent_paper_loop_action(
         ):
             return None
         if resumed is not None and resumed.result_code in {
-            "PORTFOLIO_SYNTHESIS_UNAVAILABLE",
             "PORTFOLIO_PROPOSAL_UNAVAILABLE",
             "POLICY_UNCONFIRMED",
             "TARGET_ACTIVATION_PENDING",
         }:
             raise ValueError(resumed.result_code)
+        if resumed is not None and resumed.result_code == "PORTFOLIO_SYNTHESIS_UNAVAILABLE":
+            settled = (
+                await read_settled_synthesis_failure(
+                    settings, account_id=account_id, cycle_id=snapshot.cycle_id
+                )
+                if formal_stage_capacity
+                else None
+            )
+            if settled is not None:
+                if settled.still_leased:
+                    raise SettledSynthesisLeasePending(settled)
+                return None
+            raise ClosedSynthesisTimeout(snapshot.cycle_id)
         return None
     if action == AgentPaperLoopAction.COLLECT_WINDOW:
         if snapshot.instrument_id is None:
@@ -5341,6 +5600,33 @@ async def _inspect_portfolio_batch(
     )
 
 
+async def read_settled_synthesis_failure(
+    settings: EngineSettings, *, account_id: UUID, cycle_id: UUID
+) -> "SettledSynthesisOutputFailure | None":
+    from nexus.paper.account_transaction_turn import account_transaction_turn
+    from nexus.paper.synthesis_usage_acceptance import inspect_settled_synthesis_output_failure
+    from nexus.persistence.session import session_factory
+
+    factory = session_factory(settings)
+    try:
+        async with (
+            asyncio.timeout(5),
+            account_transaction_turn(settings, account_id=account_id),
+            factory.begin() as session,
+        ):
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            now = await session.scalar(select(func.clock_timestamp()))
+            if not isinstance(now, datetime):
+                return None
+            return await inspect_settled_synthesis_output_failure(
+                session, account_id=account_id, cycle_id=cycle_id, now=now
+            )
+    except ValueError:
+        return None
+    finally:
+        await factory.kw["bind"].dispose()
+
+
 async def _read_persisted_trigger_failure(
     session: AsyncSession,
     *,
@@ -5749,6 +6035,8 @@ async def read_agent_paper_service_heartbeat(
                     from nexus.paper.host_probe_state import (
                         MonitorOnlyState,
                         ResearchOnlyState,
+                        SettledSynthesisResearchHold,
+                        SynthesisTimeoutResearchHold,
                         latest_probe_state,
                         verify_monitor_only_binding,
                         verify_research_only_binding,
@@ -5758,6 +6046,16 @@ async def read_agent_paper_service_heartbeat(
                     result["dispatch_ready"] = not (state and state.consecutive)
                     if isinstance(state, ResearchOnlyState):
                         await verify_research_only_binding(session, state)
+                        if isinstance(state, SynthesisTimeoutResearchHold):
+                            from nexus.paper.synthesis_live_hold import require_synthesis_hold_audit
+
+                            await require_synthesis_hold_audit(session, account_id, state)
+                        if isinstance(state, SettledSynthesisResearchHold):
+                            from nexus.paper.settled_synthesis_hold import (
+                                require_settled_synthesis_wait,
+                            )
+
+                            await require_settled_synthesis_wait(session, account_id, state)
                         result["research_only_attempt_id"] = state.operation_id
                         result["notifications_allowed"] = False
                     if state is not None and state.consecutive:
@@ -5984,7 +6282,7 @@ def main(argv: list[str] | None = None) -> int:
                     elif origin is None:
                         require_recovery_process_quiescence()
                     else:
-                        if len(origin) == 3:
+                        if len(origin) > 2:
                             failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
                             require_research_bark_disabled(env_file)
                             failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
@@ -5998,7 +6296,7 @@ def main(argv: list[str] | None = None) -> int:
                             recovery_settings,
                             sealed_monitor=(
                                 published_replacement
-                                if origin is not None and len(origin) == 3
+                                if origin is not None and len(origin) > 2
                                 else clean_replacement
                                 if clean_replacement and clean_replacement.sealed_history
                                 else None
@@ -6007,7 +6305,7 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     )
                     if origin is not None:
-                        if len(origin) == 3 and result.get("status") == "monitor_only":
+                        if len(origin) > 2 and result.get("status") == "monitor_only":
                             failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
                             require_research_bark_disabled(env_file)
                             failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"

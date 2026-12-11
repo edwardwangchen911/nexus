@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
@@ -265,7 +266,7 @@ async def refresh_schwab_access_token(
     )
 
 
-def save_schwab_token(repo_root: Path, token: SchwabOAuthToken) -> Path:
+def _prepare_schwab_token_directory(repo_root: Path) -> Path:
     directory = repo_root.resolve() / ".secrets" / "nexus-schwab-local"
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
     if (
@@ -274,6 +275,19 @@ def save_schwab_token(repo_root: Path, token: SchwabOAuthToken) -> Path:
         or stat.S_IMODE(directory.stat().st_mode) != 0o700
     ):
         raise SchwabOAuthError("SCHWAB_OAUTH_TOKEN_STORE_INVALID")
+    return directory
+
+
+def _sync_oauth_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save_schwab_token(repo_root: Path, token: SchwabOAuthToken) -> Path:
+    directory = _prepare_schwab_token_directory(repo_root)
     path = directory / "tokens.json"
     payload = json.dumps(
         {
@@ -285,7 +299,12 @@ def save_schwab_token(repo_root: Path, token: SchwabOAuthToken) -> Path:
         },
         sort_keys=True,
     ).encode()
-    temporary = directory / f".tokens-{os.getpid()}-{secrets.token_hex(8)}.tmp"
+    _write_private_oauth_file(path, payload, "SCHWAB_OAUTH_TOKEN_STORE_INVALID")
+    return path
+
+
+def _write_private_oauth_file(path: Path, payload: bytes, error_code: str) -> None:
+    temporary = path.parent / f".{path.name}-{os.getpid()}-{secrets.token_hex(8)}.tmp"
     descriptor: int | None = None
     try:
         descriptor = os.open(
@@ -299,13 +318,9 @@ def save_schwab_token(repo_root: Path, token: SchwabOAuthToken) -> Path:
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, path)
-        directory_descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory_descriptor)
-        finally:
-            os.close(directory_descriptor)
+        _sync_oauth_directory(path.parent)
     except OSError:
-        raise SchwabOAuthError("SCHWAB_OAUTH_TOKEN_STORE_INVALID") from None
+        raise SchwabOAuthError(error_code) from None
     finally:
         if descriptor is not None:
             os.close(descriptor)
@@ -313,7 +328,6 @@ def save_schwab_token(repo_root: Path, token: SchwabOAuthToken) -> Path:
             temporary.unlink()
         except FileNotFoundError:
             pass
-    return path
 
 
 def load_schwab_token(repo_root: Path) -> SchwabOAuthToken:
@@ -379,6 +393,107 @@ def require_live_schwab_access_token(
 
 _REFRESH_REJECTION_STORE_INVALID = "SCHWAB_OAUTH_REFRESH_REJECTION_STORE_INVALID"
 _REFRESH_PREVIOUSLY_REJECTED = "SCHWAB_OAUTH_REFRESH_PREVIOUSLY_REJECTED"
+REFRESH_OUTCOME_UNKNOWN = "SCHWAB_OAUTH_REFRESH_OUTCOME_UNKNOWN"
+REFRESH_ATTEMPT_STORE_INVALID = "SCHWAB_OAUTH_REFRESH_ATTEMPT_STORE_INVALID"
+_REFRESH_ATTEMPT_FILE = ".refresh-attempt.json"
+_REFRESH_ATTEMPT_SCHEMA = "nexus_schwab_refresh_attempt_v1"
+
+
+def _credential_version(token: SchwabOAuthToken, config: SchwabAppConfig) -> str:
+    identity = json.dumps(
+        [
+            "nexus-schwab-refresh-rejection-v1",
+            token.access_token,
+            token.refresh_token,
+            token.obtained_at.isoformat(),
+            token.expires_at.isoformat(),
+            config.app_key,
+            config.app_secret,
+            config.callback_url,
+        ],
+        separators=(",", ":"),
+    ).encode()
+    return sha256(identity).hexdigest()
+
+
+@dataclass(frozen=True)
+class _RefreshAttempt:
+    operation: str
+    source_version: str
+    successor_version: str | None = None
+    resolution: str | None = None
+
+
+def _refresh_attempt_path(repo_root: Path) -> Path:
+    return repo_root.resolve() / ".secrets" / "nexus-schwab-local" / _REFRESH_ATTEMPT_FILE
+
+
+def _valid_hex(raw: object, length: int) -> bool:
+    return isinstance(raw, str) and len(raw) == length and all(c in "0123456789abcdef" for c in raw)
+
+
+def _read_refresh_attempt(path: Path) -> _RefreshAttempt | None:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise SchwabOAuthError(REFRESH_ATTEMPT_STORE_INVALID) from None
+    try:
+        with os.fdopen(descriptor, "rb") as source:
+            info = os.fstat(source.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_uid != os.geteuid()
+                or info.st_size > 4096
+            ):
+                raise ValueError
+            payload = json.loads(source.read(4097), object_pairs_hook=_unique_json)
+        if not isinstance(payload, dict) or set(payload) != {
+            "schema",
+            "operation",
+            "source_version",
+            "successor_version",
+            "resolution",
+        }:
+            raise ValueError
+        operation = payload["operation"]
+        origin = payload["source_version"]
+        successor = payload["successor_version"]
+        resolution = payload["resolution"]
+        if (
+            payload["schema"] != _REFRESH_ATTEMPT_SCHEMA
+            or not _valid_hex(operation, 32)
+            or not _valid_hex(origin, 64)
+            or (successor is None and resolution is not None)
+            or (
+                successor is not None
+                and (
+                    not _valid_hex(successor, 64)
+                    or successor == origin
+                    or resolution not in ("refreshed", "authorized")
+                )
+            )
+        ):
+            raise ValueError
+        return _RefreshAttempt(operation, origin, successor, resolution)
+    except (OSError, TypeError, ValueError, UnicodeDecodeError, RecursionError):
+        raise SchwabOAuthError(REFRESH_ATTEMPT_STORE_INVALID) from None
+
+
+def _write_refresh_attempt(path: Path, attempt: _RefreshAttempt) -> None:
+    payload = json.dumps(
+        {
+            "schema": _REFRESH_ATTEMPT_SCHEMA,
+            "operation": attempt.operation,
+            "source_version": attempt.source_version,
+            "successor_version": attempt.successor_version,
+            "resolution": attempt.resolution,
+        },
+        sort_keys=True,
+    ).encode()
+    _write_private_oauth_file(path, payload, REFRESH_ATTEMPT_STORE_INVALID)
 
 
 def _refresh_rejection_path(
@@ -399,20 +514,7 @@ def _refresh_rejection_path(
             or info.st_uid != os.geteuid()
         ):
             raise ValueError
-        identity = json.dumps(
-            [
-                "nexus-schwab-refresh-rejection-v1",
-                token.access_token,
-                token.refresh_token,
-                token.obtained_at.isoformat(),
-                token.expires_at.isoformat(),
-                config.app_key,
-                config.app_secret,
-                config.callback_url,
-            ],
-            separators=(",", ":"),
-        ).encode()
-        version = sha256(identity).hexdigest()
+        version = _credential_version(token, config)
         return directory / f"{version}.json", version
     except (OSError, ValueError):
         raise SchwabOAuthError(_REFRESH_REJECTION_STORE_INVALID) from None
@@ -543,8 +645,10 @@ def inspect_schwab_token_readiness(
 ) -> dict[str, str | None]:
     """Inspect stored validity only; current tokens do not prove remote authorization."""
     state, reason = "current", None
+    token = None
     try:
-        require_live_schwab_access_token(load_schwab_token(repo_root), now=now)
+        token = load_schwab_token(repo_root)
+        require_live_schwab_access_token(token, now=now)
     except SchwabOAuthError as error:
         state = (
             "refresh_required" if str(error) == "SCHWAB_OAUTH_ACCESS_TOKEN_EXPIRED" else "invalid"
@@ -554,14 +658,22 @@ def inspect_schwab_token_readiness(
         state, reason = "invalid", "SCHWAB_OAUTH_TOKEN_STORE_INVALID"
     result: dict[str, str | None] = {
         "local_access_token": state,
+        "local_access_expires_at": token.expires_at.isoformat() if token is not None else None,
         "reason_code": reason,
         "remote_authentication": "not_checked",
         "market_window_evidence": "not_evaluated",
     }
     directory = repo_root.resolve() / ".secrets" / "nexus-schwab-local" / ".refresh-rejections"
-    if directory.exists() or directory.is_symlink():
+    attempt_path = _refresh_attempt_path(repo_root)
+    if (
+        directory.exists()
+        or directory.is_symlink()
+        or attempt_path.exists()
+        or attempt_path.is_symlink()
+    ):
         try:
-            token = load_schwab_token(repo_root)
+            if token is None:
+                raise SchwabOAuthError("SCHWAB_OAUTH_TOKEN_STORE_INVALID")
             config = load_schwab_app_config(repo_root, process_environment or {})
             previous = _read_refresh_rejection(repo_root, token, config)
             if previous is not None:
@@ -570,9 +682,18 @@ def inspect_schwab_token_readiness(
                     reason_code=_REFRESH_PREVIOUSLY_REJECTED,
                     oauth_error_code=previous["oauth_error_code"] or "unknown",
                 )
-        except (OSError, SchwabOAuthError):
+            elif (
+                attempt := _read_refresh_attempt(attempt_path)
+            ) is not None and attempt.successor_version != _credential_version(token, config):
+                result.update(remote_authentication="unknown", reason_code=REFRESH_OUTCOME_UNKNOWN)
+        except (OSError, SchwabOAuthError) as error:
             result.update(
-                remote_authentication="unknown", reason_code=_REFRESH_REJECTION_STORE_INVALID
+                remote_authentication="unknown",
+                reason_code=(
+                    REFRESH_ATTEMPT_STORE_INVALID
+                    if str(error) == REFRESH_ATTEMPT_STORE_INVALID
+                    else _REFRESH_REJECTION_STORE_INVALID
+                ),
             )
     return result
 
@@ -607,6 +728,50 @@ async def _exclusive_schwab_token_refresh(repo_root: Path) -> AsyncIterator[None
                 os.close(descriptor)
 
 
+def _confirm_token_persistence(repo_root: Path, token: SchwabOAuthToken) -> None:
+    try:
+        if load_schwab_token(repo_root) != token:
+            raise ValueError
+        _sync_oauth_directory(_refresh_attempt_path(repo_root).parent)
+    except (OSError, ValueError):
+        raise SchwabOAuthError(REFRESH_OUTCOME_UNKNOWN) from None
+
+
+async def exchange_and_install_schwab_authorization(
+    repo_root: Path,
+    config: SchwabAppConfig,
+    code: str,
+    client: httpx.AsyncClient,
+    *,
+    process_environment: Mapping[str, str],
+    now: datetime | None = None,
+) -> tuple[SchwabOAuthToken, Path]:
+    _prepare_schwab_token_directory(repo_root)
+    async with _exclusive_schwab_token_refresh(repo_root):
+        if load_schwab_app_config(repo_root, process_environment) != config:
+            raise SchwabOAuthError("SCHWAB_APP_CONFIG_INVALID")
+        path = _refresh_attempt_path(repo_root)
+        attempt = _read_refresh_attempt(path)
+        token = await exchange_schwab_authorization_code(config, code, client, now=now)
+        if attempt is not None:
+            successor = _credential_version(token, config)
+            if successor == attempt.source_version:
+                raise SchwabOAuthError(REFRESH_OUTCOME_UNKNOWN)
+            archive = path.with_name(f".refresh-history-{attempt.operation}.json")
+            old = _read_refresh_attempt(archive)
+            if old is None:
+                _write_refresh_attempt(archive, attempt)
+            elif (old.operation, old.source_version) != (attempt.operation, attempt.source_version):
+                raise SchwabOAuthError(REFRESH_ATTEMPT_STORE_INVALID)
+            _write_refresh_attempt(
+                path,
+                _RefreshAttempt(attempt.operation, attempt.source_version, successor, "authorized"),
+            )
+        saved = save_schwab_token(repo_root, token)
+        _confirm_token_persistence(repo_root, token)
+        return token, saved
+
+
 async def load_or_refresh_schwab_token(
     repo_root: Path,
     client: httpx.AsyncClient,
@@ -619,7 +784,9 @@ async def load_or_refresh_schwab_token(
     """Refresh at most once under a cross-process lock and return the current token."""
     if now.tzinfo is None or now.utcoffset() is None:
         raise SchwabOAuthError("SCHWAB_OAUTH_TIME_INVALID")
+    started = monotonic()
     token = load_schwab_token(repo_root)
+    attempt_path = _refresh_attempt_path(repo_root)
     rejection_directory = (
         repo_root.resolve() / ".secrets" / "nexus-schwab-local" / ".refresh-rejections"
     )
@@ -627,15 +794,27 @@ async def load_or_refresh_schwab_token(
         not force
         and token.expires_at - now > refresh_window
         and not (rejection_directory.exists() or rejection_directory.is_symlink())
+        and not (attempt_path.exists() or attempt_path.is_symlink())
     ):
         return token
     async with _exclusive_schwab_token_refresh(repo_root):
         token = load_schwab_token(repo_root)
         config = load_schwab_app_config(repo_root, process_environment)
         _require_refresh_not_rejected(repo_root, token, config)
-        if not force and token.expires_at - now > refresh_window:
+        version = _credential_version(token, config)
+        prior = _read_refresh_attempt(attempt_path)
+        checked_at = now + timedelta(seconds=monotonic() - started)
+        if prior is not None:
+            if prior.successor_version != version:
+                if not force and prior.source_version == version and checked_at < token.expires_at:
+                    return token
+                raise SchwabOAuthError(REFRESH_OUTCOME_UNKNOWN)
+            _confirm_token_persistence(repo_root, token)
+        if not force and token.expires_at - checked_at > refresh_window:
             return token
         _refresh_rejection_path(repo_root, token, config, create=True)
+        attempt = _RefreshAttempt(secrets.token_hex(16), version)
+        _write_refresh_attempt(attempt_path, attempt)
 
         async def refresh_and_commit() -> SchwabOAuthToken:
             try:
@@ -643,8 +822,20 @@ async def load_or_refresh_schwab_token(
             except SchwabOAuthError as error:
                 if str(error) == "SCHWAB_OAUTH_REFRESH_HTTP_400":
                     _save_refresh_rejection(repo_root, token, config, error, now=now)
+                    attempt_path.unlink()
+                    _sync_oauth_directory(attempt_path.parent)
                 raise
-            save_schwab_token(repo_root, refreshed)
+            successor = _credential_version(refreshed, config)
+            if successor == version:
+                raise SchwabOAuthError(REFRESH_OUTCOME_UNKNOWN)
+            _write_refresh_attempt(
+                attempt_path, _RefreshAttempt(attempt.operation, version, successor, "refreshed")
+            )
+            try:
+                save_schwab_token(repo_root, refreshed)
+            except SchwabOAuthError:
+                # Atomic replacement can have succeeded before its acknowledgement failed.
+                _confirm_token_persistence(repo_root, refreshed)
             return refreshed
 
         commit = asyncio.create_task(refresh_and_commit())

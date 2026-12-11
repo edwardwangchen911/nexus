@@ -155,6 +155,34 @@ class BarkSecNoticeBinding(ImmutableCreatedAt, Base):
     permit_id: Mapped[UUID] = mapped_column(ForeignKey("bark_sec_notice_permits.id"), index=True)
 
 
+class BarkSecObservationEnable(Base):
+    __tablename__ = "bark_sec_observation_enables"
+    __table_args__ = (CheckConstraint("created_at < effective_at", name="future_effective"),)
+
+    permit_id: Mapped[UUID] = mapped_column(
+        ForeignKey("bark_sec_notice_permits.id"), primary_key=True
+    )
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=FetchedValue())
+    effective_at: Mapped[datetime] = mapped_column(UTCDateTime())
+    issuing_xid: Mapped[str] = mapped_column(String(20), server_default=FetchedValue())
+
+
+class BarkSecObservationNotice(Base):
+    __tablename__ = "bark_sec_observation_notices"
+
+    discovery_id: Mapped[UUID] = mapped_column(
+        ForeignKey("sec_discovery_events.id"), primary_key=True
+    )
+    outbox_id: Mapped[UUID] = mapped_column(
+        ForeignKey("bark_sec_notice_bindings.outbox_id", deferrable=True, initially="DEFERRED"),
+        unique=True,
+    )
+    permit_id: Mapped[UUID] = mapped_column(ForeignKey("bark_sec_observation_enables.permit_id"))
+    check_id: Mapped[UUID] = mapped_column(ForeignKey("sec_discovery_checks.id"))
+    host_operation_id: Mapped[UUID] = mapped_column()
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), server_default=FetchedValue())
+
+
 class SecAutoIncrementDayClaim(ImmutableCreatedAt, Base):
     __tablename__ = "sec_auto_increment_day_claims"
     __table_args__ = (UniqueConstraint("increment_id"), UniqueConstraint("run_id"))

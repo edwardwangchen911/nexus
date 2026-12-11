@@ -12,6 +12,7 @@ from nexus.ops import research_identity_binding_local as local
 def test_identity_registration_cli_uses_keyless_local_data_configuration(
     tmp_path, monkeypatch, capsys, ambient_key
 ):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     (tmp_path / "infra").mkdir()
     (tmp_path / "infra/.env.local").write_text(
         "\n".join(

@@ -115,6 +115,43 @@ def test_row_reuse_preserves_each_receipt_and_capture_binding(monkeypatch):
     assert parsed == [raw, raw, raw]
 
 
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_row_reuse_only_within_same_receipt_time_bounds(monkeypatch, duplicate):
+    from nexus.research import durable_sec_index as module
+
+    raw, receipt = originals()
+    document = json.loads(raw)
+    recent = document["filings"]["recent"]
+    recent["acceptanceDateTime"][0] = "2026-01-01T15:05:00Z"
+    if duplicate:
+        recent["accessionNumber"][0] = recent["accessionNumber"][1]
+    raw = json.dumps(document).encode()
+    proof = json.loads(receipt) | {"sha256": sha256(raw).hexdigest(), "byte_length": len(raw)}
+    before = datetime(2026, 1, 1, 14, 59, 59, tzinfo=UTC)
+    first_boundary = datetime(2026, 1, 1, 15, tzinfo=UTC)
+    same_rows = datetime(2026, 1, 1, 15, 4, 59, tzinfo=UTC)
+    next_boundary = datetime(2026, 1, 1, 15, 5, tzinfo=UTC)
+
+    def build(received_at):
+        current = json.dumps(proof | {"received_at": received_at.isoformat()}).encode()
+        return build_durable_index(raw, current, **arguments(), now=received_at)
+
+    expected = [build(at) for at in (first_boundary, same_rows, next_boundary, before)]
+    parse = module._parse_durable_rows
+    parsed_at = []
+
+    def count_parse(content, issuer, received_at):
+        parsed_at.append(received_at)
+        return parse(content, issuer, received_at)
+
+    monkeypatch.setattr(module, "_parse_durable_rows", count_parse)
+    with module.durable_sec_row_parse_scope():
+        actual = [build(at) for at in (first_boundary, same_rows, next_boundary, before)]
+    assert actual == expected
+    assert all(not item.index.history_complete for item in actual)
+    assert parsed_at == [first_boundary, next_boundary, before]
+
+
 @pytest.mark.parametrize("damage", ["hash", "issuer"])
 def test_shared_identity_or_hash_damage_rejects_entire_source(damage):
     raw, receipt = originals()

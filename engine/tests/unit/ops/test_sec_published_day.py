@@ -12,6 +12,7 @@ from nexus.ops.research_monitor import parser, run_configured
 DAY = date(2026, 11, 17)
 MODIFIED = "Wed, 18 Nov 2026 03:01:52 GMT"
 FILE = "master.20261117.idx"
+JSON_FILE = "index.20261117.json"
 SCOPE = {"rule_id": "1", "business_date": "2026-11-17"}
 CONTACT = "nexus-test@example.invalid"
 TARGET = "1045810|NVIDIA|8-K|20261117|edgar/data/1045810/0001045810-26-000088.txt"
@@ -47,6 +48,18 @@ def directory(*names):
     ).encode()
 
 
+def json_row(text):
+    cik, company, form, filed, path = text.split("|")
+    return {
+        "cik": cik,
+        "companyName": company,
+        "formType": form,
+        "dateFiled": filed,
+        "fileName": path,
+        "url": f"http://www.sec.gov/Archives/{path[:-4]}-index.htm",
+    }
+
+
 def read(folder):
     return published._verify(
         folder,
@@ -78,7 +91,7 @@ def transport(
         assert request.headers["accept-encoding"] == "gzip, deflate"
         name = request.url.path.rsplit("/", 1)[1]
         calls.append(name)
-        assert name in {"index.json", FILE}
+        assert name in {"index.json", FILE, JSON_FILE}
         payload = listing if name == "index.json" else index
         body = gzip.compress(payload) if compressed else payload
         if name == missing_footer:
@@ -214,7 +227,10 @@ def test_normal_monitor_entry_has_a_distinct_closed_day_input():
 
 
 @pytest.mark.asyncio
-async def test_normal_entry_binds_collection_to_one_rule_and_archives_gzip(tmp_path, monkeypatch):
+@pytest.mark.parametrize("index_name", (FILE, JSON_FILE))
+async def test_normal_entry_binds_collection_to_one_rule_and_archives_gzip(
+    tmp_path, monkeypatch, index_name
+):
     rule_id = UUID("a6d89a7d-39a9-47e5-ad5d-c3c4af07759b")
     account_id = UUID("39fa5261-6623-4b39-8812-284c8294d774")
     instrument_id = UUID("bcbe0d12-d92a-400c-83c4-e05a9960719e")
@@ -260,7 +276,13 @@ async def test_normal_entry_binds_collection_to_one_rule_and_archives_gzip(tmp_p
 
     monkeypatch.setattr(published, "session_factory", lambda settings: FakeFactory())
     (tmp_path / ".secrets").mkdir(mode=0o700)
-    calls = transport(monkeypatch, directory(FILE), (HEADER + TARGET).encode(), compressed=True)
+    if index_name == FILE:
+        listing = directory(FILE, JSON_FILE)
+        body = (HEADER + TARGET + "\n" + OTHER).encode()
+    else:
+        listing = directory(JSON_FILE, "company.20261117.idx")
+        body = json.dumps([json_row(TARGET), json_row(OTHER)]).encode()
+    calls = transport(monkeypatch, listing, body, compressed=True)
     env = {
         "DATABASE_URL": "postgresql+asyncpg://postgres@127.0.0.1:55433/nexus",
         "NEXUS_AGENT_PAPER_ACCOUNT_ID": str(account_id),
@@ -287,7 +309,32 @@ async def test_normal_entry_binds_collection_to_one_rule_and_archives_gzip(tmp_p
     assert collected["provider_requests"] == 2
     assert verified["provider_requests"] == 0
     assert collected["sha256"] == verified["sha256"]
+    assert verified["source_url"].endswith("/" + index_name)
+    assert verified["rows_verified"] == 2
+    assert verified["matching_rows"] == [
+        {"form": "8-K", "accession": "0001045810-26-000088", "filing_date": "2026-11-17"}
+    ]
     assert not verified["accepted_time_coverage_proven"]
     with pytest.raises(ValueError, match=published.INVALID):
         await run_configured(env, arguments("inspect-sec-published-day", alias_rule_id))
-    assert calls == ["index.json", FILE]
+    assert calls == ["index.json", index_name]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"[]",
+        json.dumps([json_row(OTHER)]).encode(),
+        json.dumps([json_row(TARGET.replace("20261117", "20261118"))]).encode(),
+        json.dumps([json_row(TARGET), json_row(TARGET.replace("|8-K|", "|4|"))]).encode(),
+        json.dumps([dict(json_row(TARGET), url="https://example.invalid/filing")]).encode(),
+        json.dumps([json_row(TARGET)]).encode().replace(b'"cik":', b'"cik":"320193","cik":'),
+    ],
+)
+async def test_invalid_json_index_has_no_version_proof(tmp_path, monkeypatch, body):
+    calls = transport(monkeypatch, directory(JSON_FILE), body)
+    await published._collect(tmp_path, DAY, CONTACT, SCOPE)
+    with pytest.raises(ValueError, match=published.INVALID):
+        read(tmp_path)
+    assert calls == ["index.json", JSON_FILE]

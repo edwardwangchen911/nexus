@@ -10,7 +10,6 @@ from time import monotonic_ns
 
 class HeartbeatPhase(StrEnum):
     ACTIVATION = "activation"
-    DATABASE_CONNECTION = "database_connection"
     ACCOUNT_LOCK = "account_lock"
     HOLD_VALIDATION = "hold_validation"
     WRITE = "heartbeat_write"

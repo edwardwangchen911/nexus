@@ -87,6 +87,7 @@ async def produce(
     disclosure_rejected=None,
     disclosure_fault=None,
     next_session_days=None,
+    include_next_bucket=False,
     sec_expiry_offset=None,
 ):
     request, evidence, prompts = _authority()
@@ -271,6 +272,10 @@ async def produce(
                 .isoformat(),
                 "next_market_open_at": next_open.isoformat(),
             }
+            if include_next_bucket:
+                value["security_snapshot"]["disclosure_review_target"][
+                    "opening_event_next_bucket_at"
+                ] = (next_open + timedelta(minutes=5)).isoformat()
         return value
 
     monkeypatch.setattr(committee, "_inputs", inputs)
@@ -573,16 +578,18 @@ async def test_v10_global_audit_veto_cannot_be_overridden_by_disclosure_adoption
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "next_session_days,vote,sec_expiry_offset",
+    "next_session_days,vote,sec_expiry_offset,include_next_bucket",
     [
-        (3, "support", None),
-        (3, "support", timedelta(0)),
-        (3, "support", timedelta(minutes=5)),
-        (4, "abstain", timedelta(minutes=5)),
+        (3, "support", None, False),
+        (3, "support", timedelta(0), False),
+        (3, "support", timedelta(minutes=5), False),
+        (3, "support", timedelta(minutes=5), True),
+        (3, "support", timedelta(minutes=6), True),
+        (4, "abstain", timedelta(minutes=5), True),
     ],
 )
 async def test_sec_calendar_target_guides_the_new_proposal_without_overriding_it(
-    monkeypatch, next_session_days, vote, sec_expiry_offset
+    monkeypatch, next_session_days, vote, sec_expiry_offset, include_next_bucket
 ):
     from datetime import datetime
 
@@ -593,6 +600,7 @@ async def test_sec_calendar_target_guides_the_new_proposal_without_overriding_it
         monkeypatch,
         disclosure=True,
         next_session_days=next_session_days,
+        include_next_bucket=include_next_bucket,
         vote=vote,
         sec_expiry_offset=sec_expiry_offset,
         capture=captured,
@@ -603,6 +611,14 @@ async def test_sec_calendar_target_guides_the_new_proposal_without_overriding_it
         assert (target["next_market_open_at"][:10]) == target["next_session"]
         assert "disclosure_review_target" in payload["instructions"]
         assert "strictly later than next_market_open_at" in payload["instructions"]
+        if include_next_bucket:
+            opening = datetime.fromisoformat(target["next_market_open_at"])
+            assert datetime.fromisoformat(target["opening_event_next_bucket_at"]) == (
+                opening + timedelta(minutes=5)
+            )
+            assert "With an earlier wakeup" in payload["instructions"]
+        else:
+            assert "opening_event_next_bucket_at" not in payload["instructions"]
     original = outputs[2].disclosure_proposal
     next_open = datetime.fromisoformat(target["next_market_open_at"])
     expected = (
@@ -613,13 +629,14 @@ async def test_sec_calendar_target_guides_the_new_proposal_without_overriding_it
     assert original.valid_until == expected
     assert (intent.disclosure_proposal is not None) == (vote == "support")
     evidence = captured["evidence"][:1]
-    assert can_retain_plan(
-        prior_evidence=evidence,
-        current_evidence=evidence,
-        valid_until=original.valid_until,
-        now=next_open,
-        vetoed=vote != "support",
-    ) is (vote == "support" and sec_expiry_offset == timedelta(minutes=5))
+    for reference in (next_open, next_open + timedelta(minutes=5)):
+        assert can_retain_plan(
+            prior_evidence=evidence,
+            current_evidence=evidence,
+            valid_until=original.valid_until,
+            now=reference,
+            vetoed=vote != "support",
+        ) is (vote == "support" and expected > reference)
 
 
 @pytest.mark.asyncio

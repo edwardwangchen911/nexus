@@ -112,6 +112,7 @@ from nexus.persistence.models.agent_versions import (
     AgentVersionEvaluationRecord,
 )
 from nexus.persistence.models.agents import (
+    AgentPortfolioSynthesisBudgetReservationRecord,
     AgentPortfolioSynthesisOutputRecord,
     AgentPortfolioSynthesisRunRecord,
     AgentResearchOutputRecord,
@@ -390,7 +391,7 @@ class PaperReadService:
         )
 
     async def management_cycle_detail(
-        self, cycle_id: UUID
+        self, cycle_id: UUID, *, include_synthesis_reservation: bool = False
     ) -> AgentPaperManagementCycleResponse | None:
         account, _ = await self.account()
         cycle = await self._session.scalar(
@@ -500,6 +501,7 @@ class PaperReadService:
         blocking_plan = await self._blocking_plan_summary(activation_event)
         from nexus.api.schemas.paper import (
             HistoricalAssessmentSourceResponse,
+            SynthesisReservationResponse,
             SynthesisUsageDispositionResponse,
         )
         from nexus.paper.historical_assessment import source_for_cycle
@@ -509,6 +511,27 @@ class PaperReadService:
         usage_disposition = await read_synthesis_usage_disposition(
             self._session, cycle_id=cycle_id, now=self._request_time
         )
+        reservation = None
+        if (
+            include_synthesis_reservation
+            and usage_disposition is not None
+            and usage_disposition.status == "accepted"
+            and synthesis_authority is not None
+        ):
+            held = await self._session.scalar(
+                select(AgentPortfolioSynthesisBudgetReservationRecord).where(
+                    AgentPortfolioSynthesisBudgetReservationRecord.run_id
+                    == synthesis_authority.run.id,
+                    AgentPortfolioSynthesisBudgetReservationRecord.state == "reserved",
+                    AgentPortfolioSynthesisBudgetReservationRecord.settled_usd.is_(None),
+                    AgentPortfolioSynthesisBudgetReservationRecord.created_at <= self._request_time,
+                )
+            )
+            if held is not None:
+                reservation = SynthesisReservationResponse(
+                    reserved_usd=decimal_to_string(held.reserved_usd),
+                    business_date=held.business_date,
+                )
         provenance = (
             None
             if historical is None
@@ -526,7 +549,9 @@ class PaperReadService:
             synthesis_usage_disposition=(
                 None
                 if usage_disposition is None
-                else SynthesisUsageDispositionResponse(**usage_disposition.model_dump())
+                else SynthesisUsageDispositionResponse(
+                    **usage_disposition.model_dump(), reservation=reservation
+                )
             ),
             cycle=cycle_response,
             orders=await self._orders_for_cycle(cycle_id),

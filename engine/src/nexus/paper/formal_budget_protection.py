@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.budget import BudgetExhausted
 from nexus.agents.codex_versions import ACTIONABLE_CONFIG_VERSIONS
-from nexus.agents.portfolio_synthesis_contracts import SYNTHESIS_PROMPT_VERSION
+from nexus.agents.portfolio_synthesis_prompts import select_ordinary_synthesis_prompt
 from nexus.audit.service import append_audit_event
 from nexus.paper.candidate_batch import validate_agent_paper_candidate_batch
 from nexus.paper.formal_budget_inventory import Reservation, reservation_usage
@@ -348,14 +348,7 @@ async def apply_protection(
             .order_by(AgentModelConfigRecord.created_at.desc(), AgentModelConfigRecord.id.desc())
             .limit(1)
         )
-    synthesis = await session.scalar(
-        select(AgentPromptVersionRecord).where(
-            AgentPromptVersionRecord.role == "portfolio_decision",
-            AgentPromptVersionRecord.version == SYNTHESIS_PROMPT_VERSION,
-            AgentPromptVersionRecord.release_channel == "active",
-            AgentPromptVersionRecord.created_at <= now,
-        )
-    )
+    synthesis = await select_ordinary_synthesis_prompt(session, as_of=now)
     from nexus.agents.execution_authority import load_frozen_prompts
     from nexus.paper.agent_version_evaluation import load_selected_internal_agent_version
 

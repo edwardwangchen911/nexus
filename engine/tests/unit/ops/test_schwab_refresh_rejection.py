@@ -3,6 +3,7 @@
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pytest
@@ -35,6 +36,323 @@ async def invoke(root, client, force=False):
         refresh_window=timedelta(minutes=5),
         force=force,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["read_timeout", "invalid_success", "save_failed"])
+async def test_unknown_refresh_cannot_submit_same_grant_again(tmp_path, monkeypatch, outcome):
+    path = setup_root(tmp_path)
+    original = path.read_bytes()
+    posts = 0
+
+    def respond(request):
+        nonlocal posts
+        posts += 1
+        if outcome == "read_timeout":
+            raise httpx.ReadTimeout("synthetic reply timeout", request=request)
+        if outcome == "invalid_success":
+            return httpx.Response(200, json={"token_type": "Bearer"})
+        return httpx.Response(
+            200,
+            json={"access_token": "new-access", "token_type": "Bearer", "expires_in": 1800},
+        )
+
+    def save_failed(*_args):
+        raise oauth.SchwabOAuthError("SCHWAB_OAUTH_TOKEN_STORE_INVALID")
+
+    if outcome == "save_failed":
+        monkeypatch.setattr(oauth, "save_schwab_token", save_failed)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        for force in (False, False, True):
+            with pytest.raises(oauth.SchwabOAuthError):
+                await invoke(tmp_path, client, force=force)
+    assert posts == 1
+    assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["before_request", "during_request"])
+async def test_interrupted_refresh_cannot_submit_after_process_restart(tmp_path, interruption):
+    import os
+    import subprocess
+    import sys
+
+    path = setup_root(tmp_path)
+    original = path.read_bytes()
+    code = """import asyncio,os,sys
+from pathlib import Path
+import httpx
+from test_schwab_refresh_rejection import invoke,oauth
+async def main():
+ def interrupted(request):os._exit(47)
+ async def before_request(*args,**kwargs):os._exit(47)
+ if sys.argv[2]=="before_request":oauth.refresh_schwab_access_token=before_request
+ async with httpx.AsyncClient(transport=httpx.MockTransport(interrupted)) as client:
+  await invoke(Path(sys.argv[1]),client)
+asyncio.run(main())"""
+    here = Path(__file__).resolve()
+    root = here.parents[4]
+    pythonpath = os.pathsep.join(
+        map(str, (here.parent, root / "scripts/offline_guard", root / "engine/src"))
+    )
+    stopped = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", code, str(tmp_path), interruption],
+        env={**os.environ, "PYTHONPATH": pythonpath},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert stopped.returncode == 47
+
+    def forbidden(request):
+        pytest.fail("a second POST was attempted after the original process exited")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as client:
+        with pytest.raises(oauth.SchwabOAuthError):
+            await invoke(tmp_path, client)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_successive_confirmed_refreshes_can_retain_refresh_token(tmp_path):
+    setup_root(tmp_path)
+    posts = 0
+
+    def respond(request):
+        nonlocal posts
+        posts += 1
+        return httpx.Response(
+            200,
+            json={
+                "access_token": f"new-access-{posts}",
+                "token_type": "Bearer",
+                "expires_in": 1800,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        first = await invoke(tmp_path, client)
+        second = await oauth.load_or_refresh_schwab_token(
+            tmp_path,
+            client,
+            process_environment={},
+            now=NOW + timedelta(hours=1),
+            refresh_window=timedelta(minutes=5),
+        )
+    assert posts == 2
+    assert first.refresh_token == second.refresh_token
+    assert first.access_token != second.access_token
+    assert oauth.load_schwab_token(tmp_path) == second
+
+
+@pytest.mark.asyncio
+async def test_rewritten_credentials_cannot_clear_unknown_refresh(tmp_path):
+    setup_root(tmp_path)
+
+    def timeout(request):
+        raise httpx.ReadTimeout("synthetic", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(timeout)) as client:
+        with pytest.raises(oauth.SchwabOAuthError, match="REFRESH_REQUEST_FAILED"):
+            await invoke(tmp_path, client)
+    prior = oauth.load_schwab_token(tmp_path)
+    oauth.save_schwab_token(
+        tmp_path,
+        oauth.SchwabOAuthToken(
+            prior.access_token,
+            prior.refresh_token,
+            prior.obtained_at + timedelta(seconds=1),
+            prior.expires_at + timedelta(seconds=1),
+        ),
+    )
+    config = tmp_path / "infra/.env.local"
+    config.write_text(config.read_text().replace("fake-secret", "replacement-secret"))
+
+    def forbidden(request):
+        pytest.fail("unproven credential change permitted a POST")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as client:
+        with pytest.raises(oauth.SchwabOAuthError, match=oauth.REFRESH_OUTCOME_UNKNOWN):
+            await invoke(tmp_path, client, force=True)
+    readiness = oauth.inspect_schwab_token_readiness(tmp_path, now=NOW)
+    assert readiness["remote_authentication"] == "unknown"
+    assert readiness["reason_code"] == oauth.REFRESH_OUTCOME_UNKNOWN
+
+
+@pytest.mark.asyncio
+async def test_exact_saved_successor_can_resolve_lost_save_confirmation(tmp_path, monkeypatch):
+    setup_root(tmp_path)
+    save_token = oauth.save_schwab_token
+
+    def save_and_report_error(root, token):
+        save_token(root, token)
+        raise oauth.SchwabOAuthError("SCHWAB_OAUTH_TOKEN_STORE_INVALID")
+
+    monkeypatch.setattr(oauth, "save_schwab_token", save_and_report_error)
+    calls = 0
+
+    def respond(request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={"access_token": "new-access", "token_type": "Bearer", "expires_in": 1800},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        recovered = await invoke(tmp_path, client)
+        assert (await invoke(tmp_path, client)) == recovered
+    assert calls == 1
+    assert "new-access" == recovered.access_token
+    assert oauth.load_schwab_token(tmp_path) == recovered
+
+
+@pytest.mark.asyncio
+async def test_refresh_intent_confirmation_failure_does_not_send(tmp_path, monkeypatch):
+    token_path = setup_root(tmp_path)
+    sync = oauth._sync_oauth_directory
+
+    def fail_after_replace(directory):
+        if (directory / ".refresh-attempt.json").is_file():
+            raise OSError("synthetic directory sync failure")
+        sync(directory)
+
+    def forbidden(request):
+        pytest.fail("unconfirmed intent permitted a POST")
+
+    monkeypatch.setattr(oauth, "_sync_oauth_directory", fail_after_replace)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden)) as client:
+        with pytest.raises(oauth.SchwabOAuthError, match=oauth.REFRESH_ATTEMPT_STORE_INVALID):
+            await invoke(tmp_path, client)
+        monkeypatch.setattr(oauth, "_sync_oauth_directory", sync)
+        assert (token_path.parent / ".refresh-attempt.json").is_file()
+        with pytest.raises(oauth.SchwabOAuthError, match=oauth.REFRESH_OUTCOME_UNKNOWN):
+            await invoke(tmp_path, client)
+
+
+@pytest.mark.asyncio
+async def test_authorization_waits_for_refresh_and_archives_unknown(tmp_path):
+    from nexus.ops.schwab_market_stream import authorize_schwab
+
+    token_path = setup_root(tmp_path)
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+    browser_opened = asyncio.Event()
+    transport_order = []
+
+    async def respond(request):
+        if b"grant_type=refresh_token" in request.content:
+            transport_order.append("refresh")
+            entered.set()
+            await finish.wait()
+            raise httpx.ReadTimeout("synthetic result unknown", request=request)
+        transport_order.append("authorization")
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "authorized-access",
+                "refresh_token": "replacement-refresh",
+                "token_type": "Bearer",
+                "expires_in": 1800,
+            },
+        )
+
+    def opener(_url):
+        browser_opened.set()
+        return True
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        refresh = asyncio.create_task(invoke(tmp_path, client))
+        await entered.wait()
+        authorize = asyncio.create_task(
+            authorize_schwab(
+                tmp_path,
+                client,
+                opener=opener,
+                callback_reader=lambda _prompt: "https://127.0.0.1/?code=synthetic",
+                now=NOW,
+            )
+        )
+        await browser_opened.wait()
+        assert transport_order == ["refresh"]
+        finish.set()
+        with pytest.raises(oauth.SchwabOAuthError, match="REFRESH_REQUEST_FAILED"):
+            await refresh
+        assert (await authorize)["status"] == "authorized"
+        assert (await invoke(tmp_path, client)).access_token == "authorized-access"
+    assert transport_order == ["refresh", "authorization"]
+    (archive,) = token_path.parent.glob(".refresh-history-*.json")
+    assert json.loads(archive.read_bytes())["resolution"] is None
+
+
+@pytest.mark.asyncio
+async def test_unknown_refresh_uses_only_unexpired_original_access(tmp_path):
+    setup_root(tmp_path)
+    current = oauth.SchwabOAuthToken(
+        "still-valid", "same-refresh", NOW - timedelta(minutes=29), NOW + timedelta(minutes=1)
+    )
+    oauth.save_schwab_token(tmp_path, current)
+    calls = 0
+
+    def timeout(request):
+        nonlocal calls
+        calls += 1
+        raise httpx.ReadTimeout("synthetic", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(timeout)) as client:
+        with pytest.raises(oauth.SchwabOAuthError, match="REFRESH_REQUEST_FAILED"):
+            await invoke(tmp_path, client)
+        assert await invoke(tmp_path, client) == current
+        with pytest.raises(oauth.SchwabOAuthError, match=oauth.REFRESH_OUTCOME_UNKNOWN):
+            await invoke(tmp_path, client, force=True)
+        with pytest.raises(oauth.SchwabOAuthError, match=oauth.REFRESH_OUTCOME_UNKNOWN):
+            await oauth.load_or_refresh_schwab_token(
+                tmp_path,
+                client,
+                process_environment={},
+                now=current.expires_at,
+                refresh_window=timedelta(minutes=5),
+            )
+    assert calls == 1
+    readiness = oauth.inspect_schwab_token_readiness(tmp_path, now=NOW)
+    assert readiness["local_access_token"] == "current"
+    assert readiness["reason_code"] == oauth.REFRESH_OUTCOME_UNKNOWN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_failure", ["response_timeout", "rejection_persistence"])
+async def test_concurrent_force_cannot_repeat_unconfirmed_refresh(
+    tmp_path, monkeypatch, first_failure
+):
+    setup_root(tmp_path)
+    calls = 0
+
+    async def respond(request):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0)
+        if first_failure == "response_timeout":
+            raise httpx.ReadTimeout("synthetic", request=request)
+        return httpx.Response(400, json={"error": "invalid_grant"})
+
+    def rejection_not_confirmed(*_args, **_kwargs):
+        raise oauth.SchwabOAuthError(oauth._REFRESH_REJECTION_STORE_INVALID)
+
+    first_code = "SCHWAB_OAUTH_REFRESH_REQUEST_FAILED"
+    if first_failure == "rejection_persistence":
+        monkeypatch.setattr(oauth, "_save_refresh_rejection", rejection_not_confirmed)
+        first_code = oauth._REFRESH_REJECTION_STORE_INVALID
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        results = await asyncio.gather(
+            invoke(tmp_path, client),
+            invoke(tmp_path, client, force=True),
+            return_exceptions=True,
+        )
+    assert all(isinstance(error, oauth.SchwabOAuthError) for error in results)
+    assert {str(error) for error in results} == {first_code, oauth.REFRESH_OUTCOME_UNKNOWN}
+    assert calls == 1
 
 
 @pytest.mark.asyncio

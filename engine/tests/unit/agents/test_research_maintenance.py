@@ -135,14 +135,18 @@ async def test_manual_claim_preserves_replay_but_cannot_start_preparation(monkey
     from types import SimpleNamespace
 
     from nexus.agents import research_maintenance
-    from nexus.paper import manual_request
+    from nexus.paper import host_probe_state, manual_request
 
     monkeypatch.setattr(research_maintenance, "IMAGE_MAINTENANCE", True)
     row = SimpleNamespace(id=uuid4(), account_id=uuid4())
     view = SimpleNamespace(status=status)
     session = AsyncMock()
     session.get.return_value = session.scalar.return_value = row
-    monkeypatch.setattr(manual_request, "lock_portfolio_account", AsyncMock())
+    session.execute.return_value.one = Mock(return_value=("read committed", "off"))
+    account_lock = AsyncMock()
+    latest_state = AsyncMock(return_value=None)
+    monkeypatch.setattr(host_probe_state, "lock_portfolio_account", account_lock)
+    monkeypatch.setattr(host_probe_state, "latest_probe_state", latest_state)
     monkeypatch.setattr(manual_request, "read_manual_request", AsyncMock(return_value=view))
     if status == "queued":
         with pytest.raises(ValueError, match="RESEARCH_MAINTENANCE"):
@@ -153,7 +157,10 @@ async def test_manual_claim_preserves_replay_but_cannot_start_preparation(monkey
             False,
         )
     session.add.assert_not_called()
-    session.execute.assert_not_called()
+    session.execute.assert_awaited_once()
+    assert str(session.execute.await_args.args[0]).startswith("SELECT current_setting(")
+    account_lock.assert_awaited_once_with(session, row.account_id)
+    latest_state.assert_awaited_once_with(session, row.account_id)
 
 
 @pytest.mark.asyncio

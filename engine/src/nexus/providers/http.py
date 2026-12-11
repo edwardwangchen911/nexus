@@ -49,9 +49,21 @@ class HttpPolicyError(RuntimeError):
         bytes_read_boundary: int | None = None,
         http_status: int | None = None,
         timeout_phase: HttpTimeoutPhase | None = None,
+        response_headers_elapsed_ms: int | None = None,
+        response_bytes_received: int | None = None,
     ) -> None:
         super().__init__(code)
         self.timeout_phase = timeout_phase
+        self.response_headers_elapsed_ms = (
+            response_headers_elapsed_ms
+            if type(response_headers_elapsed_ms) is int and response_headers_elapsed_ms >= 0
+            else None
+        )
+        self.response_bytes_received = (
+            response_bytes_received
+            if type(response_bytes_received) is int and response_bytes_received >= 0
+            else None
+        )
         self.http_status = (
             http_status if type(http_status) is int and 100 <= http_status <= 599 else None
         )
@@ -156,6 +168,8 @@ class FixedOriginHttpClient:
             if remaining <= 0:
                 raise HttpPolicyError("DEADLINE_EXCEEDED")
             timeout_phase: HttpTimeoutPhase | None = "before_response_headers"
+            response: httpx.Response | None = None
+            headers_elapsed_ms: int | None = None
             try:
                 async with asyncio.timeout(remaining):
                     async with self._client.stream(
@@ -179,6 +193,7 @@ class FixedOriginHttpClient:
                             self._log(attempt, status, "status_rejected", started_at)
                             raise HttpPolicyError("STATUS_REJECTED", http_status=status)
                         # HTTPX can close the stream as part of reading its last chunk.
+                        headers_elapsed_ms = max(0, int((self._clock() - started_at) * 1000))
                         timeout_phase = "response_stream"
                         payload = await self._read_bounded(response)
                         timeout_phase = None
@@ -186,21 +201,30 @@ class FixedOriginHttpClient:
                         return payload
             except HttpPolicyError:
                 raise
-            except TimeoutError:
-                raise HttpPolicyError("DEADLINE_EXCEEDED", timeout_phase=timeout_phase) from None
-            except httpx.TransportError as error:
-                self._log(attempt, None, "transport_error", started_at)
-                if attempt == self._policy.max_attempts:
-                    raise HttpPolicyError(
-                        "RETRY_BUDGET_EXHAUSTED",
-                        timeout_phase=timeout_phase
-                        if isinstance(error, httpx.TimeoutException)
-                        else None,
-                    ) from None
-                await self._sleep_bounded(
-                    self._policy.base_backoff_seconds * (2 ** (attempt - 1)),
-                    deadline,
-                )
+            except (TimeoutError, httpx.TransportError) as error:
+                deadline_exceeded = isinstance(error, TimeoutError)
+                if not deadline_exceeded:
+                    self._log(attempt, None, "transport_error", started_at)
+                    if attempt < self._policy.max_attempts:
+                        await self._sleep_bounded(
+                            self._policy.base_backoff_seconds * (2 ** (attempt - 1)),
+                            deadline,
+                        )
+                        continue
+                if not isinstance(error, TimeoutError | httpx.TimeoutException):
+                    timeout_phase = None
+                bytes_received: int | None = None
+                if timeout_phase == "response_stream" and response is not None:
+                    # This is the count before content decoding, even if the body is incomplete.
+                    bytes_received = response.num_bytes_downloaded
+                else:
+                    headers_elapsed_ms = None
+                raise HttpPolicyError(
+                    "DEADLINE_EXCEEDED" if deadline_exceeded else "RETRY_BUDGET_EXHAUSTED",
+                    timeout_phase=timeout_phase,
+                    response_headers_elapsed_ms=headers_elapsed_ms,
+                    response_bytes_received=bytes_received,
+                ) from None
         raise HttpPolicyError("RETRY_BUDGET_EXHAUSTED")
 
     async def aclose(self) -> None:

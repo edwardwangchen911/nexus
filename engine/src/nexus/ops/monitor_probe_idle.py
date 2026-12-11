@@ -148,8 +148,17 @@ async def require_held_disclosure_closed(session: AsyncSession, account: UUID) -
 
 
 async def require_monitor_probe_idle(
-    session: AsyncSession, account: UUID, *, continuation_repo_root: Path | None = None
+    session: AsyncSession,
+    account: UUID,
+    *,
+    continuation_repo_root: Path | None = None,
+    accept_historical_capture_close: bool = False,
 ) -> dict[str, object] | None:
+    acknowledged = None
+    if accept_historical_capture_close:
+        from nexus.paper.sec_capture_close import read_approved_capture_close
+
+        acknowledged = await read_approved_capture_close(session, account, writing=True)
     now = await session.scalar(select(func.clock_timestamp()))
     if not isinstance(now, datetime) or await active_monitor_runs(
         session, account_id=account, now=now
@@ -212,6 +221,8 @@ async def require_monitor_probe_idle(
             raise ValueError(INVALID)
     reviewed: dict[str, str] = {}
     for events in by_disclosure.values():
+        if len(events) == 1 and acknowledged is not None and events[0].id == acknowledged.id:
+            continue
         if len(events) != 2:
             raise ValueError(INVALID)
         claim, terminal = events
