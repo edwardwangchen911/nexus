@@ -86,6 +86,27 @@ describe("durable SEC discovery facts", () => {
     expect(screen.getByText("最近采集回执与最近检查属于不同五分钟时段。")).toBeVisible();
   });
 
+  it.each([
+    [0, "此前留存的原件核验时未发现坏行。"],
+    [2, "此前留存的原件中有 2 行存在问题，受影响记录保持未知。"],
+  ])("labels stale originals when the latest collection failed (%i invalid rows)", (invalidRows, coverageCopy) => {
+    render(<DurableSecDiscovery discovery={{
+      ...view,
+      latest_collection: { scheduled_at: at, claimed_at: at, finished_at: at, status: "failed" },
+      latest_check: {
+        scheduled_at: at, checked_at: at, result: "unknown", coverage: "unknown",
+        interval_start: null, interval_end: null, reason: "source_stale",
+        coverage_details: { unread_history_files: 0, invalid_rows: invalidRows, coverage_start_known: true },
+      },
+    }} />);
+    const collection = within(screen.getByRole("region", { name: "最近 SEC 采集回执" }));
+    const check = within(screen.getByRole("region", { name: "最近公告发现检查" }));
+    expect(collection.getByText("采集失败")).toBeVisible();
+    expect(check.getByText(/此前留存的原件已超过新鲜度要求/)).toBeVisible();
+    expect(check.getByText(coverageCopy)).toBeVisible();
+    expect(check.getByText(/无法确认是否有新公告 · 覆盖范围未知/)).toBeVisible();
+  });
+
   it("does not distinguish equivalent timestamps as separate check periods", () => {
     render(<DurableSecDiscovery discovery={{ ...view, latest_collection: {
       scheduled_at: "2026-11-17T11:00:00+08:00", claimed_at: at, finished_at: at,
