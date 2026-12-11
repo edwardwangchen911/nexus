@@ -70,7 +70,7 @@ async def start_research_only(
     stage, began = "research_handoff_transaction", monotonic_ns()
     try:
         try:
-            async with asyncio.timeout(15), factory.begin() as session:
+            async with asyncio.timeout(29), factory.begin() as session:
                 stage, began = "research_handoff_first_heartbeat", monotonic_ns()
                 await lock_portfolio_account(session, account_id)
                 await upsert_worker_heartbeat(

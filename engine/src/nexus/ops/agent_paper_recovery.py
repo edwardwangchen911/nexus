@@ -567,7 +567,7 @@ async def inspect_recovery_readiness(
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
         stage, started = "database_session", monotonic_ns()
         factory = session_factory(settings)
-        deadline = asyncio.timeout(10)
+        deadline = asyncio.timeout(23)
         async with deadline:
             async with factory() as session, session.begin():
                 synthesis = sealed_monitor.synthesis_hold if sealed_monitor is not None else None

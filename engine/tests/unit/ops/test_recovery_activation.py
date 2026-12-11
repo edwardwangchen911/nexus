@@ -284,7 +284,7 @@ def test_main_preserves_database_exception_when_exit_receipt_fails(tmp_path, mon
     monkeypatch.setattr(loop, "_validate_local_env", lambda *_: env)
     monkeypatch.setattr(
         loop,
-        "load_agent_paper_service_environment",
+        "load_local_host_environment",
         lambda *_a, **_k: {
             "NEXUS_AGENT_PAPER_CYCLE_ENABLED": "true",
             "NEXUS_AGENT_PAPER_ACCOUNT_ID": str(uuid4()),
@@ -374,7 +374,7 @@ def test_main_records_caught_exit_without_granting_recovery(
     monkeypatch.setattr(loop, "_validate_local_env", lambda *_: env)
     monkeypatch.setattr(
         loop,
-        "load_agent_paper_service_environment",
+        "load_local_host_environment",
         lambda *_a, **_k: {
             "NEXUS_AGENT_PAPER_CYCLE_ENABLED": "true",
             "NEXUS_AGENT_PAPER_ACCOUNT_ID": str(uuid4()),
@@ -598,7 +598,7 @@ async def test_readiness_timeout_provenance_in_durable_rejection(
     with pytest.raises(ValueError, match="ACTIVATION_BLOCKED"):
         await guard(settings)
     receipt = json.loads(guard.receipt_path.read_text())
-    assert deadlines == [10]
+    assert deadlines == [23]
     assert receipt["attempt_id"] == attempt
     assert (receipt["phase"], receipt["reason"]) == ("rejected", "PRE_ACTIVATION_REJECTED")
     assert receipt["failed_stage"] == "database_session"
