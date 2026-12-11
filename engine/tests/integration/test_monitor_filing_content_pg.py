@@ -22,7 +22,7 @@ from nexus.persistence.models.runtime import Job
 from sqlalchemy import event, func, select
 
 
-def archive(root, entry, *, extra=False, exhibit_text="", sec_display=False):
+def archive(root, entry, *, extra=False, exhibit_text="", sec_display=False, submission=False):
     root.mkdir(parents=True)
     accession = entry["accession_number"]
     base = f"https://www.sec.gov/Archives/edgar/data/123456/{accession.replace('-', '')}/"
@@ -70,6 +70,18 @@ def archive(root, entry, *, extra=False, exhibit_text="", sec_display=False):
         **{key: body for key, (_, body) in documents.items()},
         accession + "-index.html": inventory,
     }
+    if submission:
+        header = (
+            f"ACCESSION NUMBER: {accession}\nCENTRAL INDEX KEY: 0000123456\n"
+            f"CONFORMED SUBMISSION TYPE: {entry['form']}\n</SEC-HEADER>\n"
+        ).encode()
+        members = [
+            f"<DOCUMENT>\n<TYPE>{kind}\n<SEQUENCE>{sequence}\n<FILENAME>{name}\n<TEXT>\n".encode()
+            + body
+            + b"\n</TEXT>\n</DOCUMENT>\n"
+            for sequence, (name, (kind, body)) in enumerate(documents.items(), 1)
+        ]
+        bodies[accession + ".txt"] = header + b"".join(members)
     for name, body in bodies.items():
         (root / name).write_bytes(body)
         (root / (name + ".receipt.json")).write_text(

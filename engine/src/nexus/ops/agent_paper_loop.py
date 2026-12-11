@@ -849,6 +849,8 @@ def agent_paper_service_preflight(
     if authentication.get("reason_code") in {
         "SCHWAB_OAUTH_REFRESH_PREVIOUSLY_REJECTED",
         "SCHWAB_OAUTH_REFRESH_REJECTION_STORE_INVALID",
+        "SCHWAB_OAUTH_REFRESH_OUTCOME_UNKNOWN",
+        "SCHWAB_OAUTH_REFRESH_ATTEMPT_STORE_INVALID",
     }:
         optional_codes.append(str(authentication["reason_code"]))
     if not _agent_paper_output_directory_valid(repo_root):
@@ -3272,7 +3274,11 @@ async def run_local_agent_paper_loop(
                                 recovery_guard, "verify_monitor_synthesis_ancestry", None
                             )
                         }
-                        if replacement is not None and replacement.synthesis_ancestry is not None
+                        if replacement is not None
+                        and (
+                            replacement.synthesis_ancestry is not None
+                            or replacement.sealed_monitor_exit
+                        )
                         else {}
                     ),
                     started_at=started_at,

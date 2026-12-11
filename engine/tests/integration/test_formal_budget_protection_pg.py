@@ -29,7 +29,9 @@ def controlled_clock(session, monkeypatch, now):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damage", [None, "context", "synthesis", "nonterminal_usage"])
+@pytest.mark.parametrize(
+    "damage", [None, "context", "synthesis", "nonterminal_usage", "prompt_rollover"]
+)
 async def test_normal_three_research_and_full_synthesis_convert_their_own_f_once(
     migrated_database_url,
     monkeypatch,
@@ -92,12 +94,35 @@ async def test_normal_three_research_and_full_synthesis_convert_their_own_f_once
             now=now.replace(hour=13, minute=0),
         )
         applied.append(binding.id)
+        if damage == "prompt_rollover":
+            from nexus.agents import portfolio_synthesis_prompts
+
+            new_version = portfolio_synthesis_prompts.GUIDED_SYNTHESIS_PROMPT_VERSION
+            monkeypatch.setattr(
+                portfolio_synthesis_prompts, "DEFAULT_SYNTHESIS_PROMPT_VERSION", new_version
+            )
+            later_content = "A newly registered version for work without an existing ticket."
+            row = AgentPromptVersionRecord(
+                role="portfolio_decision",
+                version=new_version,
+                content=later_content,
+                content_hash="0" * 64,
+                created_at=now.replace(hour=13, minute=30),
+            )
+            original_add(session, row)
+            await session.flush()
+            await seed_module.fixture_synthesis_prompt_publication(session, row, row.created_at)
+            with pytest.raises(ValueError, match="PORTFOLIO_SYNTHESIS_PROMPT_INVALID"):
+                await portfolio_synthesis_prompts.select_ordinary_synthesis_prompt(
+                    session, as_of=now
+                )
         await reserve_schwab_agent_paper_trigger(
             session,
             account_id=kwargs["authority"].account_id,
             candidate_batch_id=kwargs["candidate_batch_id"],
             client_idempotency_key="protected-normal",
             now=now,
+            require_synthesis_prompt=True,
         )
         with pytest.raises(ValueError, match="FORMAL_BUDGET_SLOT_ALREADY_CLAIMED"):
             await apply_protection(
@@ -184,7 +209,12 @@ async def test_normal_three_research_and_full_synthesis_convert_their_own_f_once
             assert demand.future_usd == 0
             assert admitted.run.cycle_id == args["cycle_id"]
             assert len(tuple(await session.scalars(select(AgentDailyBudgetReservationRecord)))) == 3
-            if damage is not None:
+            if damage == "prompt_rollover":
+                assert (
+                    admitted.run.frozen_input["prompt_version"]
+                    == "portfolio-management-synthesis-v1"
+                )
+            elif damage is not None:
                 if damage == "synthesis":
                     table = "agent_portfolio_synthesis_runs"
                     mutation = (

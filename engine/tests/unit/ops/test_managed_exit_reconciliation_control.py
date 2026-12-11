@@ -1,6 +1,7 @@
 """Explicit exit reconciliation never changes an old activation or starts work."""
 
 import json
+import os
 import runpy
 import shutil
 import subprocess
@@ -1189,3 +1190,243 @@ def test_unconfirmed_receipt_write_blocks_reconciliation_and_consumption(tmp_pat
     assert _invoke(root, env, action).returncode != 0
     assert starts(root) == []
     assert marker.exists() and receipt_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("pid_matches", [True, False])
+def test_archived_sealed_exit_carries_seal_only_for_proven_stop_instance(tmp_path, pid_matches):
+    source = Path(__file__).resolve().parents[4]
+    helper = runpy.run_path(str(source / "scripts/macos/agent-paper-reconciliation.py"))
+    archive = helper["archived_sealed_exit_monitor_seal"]
+    attempt = {
+        "id": str(UUID(int=1)),
+        "generation": str(UUID(int=2)),
+        "boot": str(UUID(int=3)),
+        "revision": "a" * 40,
+    }
+    seal = "b" * 64
+    archive.__globals__["_archived_monitor_proof"] = lambda *_: (
+        {"version": 8, "monitor_sealed_exit": {"seal": seal}},
+        "c" * 64,
+    )
+    directory = tmp_path / ".secrets/nexus-agent-paper"
+    directory.mkdir(parents=True, mode=0o700)
+    path = directory / f"recovery-activation-{attempt['id']}.json"
+    helper["_publish"](
+        path,
+        {
+            "version": 1,
+            "attempt_id": attempt["id"],
+            "generation": attempt["generation"],
+            "boot": attempt["boot"],
+            "revision": attempt["revision"],
+            "phase": "exited",
+            "reason": "stop_requested",
+            "pid": 1000,
+            "process_started": "original-process",
+        },
+    )
+    instance = {"pid": 1000 if pid_matches else 1001, "started": "original-process"}
+    if pid_matches:
+        assert archive(tmp_path, {"instance": instance}, attempt, attempt["boot"]) == seal
+    else:
+        with pytest.raises(ValueError, match="BINDING_CHANGED"):
+            archive(tmp_path, {"instance": instance}, attempt, attempt["boot"])
+    with pytest.raises(ValueError, match="BINDING_CHANGED"):
+        helper["_verify_monitor_activation_instance"](tmp_path, attempt, instance)
+
+
+def _build_sealed_exit_history(tmp_path):
+    script = Path(__file__).resolve().parents[4] / "scripts/macos/agent-paper-reconciliation.py"
+    helper = runpy.run_path(str(script))
+    directory = tmp_path / ".secrets/nexus-agent-paper"
+    directory.mkdir(parents=True, mode=0o700)
+    boot = str(UUID(int=30))
+    revision = "a" * 40
+    seal = "b" * 64
+    scope = {
+        "root": str(tmp_path),
+        "env_file": str(tmp_path / "service.env"),
+        "project": "nexus-fosun-live",
+        "boot": boot,
+        "revision": revision,
+        "config_hash": "c" * 64,
+        "schema": CURRENT_MIGRATION_HEAD,
+    }
+    first = {
+        "id": str(UUID(int=1)),
+        "generation": str(UUID(int=20)),
+        "boot": boot,
+        "revision": revision,
+        "runtime_mode": "monitor_only",
+        "clean_monitor_seal": seal,
+        "clean_monitor_stop": "d" * 64,
+        "clean_monitor_stop_hold": "e" * 64,
+    }
+    source = first
+    owner = {"pid": 1001, "started": "fixture instance 1"}
+    history = []
+    attempts = [first]
+    state = dict(scope)
+    for index in range(1, 4):
+        at = 100.0 * index
+        receipt = directory / f"recovery-activation-{source['id']}.json"
+        helper["_publish"](
+            receipt,
+            {
+                "version": 1,
+                "attempt_id": source["id"],
+                "generation": source["generation"],
+                "boot": boot,
+                "revision": revision,
+                "phase": "exited",
+                "reason": "unclassified",
+                "pid": owner["pid"],
+                "process_started": owner["started"],
+            },
+        )
+        os.utime(receipt, (at, at))
+        persisted = {"exit_at": at, "seal": seal}
+        if index != 1:
+            persisted = helper["sealed_exit_successor"](tmp_path, state, source, at)
+            assert persisted is not None and persisted["seal"] == seal
+        capture = {
+            "producer": {
+                **scope,
+                "active_attempt": source,
+                "instance": owner,
+                "receipt_sha256": helper["_read"](receipt)[1],
+            },
+            "exit_code": 1,
+            "reconciliation_revision": revision,
+        }
+        proof = {
+            "version": 8 if index == 1 else 9,
+            "capture": capture,
+            "observed_readiness": {
+                "status": "monitor_only",
+                "paid_dispatch_ready": False,
+                "migration_head": CURRENT_MIGRATION_HEAD,
+                "blocking_codes": [],
+                "execution_locked": True,
+                "external_requests": 0,
+            },
+            "monitor_only_origin": "f" * 64,
+            "monitor_sealed_exit": persisted,
+            "historical_effects": "not_determined",
+            "business_disposition": "unchanged",
+            "execution_locked": True,
+            "replay_authorized": False,
+        }
+        assert helper["_target"](proof) is None
+        path = helper["_proof_path"](tmp_path, source["id"])
+        helper["_publish"](path, proof)
+        original = source
+        _, digest = helper["_read"](path)
+        source = {
+            "id": str(UUID(int=index + 1)),
+            "generation": str(UUID(int=20 + index)),
+            "boot": boot,
+            "revision": revision,
+            "runtime_mode": "monitor_only",
+            "old_instance": owner,
+            "exit_reconciliation_sha256": digest,
+        }
+        owner = {"pid": 1001 + index, "started": f"fixture instance {index + 1}"}
+        history.append(
+            {
+                "attempt_id": original["id"],
+                "consumed_by": source["id"],
+                "evidence_sha256": digest,
+                "archive_reason": "SUCCESSOR_ACTIVATED",
+                "consumer_attempt": source,
+                "confirmed_instance": owner,
+                "enable_generation": source["generation"],
+                "archived_at": at + 5,
+            }
+        )
+        attempts.append(source)
+        state = {
+            **scope,
+            "active_attempt": source,
+            "instance": owner,
+            "attempts": attempts,
+            "exit_reconciliation_history": history,
+        }
+    return helper, state, directory, seal
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "missing_intermediate",
+        "fork",
+        "changed_digest",
+        "wrong_consumer",
+        "wrong_current_pid",
+        "late_prior_exit",
+        "late_consumption",
+        "missing_root",
+        "cyclic_source",
+    ],
+)
+def test_sealed_exit_successor_checks_each_ancestor_and_preserves_clean_stop(tmp_path, fault):
+    helper, state, directory, seal = _build_sealed_exit_history(tmp_path)
+    history = state["exit_reconciliation_history"]
+    current = state["active_attempt"]
+    owner = state["instance"]
+    if fault == "missing_intermediate":
+        helper["_proof_path"](tmp_path, history[1]["attempt_id"]).unlink()
+    elif fault == "missing_root":
+        helper["_proof_path"](tmp_path, history[0]["attempt_id"]).unlink()
+    elif fault == "fork":
+        history.append({**history[1], "consumed_by": str(UUID(int=40))})
+    elif fault == "changed_digest":
+        history[1]["evidence_sha256"] = "f" * 64
+    elif fault == "wrong_consumer":
+        history[1]["consumer_attempt"] = history[0]["consumer_attempt"]
+    elif fault == "late_prior_exit":
+        old = directory / f"recovery-activation-{history[1]['attempt_id']}.json"
+        os.utime(old, (399.0, 399.0))
+    elif fault == "late_consumption":
+        history[1]["archived_at"] = 450.0
+    elif fault == "cyclic_source":
+        history[-1]["attempt_id"] = current["id"]
+    receipt = directory / f"recovery-activation-{current['id']}.json"
+    instance_receipt = {
+        "version": 1,
+        "attempt_id": current["id"],
+        "generation": current["generation"],
+        "boot": current["boot"],
+        "revision": current["revision"],
+        "phase": "exited",
+        "reason": "unclassified",
+        "pid": owner["pid"],
+        "process_started": owner["started"],
+    }
+    if fault == "wrong_current_pid":
+        instance_receipt["pid"] += 1
+    helper["_publish"](receipt, instance_receipt)
+    successor = helper["sealed_exit_successor"]
+    if fault:
+        with pytest.raises((OSError, ValueError)):
+            successor(tmp_path, state, current, 400.0)
+        return
+
+    assert successor(tmp_path, state, current, 400.0) == {
+        "exit_at": 400.0,
+        "seal": seal,
+        "first_activation": history[0]["consumed_by"],
+        "root_attempt": history[0]["attempt_id"],
+        "root_digest": history[0]["evidence_sha256"],
+        "parent_attempt": history[-1]["attempt_id"],
+        "parent_digest": history[-1]["evidence_sha256"],
+    }
+    receipt.unlink()
+    helper["_publish"](receipt, {**instance_receipt, "reason": "stop_requested"})
+    assert (
+        helper["archived_sealed_exit_monitor_seal"](tmp_path, state, current, current["boot"])
+        == seal
+    )
+    with pytest.raises(ValueError, match="BINDING_CHANGED"):
+        successor(tmp_path, state, current, 400.0)

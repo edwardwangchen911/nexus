@@ -454,7 +454,7 @@ class RecoveryActivation:
                     stage, started = "activation_receipt", monotonic_ns()
                     self._save("activated", "READY")
                     self.monitor_replacement = replacement
-                    if origin is not None and len(origin) == 4:
+                    if origin is not None and len(origin) in {4, 5, 6}:
                         self._monitor_synthesis_origin = origin
                     stage, started = "control_unlock", monotonic_ns()
             except (OSError, RuntimeError, ValueError) as error:

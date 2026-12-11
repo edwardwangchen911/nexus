@@ -830,6 +830,10 @@ async def admit_manual_request(
             raise ValueError("MANUAL_IDEMPOTENCY_CONFLICT")
         # Read historical receipt before validating today's model/batch/availability.
         return await read_manual_request(session, existing)
+    if contract_version == 5:
+        from nexus.paper.budgeted_single_sol import require_shared_sol_schema
+
+        await require_shared_sol_schema(session)
     from nexus.agents.research_maintenance import require_research_open
 
     require_research_open()

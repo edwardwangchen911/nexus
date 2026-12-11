@@ -131,21 +131,28 @@ def _document_inventory(
         parser.tables != 1
         or parser.depth
         or parser.parts is not None
-        or not 1 <= len(parser.rows) <= MAX_DOCUMENTS + 1
+        or not 1 <= len(parser.rows) <= MAX_DOCUMENTS + 2
     ):
         raise ValueError("SEC_MONITOR_INVENTORY_INVALID")
     result, sequences = [], []
-    for position, row in enumerate(parser.rows):
+    summaries = (
+        ("Complete submission text file", ".txt"),
+        ("Complete submission files archive", ".zip"),
+    )
+    summary_count = 0
+    for row in parser.rows:
         if len(row) != 5 or not row[4][0].isdigit() or len(row[2][1]) != 1 or len(row[2][2]) != 1:
             raise ValueError("SEC_MONITOR_INVENTORY_INVALID")
         filename, links, kind = row[2][2][0], row[2][1], row[3][0]
         if not row[0][0]:
-            # SEC's final aggregate row is not a separately sequenced exhibit.
-            # Keep it in the immutable original inventory; reject every other blank row.
-            summary = entry.accession_number + ".txt"
+            # SEC can list the full submission and then its ZIP after the exhibits.
+            # Keep both links in the original inventory; neither is an exhibit.
+            if summary_count >= len(summaries):
+                raise ValueError("SEC_MONITOR_INVENTORY_INVALID")
+            description, suffix = summaries[summary_count]
+            summary = entry.accession_number + suffix
             if (
-                position != len(parser.rows) - 1
-                or row[1][0] != "Complete submission text file"
+                row[1][0] != description
                 or kind
                 or filename != summary
                 or row[2][0] != summary
@@ -155,8 +162,9 @@ def _document_inventory(
                 or int(row[4][0]) <= 0
             ):
                 raise ValueError("SEC_MONITOR_INVENTORY_INVALID")
+            summary_count += 1
             continue
-        if not row[0][0].isdigit():
+        if summary_count or not row[0][0].isdigit():
             raise ValueError("SEC_MONITOR_INVENTORY_INVALID")
         inline = links[0].startswith("/ix?doc=")
         if row[2][0] != filename and not (inline and row[2][0] == filename + " iXBRL"):

@@ -4,11 +4,13 @@ import shutil
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from hashlib import sha256
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import pytest
 from integration.test_monitor_disclosure_refresh_pg import settings_for_import, setup
+from nexus.api.routes.research import get_research_run
 from nexus.jobs.models import QueueName, job_input_hash
 from nexus.jobs.repository import upsert_worker_heartbeat
 from nexus.monitoring import durable_sec_host, durable_sec_storage
@@ -185,6 +187,19 @@ async def test_sec_permit_visibility_identity_revocation_and_new_hold(
                 raise RuntimeError("rollback without permission")
         async with factory() as observer:
             assert await read_active_permit(observer, rule_id=rule.id) is None
+
+        async def view_permission(session, header):
+            response = await get_research_run(
+                run_id=pointer.source_run_id,
+                actor=SimpleNamespace(request_id=uuid4()),
+                session=session,
+                sec_notice_permit_view=header,
+            )
+            return json.loads(response.body)["data"]["durable_disclosure"]
+
+        async with factory() as observer:
+            assert "notice_permit" not in await view_permission(observer, None)
+            assert (await view_permission(observer, "1"))["notice_permit"] == {"expires_at": None}
         permit_id = uuid4()
         async with factory.begin() as writer:
             issued = await issue_permit(writer, operation_id=permit_id, **scope)
@@ -201,6 +216,9 @@ async def test_sec_permit_visibility_identity_revocation_and_new_hold(
                     writer, operation_id=permit_id, **(scope | {"consumer_digest": "d" * 64})
                 )
             assert (await read_active_permit(writer, rule_id=rule.id)).id == permit_id
+            permit_view = (await view_permission(writer, "1"))["notice_permit"]
+            assert set(permit_view) == {"expires_at"}
+            assert permit_view["expires_at"] == issued.expires_at.isoformat().replace("+00:00", "Z")
 
         revocation_id = uuid4()
         async with factory.begin() as writer:
@@ -208,6 +226,7 @@ async def test_sec_permit_visibility_identity_revocation_and_new_hold(
         async with factory.begin() as writer:
             assert await read_active_permit(writer, rule_id=rule.id) is None
             await revoke_permit(writer, permit_id=permit_id, operation_id=revocation_id)
+            assert (await view_permission(writer, "1"))["notice_permit"] == {"expires_at": None}
 
         class LoseIssueCommitAcknowledgment:
             kw = factory.kw
