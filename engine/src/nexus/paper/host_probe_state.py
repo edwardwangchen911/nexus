@@ -140,6 +140,7 @@ class MonitorSynthesisAncestry(NamedTuple):
     parent_origin: str
     parent_source: UUID
     root_exit_hash: str | None = None
+    clean_source: dict[str, object] | None = None
 
 
 class MonitorCleanSynthesis(NamedTuple):
@@ -633,6 +634,26 @@ async def inspect_monitor_synthesis_successor(
     direct_origin: str,
     exited_at: datetime,
 ) -> tuple[str, str, "MonitorSynthesisHold"]:
+    if ancestry.clean_source is not None:
+        from nexus.paper.clean_synthesis import inspect_clean_lineage
+
+        source = ancestry.clean_source
+        parent = source.get("next_parent")
+        if not isinstance(parent, dict):
+            raise ValueError(INVALID)
+        result = await inspect_clean_lineage(
+            session,
+            account_id=account_id,
+            lineage=MonitorCleanSynthesis(ancestry._replace(clean_source=None), source),
+            attempt=attempt,
+            worker=worker,
+            source_schema=source_schema,
+            exited_at=exited_at,
+            direct_origin=direct_origin,
+            clean_stop=None,
+            abnormal_exit_hash=str(parent["source_receipt"]),
+        )
+        return result[0], result[1], result[2]
     root_state = await _archived_probe_state(session, account_id, ancestry.root_worker)
     beat = await session.scalar(
         select(WorkerHeartbeat)
@@ -1269,7 +1290,7 @@ async def _publish_monitor_only_start(
     if replacement is not None and replacement.sealed_monitor_exit:
         assert replacement.sealed_history is not None and verify_synthesis_ancestry is not None
         await verify_synthesis_ancestry()
-    if clean_lineage is not None:
+    if clean_lineage is not None or (ancestry is not None and ancestry.clean_source is not None):
         if verify_synthesis_ancestry is None:
             raise ValueError(INVALID)
         await verify_synthesis_ancestry()

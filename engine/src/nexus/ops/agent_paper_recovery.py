@@ -188,6 +188,9 @@ def resolve_monitor_synthesis_ancestry(
 ) -> MonitorSynthesisAncestry:
     from nexus.ops.agent_paper_loop import agent_paper_host_identity
 
+    clean_source = synthesis_ancestry.get("clean_source")
+    if clean_source is not None and not isinstance(clean_source, dict):
+        raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
     original = synthesis_ancestry["root_attempt"]
     root_at = synthesis_ancestry["root_exited_at"]
     if not isinstance(original, dict) or type(root_at) is not float:
@@ -212,6 +215,7 @@ def resolve_monitor_synthesis_ancestry(
         str(synthesis_ancestry["root_exit_hash"])
         if synthesis_ancestry.get("root_exit_hash") is not None
         else None,
+        clean_source,
     )
 
 
@@ -307,7 +311,12 @@ async def inspect_monitor_replacement(
         else None
     )
     try:
-        async with asyncio.timeout(5), factory.begin() as session, AsyncExitStack() as sources:
+        timeout_seconds = 15 if ancestry is not None or clean_lineage is not None else 5
+        async with (
+            asyncio.timeout(timeout_seconds),
+            factory.begin() as session,
+            AsyncExitStack() as sources,
+        ):
             await session.execute(
                 text(
                     "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
@@ -408,7 +417,11 @@ async def inspect_monitor_replacement(
                     len(events) != 1
                     or (
                         clean_lineage is None
-                        and (ancestry is None or events[0].action == _CLEAN_SYNTHESIS_AUDIT)
+                        and (
+                            ancestry is None
+                            or events[0].action == _CLEAN_SYNTHESIS_AUDIT
+                            and ancestry.clean_source is None
+                        )
                     )
                 ):
                     raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
@@ -567,7 +580,7 @@ async def inspect_recovery_readiness(
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
         stage, started = "database_session", monotonic_ns()
         factory = session_factory(settings)
-        deadline = asyncio.timeout(10)
+        deadline = asyncio.timeout(23)
         async with deadline:
             async with factory() as session, session.begin():
                 synthesis = sealed_monitor.synthesis_hold if sealed_monitor is not None else None
