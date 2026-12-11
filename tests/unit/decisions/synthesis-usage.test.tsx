@@ -20,6 +20,18 @@ describe("historical synthesis usage disposition", () => {
     expect(notice).not.toHaveTextContent(/用量为零|恢复成功|新周期已获准/);
   });
 
+  it("shows the preserved reservation separately from the unknown charge", () => {
+    const detail = structuredClone(synthesisUsageDetail);
+    Object.assign(detail.synthesis_usage_disposition!, {
+      reservation: { reserved_usd: "2.121920000000", business_date: "2026-12-08" },
+    });
+    render(<PortfolioDecisionDetail detail={detail} />);
+    const notice = screen.getByRole("note", { name: "组合用量历史处置" });
+    expect(notice).toHaveTextContent("原预留 USD 2.12192");
+    expect(notice).toHaveTextContent("UTC 账日 2026-12-08");
+    expect(notice).not.toHaveTextContent("已结算");
+  });
+
   it("does not invent a disposition for existing historical detail", () => {
     const detail = structuredClone(synthesisUsageDetail);
     delete detail.synthesis_usage_disposition;
