@@ -4,8 +4,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from re import fullmatch
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import Select, exists, func, select, text
+from sqlalchemy import Select, and_, exists, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -20,6 +21,10 @@ from nexus.paper.host_probe_state import (
     MonitorOnlyState,
     latest_probe_state,
     require_bark_sec_host_send,
+)
+from nexus.persistence.models.backtest import (
+    ExchangeCalendarAuthorityRecord,
+    ExchangeCalendarSessionRecord,
 )
 from nexus.persistence.models.runtime import IdempotencyRecord, OutboxEvent
 from nexus.persistence.models.sec_monitor import (
@@ -109,10 +114,58 @@ def _hold_digest(holds: dict[UUID, str]) -> str:
     return job_input_hash({str(key): value for key, value in holds.items()})
 
 
+def permit_live_at(expires_at: datetime | None, at: datetime) -> bool:
+    return expires_at is None or at < expires_at
+
+
+def _permit_unexpired() -> ColumnElement[bool]:
+    return or_(
+        BarkSecNoticePermit.expires_at.is_(None),
+        BarkSecNoticePermit.expires_at > func.pg_catalog.clock_timestamp(),
+    )
+
+
+async def notice_deadline(
+    session: AsyncSession, first_seen_at: datetime, permit: BarkSecNoticePermit
+) -> tuple[UUID, datetime] | None:
+    # Select only evidence already available at the original discovery time.
+    # Once bound, senders read this immutable deadline, never the latest calendar.
+    local_date = require_utc(first_seen_at).astimezone(ZoneInfo("America/New_York")).date()
+    authority = await session.scalar(
+        select(ExchangeCalendarAuthorityRecord)
+        .where(
+            ExchangeCalendarAuthorityRecord.exchange == "XNYS",
+            ExchangeCalendarAuthorityRecord.completeness_status == "complete",
+            ExchangeCalendarAuthorityRecord.range_start <= local_date,
+            ExchangeCalendarAuthorityRecord.range_end >= local_date,
+            ExchangeCalendarAuthorityRecord.published_at <= first_seen_at,
+            ExchangeCalendarAuthorityRecord.created_at <= first_seen_at,
+        )
+        .order_by(
+            ExchangeCalendarAuthorityRecord.published_at.desc(),
+            ExchangeCalendarAuthorityRecord.id.desc(),
+        )
+        .limit(1)
+    )
+    if authority is None:
+        return None
+    calendar = await session.get(ExchangeCalendarSessionRecord, (authority.id, local_date))
+    if (
+        calendar is None
+        or calendar.created_at > first_seen_at
+        or not calendar.market_open_at <= first_seen_at < calendar.market_close_at
+    ):
+        return None
+    deadline = calendar.market_close_at
+    if permit.expires_at is not None:
+        deadline = min(deadline, permit.expires_at)
+    return calendar.calendar_authority_id, deadline
+
+
 def _live_permits(rule_id: UUID) -> Select[tuple[BarkSecNoticePermit]]:
     return select(BarkSecNoticePermit).where(
         BarkSecNoticePermit.rule_id == rule_id,
-        BarkSecNoticePermit.expires_at > func.pg_catalog.clock_timestamp(),
+        _permit_unexpired(),
         ~exists().where(BarkSecNoticeRevocation.permit_id == BarkSecNoticePermit.id),
     )
 
@@ -138,6 +191,14 @@ async def read_active_permit(session: AsyncSession, *, rule_id: UUID) -> BarkSec
     rule = await session.get(SecMonitorRule, permit.rule_id)
     if rule is None:
         return None
+    state = await session.scalar(
+        select(SecMonitorRuleState)
+        .where(SecMonitorRuleState.rule_id == rule.id)
+        .order_by(SecMonitorRuleState.sequence.desc())
+        .limit(1)
+    )
+    if state is None or state.state != "active" or state.effective_at > permit.effective_at:
+        return None
     try:
         digest = _hold_digest(await _holds(session, rule.account_id))
     except ValueError:
@@ -151,9 +212,24 @@ def prospective_notice_condition(consumer: BarkSecConsumer) -> ColumnElement[boo
         .join(BarkSecNoticePermit, BarkSecNoticePermit.id == BarkSecNoticeBinding.permit_id)
         .where(
             BarkSecNoticeBinding.outbox_id == OutboxEvent.id,
+            or_(
+                and_(
+                    BarkSecNoticeBinding.calendar_authority_id.is_not(None),
+                    BarkSecNoticeBinding.delivery_expires_at > func.pg_catalog.clock_timestamp(),
+                ),
+                and_(
+                    BarkSecNoticeBinding.delivery_expires_at.is_(None),
+                    BarkSecNoticeBinding.calendar_authority_id.is_(None),
+                    BarkSecNoticePermit.expires_at.is_not(None),
+                ),
+            ),
+            ~exists().where(
+                SecMonitorRuleState.rule_id == BarkSecNoticePermit.rule_id,
+                SecMonitorRuleState.effective_at > BarkSecNoticePermit.created_at,
+            ),
             BarkSecNoticePermit.consumer_digest == consumer.consumer_digest,
             BarkSecNoticePermit.recipient_digest == consumer.recipient_digest,
-            BarkSecNoticePermit.expires_at > func.pg_catalog.clock_timestamp(),
+            _permit_unexpired(),
             ~exists().where(BarkSecNoticeRevocation.permit_id == BarkSecNoticePermit.id),
         )
         .correlate(OutboxEvent)
@@ -175,7 +251,9 @@ async def enable_observation_notices(
     permit = await session.get(BarkSecNoticePermit, permit_id)
     if permit is None or await read_active_permit(session, rule_id=permit.rule_id) != permit:
         raise ValueError(SCOPE_INVALID)
-    if not await _clock(session) + timedelta(seconds=30) <= effective_at < permit.expires_at:
+    if await _clock(session) + timedelta(seconds=30) > effective_at or not permit_live_at(
+        permit.expires_at, effective_at
+    ):
         raise ValueError(SCOPE_INVALID)
     enabled = BarkSecObservationEnable(permit_id=permit.id, effective_at=effective_at)
     session.add(enabled)
@@ -195,7 +273,7 @@ async def read_observation_enable(
             .where(
                 BarkSecNoticePermit.rule_id == rule_id,
                 BarkSecObservationEnable.effective_at < func.pg_catalog.transaction_timestamp(),
-                BarkSecNoticePermit.expires_at > func.pg_catalog.clock_timestamp(),
+                _permit_unexpired(),
                 ~exists().where(BarkSecNoticeRevocation.permit_id == BarkSecNoticePermit.id),
             )
             .limit(2)
@@ -211,6 +289,7 @@ async def stage_observation_notice(
     check: SecDiscoveryCheck,
     enable: BarkSecObservationEnable,
     outbox_id: UUID,
+    delivery_deadline: tuple[UUID, datetime] | None = None,
 ) -> bool:
     """Stage the origin proof before the original claim/outbox/binding are inserted."""
     if session.in_nested_transaction() or discovery.observation_receipt_id is None:
@@ -235,8 +314,10 @@ async def stage_observation_notice(
         or not max(rule.effective_at, permit.effective_at, enable.effective_at)
         < entry.accepted_at
         <= discovery.first_seen_at
-        or await _clock(session) >= permit.expires_at
+        or not permit_live_at(permit.expires_at, await _clock(session))
     ):
+        return False
+    if delivery_deadline is None or await _clock(session) >= delivery_deadline[1]:
         return False
     session.add(
         BarkSecObservationNotice(
@@ -253,7 +334,7 @@ async def stage_observation_notice(
 
 async def require_prospective_sec_notice(
     session: AsyncSession, outbox: OutboxEvent, consumer: BarkSecConsumer
-) -> None:
+) -> datetime:
     """Verify the original prospective binding while the caller holds the send fence."""
     if (outbox.event_type, outbox.schema_version) != DURABLE_SEC_EVENT:
         raise HostSendBlocked(SCOPE_INVALID)
@@ -294,7 +375,8 @@ async def require_prospective_sec_notice(
         or notice.discovered_at != original.first_seen_at
         or outbox.created_at != original.first_seen_at
         or not permit.effective_at < entry.accepted_at <= original.first_seen_at
-        or not original.first_seen_at <= binding.created_at < permit.expires_at
+        or original.first_seen_at > binding.created_at
+        or not permit_live_at(permit.expires_at, binding.created_at)
     ):
         raise HostSendBlocked(SCOPE_INVALID)
     monitor_operation_id = None
@@ -315,8 +397,15 @@ async def require_prospective_sec_notice(
     await require_bark_sec_host_send(
         session, original.account_id, monitor_operation_id=monitor_operation_id
     )
-    if await _clock(session) >= permit.expires_at:
+    deadline = binding.delivery_expires_at
+    if (deadline is None) != (binding.calendar_authority_id is None):
         raise HostSendBlocked(SCOPE_INVALID)
+    if deadline is None and binding.calendar_authority_id is None:
+        deadline = permit.expires_at  # Only pre-migration finite bindings.
+    now = await _clock(session)
+    if deadline is None or now >= deadline or not permit_live_at(permit.expires_at, now):
+        raise HostSendBlocked(SCOPE_INVALID)
+    return min(deadline, permit.expires_at) if permit.expires_at is not None else deadline
 
 
 async def bind_prospective_notice(
@@ -338,7 +427,7 @@ async def bind_prospective_notice(
     ):
         return
     now = await _clock(session)
-    if not discovery.first_seen_at <= now < candidate.expires_at:
+    if discovery.first_seen_at > now or not permit_live_at(candidate.expires_at, now):
         return
     # Discovery already holds its normal rule lock. Never wait on a permission change.
     if (
@@ -352,22 +441,42 @@ async def bind_prospective_notice(
     permit = await read_active_permit(session, rule_id=discovery.rule_id)
     if permit is None or permit.id != candidate.id:
         return
+    deadline = await notice_deadline(session, discovery.first_seen_at, permit)
+    now = await _clock(session)
+    if deadline is None or now >= deadline[1]:
+        return
     session.add(
         BarkSecNoticeBinding(
-            outbox_id=outbox_id, discovery_id=discovery.id, permit_id=permit.id, created_at=now
+            outbox_id=outbox_id,
+            discovery_id=discovery.id,
+            permit_id=permit.id,
+            created_at=now,
+            calendar_authority_id=deadline[0],
+            delivery_expires_at=deadline[1],
         )
     )
     await session.flush()
 
 
 async def bind_observation_notice(
-    session: AsyncSession, discovery_id: UUID, outbox_id: UUID
+    session: AsyncSession,
+    discovery_id: UUID,
+    outbox_id: UUID,
+    *,
+    delivery_deadline: tuple[UUID, datetime] | None,
 ) -> None:
     proof = await session.get(BarkSecObservationNotice, discovery_id)
     if proof is None or proof.outbox_id != outbox_id:
         raise ValueError(SCOPE_INVALID)
+    deadline = delivery_deadline
+    if deadline is None:
+        raise ValueError(SCOPE_INVALID)
+    # The observation proof may have crossed close while being persisted. Keep
+    # its already-expired deadline; neither claim nor final send can use it.
     session.add(
         BarkSecNoticeBinding(
+            calendar_authority_id=deadline[0],
+            delivery_expires_at=deadline[1],
             outbox_id=outbox_id,
             discovery_id=discovery_id,
             permit_id=proof.permit_id,
@@ -386,7 +495,7 @@ async def issue_permit(
     recipient_digest: str,
     consumer_digest: str,
     covered_hold_ids: tuple[UUID, ...],
-    expires_at: datetime,
+    expires_at: datetime | None,
 ) -> BarkSecNoticePermit:
     """Append one scoped permission. The caller must confirm it after commit."""
     from nexus.paper.host_probe_state import (
@@ -411,7 +520,8 @@ async def issue_permit(
         )
     ):
         raise ValueError(SCOPE_INVALID)
-    require_utc(expires_at)
+    if expires_at is not None:
+        require_utc(expires_at)
     holds = await _holds(session, account_id)
     if len(holds) != len(covered_hold_ids) or set(holds) != set(covered_hold_ids):
         raise ValueError(SCOPE_INVALID)
@@ -436,7 +546,7 @@ async def issue_permit(
     now = await _clock(session)
     if (
         state != "active"
-        or expires_at <= now
+        or not permit_live_at(expires_at, now)
         or await session.scalar(_live_permits(rule_id).limit(1)) is not None
     ):
         raise ValueError(SCOPE_INVALID)
@@ -448,6 +558,7 @@ async def issue_permit(
         consumer_digest=consumer_digest,
         hold_digest=digest,
         expires_at=expires_at,
+        until_revoked=expires_at is None,
     )
     session.add(permit)
     await append_audit_event(
@@ -463,7 +574,7 @@ async def issue_permit(
             "recipient_digest": recipient_digest,
             "consumer_digest": consumer_digest,
             "effective_at": now.isoformat(),
-            "expires_at": expires_at.isoformat(),
+            "expires_at": expires_at.isoformat() if expires_at is not None else None,
         },
         occurred_at=now,
     )

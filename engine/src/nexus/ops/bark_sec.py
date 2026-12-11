@@ -139,7 +139,9 @@ def _parser() -> argparse.ArgumentParser:
     issue.add_argument("--operation-id", type=UUID, required=True)
     issue.add_argument("--rule-id", type=UUID, required=True)
     issue.add_argument("--cover-hold", type=UUID, action="append", required=True)
-    issue.add_argument("--expires-at", type=datetime.fromisoformat, required=True)
+    validity = issue.add_mutually_exclusive_group(required=True)
+    validity.add_argument("--expires-at", type=datetime.fromisoformat)
+    validity.add_argument("--until-revoked", action="store_true")
     revoke = commands.add_parser("revoke", help="append a revocation")
     revoke.add_argument("--operation-id", type=UUID, required=True)
     revoke.add_argument("--permit-id", type=UUID, required=True)
@@ -178,7 +180,7 @@ async def _write_operation(
             recipient_digest=settings.recipient_digest,
             consumer_digest=settings.consumer_digest,
             covered_hold_ids=tuple(args.cover_hold),
-            expires_at=require_utc(args.expires_at),
+            expires_at=None if args.until_revoked else require_utc(args.expires_at),
         )
     else:
         permit = await session.get(BarkSecNoticePermit, args.permit_id)
@@ -232,7 +234,7 @@ async def _read_status(
             "recipient_digest": settings.recipient_digest,
             "consumer_digest": settings.consumer_digest,
             "effective_at": permit.effective_at.isoformat(),
-            "expires_at": require_utc(args.expires_at).isoformat(),
+            "expires_at": None if args.until_revoked else require_utc(args.expires_at).isoformat(),
         }
         if len(events) != 1 or events[0].payload != expected:
             raise ValueError(RESULT_UNKNOWN)
@@ -243,7 +245,8 @@ async def _read_status(
         "permit_id": str(permit.id),
         "active": active is not None and active.id == permit.id,
         "effective_at": permit.effective_at.isoformat(),
-        "expires_at": permit.expires_at.isoformat(),
+        "expires_at": permit.expires_at.isoformat() if permit.expires_at is not None else None,
+        "until_revoked": permit.expires_at is None,
         "revocation_id": str(revoked.id) if revoked is not None else None,
     }
     if args.command in {"observation-status", "enable-observations"}:
