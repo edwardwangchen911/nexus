@@ -647,6 +647,14 @@ async def job_lease_consumed(
         .limit(1)
         .execution_options(populate_existing=True)
     )
+    return job_attempt_consumed_lease(job=job, lease=lease, attempt=attempt, now=now)
+
+
+def job_attempt_consumed_lease(
+    *, job: Job, lease: JobLease, attempt: JobAttempt | None, now: datetime
+) -> bool:
+    """Validate a latest attempt already read by the caller in this transaction."""
+    now = _utc(now, field="now")
     # Only execute_and_finalize_job's finished states are supported. In particular,
     # orphan recovery/dead_letter/lost require their own proof, never this shortcut.
     return bool(

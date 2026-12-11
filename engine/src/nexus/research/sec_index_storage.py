@@ -227,6 +227,7 @@ async def read_index_capture(
     *,
     snapshot_id: UUID,
     as_of: datetime,
+    require_originals_observed_by_as_of: bool = False,
 ) -> tuple[DataSnapshot, SecDisclosureIndex]:
     as_of = require_utc(as_of)
     row = await session.get(DataSnapshot, snapshot_id)
@@ -241,10 +242,11 @@ async def read_index_capture(
     if sha256(capture.canonical()).hexdigest() != row.revision:
         raise ValueError("SEC_INDEX_CAPTURE_INVALID")
     originals = []
+    baseline_observed_too_late = False
     # These rows are immutable in storage. Fetch only scalars so the fast path
     # does not populate the caller's identity map or change get/autoflush behavior.
     artifact_values: dict[
-        UUID, Row[tuple[UUID, str, str, str, int, datetime, datetime, datetime]]
+        UUID, Row[tuple[UUID, str, str, str, int, datetime, datetime, datetime, datetime]]
     ] = {}
     keys = [
         session.identity_key(DataArtifact, binding.artifact_id) for binding in capture.originals
@@ -267,12 +269,15 @@ async def read_index_capture(
                     DataArtifact.created_at,
                     DataArtifact.available_at,
                     DataArtifact.received_at,
+                    DataArtifact.observed_at,
                 ).where(DataArtifact.id.in_([binding.artifact_id for binding in capture.originals]))
             )
         }
     for binding in capture.originals:
         artifact: (
-            DataArtifact | Row[tuple[UUID, str, str, str, int, datetime, datetime, datetime]] | None
+            DataArtifact
+            | Row[tuple[UUID, str, str, str, int, datetime, datetime, datetime, datetime]]
+            | None
         )
         # A store read awaits caller code; re-check state on every iteration.
         if (
@@ -294,6 +299,8 @@ async def read_index_capture(
             > row.available_at
         ):
             raise ValueError("SEC_INDEX_ARTIFACT_INVALID")
+        if require_originals_observed_by_as_of and artifact.observed_at > as_of:
+            baseline_observed_too_late = True
         originals.append(await _original(store, binding))
     identity = await _read_identity(
         session, store, snapshot_id=capture.index.identity_snapshot_id, as_of=row.available_at
@@ -318,6 +325,8 @@ async def read_index_capture(
         )
     ):
         raise ValueError("SEC_INDEX_CAPTURE_INVALID")
+    if baseline_observed_too_late:
+        raise ValueError("SEC_BASELINE_INVALID")
     return row, rebuilt
 
 

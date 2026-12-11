@@ -44,6 +44,7 @@ class PriceMonitorCoordinator:
         *,
         timeout_seconds: float = 8.0,
         prepare: Callable[[datetime], Awaitable[object]] | None = None,
+        after_scan: Callable[[datetime, object], Awaitable[None]] | None = None,
         preparation_timeout_seconds: float = 240.0,
         scan_turn: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     ) -> None:
@@ -63,6 +64,7 @@ class PriceMonitorCoordinator:
             raise ValueError("MONITOR_OBSERVATION_TIMEOUT_INVALID")
         self._scan_turn = scan_turn
         self._prepare = prepare
+        self._after_scan = after_scan
         self._preparation_timeout_seconds = float(preparation_timeout_seconds)
         self._scan = scan
         self._timeout_seconds = float(timeout_seconds)
@@ -113,15 +115,9 @@ class PriceMonitorCoordinator:
         return True
 
     async def _run_scan(self, bucket: datetime) -> None:
-        # Account scheduling belongs to the existing preparation allowance.
-        # The actual scan retains its original eight-second deadline. Retain
-        # the same turn through transaction/session cleanup, with no gap.
-        async with AsyncExitStack() as stack:
-            await self._run_scan_owned(bucket, stack)
-
-    async def _run_scan_owned(self, bucket: datetime, stack: AsyncExitStack) -> None:
         deadline_at = get_running_loop().time() + self._preparation_timeout_seconds
         phase = "observations" if self._prepare is not None else "scan"
+        prepared: object = None
         try:
             if self._prepare is not None:
                 try:
@@ -147,20 +143,41 @@ class PriceMonitorCoordinator:
                     self._last_diagnostic = "MONITOR_OBSERVATIONS_TIMEOUT"
                 except Exception:
                     self._last_diagnostic = "MONITOR_OBSERVATIONS_FAILED"
-            if self._scan_turn is not None:
-                phase = "observations"
-                remaining = deadline_at - get_running_loop().time()
-                try:
-                    async with timeout(max(0.0, remaining)):
-                        await stack.enter_async_context(self._scan_turn())
-                except TimeoutError:
-                    self._last_diagnostic = "MONITOR_OBSERVATIONS_TIMEOUT"
-                    return
-            phase = "scan"
-            async with timeout(self._timeout_seconds):
-                result = await self._scan()
+            # Keep the account turn through scan transaction cleanup. Optional
+            # preparation after a committed scan reacquires its own short turns.
+            async with AsyncExitStack() as stack:
+                if self._scan_turn is not None:
+                    phase = "observations"
+                    remaining = deadline_at - get_running_loop().time()
+                    try:
+                        async with timeout(max(0.0, remaining)):
+                            await stack.enter_async_context(self._scan_turn())
+                    except TimeoutError:
+                        self._last_diagnostic = "MONITOR_OBSERVATIONS_TIMEOUT"
+                        return
+                phase = "scan"
+                async with timeout(self._timeout_seconds):
+                    result = await self._scan()
             if isinstance(result, dict) and result.get("status") == "missed_bucket":
                 self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
+            if (
+                self._after_scan is not None
+                and isinstance(result, dict)
+                and result.get("status") == "scanned"
+                and self._last_diagnostic is None
+                and get_running_loop().time() < deadline_at
+            ):
+                phase = "observations"
+                token = preparation_deadline.set(deadline_at)
+                try:
+                    async with timeout(deadline_at - get_running_loop().time()):
+                        await self._after_scan(bucket, prepared)
+                except TimeoutError:
+                    self._last_diagnostic = "MONITOR_OBSERVATIONS_TIMEOUT"
+                except Exception:
+                    self._last_diagnostic = "MONITOR_OBSERVATIONS_FAILED"
+                finally:
+                    preparation_deadline.reset(token)
         except TimeoutError:
             self._last_diagnostic = "MONITOR_SCAN_TIMEOUT"
         except CancelledError:

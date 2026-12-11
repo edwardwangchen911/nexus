@@ -16,6 +16,8 @@ from unit.ops.test_agent_paper_host_service import _invoke, _register
 from unit.ops.test_agent_paper_recovery_control import options, register_pid, starts
 from unit.ops.test_managed_exit_reconciliation_control import ended_activated_host
 
+_REVIEWED_PENDING_SCHEMA = "0121_sec_cash_flow_components"
+
 
 def _upgrade(root):
     subprocess.run(
@@ -41,7 +43,7 @@ def _ended_pending_consumer(
     tmp_path, *, cross_schema=False, source_schema="0099_research_stages", target_schema=None
 ):
     schema = target_schema or (
-        "0105_comparison_preclaim" if cross_schema else CURRENT_MIGRATION_HEAD
+        "0105_comparison_preclaim" if cross_schema else _REVIEWED_PENDING_SCHEMA
     )
     root, env, state_path, old_receipt = ended_activated_host(tmp_path, schema=schema)
     state = json.loads(state_path.read_text())
@@ -307,6 +309,22 @@ def test_pending_consumer_refusal_preserves_original_chain_and_does_not_start(tm
     assert len(starts(root)) == 1
 
 
+def test_pending_consumer_on_unreviewed_current_schema_cannot_close(tmp_path):
+    root, env, state_path, _, _, receipt = _ended_pending_consumer(
+        tmp_path, target_schema=CURRENT_MIGRATION_HEAD
+    )
+    original_state = state_path.read_bytes()
+    frozen = {p.name: p.read_bytes() for p in receipt.parent.glob("recovery*.json")}
+
+    for flags in (("--check-only",), ()):
+        result = _invoke(root, env, "reconcile-exit", *flags)
+        assert result.returncode != 0
+        assert "AGENT_PAPER_EXIT_RECONCILIATION_STATE_INVALID" in result.stdout
+        assert state_path.read_bytes() == original_state
+        assert {p.name: p.read_bytes() for p in receipt.parent.glob("recovery*.json")} == frozen
+    assert len(starts(root)) == 1
+
+
 @pytest.mark.parametrize("fault", ["late_receipt", "changed_target"])
 def test_pending_end_proof_rejects_late_source_or_target_change_before_next_enable(tmp_path, fault):
     root, env, state_path, _, _, receipt = _ended_pending_consumer(tmp_path)
@@ -343,6 +361,9 @@ def test_pending_end_proof_is_rechecked_by_successor_child(tmp_path, monkeypatch
         release_revision=state["revision"],
     )
     monkeypatch.setattr("nexus.ops.agent_paper_recovery_activation._boot_id", lambda: state["boot"])
+    monkeypatch.setattr(
+        "nexus.ops.agent_paper_recovery_activation.CURRENT_MIGRATION_HEAD", _REVIEWED_PENDING_SCHEMA
+    )
     guard = RecoveryActivation(
         config,
         repo_root=root,

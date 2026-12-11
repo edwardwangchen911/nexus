@@ -1,5 +1,6 @@
 """Business registration requires a deliberate offline setup argument."""
 
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -9,6 +10,7 @@ from nexus.settings import EngineSettings
 
 @pytest.mark.parametrize("allow", [False, True])
 def test_cli_dispatches_business_registration_only_when_explicit(monkeypatch, allow):
+    monkeypatch.chdir(Path(__file__).resolve().parents[4])
     settings = EngineSettings(
         database_url="postgresql+asyncpg://localhost/nexus", agent_runtime_mode="codex_sdk"
     )

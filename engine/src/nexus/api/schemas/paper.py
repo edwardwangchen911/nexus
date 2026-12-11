@@ -463,11 +463,25 @@ class HistoricalAssessmentSourceResponse(_StrictSchema):
     execution_allowed: Literal[False] = False
 
 
+class SynthesisReservationResponse(_StrictSchema):
+    reserved_usd: Annotated[DecimalString, Field(pattern=r"^(0|[1-9]\d*)(\.\d+)?$")]
+    business_date: date
+
+
 class SynthesisUsageDispositionResponse(_StrictSchema):
     status: Literal["not_accepted", "accepted", "invalid"]
     usage: Literal["unknown"]
     budget_preserved: Literal[True]
     execution_allowed: Literal[False]
+    reservation: SynthesisReservationResponse | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def verified_reservation(self) -> SynthesisUsageDispositionResponse:
+        if self.reservation is not None and self.status != "accepted":
+            raise ValueError("An unverified disposition cannot identify a preserved reservation.")
+        return self
 
 
 class AgentPaperManagementCycleResponse(_StrictSchema):

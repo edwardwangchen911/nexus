@@ -13,7 +13,7 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.persistence import select_authoritative_snapshot
-from nexus.agents.portfolio_synthesis_contracts import SYNTHESIS_PROMPT_VERSION
+from nexus.agents.portfolio_synthesis_prompts import select_ordinary_synthesis_prompt
 from nexus.domain.ids import new_uuid7
 from nexus.market.scope import US_EQUITY_EXCHANGES
 from nexus.paper.agent_cycle_authority import select_agent_paper_service_calendar_authority
@@ -21,10 +21,7 @@ from nexus.paper.agent_cycle_models import PAPER_MACRO_SERIES
 from nexus.paper.portfolio_policy import PORTFOLIO_ALLOCATION_V1
 from nexus.paper.universe_scope import is_formal_agent_paper_universe
 from nexus.persistence.idempotency import IdempotencyClaimError, claim_idempotency
-from nexus.persistence.models.agents import (
-    AgentDataSnapshotEvidenceRecord,
-    AgentPromptVersionRecord,
-)
+from nexus.persistence.models.agents import AgentDataSnapshotEvidenceRecord
 from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
 from nexus.persistence.models.data import PriceBarRecord, PriceBarSetAuthority, PriceSeriesManifest
 from nexus.persistence.models.market import (
@@ -128,22 +125,14 @@ def _require_utc(value: datetime) -> datetime:
     return value
 
 
-async def has_active_portfolio_synthesis_prompt(
-    session: AsyncSession, *, as_of: datetime
-) -> bool:
+async def has_active_portfolio_synthesis_prompt(session: AsyncSession, *, as_of: datetime) -> bool:
     """Mirror the formal trigger's prompt authority before its decision window."""
-    prompt = await session.scalar(
-        select(AgentPromptVersionRecord).where(
-            AgentPromptVersionRecord.role == "portfolio_decision",
-            AgentPromptVersionRecord.version == SYNTHESIS_PROMPT_VERSION,
-            AgentPromptVersionRecord.release_channel == "active",
-        )
-    )
-    return (
-        prompt is not None
-        and prompt.created_at <= as_of
-        and sha256(prompt.content.encode()).hexdigest() == prompt.content_hash
-    )
+    try:
+        return await select_ordinary_synthesis_prompt(session, as_of=as_of) is not None
+    except ValueError as error:
+        if str(error) != "PORTFOLIO_SYNTHESIS_PROMPT_INVALID":
+            raise
+        return False
 
 
 def _canonical_hash(
@@ -343,6 +332,11 @@ async def inspect_agent_paper_candidate_static_readiness(
         PORTFOLIO_ALLOCATION_V1.decision_local_time,
         tzinfo=ZoneInfo(PORTFOLIO_ALLOCATION_V1.decision_timezone),
     ).astimezone(UTC)
+    next_scheduled_slot = datetime.combine(
+        calendar.next_session,
+        PORTFOLIO_ALLOCATION_V1.decision_local_time,
+        tzinfo=ZoneInfo(PORTFOLIO_ALLOCATION_V1.decision_timezone),
+    ).astimezone(UTC)
     target_decision_slot = datetime.combine(
         calendar.session,
         PORTFOLIO_ALLOCATION_V1.decision_local_time,
@@ -367,9 +361,7 @@ async def inspect_agent_paper_candidate_static_readiness(
     macro_series = {item.series for item in macro_observations.values()}
     macro_complete = macro_series == PAPER_MACRO_SERIES
     macro_available_at = (
-        max(item.available_at for item in macro_observations.values())
-        if macro_complete
-        else None
+        max(item.available_at for item in macro_observations.values()) if macro_complete else None
     )
     macro_status = (
         "missing"
@@ -612,6 +604,14 @@ async def inspect_agent_paper_candidate_static_readiness(
     return {
         "status": "ready_static" if static_ready else "blocked",
         "decision_session": calendar.session.isoformat(),
+        "market_open_at": calendar.market_open_at.isoformat(),
+        "scheduled_decision_at": scheduled_slot.isoformat(),
+        "next_market_open_at": (
+            calendar.next_market_open_at.isoformat()
+            if calendar.next_market_open_at is not None
+            else None
+        ),
+        "next_scheduled_decision_at": next_scheduled_slot.isoformat(),
         "prior_session": prior_session.isoformat(),
         "current_session": calendar.local_date.isoformat(),
         "scheduled_trigger": scheduled_trigger,

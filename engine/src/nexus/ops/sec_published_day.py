@@ -39,17 +39,14 @@ NY = ZoneInfo("America/New_York")
 _HEADER = "CIK|Company Name|Form Type|Date Filed|File Name"
 _DESCRIPTION = "Description:           Daily Index of EDGAR Dissemination Feed"
 _ARCHIVE_PATH = re.compile(r"edgar/data/([0-9]{1,10})/([0-9]{10}-[0-9]{2}-[0-9]{6})\.txt")
+_JSON_COLUMNS = ("cik", "companyName", "formType", "dateFiled", "fileName", "url")
 
 
 def _directory_parts(day: date) -> tuple[str, ...]:
     return ("Archives", "edgar", "daily-index", str(day.year), f"QTR{(day.month - 1) // 3 + 1}")
 
 
-def _index_name(day: date) -> str:
-    return f"master.{day:%Y%m%d}.idx"
-
-
-def _listed_modified(raw: bytes, day: date) -> datetime:
+def _listed_index(raw: bytes, day: date) -> tuple[str, datetime]:
     document = parse_identity_source(raw)
     directory = document.get("directory")
     expected_name = "/".join(_directory_parts(day)[2:]) + "/"
@@ -58,8 +55,12 @@ def _listed_modified(raw: bytes, day: date) -> datetime:
     entries = directory.get("item")
     if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
         raise ValueError(INVALID)
-    name = _index_name(day)
+    # Keep the original source when both exist, including when reading an old archive.
+    name = f"master.{day:%Y%m%d}.idx"
     selected = [item for item in entries if item.get("name") == name]
+    if not selected:
+        name = f"index.{day:%Y%m%d}.json"
+        selected = [item for item in entries if item.get("name") == name]
     if not selected:
         raise ValueError("SEC_DAY_INDEX_NOT_PUBLISHED")
     if len(selected) != 1 or selected[0].get("type") != "file" or selected[0].get("href") != name:
@@ -72,13 +73,11 @@ def _listed_modified(raw: bytes, day: date) -> datetime:
     first, other = local.replace(tzinfo=NY), local.replace(tzinfo=NY, fold=1)
     if first.utcoffset() != other.utcoffset() or local.date() < day:
         raise ValueError(INVALID)
-    return first.astimezone(UTC)
+    return name, first.astimezone(UTC)
 
 
-def _matching_rows(
-    raw: bytes, *, day: date, issuer_cik: str, forms: tuple[str, ...]
-) -> tuple[int, list[dict[str, str]]]:
-    if not 0 < len(raw) <= MAX_BYTES or any(byte < 32 and byte not in (10, 13) for byte in raw):
+def _master_rows(raw: bytes, day: date) -> list[list[str]]:
+    if any(byte < 32 and byte not in (10, 13) for byte in raw):
         raise ValueError(INVALID)
     lines = raw.decode("latin-1").replace("\r\n", "\n").split("\n")
     if lines[-1] == "":
@@ -92,10 +91,57 @@ def _matching_rows(
         or not re.fullmatch(r"-{20,}", lines[6])
     ):
         raise ValueError(INVALID)
+    return [row.split("|") for row in lines[7:]]
+
+
+def _unique_index_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError(INVALID)
+    return fields
+
+
+def _json_rows(raw: bytes, day: date) -> list[list[str]]:
+    try:
+        items = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_index_fields)
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        raise ValueError(INVALID) from None
+    if not isinstance(items, list):
+        raise ValueError(INVALID)
+    columns_by_name = set(_JSON_COLUMNS)
+    filed_on = day.strftime("%Y%m%d")
+    rows = []
+    for item in items:
+        if not isinstance(item, dict) or item.keys() != columns_by_name:
+            raise ValueError(INVALID)
+        columns = [item[key] for key in _JSON_COLUMNS]
+        if not all(isinstance(value, str) for value in columns):
+            raise ValueError(INVALID)
+        _, _, _, _, path, url = columns
+        # The URL is evidence only. Collection is confined to the listed day index.
+        location = f"www.sec.gov/Archives/{path.removesuffix('.txt')}-index.htm"
+        if url not in (f"http://{location}", f"https://{location}"):
+            raise ValueError(INVALID)
+        rows.append(columns[:-1])
+    if not any(row[3] == filed_on for row in rows):
+        raise ValueError(INVALID)
+    return rows
+
+
+def _matching_rows(
+    raw: bytes,
+    *,
+    day: date,
+    issuer_cik: str,
+    forms: tuple[str, ...],
+    json_index: bool = False,
+) -> tuple[int, list[dict[str, str]]]:
+    if not 0 < len(raw) <= MAX_BYTES:
+        raise ValueError(INVALID)
+    rows = _json_rows(raw, day) if json_index else _master_rows(raw, day)
     selected = []
     issuer_entries: dict[str, tuple[str, str]] = {}
-    for row in lines[7:]:
-        cells = row.split("|")
+    for cells in rows:
         if len(cells) != 5:
             raise ValueError(INVALID)
         cik, company, form, filed, path = cells
@@ -122,7 +168,7 @@ def _matching_rows(
                         "filing_date": date.fromisoformat(filed).isoformat(),
                     }
                 )
-    return len(lines) - 7, selected
+    return len(rows), selected
 
 
 class _SourceResponse(BaseModel):
@@ -247,7 +293,6 @@ def _save(directory: Path, name: str, raw: bytes, parts: tuple[str, ...], at: da
 async def _collect(folder: Path, day: date, contact: str, scope: dict[str, object]) -> None:
     parts = _directory_parts(day)
     directory_parts = (*parts, "index.json")
-    index_parts = (*parts, _index_name(day))
     headers = (("User-Agent", f"NEXUS {contact}"), ("Accept-Encoding", "gzip, deflate"))
     policy = HttpRequestPolicy(deadline_seconds=12, max_attempts=1, max_response_bytes=MAX_BYTES)
     origin = AllowedOrigin("https", "www.sec.gov")
@@ -265,9 +310,10 @@ async def _collect(folder: Path, day: date, contact: str, scope: dict[str, objec
             if contact.encode() in directory_wire or contact.encode() in directory:
                 raise ValueError(INVALID)
             _save(folder, "directory.json.http-body", directory_wire, directory_parts, directory_at)
-            listed = _listed_modified(directory, day)
+            name, listed = _listed_index(directory, day)
             if listed > directory_at:
                 raise ValueError(INVALID)
+            index_parts = (*parts, name)
             index_client = _SourceClient(
                 provider_name="sec", policy=policy, origin=origin, client=transport
             )
@@ -279,7 +325,7 @@ async def _collect(folder: Path, day: date, contact: str, scope: dict[str, objec
             raw = framing.decode(wire)
             if contact.encode() in wire or contact.encode() in raw:
                 raise ValueError(INVALID)
-            _save(folder, _index_name(day) + ".http-body", wire, index_parts, index_at)
+            _save(folder, name + ".http-body", wire, index_parts, index_at)
             write_private(
                 folder / "index-response.json",
                 json.dumps(
@@ -307,10 +353,7 @@ def _verify(
     now: datetime,
 ) -> dict[str, object]:
     parts = _directory_parts(day)
-    name = _index_name(day)
     directory_wire = _read(folder / "directory.json.http-body", limit=MAX_BYTES)
-    wire_name = name + ".http-body"
-    wire = _read(folder / wire_name, limit=MAX_BYTES)
     prefix = f"{SOURCE}/{'/'.join(parts)}"
     directory_at = _receipt(
         directory_wire,
@@ -318,16 +361,18 @@ def _verify(
         source_url=f"{prefix}/index.json",
         now=now,
     )
+    response = parse_identity_source(_read(folder / "index-response.json", limit=65536))
+    directory_framing = _SourceResponse.model_validate(response.get("directory_framing"))
+    directory = directory_framing.decode(directory_wire)
+    name, modified = _listed_index(directory, day)
+    wire_name = name + ".http-body"
+    wire = _read(folder / wire_name, limit=MAX_BYTES)
     index_at = _receipt(
         wire,
         _read(folder / (wire_name + ".receipt.json"), limit=65536),
         source_url=f"{prefix}/{name}",
         now=now,
     )
-    response = parse_identity_source(_read(folder / "index-response.json", limit=65536))
-    directory_framing = _SourceResponse.model_validate(response.get("directory_framing"))
-    directory = directory_framing.decode(directory_wire)
-    modified = _listed_modified(directory, day)
     framing = _SourceResponse.model_validate(response.get("framing"))
     if not modified <= directory_at <= index_at or framing.version() != modified:
         raise ValueError(INVALID)
@@ -342,7 +387,9 @@ def _verify(
         "framing": framing.model_dump(),
     }:
         raise ValueError(INVALID)
-    row_count, filings = _matching_rows(raw, day=day, issuer_cik=issuer_cik, forms=forms)
+    row_count, filings = _matching_rows(
+        raw, day=day, issuer_cik=issuer_cik, forms=forms, json_index=name.endswith(".json")
+    )
     return {
         "status": "verified_published_index",
         "business_date": day.isoformat(),

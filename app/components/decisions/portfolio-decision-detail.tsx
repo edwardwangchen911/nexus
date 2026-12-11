@@ -61,6 +61,7 @@ function decisionOutcome(detail: Detail): Outcome {
 export function PortfolioDecisionDetail({ detail, paperHref }: { detail: Detail; paperHref?: string }): React.ReactElement {
   const { active_target: active, proposal, synthesis, activation_result: activation } = detail;
   const usage = synthesis?.responses_usage;
+  const reservation = detail.synthesis_usage_disposition?.reservation;
   const plan = detail.blocking_plan ?? detail.plan_summary;
   const outcome = decisionOutcome(detail);
   const OutcomeIcon = outcomeIcons[outcome.tone];
@@ -120,6 +121,8 @@ export function PortfolioDecisionDetail({ detail, paperHref }: { detail: Detail;
         <aside className="portfolio-decision__usage-warning" role="note" aria-label="组合用量历史处置">
           <strong>组合失败／用量未知／未执行</strong>
           <p>{({ accepted: "历史未知已接受，预算保留", not_accepted: "历史未知尚未接受，预算保留", invalid: "历史接受证明失效，预算保留" })[detail.synthesis_usage_disposition.status]}。后续周期仍须独立通过准入校验。</p>
+          {reservation ? <p>原预留 USD {reservation.reserved_usd.replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "")}
+            {" · UTC 账日 "}<time dateTime={reservation.business_date}>{reservation.business_date}</time></p> : null}
         </aside>
       ) : null}
 

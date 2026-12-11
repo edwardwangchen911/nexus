@@ -204,6 +204,17 @@ async def test_independent_acceptance_preserves_native_facts_and_history_gates(
             assert await run(settings, **{**kwargs, "job_ids": (next_job,)})
         async with factory.begin() as session:
             row = (await session.scalars(select(ManualPaperRequest))).one()
+            # The staged worker can advance its monotonic clock past the shared
+            # fixture clock. Closeout must observe the terminal it just committed.
+            closed_at = await session.scalar(
+                text(
+                    "SELECT max(t.closed_at) FROM research_stage_terminal t "
+                    "JOIN research_stage_route r USING (run_id) WHERE r.scope_id=:scope"
+                ),
+                {"scope": row.id},
+            )
+            if closed_at is not None:
+                captured["clock"][0] = max(captured["clock"][0], closed_at)
             try:
                 result = await finish_research_request(session, row=row, cancel_unused=True)
             except ValueError as error:
@@ -609,14 +620,17 @@ async def test_independent_acceptance_preserves_native_facts_and_history_gates(
                     assert diagnostic["pending_work_kind"] == "validation"
                     return diagnostic.get("pending_terminal_proof_step")
 
-                diagnostics = []
-                for reader, result in (("job_lease_consumed", False), ("stage_evidence", [])):
-                    with monkeypatch.context() as fault:
-                        rejected = AsyncMock(return_value=result)
-                        fault.setattr(proof, reader, rejected)
-                        diagnostics.append(await pending_diagnostic())
-                        rejected.assert_awaited_once()
-                assert diagnostics == ["lease_attempt", "stage_evidence"]
+                with monkeypatch.context() as fault:
+                    rejected_attempt = Mock(return_value=False)
+                    fault.setattr(proof, "job_attempt_consumed_lease", rejected_attempt)
+                    assert await pending_diagnostic() == "lease_attempt"
+                    rejected_attempt.assert_called_once()
+
+                with monkeypatch.context() as fault:
+                    missing_evidence = AsyncMock(return_value=[])
+                    fault.setattr(proof, "stage_evidence", missing_evidence)
+                    assert await pending_diagnostic() == "stage_evidence"
+                    missing_evidence.assert_awaited_once()
 
                 endpoint = "http://private-baseline-canary.example"
                 baseline_failures = (

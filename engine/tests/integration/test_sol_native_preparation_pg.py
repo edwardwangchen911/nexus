@@ -368,7 +368,7 @@ async def test_normal_increment_selects_sol_and_retains_exact_sdk_predecessor(
     async def seed_then_set_clock(url, **kwargs):
         following_session = target + price_cases.MONITOR_FOLLOWING_SESSION_OFFSET
         account = await seed(url, calendar_through=following_session.date(), **kwargs)
-        await preopen_fixture_clock(url, monkeypatch)
+        await preopen_fixture_clock(url, monkeypatch, target=now)
         return account
 
     monkeypatch.setattr(parent_fixture, "seed_paper_batch", seed_then_set_clock)
@@ -392,16 +392,18 @@ async def test_normal_increment_selects_sol_and_retains_exact_sdk_predecessor(
     original = (parent.model_config_id, parent.model_hash, parent.pricing_version)
     async with factory.begin() as session:
         # ready_trigger advances the parent/worker clock past the old lease.
-        # Advance this database's clock too so SQL triggers see the same instant.
+        # Preserve the fractional offset so the clock cannot precede the fixture
+        # timestamp used by inserts, including when the scenario runs ahead.
         wall = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
-        delta = int((wall - at).total_seconds())
         await session.execute(
             text(
                 "CREATE OR REPLACE FUNCTION fixture_clock.clock_timestamp() RETURNS timestamptz "
-                "LANGUAGE sql VOLATILE AS $$ SELECT pg_catalog.clock_timestamp() "
-                f"- interval '{delta} seconds' $$"
+                f"LANGUAGE sql VOLATILE AS $$ SELECT '{at.isoformat()}'::timestamptz "
+                "+ (pg_catalog.clock_timestamp() "
+                f"- '{wall.isoformat()}'::timestamptz) $$"
             )
         )
+        assert await session.scalar(text("SELECT clock_timestamp()")) >= at
         if aged_price:
             await set_test_price_cutover(session, at - timedelta(hours=12))
     if aged_price:

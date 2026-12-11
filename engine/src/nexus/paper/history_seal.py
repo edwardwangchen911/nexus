@@ -488,6 +488,7 @@ def _require_research_processes_quiescent(
                             pid,
                             executable,
                             release_independent=monitor_replacement,
+                            parallel_signatures=monitor_replacement,
                         ),
                     )
                 verified.add(pid)
@@ -554,6 +555,7 @@ def _require_research_processes_quiescent(
                     pid,
                     executable,
                     release_independent=monitor_replacement,
+                    parallel_signatures=monitor_replacement,
                 )
                 != before
             ):
