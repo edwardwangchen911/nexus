@@ -4864,6 +4864,34 @@
         "title": "DurableSecHandsetReceiptView",
         "type": "object"
       },
+      "DurableSecNoticePermitView": {
+        "additionalProperties": false,
+        "properties": {
+          "active": {
+            "default": false,
+            "title": "Active",
+            "type": "boolean"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          }
+        },
+        "required": [
+          "active",
+          "expires_at"
+        ],
+        "title": "DurableSecNoticePermitView",
+        "type": "object"
+      },
       "DurableSecNoticeView": {
         "additionalProperties": false,
         "properties": {
@@ -4893,7 +4921,11 @@
                 "$ref": "#/components/schemas/NoticeCloseoutReason"
               },
               {
-                "const": "permit_expired",
+                "enum": [
+                  "permit_expired",
+                  "permit_revoked",
+                  "notice_expired"
+                ],
                 "type": "string"
               },
               {
@@ -5124,6 +5156,16 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/DurableSecCollectionView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "notice_permit": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DurableSecNoticePermitView"
               },
               {
                 "type": "null"
@@ -17562,7 +17604,7 @@
                 "items": {
                   "$ref": "#/components/schemas/DailySecReviewItem"
                 },
-                "maxItems": 32,
+                "maxItems": 64,
                 "type": "array"
               },
               {
@@ -18231,6 +18273,114 @@
           "reason"
         ],
         "title": "RollbackRequest",
+        "type": "object"
+      },
+      "SavedSecBucketEnvelope": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/SavedSecBucketView"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/SuccessMetaResponse"
+          }
+        },
+        "required": [
+          "data",
+          "meta"
+        ],
+        "title": "SavedSecBucketEnvelope",
+        "type": "object"
+      },
+      "SavedSecBucketView": {
+        "additionalProperties": false,
+        "properties": {
+          "check": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DurableSecCheckView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "check_origin": {
+            "anyOf": [
+              {
+                "enum": [
+                  "ordinary",
+                  "restricted"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Check Origin"
+          },
+          "check_status": {
+            "enum": [
+              "recorded",
+              "missing",
+              "unverified"
+            ],
+            "title": "Check Status",
+            "type": "string"
+          },
+          "collection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DurableSecCollectionView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "collection_unconfirmed": {
+            "title": "Collection Unconfirmed",
+            "type": "boolean"
+          },
+          "execution_locked": {
+            "const": true,
+            "title": "Execution Locked",
+            "type": "boolean"
+          },
+          "observed_at": {
+            "format": "date-time",
+            "title": "Observed At",
+            "type": "string"
+          },
+          "rule_id": {
+            "format": "uuid",
+            "title": "Rule Id",
+            "type": "string"
+          },
+          "scheduled_at": {
+            "format": "date-time",
+            "title": "Scheduled At",
+            "type": "string"
+          },
+          "window_verified": {
+            "title": "Window Verified",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "rule_id",
+          "scheduled_at",
+          "observed_at",
+          "window_verified",
+          "check_status",
+          "check_origin",
+          "check",
+          "collection_unconfirmed",
+          "collection",
+          "execution_locked"
+        ],
+        "title": "SavedSecBucketView",
         "type": "object"
       },
       "ScenarioCostBreakdownResponse": {
@@ -20165,6 +20315,28 @@
         "title": "SynthesisClaimReview",
         "type": "object"
       },
+      "SynthesisReservationResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "business_date": {
+            "format": "date",
+            "title": "Business Date",
+            "type": "string"
+          },
+          "reserved_usd": {
+            "maxLength": 40,
+            "pattern": "^(0|[1-9]\\d*)(\\.\\d+)?$",
+            "title": "Reserved Usd",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reserved_usd",
+          "business_date"
+        ],
+        "title": "SynthesisReservationResponse",
+        "type": "object"
+      },
       "SynthesisUsageDispositionResponse": {
         "additionalProperties": false,
         "properties": {
@@ -20177,6 +20349,16 @@
             "const": false,
             "title": "Execution Allowed",
             "type": "boolean"
+          },
+          "reservation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SynthesisReservationResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "status": {
             "enum": [
@@ -22567,6 +22749,22 @@
           },
           {
             "in": "header",
+            "name": "X-Nexus-SEC-Notice-Permit-View",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Nexus-Sec-Notice-Permit-View"
+            }
+          },
+          {
+            "in": "header",
             "name": "X-Nexus-SEC-Notice-Closeout-View",
             "required": false,
             "schema": {
@@ -22723,6 +22921,22 @@
                 }
               ],
               "title": "X-Nexus-Daily-Sec-Review-View"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Nexus-Bound-Daily-SEC-Review-View",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Nexus-Bound-Daily-Sec-Review-View"
             }
           }
         ],
@@ -24493,6 +24707,22 @@
               "title": "Cycle Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-Nexus-Synthesis-Reservation-View",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Nexus-Synthesis-Reservation-View"
+            }
           }
         ],
         "responses": {
@@ -26184,6 +26414,22 @@
           },
           {
             "in": "header",
+            "name": "X-Nexus-SEC-Notice-Permit-View",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Nexus-Sec-Notice-Permit-View"
+            }
+          },
+          {
+            "in": "header",
             "name": "X-Nexus-SEC-Notice-Closeout-View",
             "required": false,
             "schema": {
@@ -26341,6 +26587,22 @@
               ],
               "title": "X-Nexus-Daily-Sec-Review-View"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-Nexus-Bound-Daily-SEC-Review-View",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Nexus-Bound-Daily-Sec-Review-View"
+            }
           }
         ],
         "responses": {
@@ -26386,6 +26648,76 @@
           }
         },
         "summary": "Get Research Run"
+      }
+    },
+    "/internal/v1/research-runs/{run_id}/sec-check": {
+      "get": {
+        "description": "Read one original SEC bucket without replacing current research detail.",
+        "operationId": "getSavedResearchSecBucket",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scheduled_at",
+            "required": true,
+            "schema": {
+              "title": "Scheduled At",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedSecBucketEnvelope"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NexusErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NexusErrorEnvelope"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NexusErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Get Saved Research Sec Bucket"
       }
     },
     "/internal/v1/risk-audit": {

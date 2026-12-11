@@ -374,11 +374,15 @@ class DurableSecPublisher:
                 value = DurableSecNotification.model_validate(message.payload)
                 if value.discovery_id != message.aggregate_id:
                     raise ValueError("DURABLE_SEC_NOTICE_INVALID")
+            send_deadline = row.available_at
             try:
                 if self.consumer is not None:
                     if self.verify_config is not None:
                         self.verify_config()
-                    await require_prospective_sec_notice(session, row, self.consumer)
+                    send_deadline = min(
+                        send_deadline,
+                        await require_prospective_sec_notice(session, row, self.consumer),
+                    )
                 else:
                     for account_id in sorted(await _notice_send_accounts(session, row)):
                         await require_host_send(session, account_id)
@@ -390,9 +394,7 @@ class DurableSecPublisher:
                 ) from error
             if (
                 self.consumer is not None
-                and await session.scalar(
-                    select(func.pg_catalog.clock_timestamp() < row.available_at)
-                )
+                and await session.scalar(select(func.pg_catalog.clock_timestamp() < send_deadline))
                 is not True
             ):
                 raise ValueError("DURABLE_SEC_NOTICE_NOT_ACTIVE")

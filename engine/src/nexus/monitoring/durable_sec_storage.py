@@ -25,6 +25,7 @@ from nexus.monitoring.storage import lock_security
 from nexus.notifications.bark_sec_permits import (
     bind_observation_notice,
     bind_prospective_notice,
+    notice_deadline,
     read_active_permit,
 )
 from nexus.notifications.durable_sec import DURABLE_SEC_EVENT, DurableSecNotification
@@ -495,6 +496,14 @@ async def _publish_discovery_notice(
     entry = SecIndexEntry.model_validate(event.entry)
     now = event.first_seen_at
     outbox_id = new_uuid7()
+    delivery_deadline = None
+    if observation is not None:
+        candidate = await session.get(BarkSecNoticePermit, observation[1].permit_id)
+        if candidate is None:
+            return
+        delivery_deadline = await notice_deadline(session, event.first_seen_at, candidate)
+        if delivery_deadline is None:
+            return  # The original discovery/check already exists; only notice creation stops.
     if not await claim_notice(
         session,
         account_id=event.account_id,
@@ -504,6 +513,7 @@ async def _publish_discovery_notice(
         legacy_trigger_id=None,
         now=now,
         observation=observation,
+        delivery_deadline=delivery_deadline,
     ):
         return
     symbols = tuple(
@@ -543,7 +553,9 @@ async def _publish_discovery_notice(
     )
     await session.flush()
     if observation is not None:
-        await bind_observation_notice(session, event.id, outbox_id)
+        await bind_observation_notice(
+            session, event.id, outbox_id, delivery_deadline=delivery_deadline
+        )
     elif permit is not None:
         await bind_prospective_notice(
             session,
