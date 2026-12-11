@@ -540,6 +540,7 @@ async def test_real_v5_admission_serializes_with_downgrade(
     from alembic import command
     from alembic.config import Config
     from nexus.paper import manual_request
+    from nexus.persistence.migrations import SCHEMA_ADMISSION_LOCK_KEY
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
     from sqlalchemy.exc import DBAPIError
@@ -572,17 +573,20 @@ async def test_real_v5_admission_serializes_with_downgrade(
             command.downgrade, Config("engine/alembic.ini"), "0152_sec_saved_bucket_index"
         )
 
-    async def wait_for_blocked_lock(mode):
+    async def wait_for_blocked_lock(mode, *, relation=None):
         async with asyncio.timeout(4):
             async with factory() as db:
                 while not await db.scalar(
                     text("""
-                        SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
+                        SELECT EXISTS (SELECT FROM pg_locks WHERE
+                          locktype=CASE WHEN CAST(:relation AS text) IS NULL
+                            THEN 'advisory' ELSE 'relation' END
+                          AND (CAST(:relation AS text) IS NULL OR relation=to_regclass(:relation))
                           AND database=(SELECT oid FROM pg_database
                             WHERE datname=current_database())
                           AND mode=:mode AND NOT granted)
                     """),
-                    {"mode": mode},
+                    {"mode": mode, "relation": relation},
                 ):
                     await asyncio.sleep(0.025)
 
@@ -629,8 +633,20 @@ async def test_real_v5_admission_serializes_with_downgrade(
 
                 writer = asyncio.create_task(prepare_with_open_transaction())
             await asyncio.wait_for(append_ready.wait(), 12)
+            async with factory() as db:
+                assert (
+                    await db.scalar(
+                        text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"),
+                        {"key": SCHEMA_ADMISSION_LOCK_KEY},
+                    )
+                    is False
+                )
             migration = asyncio.create_task(downgrade())
-            await wait_for_blocked_lock("ExclusiveLock")
+            if first == "preparation":
+                # 0154 takes its snapshot-table lock before downgrading 0153.
+                await wait_for_blocked_lock("ShareLock", relation="public.data_snapshots")
+            else:
+                await wait_for_blocked_lock("ExclusiveLock")
             allow_writer_commit.set()
             assert (await writer).status == ("queued" if first == "admission" else "active")
             with pytest.raises(DBAPIError, match="ROUTINE_SHARED_SOL_DOWNGRADE_PENDING"):
