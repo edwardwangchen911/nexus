@@ -22,7 +22,6 @@ from nexus.providers.http import (
     FixedOriginHttpClient,
     HttpPolicyError,
     HttpRequestPolicy,
-    HttpTimeoutPhase,
 )
 from nexus.research.identity_sources import (
     directory_binding as _binding,
@@ -45,13 +44,13 @@ class IdentityCollectionFailure(ValueError):
         *,
         stage: str,
         failure_code: str,
-        http_timeout_phase: HttpTimeoutPhase | None,
+        http_timeout_diagnostics: dict[str, str | int],
     ) -> None:
         super().__init__("IDENTITY_COLLECTION_FAILED")
         self.attempted_requests = attempted_requests
         self.stage = stage
         self.failure_code = failure_code
-        self.http_timeout_phase = http_timeout_phase
+        self.http_timeout_diagnostics = http_timeout_diagnostics
 
 
 @dataclass
@@ -211,7 +210,17 @@ async def collect_identity_sources(
         # Closed, value-free diagnostics only. Never serialize exception text,
         # request URLs, headers, contact identity or raw provider responses.
         failure_code = _failure_code(error)
-        timeout_phase = error.timeout_phase if isinstance(error, HttpPolicyError) else None
+        http_timeout_diagnostics: dict[str, str | int] = {}
+        if isinstance(error, HttpPolicyError) and error.timeout_phase is not None:
+            http_timeout_diagnostics["http_timeout_phase"] = error.timeout_phase
+            if error.response_headers_elapsed_ms is not None:
+                http_timeout_diagnostics["http_response_headers_elapsed_ms"] = (
+                    error.response_headers_elapsed_ms
+                )
+            if error.response_bytes_received is not None:
+                http_timeout_diagnostics["http_response_bytes_received"] = (
+                    error.response_bytes_received
+                )
         result = {
             "status": "unavailable",
             "code": "IDENTITY_COLLECTION_FAILED",
@@ -225,14 +234,13 @@ async def collect_identity_sources(
         }
         if isinstance(error, HttpPolicyError) and error.http_status is not None:
             result["http_status"] = error.http_status
-        if timeout_phase is not None:
-            result["http_timeout_phase"] = timeout_phase
+        result.update(http_timeout_diagnostics)
         write_private(output_dir / "result.json", json.dumps(result).encode())
         raise IdentityCollectionFailure(
             requests,
             stage=stage,
             failure_code=failure_code,
-            http_timeout_phase=timeout_phase,
+            http_timeout_diagnostics=http_timeout_diagnostics,
         ) from None
     finally:
         if owned:

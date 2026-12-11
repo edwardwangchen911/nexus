@@ -421,3 +421,67 @@ async def test_sol_recovery_uses_authority_and_preserves_monitor_only_hold(
         assert invalid["paid_dispatch_ready"] is False
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", ("none", "old_heartbeat", "published_probe"))
+async def test_unpublished_monitor_checks_durable_evidence(
+    migrated_database_url, tmp_path, monkeypatch, evidence
+):
+    from uuid import uuid4
+
+    from integration.test_sol_native_preparation_pg import scope
+    from nexus.ops import agent_paper_recovery as recovery
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+
+    factory, settings, _, _ = await scope(migrated_database_url, tmp_path)
+    monkeypatch.setattr(recovery, "session_factory", lambda _: factory)
+
+    async def original_stop(*args, **kwargs):
+        assert evidence == "none"
+        return "a" * 64
+
+    monkeypatch.setattr(recovery, "monitor_only_origin_hash", original_stop)
+    rejected = uuid4()
+    worker = f"agent-paper-loop-{rejected}:manual:test"
+    now = datetime.now(UTC) - timedelta(hours=2)
+    try:
+        async with factory.begin() as session:
+            if evidence == "old_heartbeat":
+                session.add(
+                    WorkerHeartbeat(
+                        queue="agent_paper",
+                        worker_id=worker,
+                        process_version="old",
+                        migration_head=CURRENT_MIGRATION_HEAD,
+                        started_at=now,
+                        seen_at=now,
+                    )
+                )
+            elif evidence == "published_probe":
+                session.add(
+                    IdempotencyRecord(
+                        route=recovery.HOST_PROBE_ROUTE,
+                        actor_id="test",
+                        idempotency_key=worker,
+                        request_hash="b" * 64,
+                        schema_version="host_monitor_only_v1",
+                        response_payload={"operation_id": str(rejected)},
+                    )
+                )
+        stop = recovery.inspect_monitor_replacement(
+            settings,
+            {
+                "id": str(uuid4()),
+                "revision": "c" * 40,
+                "runtime_mode": "monitor_only",
+                "unpublished_monitor_attempt": str(rejected),
+            },
+        )
+        if evidence == "none":
+            assert (await stop).digest == "a" * 64
+        else:
+            with pytest.raises(ValueError, match="AGENT_PAPER_RECOVERY_SCOPE_INVALID"):
+                await stop
+    finally:
+        await factory.kw["bind"].dispose()

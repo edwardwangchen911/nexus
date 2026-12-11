@@ -171,10 +171,8 @@ async def test_terminal_reader_resolves_owner_once(monkeypatch, kind, wrong_expe
 
         async def execute(self, statement, *args):
             sql = str(statement)
-            if "JOIN research_stage_scope" in sql:
-                return Rows({"job_id": job_id, "scope_id": scope_id})
-            if "FROM research_stage_terminal" in sql:
-                return Rows({"closed_at": now})
+            if "LEFT JOIN research_stage_terminal" in sql:
+                return Rows({"job_id": job_id, "scope_id": scope_id, "closed_at": now})
             if "FROM research_stage_route" in sql:
                 assert kind != "increment", "increment retains its original no-route branch"
                 return Rows(row)
@@ -294,10 +292,8 @@ async def test_public_member_runs_canonical_owner_validation_once(monkeypatch, k
 
         async def execute(self, statement, *args):
             sql = str(statement)
-            if "JOIN research_stage_scope" in sql:
-                return Rows({"job_id": job_id, "scope_id": scope_id})
-            if "FROM research_stage_terminal" in sql:
-                return Rows({"closed_at": now})
+            if "LEFT JOIN research_stage_terminal" in sql:
+                return Rows({"job_id": job_id, "scope_id": scope_id, "closed_at": now})
             if "FROM research_stage_route" in sql:
                 return Rows(row)
             raise AssertionError(sql)
@@ -433,6 +429,40 @@ async def test_cycle_reuses_only_absence_for_already_terminal_jobs(monkeypatch, 
         statement = str(session.execute.await_args.args[0])
         assert "jobs.status IN" in statement and "EXISTS" in statement
         assert "public.research_stage_route.job_id = jobs.id" in statement
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_prefetched_cycle_still_requires_exact_job_and_selected_closeout(
+    monkeypatch, duplicate
+):
+    from nexus.agents.research_stages import public
+
+    cycle_id, run_id = uuid4(), uuid4()
+    job = SimpleNamespace(id=uuid4(), payload={"run_id": str(run_id)})
+    stage_jobs = [(job, False)]
+    if duplicate:
+        stage_jobs.append((SimpleNamespace(payload=job.payload, job_type="unrelated"), True))
+    prefetched = SimpleNamespace(stage_jobs=stage_jobs)
+    session = SimpleNamespace(execute=AsyncMock())
+    monkeypatch.setattr(
+        public.manual_request,
+        "_legacy_require_cycle_jobs_settled",
+        AsyncMock(return_value={run_id}),
+    )
+    monkeypatch.setattr(public, "uses_current_stage_schema", AsyncMock(return_value=True))
+    selected = AsyncMock()
+    monkeypatch.setattr(public, "_selected_member_settled", selected)
+    kwargs = {"cycle_id": cycle_id, "now": datetime(2026, 11, 16, tzinfo=UTC)}
+    if duplicate:
+        with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
+            await public._cycle_settled(session, _terminal_runs=prefetched, **kwargs)
+        selected.assert_not_awaited()
+    else:
+        await public._cycle_settled(session, _terminal_runs=prefetched, **kwargs)
+        selected.assert_awaited_once()
+        assert selected.await_args.kwargs["member"].job_id == job.id
+    session.execute.assert_not_awaited()
 
 
 @pytest.mark.asyncio

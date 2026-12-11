@@ -25,7 +25,7 @@ from nexus.persistence.models.agents import (
 from nexus.persistence.models.paper import AgentPaperCycleEventRecord, AgentPaperCycleRecord
 from nexus.persistence.models.runtime import AuditEvent, Job, JobAttempt, JobLease
 from nexus.settings import EngineSettings
-from sqlalchemy import func, inspect, select
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 ACTION = "paper.synthesis.unknown_usage_accepted"
@@ -262,6 +262,15 @@ async def test_normal_cli_check_accept_replay_preserves_facts_and_releases_only_
                 now=scope["now"],
                 allow_scheduled_completion=True,
             )
+        async with sessions.begin() as session:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            assert (
+                await manual_request.inspect_recovery_terminal_holds(
+                    session, account_id=scope["account_id"], now=scope["now"], read_only=True
+                )
+                == ()
+            )
+            assert await _facts(session) == before and await _audit_count(session) == 1
         assert len(calls) == 1
     finally:
         await engine.dispose()
@@ -406,6 +415,12 @@ async def test_late_attempt_invalidates_acceptance_without_rewriting_it(
                 )
             )
             assert reserve.state == "reserved" and reserve.settled_usd is None
+        async with sessions.begin() as session:
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            with pytest.raises(ValueError, match=BLOCKED):
+                await manual_request.inspect_recovery_terminal_holds(
+                    session, account_id=scope["account_id"], now=scope["now"], read_only=True
+                )
         assert len(calls) == 1
     finally:
         await engine.dispose()
@@ -517,22 +532,36 @@ async def test_normal_management_api_reads_disposition_without_mutating_failed_f
                 assert detail is not None
                 assert detail.synthesis.status == "failed" and detail.cycle.status == "unavailable"
                 assert detail.synthesis_usage_disposition.status == expected
+                held = await session.scalar(
+                    select(AgentPortfolioSynthesisBudgetReservationRecord).where(
+                        AgentPortfolioSynthesisBudgetReservationRecord.run_id == scope["run_id"]
+                    )
+                )
+                assert held is not None and held.state == "reserved" and held.settled_usd is None
+                reservation = dict(reserved_usd=held.reserved_usd, business_date=held.business_date)
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app(migrated_database_url, now=scope["now"])),
                 base_url="http://testserver",
             ) as client:
-                response = await client.get(
-                    f"/internal/v1/paper/management/cycles/{scope['cycle_id']}",
-                    headers=headers(
-                        "GET", f"/internal/v1/paper/management/cycles/{scope['cycle_id']}"
-                    ),
-                )
+                path = f"/internal/v1/paper/management/cycles/{scope['cycle_id']}"
+                response = await client.get(path, headers=headers("GET", path))
                 assert response.status_code == 200
                 data = response.json()["data"]
                 assert data["synthesis"]["status"] == "failed"
                 assert data["synthesis_usage_disposition"] == dict(
                     status=expected, usage="unknown", budget_preserved=True, execution_allowed=False
                 )
+                opted_in = await client.get(
+                    path,
+                    headers={**headers("GET", path), "X-Nexus-Synthesis-Reservation-View": "1"},
+                )
+                assert opted_in.status_code == 200
+                disposition = opted_in.json()["data"]["synthesis_usage_disposition"]
+                if expected == "accepted":
+                    original = disposition.pop("reservation")
+                    assert Decimal(original["reserved_usd"]) == reservation["reserved_usd"]
+                    assert original["business_date"] == reservation["business_date"].isoformat()
+                assert disposition == data["synthesis_usage_disposition"]
             async with sessions() as session:
                 assert await _facts(session) == before
                 assert await _audit_count(session) == audit_count

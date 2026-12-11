@@ -32,6 +32,7 @@ from nexus.persistence.models.monitoring import MonitorObservationBatch, Monitor
 from nexus.persistence.models.runtime import IdempotencyRecord, OutboxDeliveryAttempt, OutboxEvent
 from nexus.persistence.models.sec_conflicts import SecDisclosureKeyConflict
 from nexus.persistence.models.sec_monitor import (
+    BarkSecObservationNotice,
     SecDiscoveryEvent,
     SecDiscoveryEventRevision,
     SecMonitorRule,
@@ -119,6 +120,19 @@ def notice_claim_condition(
         OutboxEvent.event_type == DURABLE_SEC_EVENT[0],
         OutboxEvent.schema_version == DURABLE_SEC_EVENT[1],
     )
+    eligible_origin: ColumnElement[bool] = SecDiscoveryEvent.observation_receipt_id.is_(None)
+    if consumer is not None:
+        eligible_origin = or_(
+            eligible_origin,
+            exists(
+                select(BarkSecObservationNotice.discovery_id)
+                .where(
+                    BarkSecObservationNotice.discovery_id == SecDiscoveryEvent.id,
+                    BarkSecObservationNotice.outbox_id == OutboxEvent.id,
+                )
+                .correlate(SecDiscoveryEvent, OutboxEvent)
+            ),
+        )
     exact = exists(
         select(SecNotificationClaim.id)
         .join(SecMonitorRule, scope)
@@ -127,7 +141,7 @@ def notice_claim_condition(
             SecDiscoveryEvent.account_id == SecNotificationClaim.account_id,
             SecDiscoveryEvent.instrument_id == SecNotificationClaim.instrument_id,
             SecDiscoveryEvent.event_key == SecNotificationClaim.event_key,
-            SecDiscoveryEvent.observation_receipt_id.is_(None),
+            eligible_origin,
             SecNotificationClaim.outbox_id == OutboxEvent.id,
             SecNotificationClaim.event_key == OutboxEvent.payload["event_key"].astext,
             SecMonitorRule.id.cast(String) == OutboxEvent.payload["rule_id"].astext,
@@ -374,6 +388,14 @@ class DurableSecPublisher:
                     state_hash=error.state_hash,
                     sequence=error.sequence,
                 ) from error
+            if (
+                self.consumer is not None
+                and await session.scalar(
+                    select(func.pg_catalog.clock_timestamp() < row.available_at)
+                )
+                is not True
+            ):
+                raise ValueError("DURABLE_SEC_NOTICE_NOT_ACTIVE")
             # Existing security/rule locks still order rule changes. The send
             # lock is separate from the account and budget transaction locks.
             await self.publisher(message)

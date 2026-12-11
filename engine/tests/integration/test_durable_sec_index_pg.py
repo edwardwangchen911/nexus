@@ -76,12 +76,25 @@ async def test_bad_historical_row_preserves_new_event_normal_chain(
                 archive_dir=archive,
                 store=store,
             )
+        phases = []
         first = await import_durable_index(
             settings,
             identity_snapshot_id=captured["identity"].snapshot_id,
             archive_dir=archive,
             store=store,
+            on_phase=phases.append,
         )
+        assert phases == [
+            "import_identity",
+            "read_archive",
+            "validate_index",
+            "issuer_lock",
+            "capture_lock",
+            "archive_objects",
+            "save_snapshot",
+            "import_commit",
+            "import_cleanup",
+        ]
         again = await import_durable_index(
             settings,
             identity_snapshot_id=captured["identity"].snapshot_id,

@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
+from nexus.api.schemas.integrations import SuccessMetaResponse
 from nexus.api.schemas.research_monitoring import MonitoringViewModel, NoticeCloseoutReason
 from nexus.outbox.failure import FailureReason
 from pydantic import ConfigDict, Field
@@ -58,8 +59,8 @@ class DurableSecNoticeView(MonitoringViewModel):
     attempted_at: datetime | None = None
     finished_at: datetime | None = None
     failure_reason: FailureReason | None = None
-    closeout_reason: NoticeCloseoutReason | Literal["permit_expired"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+    closeout_reason: NoticeCloseoutReason | Literal["permit_expired", "permit_revoked"] | None = (
+        Field(default=None, exclude_if=lambda value: value is None)
     )
     server_result: Literal["accepted", "http_error", "unconfirmed"] = "unconfirmed"
     device_result: Literal["unknown"] = "unknown"
@@ -106,8 +107,31 @@ class DurableSecCollectionView(MonitoringViewModel):
     status: Literal["archived", "failed", "unknown"]
 
 
+class SavedSecBucketView(MonitoringViewModel):
+    rule_id: UUID
+    scheduled_at: datetime
+    observed_at: datetime
+    window_verified: bool
+    check_status: Literal["recorded", "missing", "unverified"]
+    check_origin: Literal["ordinary", "restricted"] | None
+    check: DurableSecCheckView | None
+    collection_unconfirmed: bool
+    collection: DurableSecCollectionView | None
+    execution_locked: Literal[True]
+
+
+class SavedSecBucketEnvelope(MonitoringViewModel):
+    data: SavedSecBucketView
+    meta: SuccessMetaResponse
+
+
+class DurableSecNoticePermitView(MonitoringViewModel):
+    # A verified read with no effective permit has no expiry.
+    expires_at: datetime | None
+
+
 class DurableSecView(MonitoringViewModel):
-    # Collection readback is negotiated independently of the existing discovery fields.
+    # Additional readbacks are negotiated independently of the existing discovery fields.
     model_config = ConfigDict(json_schema_serialization_defaults_required=False)
 
     observed_at: datetime
@@ -120,3 +144,4 @@ class DurableSecView(MonitoringViewModel):
     events: tuple[DurableSecEventView, ...] = Field(max_length=5)
     execution_locked: Literal[True]
     latest_collection: DurableSecCollectionView | None = None
+    notice_permit: DurableSecNoticePermitView | None = None

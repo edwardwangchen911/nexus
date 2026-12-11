@@ -162,11 +162,12 @@ async def test_non_200_success_never_becomes_complete_source_receipt(tmp_path, s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stall_phase,timeout_phase",
+    "stall_phase,timeout_phase,bytes_received",
     [
-        ("headers", "before_response_headers"),
-        ("body", "response_stream"),
-        ("close", "response_stream"),
+        ("headers", "before_response_headers", None),
+        ("first_byte", "response_stream", 0),
+        ("body", "response_stream", 2),
+        ("close", "response_stream", 2),
     ],
 )
 @pytest.mark.parametrize(
@@ -174,7 +175,7 @@ async def test_non_200_success_never_becomes_complete_source_receipt(tmp_path, s
     [(TimeoutError, "DEADLINE_EXCEEDED"), (httpx.ReadTimeout, "RETRY_BUDGET_EXHAUSTED")],
 )
 async def test_timeout_phase_reaches_sec_receipt_and_refresh_log(
-    tmp_path, capsys, monkeypatch, stall_phase, timeout_phase, timeout_type, code
+    tmp_path, capsys, monkeypatch, stall_phase, timeout_phase, bytes_received, timeout_type, code
 ):
     module = importlib.import_module("nexus.ops.research_identity_local")
     refresh = importlib.import_module("nexus.ops.monitor_disclosure_refresh")
@@ -193,6 +194,8 @@ async def test_timeout_phase_reaches_sec_receipt_and_refresh_log(
 
     class InterruptedBody(httpx.AsyncByteStream):
         async def __aiter__(self):
+            if stall_phase == "first_byte":
+                await stall()
             yield b"{}"
             if stall_phase == "body":
                 await stall()
@@ -225,6 +228,18 @@ async def test_timeout_phase_reaches_sec_receipt_and_refresh_log(
         code,
     )
     assert receipt["http_timeout_phase"] == timeout_phase
+    progress = {}
+    if bytes_received is not None:
+        headers_elapsed_ms = receipt["http_response_headers_elapsed_ms"]
+        assert type(headers_elapsed_ms) is int and 0 <= headers_elapsed_ms <= receipt["elapsed_ms"]
+        progress = {
+            "http_response_headers_elapsed_ms": headers_elapsed_ms,
+            "http_response_bytes_received": bytes_received,
+        }
+        assert {key: receipt[key] for key in progress} == progress
+    else:
+        assert "http_response_headers_elapsed_ms" not in receipt
+        assert "http_response_bytes_received" not in receipt
 
     bucket = datetime(2026, 11, 24, 14, 40, tzinfo=UTC)
     refresh._report_refresh_failure(bucket, "collect", caught.value)
@@ -238,6 +253,7 @@ async def test_timeout_phase_reaches_sec_receipt_and_refresh_log(
         "sec_failure_code": code,
         "sec_stage": "directory",
         "http_timeout_phase": timeout_phase,
+        **progress,
     }
 
 

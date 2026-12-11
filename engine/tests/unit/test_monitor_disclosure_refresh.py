@@ -1,3 +1,4 @@
+import asyncio
 import json
 from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
@@ -308,6 +309,7 @@ def test_reuse_budget_covers_default_host_preparation_and_scan():
     [
         ("scope", "TIMEOUT"),
         ("claim", "VALIDATION_REJECTED"),
+        ("collect", "TIMEOUT"),
         ("receipt", "OBJECT_IO_SATURATED"),
         ("receipt", "OBJECT_IO_DEADLINE_EXCEEDED"),
         ("receipt", "UNEXPECTED_EXCEPTION"),
@@ -355,6 +357,7 @@ async def test_refresh_reports_the_fixed_failure_point(
             "archive_dir": str(tmp_path / "archive"),
             "identity_snapshot_id": str(identity),
             "issuer_cik": "0000320193",
+            "durable_sec": failure_point == "collect",
         }
 
     async def collect(*_args, **_kwargs):
@@ -363,6 +366,27 @@ async def test_refresh_reports_the_fixed_failure_point(
             archive.mkdir()
             (archive / "result.json").write_text(json.dumps({"requests": 2}))
         return {"snapshot_id": str(capture), "provider_requests": 2}
+
+    pending_deadlines = []
+
+    def capture_deadline(seconds):
+        deadline = asyncio.timeout(seconds)
+        pending_deadlines.append(deadline)
+        return deadline
+
+    async def collect_durable(*_args, **kwargs):
+        progress = kwargs.get("on_phase")
+        if progress is not None:
+            progress("archive_sources")
+            progress("issuer_lock")
+        pending_deadlines[-1].reschedule(asyncio.get_running_loop().time())
+        await asyncio.Event().wait()
+
+    if failure_point == "collect":
+        monkeypatch.setattr(refresh, "asyncio", SimpleNamespace(timeout=capture_deadline))
+        monkeypatch.setattr(
+            "nexus.ops.durable_sec_index_local.collect_durable_index", collect_durable
+        )
 
     async def read_capture(*_args, **_kwargs):
         if failure_point == "receipt":
@@ -411,16 +435,24 @@ async def test_refresh_reports_the_fixed_failure_point(
             assert receipts == [(refresh.RESULT, "failed", 2)]
         else:
             assert result["status"] == "unknown"
-            assert result["provider_requests"] == (None if failure_point == "scope" else 0)
+            assert result["provider_requests"] == (
+                None if failure_point in {"scope", "collect"} else 0
+            )
+        if failure_point == "collect":
+            assert result["reason"] == "SEC_INDEX_REFRESH_TIMEOUT"
+            assert receipts == []
         assert result["model_requests"] == 0 and result["job_created"] is False
         assert result["execution_locked"] is True
     observed = capsys.readouterr()
     assert secret not in observed.out + observed.err
-    assert [json.loads(line) for line in observed.err.splitlines()] == [
-        {
-            "event": "research.monitor.disclosure_refresh_failed",
-            "scheduled_at": bucket.isoformat(),
-            "failure_point": failure_point,
-            "failure_code": failure_code,
-        }
-    ]
+    [diagnostic] = [json.loads(line) for line in observed.err.splitlines()]
+    if failure_point == "collect":
+        assert diagnostic.pop("collection_phase") == "issuer_lock"
+        assert diagnostic.pop("collection_phase_elapsed_ms") >= 0
+        assert diagnostic.pop("collection_elapsed_ms") >= 0
+    assert diagnostic == {
+        "event": "research.monitor.disclosure_refresh_failed",
+        "scheduled_at": bucket.isoformat(),
+        "failure_point": failure_point,
+        "failure_code": failure_code,
+    }

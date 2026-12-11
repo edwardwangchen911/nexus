@@ -11,17 +11,28 @@ from time import monotonic_ns
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import DBAPIError
 
 from nexus.agents.platform_native import native_runtime_matches
 from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.agents.research_usage import require_research_accounting_clear
 from nexus.agents.sol_price_authority import PRICE_ERRORS, require_sol_paid_price
+from nexus.jobs.models import job_input_hash
 from nexus.ops.agent_paper_once import _validate_local_database
 from nexus.ops.monitor_probe_idle import require_held_disclosure_closed
 from nexus.paper.candidate_batch import load_agent_paper_candidate_batch
-from nexus.paper.host_probe_state import MonitorReplacement, monitor_only_origin_hash
+from nexus.paper.host_probe_state import (
+    ROUTE as HOST_PROBE_ROUTE,
+)
+from nexus.paper.host_probe_state import (
+    MonitorReplacement,
+    MonitorSynthesisAncestry,
+    bind_monitor_synthesis_origin,
+    inspect_monitor_synthesis_successor,
+    inspect_research_exit_synthesis_hold,
+    monitor_only_origin_hash,
+)
 from nexus.paper.manual_entry import manual_host_scope
 from nexus.paper.manual_host_exit import valid_host_exit
 from nexus.paper.manual_request import (
@@ -31,7 +42,7 @@ from nexus.paper.manual_request import (
 from nexus.paper.read_service import PaperReadService
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 from nexus.persistence.models.agents import AgentModelConfigRecord
-from nexus.persistence.models.runtime import WorkerHeartbeat
+from nexus.persistence.models.runtime import IdempotencyRecord, WorkerHeartbeat
 from nexus.persistence.session import session_factory
 from nexus.settings import AgentRuntimeMode, EngineSettings
 
@@ -54,7 +65,13 @@ _KNOWN_CODES = frozenset(
     }
 )
 
-type PublishedMonitorOrigin = tuple[dict[str, object], str] | tuple[dict[str, object], str, float]
+type PublishedMonitorOrigin = (
+    tuple[dict[str, object], str]
+    | tuple[dict[str, object], str, float]
+    | tuple[dict[str, object], str, float, dict[str, object]]
+    | tuple[dict[str, object], str, float, str, bool]
+    | tuple[dict[str, object], str, float, str, bool, dict[str, object]]
+)
 
 
 def require_recovery_process_quiescence() -> None:
@@ -161,6 +178,37 @@ def _require_independent_bark_container(docker: str, target: dict[str, Any]) -> 
         raise ValueError("AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED")
 
 
+def resolve_monitor_synthesis_ancestry(
+    settings: EngineSettings,
+    account: UUID,
+    synthesis_ancestry: dict[str, object],
+) -> MonitorSynthesisAncestry:
+    from nexus.ops.agent_paper_loop import agent_paper_host_identity
+
+    original = synthesis_ancestry["root_attempt"]
+    root_at = synthesis_ancestry["root_exited_at"]
+    if not isinstance(original, dict) or type(root_at) is not float:
+        raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+    root_id = UUID(str(original["id"]))
+    root_worker, root_version = agent_paper_host_identity(
+        settings.model_copy(update={"release_revision": original["revision"]}),
+        worker_id=f"agent-paper-loop-{root_id}",
+        account_id=account,
+    )
+    return MonitorSynthesisAncestry(
+        root_id,
+        root_worker,
+        root_version,
+        datetime.fromtimestamp(root_at, tz=UTC),
+        str(synthesis_ancestry["root_digest"]),
+        str(synthesis_ancestry["root_origin"]),
+        UUID(str(synthesis_ancestry["first_activation"])),
+        str(synthesis_ancestry["parent_digest"]),
+        str(synthesis_ancestry["parent_origin"]),
+        UUID(str(synthesis_ancestry["parent_source"])),
+    )
+
+
 async def inspect_monitor_replacement(
     settings: EngineSettings,
     old_attempt: dict[str, object],
@@ -170,6 +218,9 @@ async def inspect_monitor_replacement(
     source_schema: str | None = None,
     clean_stop: str | None = None,
     research_exit: bool = False,
+    sealed_monitor_exit: bool = False,
+    sealed_repeat: dict[str, object] | None = None,
+    synthesis_ancestry: dict[str, object] | None = None,
 ) -> MonitorReplacement:
     from nexus.ops.agent_paper_loop import agent_paper_host_identity
     from nexus.paper.history_seal import read_aapl_monitor_seal, terminal_proof_read_scope
@@ -177,11 +228,35 @@ async def inspect_monitor_replacement(
     account = settings.agent_paper_account_id
     revision = old_attempt.get("revision")
     source_is_research = old_attempt.get("runtime_mode") == "research_only"
+    inherited_seal = old_attempt.get("clean_monitor_seal")
+    lineage_digest = None
+    if sealed_repeat is not None:
+        sealed_exit_at = sealed_repeat.get("exit_at")
+        if (
+            not sealed_monitor_exit
+            or inherited_seal is not None
+            or exited_at is None
+            or type(sealed_exit_at) is not float
+            or datetime.fromtimestamp(sealed_exit_at, tz=UTC) != exited_at
+            or sealed_repeat.get("parent_digest") != old_attempt.get("exit_reconciliation_sha256")
+        ):
+            raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+        inherited_seal = sealed_repeat.get("seal")
+        # The management file retains the exact POSIX timestamp. Hash its
+        # deterministic string form without relaxing audit JSON's float rejection.
+        lineage_digest = job_input_hash({**sealed_repeat, "exit_at": sealed_exit_at.hex()})
     if (
         account is None
         or not native_runtime_matches(settings)
         or old_attempt.get("runtime_mode") not in {"monitor_only", "research_only"}
         or (source_is_research and clean_stop is None and not research_exit)
+        or synthesis_ancestry is not None
+        and (
+            source_is_research
+            or clean_stop is not None
+            or exited_at is None
+            or source_schema != CURRENT_MIGRATION_HEAD
+        )
         or (
             research_exit
             and (
@@ -189,6 +264,19 @@ async def inspect_monitor_replacement(
                 or clean_stop is not None
                 or exited_at is None
                 or source_schema != CURRENT_MIGRATION_HEAD
+            )
+        )
+        or (
+            sealed_monitor_exit
+            and (
+                old_attempt.get("runtime_mode") != "monitor_only"
+                or clean_stop is not None
+                or research_exit
+                or synthesis_ancestry is not None
+                or exited_at is None
+                or source_schema != CURRENT_MIGRATION_HEAD
+                or not isinstance(inherited_seal, str)
+                or re.fullmatch(r"[0-9a-f]{64}", inherited_seal) is None
             )
         )
         or not isinstance(revision, str)
@@ -204,9 +292,33 @@ async def inspect_monitor_replacement(
     )
     factory = session_factory(settings)
     sealed = None
+    synthesis = None
+    ancestry = (
+        resolve_monitor_synthesis_ancestry(settings, account, synthesis_ancestry)
+        if synthesis_ancestry is not None
+        else None
+    )
     try:
         async with asyncio.timeout(5), factory.begin() as session:
             await session.execute(text("SET TRANSACTION READ ONLY"))
+            if rejected_attempt := old_attempt.get("unpublished_monitor_attempt"):
+                rejected_worker = f"agent-paper-loop-{UUID(str(rejected_attempt))}"
+                heartbeat = select(WorkerHeartbeat.id).where(
+                    WorkerHeartbeat.queue == "agent_paper",
+                    or_(
+                        WorkerHeartbeat.worker_id == rejected_worker,
+                        WorkerHeartbeat.worker_id.startswith(f"{rejected_worker}:manual:"),
+                    ),
+                )
+                published = select(IdempotencyRecord.id).where(
+                    IdempotencyRecord.route == HOST_PROBE_ROUTE,
+                    or_(
+                        IdempotencyRecord.idempotency_key == rejected_worker,
+                        IdempotencyRecord.idempotency_key.startswith(f"{rejected_worker}:manual:"),
+                    ),
+                )
+                if await session.scalar(select(or_(heartbeat.exists(), published.exists()))):
+                    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
             digest = await monitor_only_origin_hash(
                 session,
                 account_id=account,
@@ -219,8 +331,13 @@ async def inspect_monitor_replacement(
                 source_seal=str(old_attempt.get("clean_monitor_seal"))
                 if source_is_research
                 else None,
+                **(
+                    {"source_bark_seal": inherited_seal}
+                    if isinstance(inherited_seal, str) and lineage_digest is not None
+                    else {}
+                ),
             )
-            if clean_stop is not None or research_exit:
+            if clean_stop is not None or research_exit or sealed_monitor_exit:
                 now = await session.scalar(select(func.clock_timestamp()))
                 if not isinstance(now, datetime):
                     raise ValueError("AGENT_PAPER_RECOVERY_UNAVAILABLE")
@@ -232,11 +349,37 @@ async def inspect_monitor_replacement(
                     clean_stop is not None
                     and (seal.payload.get("clean_stop"), seal.payload.get("monitor_hold"))
                     == (clean_stop, digest)
-                    or old_attempt.get("clean_monitor_seal") == seal.event_hash
+                    or inherited_seal == seal.event_hash
                 ):
                     sealed = seal.event_hash
-            if research_exit and sealed is None:
-                raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+            if sealed_monitor_exit:
+                from nexus.paper.host_probe_state import sealed_monitor_exit_origin
+
+                if sealed is None or exited_at is None:
+                    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                digest = sealed_monitor_exit_origin(
+                    digest, seal=sealed, exited_at=exited_at, lineage_digest=lineage_digest
+                )
+            if research_exit:
+                if sealed is None or exited_at is None:
+                    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                synthesis = await inspect_research_exit_synthesis_hold(
+                    session, account_id=account, worker=worker, exited_at=exited_at
+                )
+                digest = bind_monitor_synthesis_origin(digest, synthesis)
+            if ancestry is not None:
+                if exited_at is None or source_schema is None:
+                    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                digest, sealed, synthesis = await inspect_monitor_synthesis_successor(
+                    session,
+                    account_id=account,
+                    worker=worker,
+                    attempt=attempt,
+                    source_schema=source_schema,
+                    ancestry=ancestry,
+                    direct_origin=digest,
+                    exited_at=exited_at,
+                )
         if expected is not None and digest != expected:
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
         return MonitorReplacement(
@@ -249,6 +392,10 @@ async def inspect_monitor_replacement(
             sealed,
             clean_stop if sealed is not None else None,
             source_is_research,
+            synthesis,
+            ancestry,
+            sealed_monitor_exit,
+            lineage_digest,
         )
     finally:
         await factory.kw["bind"].dispose()
@@ -259,13 +406,47 @@ async def inspect_published_monitor_replacement(
 ) -> MonitorReplacement:
     if len(origin) == 2:
         return await inspect_monitor_replacement(settings, origin[0], expected=origin[1])
+    if len(origin) == 3:
+        return await inspect_monitor_replacement(
+            settings,
+            origin[0],
+            expected=origin[1],
+            source_schema=CURRENT_MIGRATION_HEAD,
+            exited_at=datetime.fromtimestamp(origin[2], tz=UTC),
+            research_exit=True,
+        )
+    if len(origin) == 5:
+        old_attempt, digest, exit_at, seal, sealed_exit = origin
+        if sealed_exit is not True or old_attempt.get("clean_monitor_seal") != seal:
+            raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+        return await inspect_monitor_replacement(
+            settings,
+            old_attempt,
+            expected=digest,
+            source_schema=CURRENT_MIGRATION_HEAD,
+            exited_at=datetime.fromtimestamp(exit_at, tz=UTC),
+            sealed_monitor_exit=True,
+        )
+    if len(origin) == 6:
+        old_attempt, digest, exit_at, seal, sealed_exit, lineage = origin
+        if sealed_exit is not True or lineage.get("seal") != seal:
+            raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+        return await inspect_monitor_replacement(
+            settings,
+            old_attempt,
+            expected=digest,
+            source_schema=CURRENT_MIGRATION_HEAD,
+            exited_at=datetime.fromtimestamp(exit_at, tz=UTC),
+            sealed_monitor_exit=True,
+            sealed_repeat=lineage,
+        )
     return await inspect_monitor_replacement(
         settings,
         origin[0],
         expected=origin[1],
         source_schema=CURRENT_MIGRATION_HEAD,
         exited_at=datetime.fromtimestamp(origin[2], tz=UTC),
-        research_exit=True,
+        synthesis_ancestry=origin[3],
     )
 
 
@@ -324,6 +505,7 @@ async def inspect_recovery_readiness(
         deadline = asyncio.timeout(10)
         async with deadline:
             async with factory() as session, session.begin():
+                synthesis = sealed_monitor.synthesis_hold if sealed_monitor is not None else None
                 await session.execute(text("SET TRANSACTION READ ONLY"))
                 await session.execute(text("SET LOCAL statement_timeout='5s'"))
                 await session.execute(text("SET LOCAL lock_timeout='1s'"))
@@ -384,6 +566,21 @@ async def inspect_recovery_readiness(
                     terminal_proof_read_scope,
                 )
 
+                if synthesis is not None:
+                    from nexus.paper.synthesis_usage_acceptance import (
+                        require_synthesis_execution_quiescent,
+                    )
+
+                    if (
+                        sealed_monitor is None
+                        or sealed_monitor.source_is_research
+                        == (sealed_monitor.synthesis_ancestry is not None)
+                        or sealed_monitor.clean_stop is not None
+                        or sealed_monitor.exited_at is None
+                        or research_only
+                    ):
+                        raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                    await require_synthesis_execution_quiescent(session, now=now)
                 with terminal_proof_read_scope(session), account_history_evidence_scope(session):
                     monitor_only = bool(
                         await inspect_recovery_terminal_holds(
@@ -391,6 +588,9 @@ async def inspect_recovery_readiness(
                             account_id=account.id,
                             now=now,
                             read_only=True,
+                            _monitor_synthesis_run=synthesis.run_id
+                            if synthesis is not None
+                            else None,
                         )
                     )
                     if sealed_monitor is not None:

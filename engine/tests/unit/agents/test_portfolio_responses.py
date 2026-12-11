@@ -1,5 +1,6 @@
 import json
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from nexus.agents.platform_portfolio import compile_request
@@ -42,9 +43,38 @@ def test_receipt_keeps_counter_evidence_without_copying_provider_extras(missing)
     value.update(model="gpt-6.1-sol", service_tier="default", usage=raw)
     facts = ResponsesStreamFacts()
     facts.observe(event)
-    result = _observe_terminal(value, facts, sol_price_record(price_fixture()))
+    result = _observe_terminal(value, facts, sol_price_record(price_fixture()), run_id=uuid4())
     assert (result.usage is None) == missing
     assert result.evidence["verified_totals"] == [12000, 1000]
     assert "synthetic-private-canary" not in json.dumps(result.evidence)
     assert result.evidence["intent_hash"] is None
     assert bool(result.evidence["usage_issues"]) == missing
+
+
+@pytest.mark.parametrize(
+    ("step", "changes"),
+    [
+        ("response_envelope", {"created_at": "synthetic-private-canary"}),
+        ("response_output", {"output": []}),
+        ("synthesis_intent", {}),
+    ],
+)
+def test_rejected_output_logs_only_local_run_and_fixed_validation_step(step, changes, caplog):
+    event = terminal()
+    value = event["response"]
+    value["output"][0]["content"][0]["text"] = '{"answer":"synthetic-private-canary"}'
+    value.update(model="gpt-6.1-sol", service_tier="default", usage=usage())
+    facts = ResponsesStreamFacts()
+    facts.observe(event)
+    run_id = uuid4()
+
+    result = _observe_terminal(
+        value | changes, facts, sol_price_record(price_fixture()), run_id=run_id
+    )
+
+    assert result.usage is not None
+    assert result.output is None
+    assert isinstance(result.error, ValueError)
+    assert result.evidence["intent_hash"] is None
+    assert "validation_step" not in result.evidence
+    assert caplog.messages == [f"portfolio_output_rejected run_id={run_id} validation_step={step}"]
