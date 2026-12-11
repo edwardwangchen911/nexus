@@ -6676,3 +6676,14 @@ async def test_closed_manual_unknown_keeps_only_restricted_monitoring(case):
     else:
         assert result == A.STOP_RESULT_UNKNOWN and not restricted
         assert holds == ([request] if case == "proof_rejected" else [])
+
+
+def test_unrelated_monitor_unknown_keeps_priority_over_manual_hold():
+    current = snapshot(
+        manual_research_only=True,
+        manual_pending_request_id=UUID(int=55),
+        manual_pending_status="unknown",
+        monitor_trigger_id=UUID(int=56),
+        monitor_trigger_status="unknown",
+    )
+    assert loop.choose_loop_action(current) == A.STOP_RESULT_UNKNOWN

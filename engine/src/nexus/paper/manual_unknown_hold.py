@@ -154,6 +154,17 @@ async def publish_manual_unknown_hold(
             await session.execute(
                 text("LOCK TABLE " + ", ".join(FACT_FILTERS) + " IN SHARE MODE NOWAIT")
             )
+            if await session.scalar(
+                text(
+                    "SELECT EXISTS(SELECT FROM manual_paper_requests r "
+                    "LEFT JOIN LATERAL (SELECT status FROM manual_paper_request_events "
+                    "WHERE request_id=r.id ORDER BY sequence DESC LIMIT 1) e ON true "
+                    "WHERE r.account_id=:account AND r.id<>:request "
+                    "AND (e.status IS NULL OR e.status IN ('queued','preparing','active')))"
+                ),
+                {"account": account_id, "request": request_id},
+            ):
+                raise ValueError(INVALID)
             now = await _verified_host(
                 session,
                 worker=worker,
@@ -189,7 +200,7 @@ async def publish_manual_unknown_hold(
                 started=datetime.fromisoformat(old.started),
                 version=old.version,
             )
-            expected = ManualUnknownResearchHold.model_validate(
+            candidate = ManualUnknownResearchHold.model_validate(
                 {
                     **old.model_dump(),
                     "reason": "MANUAL_RESEARCH_CLOSED_UNKNOWN",
@@ -204,7 +215,7 @@ async def publish_manual_unknown_hold(
                 }
             )
             await _store_state(
-                session, account_id, expected, MANUAL_UNKNOWN_SCHEMA, same=True, expected=old
+                session, account_id, candidate, MANUAL_UNKNOWN_SCHEMA, same=True, expected=old
             )
             await append_audit_event(
                 session,
@@ -212,8 +223,10 @@ async def publish_manual_unknown_hold(
                 action=ACTION,
                 schema_version=MANUAL_UNKNOWN_SCHEMA,
                 occurred_at=recorded,
-                payload={"state": expected.model_dump(mode="json")},
+                payload={"state": candidate.model_dump(mode="json")},
             )
+            await session.flush()
+            expected = candidate
     except (SQLAlchemyError, OSError, TimeoutError, RuntimeError, ValueError):
         if expected is None:
             raise

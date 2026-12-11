@@ -33,7 +33,10 @@ _CLASSIFIED = f""" manual_held := state.schema_version IS NOT DISTINCT FROM '{_S
    OR NOT coalesce(state.response_payload->>'proof_hash' ~ '^[a-f0-9]{{64}}$',false)
    OR NOT coalesce(state.response_payload->>'request_id' ~
       '^[a-f0-9]{{8}}-[a-f0-9]{{4}}-[a-f0-9]{{4}}-[a-f0-9]{{4}}-[a-f0-9]{{12}}$',false)
-   OR state.response_payload->>'operation_id' IS NULL
+   OR NOT coalesce(state.response_payload->>'operation_id' ~
+      '^[a-f0-9]{{8}}-[a-f0-9]{{4}}-[a-f0-9]{{4}}-[a-f0-9]{{4}}-[a-f0-9]{{12}}$',false)
+   OR ((state.response_payload->>'started')::timestamptz <= manual_hold.occurred_at
+       AND manual_hold.occurred_at <= clock_timestamp()) IS NOT TRUE
    OR state.idempotency_key NOT LIKE
       'agent-paper-loop-'||(state.response_payload->>'operation_id')||':manual:%'
    OR manual_hold.schema_version IS DISTINCT FROM '{_SCHEMA}'
@@ -58,7 +61,9 @@ def _rewrite(forward: bool) -> None:
         (
             _RECEIPT,
             _RECEIPT + "\n  OR (manual_held AND "
-            "(receipt.payload->>'scheduled_at')::timestamptz <= manual_hold.occurred_at)",
+            "((receipt.payload->>'scheduled_at')::timestamptz > manual_hold.occurred_at "
+            "AND (receipt.payload->>'scheduled_at')::timestamptz <= receipt.occurred_at "
+            "AND receipt.occurred_at <= clock_timestamp()) IS NOT TRUE)",
         ),
     ):
         old, new = (before, after) if forward else (after, before)

@@ -4,7 +4,10 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
+from nexus.agents.responses_request import send_response_stage
+from nexus.monitoring.durable_sec_permission import SecRequestFence
 from nexus.ops.agent_paper_loop import heartbeat_agent_paper_loop
 from nexus.paper import manual_unknown_hold as hold
 from nexus.paper.host_probe_state import (
@@ -14,6 +17,7 @@ from nexus.paper.host_probe_state import (
     _store_state,
     latest_probe_state,
     publish_probe_state,
+    require_bark_sec_host_send,
     require_bark_send,
     require_host_admitting,
     require_host_send,
@@ -89,6 +93,7 @@ async def test_manual_hold_commit_facts_control_continuation(
         if fault == "bad_proof":
             proof.side_effect = ValueError("STAGED_TERMINAL_PROOF_INVALID")
         monkeypatch.setattr(hold, "closed_manual_proof", proof)
+        monkeypatch.setattr(SecRequestFence, "_validate", AsyncMock(return_value=True))
 
         class WriteFault:
             first = True
@@ -105,6 +110,23 @@ async def test_manual_hold_commit_facts_control_continuation(
                 if first and fault == "lost_ack":
                     raise OSError("isolated commit acknowledgment lost")
 
+        if fault == "none":
+            sending = SecRequestFence(factory, None, account_id=account, native_research=True)
+            await sending.acquire(httpx.Request("POST", "http://127.0.0.1/responses"))
+            try:
+                with pytest.raises(TimeoutError):
+                    await hold.publish_manual_unknown_hold(
+                        factory,
+                        account_id=account,
+                        request_id=request,
+                        operation_id=operation,
+                        worker=worker,
+                        repo_root=tmp_path,
+                    )
+                async with factory.begin() as reader:
+                    assert await latest_probe_state(reader, account) == source
+            finally:
+                await sending.release()
         call = hold.publish_manual_unknown_hold(
             WriteFault(),
             account_id=account,
@@ -118,6 +140,27 @@ async def test_manual_hold_commit_facts_control_continuation(
                 await call
         else:
             expected = await call
+            transports = []
+
+            async def transport(request):
+                transports.append(request)
+                raise AssertionError("held research reached HTTP transport")
+
+            import asyncio
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+                deadline = asyncio.get_running_loop().time()
+                result = await send_response_stage(
+                    client,
+                    httpx.Request("POST", "http://127.0.0.1/responses"),
+                    work_deadline=deadline + 5,
+                    cleanup_deadline=deadline + 10,
+                    request_fence=SecRequestFence(
+                        factory, None, account_id=account, native_research=True
+                    ),
+                )
+                assert result.error is not None
+                assert transports == []
             seen = []
             for _ in range(3):
                 async with factory.begin() as session:
@@ -155,6 +198,9 @@ async def test_manual_hold_commit_facts_control_continuation(
                     for gate in (
                         lambda: require_host_send(session, account, native_research=True),
                         lambda: require_bark_send(session),
+                        lambda: require_bark_sec_host_send(
+                            session, account, research_operation_id=str(operation)
+                        ),
                     ):
                         with pytest.raises(ValueError):
                             await gate()

@@ -271,6 +271,7 @@ class AgentPaperLoopAction(StrEnum):
     WAIT_FOR_SLOT = "wait_for_slot"
     WAIT_FOR_MARKET = "wait_for_market"
     WAIT_FOR_SESSION = "wait_for_session"
+    HOLD_MANUAL_UNKNOWN = "hold_manual_unknown"
     STOP_RESULT_UNKNOWN = "stop_result_unknown"
     STOP_CYCLE_UNAVAILABLE = "stop_cycle_unavailable"
     STOP_ORDER_UNAVAILABLE = "stop_order_unavailable"
@@ -2029,6 +2030,12 @@ def choose_loop_action(
                     return ordinary
             return AgentPaperLoopAction.RUN_MONITOR_INCREMENT
         return ordinary
+    if (
+        snapshot.manual_pending_status == "unknown"
+        and snapshot.manual_research_only
+        and snapshot.manual_pending_request_id is not None
+    ):
+        return AgentPaperLoopAction.HOLD_MANUAL_UNKNOWN
     if snapshot.manual_pending_status in {"preparing", "unknown"}:
         return AgentPaperLoopAction.STOP_RESULT_UNKNOWN
     if snapshot.manual_research_only and snapshot.manual_pending_request_id is not None:
@@ -2705,13 +2712,9 @@ async def run_foreground_loop(
             snapshot = resume
             deferred = None
         action = choose_loop_action(snapshot)
-        if (
-            action == AgentPaperLoopAction.STOP_RESULT_UNKNOWN
-            and snapshot.manual_research_only
-            and snapshot.manual_pending_status == "unknown"
-            and snapshot.manual_pending_request_id is not None
-            and record_manual_unknown_hold is not None
-        ):
+        if action == AgentPaperLoopAction.HOLD_MANUAL_UNKNOWN:
+            if record_manual_unknown_hold is None or snapshot.manual_pending_request_id is None:
+                return stop_unknown("planner")
             try:
                 if monitor_busy() or not monitor_confirmed():
                     raise ValueError("HOST_READ_PROBE_STATE_INVALID")

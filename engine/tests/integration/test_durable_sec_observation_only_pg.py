@@ -413,6 +413,59 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 )
                 assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
             return
+        if manual_unknown:
+            # Exercise the installed production trigger directly. Corrupt inputs are
+            # confined to a disposable database and rolled back after each rejection.
+            mutations = (
+                "UPDATE public.idempotency_records SET response_payload="
+                "jsonb_set(response_payload,'{operation_id}','\"%\"') "
+                "WHERE schema_version='host_manual_unknown_hold_v1'",
+                "UPDATE public.audit_events SET payload=payload-'scheduled_at' "
+                "WHERE action='research.monitor.disclosure_refresh_result'",
+                "UPDATE public.audit_events SET payload=jsonb_set(payload,'{scheduled_at}',"
+                "to_jsonb((clock_timestamp()+interval '1 hour')::text)) "
+                "WHERE action='research.monitor.disclosure_refresh_result'",
+                "UPDATE public.audit_events SET payload=jsonb_set(payload,'{scheduled_at}',"
+                "(SELECT to_jsonb(occurred_at::text) FROM public.audit_events "
+                "WHERE action='paper.host.manual_unknown_hold')) "
+                "WHERE action='research.monitor.disclosure_refresh_result'",
+                "UPDATE public.audit_events SET payload=jsonb_set(payload,'{scheduled_at}',"
+                "to_jsonb((clock_timestamp()-interval '1 day')::text)) "
+                "WHERE action='research.monitor.disclosure_refresh_result'",
+                "UPDATE public.idempotency_records SET schema_version='unknown-hold' "
+                "WHERE schema_version='host_manual_unknown_hold_v1'",
+            )
+
+            async def trigger_insert(session):
+                await session.execute(
+                    text(
+                        "CREATE TEMP TABLE sec_discovery_checks "
+                        "(LIKE public.sec_discovery_checks) ON COMMIT DROP"
+                    )
+                )
+                await session.execute(
+                    text(
+                        "CREATE TRIGGER verify_manual_hold BEFORE INSERT ON "
+                        "pg_temp.sec_discovery_checks FOR EACH ROW EXECUTE FUNCTION "
+                        "public.sec_observation_origin_guard()"
+                    )
+                )
+                await session.execute(
+                    text(
+                        "INSERT INTO pg_temp.sec_discovery_checks "
+                        "SELECT * FROM public.sec_discovery_checks"
+                    )
+                )
+
+            async with factory.begin() as session:
+                await trigger_insert(session)
+            for mutation in mutations:
+                with pytest.raises(IntegrityError, match="SEC_OBSERVATION_ORIGIN_INVALID"):
+                    async with factory.begin() as session:
+                        await session.execute(text("SET LOCAL session_replication_role=replica"))
+                        await session.execute(text(mutation))
+                        await session.execute(text("SET LOCAL session_replication_role=origin"))
+                        await trigger_insert(session)
         if source != "new":
             return
         async with factory.begin() as session:
