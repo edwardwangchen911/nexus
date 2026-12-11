@@ -805,6 +805,7 @@ async def require_settled_account_cycle_history(
                 _terminal_event_facts=terminal_facts.get(cycle_id),
                 _terminal_runs=terminal_runs.get(cycle_id),
                 _required_disposition=required,
+                _closed_execution_account=account_id,
             )
     if required is not None and not required.consumed:
         raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
@@ -1627,6 +1628,7 @@ async def _require_cycle_jobs_settled(
     _terminal_event_facts: list[dict[str, object]] | None = None,
     _terminal_runs: _TerminalCycleRuns | None = None,
     _required_disposition: _RequiredDisposition | None = None,
+    _closed_execution_account: UUID | None = None,
 ) -> None:
     from nexus.agents.research_stages.public import _cycle_settled
 
@@ -1639,6 +1641,11 @@ async def _require_cycle_jobs_settled(
         read_only=read_only,
         _terminal_event_facts=_terminal_event_facts,
         _required_disposition=_required_disposition,
+        **(
+            {"_closed_execution_account": _closed_execution_account}
+            if _closed_execution_account is not None
+            else {}
+        ),
         **({"_terminal_runs": _terminal_runs} if _terminal_runs is not None else {}),
         **({"terminal_holds": terminal_holds} if terminal_holds is not None else {}),
         **(
