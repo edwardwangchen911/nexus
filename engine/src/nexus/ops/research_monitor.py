@@ -4,12 +4,15 @@ import argparse
 import asyncio
 import json
 import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
 
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.agents.sol_price_authority import PRICE_ERRORS
 from nexus.monitoring.durable_sec_contracts import SecRefreshProof
@@ -758,8 +761,36 @@ async def run(settings: EngineSettings, args: argparse.Namespace) -> dict[str, o
                 )
         finally:
             await factory.kw["bind"].dispose()
-    async with account_transaction_turn(settings):
-        return await _run(settings, args, expected_bucket=bucket)
+    try:
+        async with account_transaction_turn(settings):
+            return await _run(settings, args, expected_bucket=bucket)
+    except asyncio.CancelledError as exc:
+        # Transaction, session, engine and account-turn cleanup have all exited.
+        if args.action == "scan" and getattr(exc, "_nexus_scan_rolled_back", False):
+            from nexus.monitoring.host import confirm_scan_rollback
+
+            confirm_scan_rollback()
+        raise
+
+
+@asynccontextmanager
+async def _monitor_transaction(
+    factory: async_sessionmaker[AsyncSession], *, scan: bool
+) -> AsyncIterator[AsyncSession]:
+    body_cancel: asyncio.CancelledError | None = None
+    try:
+        async with factory() as session, session.begin():
+            try:
+                yield session
+            except asyncio.CancelledError as exc:
+                body_cancel = exc
+                raise
+    except asyncio.CancelledError as exc:
+        # Commit cancellation, interrupted rollback or session cleanup cannot
+        # produce this exact body cancellation after both contexts have exited.
+        if scan and exc is body_cancel:
+            setattr(exc, "_nexus_scan_rolled_back", True)
+        raise
 
 
 async def _run(
@@ -828,7 +859,7 @@ async def _run(
         return await _collect_content_with_scope(settings, args)
     factory = session_factory(settings)
     try:
-        async with factory() as session, session.begin():
+        async with _monitor_transaction(factory, scan=args.action == "scan") as session:
             await session.execute(text("SET LOCAL statement_timeout='5s'"))
             await session.execute(text("SET LOCAL lock_timeout='2s'"))
             await session.execute(

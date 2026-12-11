@@ -45,6 +45,63 @@ async def reconcile_daily_event_run(
     from nexus.persistence.models.monitoring import MonitorDailyEventReceipt
 
     await lock_security(session, account_id=account_id, instrument_id=run.instrument_id)
+    prior_receipts = tuple(
+        await session.scalars(
+            select(MonitorCoverageReceipt).where(
+                MonitorCoverageReceipt.run_id == run.id,
+            )
+        )
+    )
+    if prior_receipts:
+        if (
+            len(prior_receipts) != 2
+            or {row.kind for row in prior_receipts} != {"price", "disclosure"}
+            or any(
+                row.account_id != account_id or row.instrument_id != run.instrument_id
+                for row in prior_receipts
+            )
+        ):
+            raise ValueError("MONITOR_DAILY_EVENT_RESULT_UNVERIFIED")
+        proofs = tuple(
+            await session.scalars(
+                select(MonitorDailyEventReceipt).where(MonitorDailyEventReceipt.run_id == run.id)
+            )
+        )
+        # The original atomic audit records even a legitimate zero-consumption
+        # result. Validate that count rather than accepting an empty proof loop.
+        from nexus.persistence.models.runtime import AuditEvent
+
+        audits = tuple(
+            await session.scalars(
+                select(AuditEvent).where(
+                    AuditEvent.action == "research.monitor.daily_events_reconciled",
+                    AuditEvent.actor_id == "research-monitor",
+                    AuditEvent.schema_version == "daily_monitor_consumption_v2",
+                    AuditEvent.payload["run_id"].astext == str(run.id),
+                )
+            )
+        )
+        gap = all(row.reason == "MONITOR_DAILY_REPLACEMENT_REJECTED" for row in prior_receipts)
+        if gap:
+            valid = not proofs and not audits
+        else:
+            payload = audits[0].payload if len(audits) == 1 else {}
+            ids = payload.get("coverage_ids")
+            count = payload.get("consumed_count")
+            valid = (
+                type(count) is int
+                and count == len(proofs)
+                and isinstance(ids, list)
+                and len(ids) == 2
+                and all(isinstance(value, str) for value in ids)
+                and set(ids) == {str(row.id) for row in prior_receipts}
+            )
+        if not valid:
+            raise ValueError("MONITOR_DAILY_EVENT_RESULT_UNVERIFIED")
+        for proof in proofs:
+            if not await validate_daily_event_receipt(session, proof.id):
+                raise ValueError("MONITOR_DAILY_EVENT_RESULT_UNVERIFIED")
+        return prior_receipts
     await _scope_evidence(session, run=run, account_id=account_id)
     paper = await read_agent_paper_research_context(
         session,
@@ -55,23 +112,6 @@ async def reconcile_daily_event_run(
     if paper is None or paper[0].pending_monitoring_v2 is None:
         raise ValueError("MONITOR_DAILY_EVENT_CONTEXT_INVALID")
     context = paper[0].pending_monitoring_v2
-    prior_receipts = tuple(
-        await session.scalars(
-            select(MonitorCoverageReceipt).where(
-                MonitorCoverageReceipt.account_id == account_id,
-                MonitorCoverageReceipt.run_id == run.id,
-            )
-        )
-    )
-    if prior_receipts:
-        if {row.kind for row in prior_receipts} != {"price", "disclosure"}:
-            raise ValueError("MONITOR_DAILY_EVENT_RESULT_UNVERIFIED")
-        for proof in await session.scalars(
-            select(MonitorDailyEventReceipt).where(MonitorDailyEventReceipt.run_id == run.id)
-        ):
-            if not await validate_daily_event_receipt(session, proof.id):
-                raise ValueError("MONITOR_DAILY_EVENT_RESULT_UNVERIFIED")
-        return prior_receipts
     if not await _native_finished(session, run, now):
         return None
     reservation = await session.scalar(
