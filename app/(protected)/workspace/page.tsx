@@ -21,8 +21,8 @@ import type { components } from "../../lib/generated/schema";
 export type WorkbenchPayload = components["schemas"]["WorkbenchEnvelope"];
 export type WorkbenchPageState = "loading" | "empty" | "ready" | "partial" | "stale" | "error" | "forbidden";
 
-// Allow the 15s workbench read to return before the page's outer deadline.
-const LOAD_TIMEOUT_MS = 20_000;
+// Allow the 20s workbench read to return before the page's outer deadline.
+const LOAD_TIMEOUT_MS = 25_000;
 const stateCopy: Record<WorkbenchPageState, { label: string; title: string; detail: string }> = {
   loading: { label: "正在加载", title: "正在读取工作台", detail: "只读取已保存事实，不会触发 Agent、模型或交易。" },
   empty: { label: "暂无工作台事实", title: "尚无决策与账户事实", detail: "先通过现有运行入口生成并保存周期；刷新本页不会启动运行。" },

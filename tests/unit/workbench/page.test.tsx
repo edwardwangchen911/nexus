@@ -310,7 +310,7 @@ it("recognizes a preparing request without a cycle as saved facts and retains th
   fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
   await waitFor(() => expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", "stale"));
   expect(screen.getByRole("region", { name: "本轮运行与研究限制" }).textContent).toBe(before);
-  expect(timeout).toHaveBeenCalledWith(20_000);
+  expect(timeout).toHaveBeenCalledWith(25_000);
 });
 
 it.each([401, 403])("clears frozen round detail after access is lost (%s)", async (status) => {
