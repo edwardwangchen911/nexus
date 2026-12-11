@@ -1,11 +1,14 @@
 """Preserve nonempty old facts; never downgrade away a new independent owner."""
 
 import asyncio
+from datetime import timedelta
+from functools import partial
 
 import pytest
 from alembic import command
 from alembic.config import Config
 from helpers.budgeted_single_readback import facts
+from helpers.single_sol_clock import preopen_target
 from integration import test_budgeted_single_sol_pg as v5
 from integration import test_single_sol_request_pg as legacy
 from nexus.ops import manual_paper
@@ -15,6 +18,7 @@ from nexus.paper.single_sol_owner import binding_for
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 from nexus.persistence.models.manual_paper import ManualPaperRequest
 from nexus.persistence.session import session_factory
+from nexus.settings import EngineSettings
 from nexus.workbench.research_summary import research_candidates
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
@@ -24,6 +28,16 @@ from sqlalchemy.exc import DBAPIError
 async def test_nonempty_v4_roundtrip_and_v5_downgrade_fence(
     migrated_database_url, tmp_path, monkeypatch, capsys
 ):
+    clock = session_factory(EngineSettings(database_url=migrated_database_url))
+    try:
+        async with clock() as db:
+            cutover = await db.scalar(text("SELECT public.nexus_sol_price_policy_cutover()"))
+    finally:
+        await clock.kw["bind"].dispose()
+    # The predecessor must belong to the legacy policy even when the session
+    # template was migrated before the current test's simulated preopen.
+    target = preopen_target(cutover - timedelta(days=1))
+    monkeypatch.setattr(legacy, "single_scope", partial(legacy.single_scope, target=target))
     settings, store, ids = await v5.completed_predecessor(
         migrated_database_url, tmp_path, monkeypatch, capsys
     )

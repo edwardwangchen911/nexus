@@ -10083,6 +10083,7 @@ export interface operations {
                 as_of: string;
             };
             header?: {
+                "X-Nexus-Bound-Daily-SEC-Review-View"?: string | null;
                 "X-Nexus-Daily-Monitoring-Partition-View"?: string | null;
                 "X-Nexus-Daily-Monitoring-View"?: string | null;
                 "X-Nexus-Daily-SEC-Input-View"?: string | null;
@@ -12585,6 +12586,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                "X-Nexus-Bound-Daily-SEC-Review-View"?: string | null;
                 "X-Nexus-Daily-Monitoring-Partition-View"?: string | null;
                 "X-Nexus-Daily-Monitoring-View"?: string | null;
                 "X-Nexus-Daily-SEC-Input-View"?: string | null;
