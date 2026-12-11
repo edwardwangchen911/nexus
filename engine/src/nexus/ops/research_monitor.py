@@ -384,7 +384,7 @@ async def refresh_configured_observations(
         await factory.kw["bind"].dispose()
     # Cold completed-study verification can span several securities. Commit its
     # normal guarded reconciliation within the existing preparation allowance,
-    # before source capture; the subsequent scan keeps its eight-second bound
+    # before source capture; the subsequent scan keeps its bounded share of the five-minute window
     # and still checks for results that completed after this transaction.
     bucket_deadline = (
         sampled

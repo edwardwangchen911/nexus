@@ -22,6 +22,8 @@ INCREMENT_ACTION_HEADROOM_SECONDS = (
 # One exact filing (60s), one bounded market preparation (300s), short
 # transactions and durable closeout (60s). Worker/model deadlines stay unchanged.
 BATCH_PREPARATION_HEADROOM_SECONDS = 420
+# Reused captures may be 15s old; all remaining work keeps their 300s window.
+MONITOR_WORK_BUDGET_SECONDS = 285.0
 _OBSERVATION_SOURCES = ("disclosure", "research_bridge", "price")
 
 
@@ -42,7 +44,11 @@ class PriceMonitorCoordinator:
         self,
         scan: Callable[[], Awaitable[object]],
         *,
-        timeout_seconds: float = 8.0,
+        # Full persisted-account reconciliation precedes discovery. The current
+        # complete-data path takes 24-59s under observed load. Allow 90s,
+        # capped below by the remaining whole-turn budget. No retry or
+        # catch-up is introduced.
+        timeout_seconds: float = 90.0,
         prepare: Callable[[datetime], Awaitable[object]] | None = None,
         after_scan: Callable[[datetime, object], Awaitable[None]] | None = None,
         preparation_timeout_seconds: float = 240.0,
@@ -115,7 +121,9 @@ class PriceMonitorCoordinator:
         return True
 
     async def _run_scan(self, bucket: datetime) -> None:
-        deadline_at = get_running_loop().time() + self._preparation_timeout_seconds
+        started = get_running_loop().time()
+        deadline_at = started + self._preparation_timeout_seconds
+        scan_deadline = started + MONITOR_WORK_BUDGET_SECONDS
         phase = "observations" if self._prepare is not None else "scan"
         prepared: object = None
         try:
@@ -156,7 +164,8 @@ class PriceMonitorCoordinator:
                         self._last_diagnostic = "MONITOR_OBSERVATIONS_TIMEOUT"
                         return
                 phase = "scan"
-                async with timeout(self._timeout_seconds):
+                remaining_scan = max(0.0, scan_deadline - get_running_loop().time())
+                async with timeout(min(self._timeout_seconds, remaining_scan)):
                     result = await self._scan()
             if isinstance(result, dict) and result.get("status") == "missed_bucket":
                 self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
