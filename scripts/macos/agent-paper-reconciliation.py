@@ -1229,7 +1229,9 @@ def clean_synthesis_lineage(root, state, attempt, *, abnormal_exit=False):
             _reject("BINDING_CHANGED")
         seen.add(current["id"])
         _verify_monitor_activation_instance(
-            root, current, instance,
+            root,
+            current,
+            instance,
             clean_stop=not (abnormal_exit and current["id"] == attempt["id"]),
         )
         parent = current["clean_synthesis_parent"]
@@ -1313,14 +1315,14 @@ def clean_synthesis_lineage(root, state, attempt, *, abnormal_exit=False):
         if links:
             _reject("BINDING_CHANGED")
         return None
-    # Mixed abnormal successor chains remain on their existing, separate route.
-    if archived[0]["version"] != 6:
+    if archived[0]["version"] not in (6, 7):
         if links:
             _reject("BINDING_CHANGED")
         return None
     _verify_monitor_activation_instance(root, current, instance, clean_stop=True)
     ancestry = archived_synthesis_ancestry(root, base_state, current)
-    ancestry["root_exit_hash"] = archived[0]["capture"]["producer"]["receipt_sha256"]
+    if archived[0]["version"] == 6:
+        ancestry["root_exit_hash"] = archived[0]["capture"]["producer"]["receipt_sha256"]
     if any(link["parent"]["root_digest"] != ancestry["root_digest"] for link in links):
         _reject("BINDING_CHANGED")
     path = root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(current['id'])}.json"
@@ -1374,7 +1376,9 @@ def archived_synthesis_ancestry(root, state, attempt):
         if first_archive is None:
             _reject("BINDING_CHANGED")
         _verify_monitor_activation_instance(
-            root, first_attempt, first_state["instance"],
+            root,
+            first_attempt,
+            first_state["instance"],
             clean_stop=link.get("clean_root") is True,
         )
         root_proof, root_digest = first_archive
@@ -1394,7 +1398,16 @@ def archived_synthesis_ancestry(root, state, attempt):
         "parent_digest": parent_digest,
         "parent_origin": parent["monitor_only_origin"],
         "parent_source": parent["capture"]["producer"]["active_attempt"]["id"],
-        **({"clean_root": True} if parent.get("monitor_synthesis_successor", {}).get("clean_root") else {}),
+        **(
+            {"root_exit_hash": root_proof["capture"]["producer"]["receipt_sha256"]}
+            if parent.get("monitor_synthesis_successor", {}).get("clean_root")
+            else {}
+        ),
+        **(
+            {"clean_root": True}
+            if parent.get("monitor_synthesis_successor", {}).get("clean_root")
+            else {}
+        ),
     }
 
 

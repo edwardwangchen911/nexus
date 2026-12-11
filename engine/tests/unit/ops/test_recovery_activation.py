@@ -746,3 +746,45 @@ def test_fixed_clean_parent_rejects_late_removal_or_change(tmp_path, replacement
     target.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="AGENT_PAPER"):
         guard._validate(settings)
+
+
+@pytest.mark.parametrize("changed", ["receipt", "nanosecond"])
+def test_monitor_final_ancestry_rejects_self_consistent_but_changed_source(
+    tmp_path, monkeypatch, changed
+):
+    from copy import deepcopy
+
+    from nexus.ops.agent_paper_recovery_activation import RecoveryActivation
+
+    env, generation, attempt, _ = state(tmp_path)
+    guard = RecoveryActivation(
+        EngineSettings(),
+        repo_root=tmp_path,
+        env_file=env,
+        generation=generation,
+        attempt_id=attempt,
+    )
+    original = (
+        {},
+        "origin",
+        1.0,
+        {
+            "clean_source": {
+                "next_parent": {
+                    "source_receipt": "a" * 64,
+                    "source_exit_ns": 1700000000000000000,
+                }
+            }
+        },
+    )
+    selected = deepcopy(original)
+    parent = selected[3]["clean_source"]["next_parent"]
+    parent["source_receipt" if changed == "receipt" else "source_exit_ns"] = (
+        "b" * 64 if changed == "receipt" else 1700000000000000001
+    )
+    guard._monitor_synthesis_origin = selected
+    monkeypatch.setattr(guard, "_validate", lambda settings: original)
+    with pytest.raises(ValueError, match="AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED"):
+        guard.verify_monitor_synthesis_ancestry()
+    guard._monitor_synthesis_origin = original
+    guard.verify_monitor_synthesis_ancestry()

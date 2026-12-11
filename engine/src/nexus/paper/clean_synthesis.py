@@ -100,6 +100,7 @@ async def inspect_clean_lineage(
     from nexus.paper.host_probe_state import (
         _CLEAN_SYNTHESIS_AUDIT,
         _SYNTHESIS_MONITOR_AUDIT,
+        _SYNTHESIS_SUCCESSOR_AUDIT,
         _monitor_synthesis_event,
         _synthesis_monitor_payload,
         inspect_monitor_synthesis_successor,
@@ -111,7 +112,7 @@ async def inspect_clean_lineage(
     if not isinstance(base, dict) or not isinstance(links, list) or len(links) >= 128:
         raise ValueError(INVALID)
     base_id = UUID(str(base["id"]))
-    if base_id != lineage.ancestry.first_activation or lineage.ancestry.root_exit_hash is None:
+    if lineage.ancestry.root_exit_hash is None:
         raise ValueError(INVALID)
     base_state, base_beat = await _state(session, account_id, str(base_id))
     ns = source["base_exit_ns"]
@@ -134,13 +135,30 @@ async def inspect_clean_lineage(
     parent_hash = await _monitor_synthesis_event(
         session,
         account_id=account_id,
-        action=_SYNTHESIS_MONITOR_AUDIT,
+        action=(
+            _SYNTHESIS_MONITOR_AUDIT
+            if base_id == lineage.ancestry.first_activation
+            else _SYNTHESIS_SUCCESSOR_AUDIT
+        ),
         payload=_synthesis_monitor_payload(
             hold,
-            origin=lineage.ancestry.root_origin,
-            source=lineage.ancestry.root_attempt,
+            origin=(
+                lineage.ancestry.root_origin
+                if base_id == lineage.ancestry.first_activation
+                else lineage.ancestry.parent_origin
+            ),
+            source=(
+                lineage.ancestry.root_attempt
+                if base_id == lineage.ancestry.first_activation
+                else lineage.ancestry.parent_source
+            ),
             activation=base_id,
             seal=seal,
+            **(
+                {"root_digest": lineage.ancestry.root_digest}
+                if base_id != lineage.ancestry.first_activation
+                else {}
+            ),
         ),
         worker=base_state.worker,
         after=lineage.ancestry.root_exited_at,
@@ -226,6 +244,7 @@ async def inspect_clean_lineage(
         or not isinstance(parent, dict)
         or parent.get("source_attempt") != previous
         or parent.get("root_digest") != lineage.ancestry.root_digest
+        or parent.get("source_exit_ns") != (links[-1]["exit_ns"] if links else ns)
     ):
         raise ValueError(INVALID)
     state, _ = await _state(session, account_id, previous)
