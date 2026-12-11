@@ -181,16 +181,21 @@ class MonitorReplacement(NamedTuple):
 
     @property
     def allows_proven_natural_monitor_holds(self) -> bool:
-        """Only an original research exit may retain stopped natural usage holds."""
+        """Retain proven holds through research exit or clean monitor succession."""
         return (
-            self.source_is_research
-            and self.clean_stop is None
-            and self.exited_at is not None
-            and self.source_exit_hash is not None
+            self.exited_at is not None
             and self.sealed_history is not None
             and self.synthesis_hold is None
             and self.synthesis_ancestry is None
             and self.clean_synthesis is None
+            and (
+                (
+                    self.source_is_research
+                    and self.clean_stop is None
+                    and self.source_exit_hash is not None
+                )
+                or (not self.source_is_research and self.clean_stop is not None)
+            )
         )
 
 
