@@ -684,8 +684,11 @@ async def require_research_jobs_settled(
     # without recursively consulting the historical disposition.
     if (
         not allow_unknown_usage
-        and row.contract_version in {3, 4}
-        and any(not member.usage_known for member in view.members)
+        and (
+            row.contract_version == 5
+            or row.contract_version in {3, 4}
+            and any(not member.usage_known for member in view.members)
+        )
     ):
         from nexus.paper.independent_unknown_acceptance import independent_unknown_accepted
 

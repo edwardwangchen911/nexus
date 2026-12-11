@@ -179,6 +179,7 @@ async def test_native_final_send_rechecks_prepared_dispositions(monkeypatch, all
     from unittest.mock import AsyncMock
 
     from nexus.paper import host_probe_state as host
+    from nexus.paper import independent_unknown_acceptance
     from nexus.paper import synthesis_prepared_disposition as disposition
 
     now = datetime.now(UTC)
@@ -189,6 +190,9 @@ async def test_native_final_send_rechecks_prepared_dispositions(monkeypatch, all
         side_effect=None if allowed else ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
     )
     monkeypatch.setattr(disposition, "require_prepared_dispositions_for_send", recheck)
+    monkeypatch.setattr(
+        independent_unknown_acceptance, "require_shared_single_sol_send_history", AsyncMock()
+    )
     session = SimpleNamespace(scalar=AsyncMock(return_value=now))
     if allowed:
         await host.require_host_send(session, account, native_research=True)

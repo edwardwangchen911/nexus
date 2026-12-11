@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.jobs.models import job_input_hash
 from nexus.ops.pending_probe import probe_independent_proof_step
-from nexus.paper.manual_request import read_manual_request
+from nexus.paper.manual_request import ManualRequestView, read_manual_request
 from nexus.persistence.models.manual_paper import ManualPaperRequest
 
 BLOCKED = "INDEPENDENT_UNKNOWN_ACCEPTANCE_BLOCKED"
@@ -47,7 +47,8 @@ async def independent_unknown_proof(
     probe_independent_proof_step("request_binding")
     view = await read_manual_request(session, row)
     if (
-        (row.contract_version, row.mode) not in {(3, "research_and_monitor"), (4, "research_only")}
+        (row.contract_version, row.mode)
+        not in {(3, "research_and_monitor"), (4, "research_only"), (5, "research_only")}
         or view.cycle_id is not None
         or view.status != "unknown"
         or view.code != "MANUAL_RESULT_UNKNOWN"
@@ -71,7 +72,14 @@ async def independent_unknown_proof(
     # This is only a financial/cleanup proof, not an admission exemption.
     probe_independent_proof_step("terminal_proof")
     disposition: dict[str, object] = {}
-    if zero_stage:
+    if row.contract_version == 5:
+        from nexus.paper.manual_request import _require_stopped_manual_monitor_execution
+
+        if zero_stage:
+            raise ValueError(BLOCKED)
+        await _require_stopped_manual_monitor_execution(session, row, view, now=now)
+        disposition["shared_single_sol"] = await _shared_single_sol_history(session, row, view)
+    elif zero_stage:
         from nexus.paper.zero_stage_disposition import proof
 
         disposition["zero_stage_disposition"] = await proof(session, row=row, view=view, now=now)
@@ -134,6 +142,74 @@ async def independent_unknown_proof(
         "facts": facts,
         "disposition": "historical_occupancy_only_usage_and_budget_preserved",
     }
+
+
+async def _shared_single_sol_history(
+    session: AsyncSession, row: ManualPaperRequest, view: ManualRequestView
+) -> dict[str, object]:
+    """Bind the original v5 protection policy, never its changing daily balance."""
+    from nexus.agents.platform_profile import sol_business_model_matches
+    from nexus.agents.platform_stage_accounting import read_stage_accounting_model
+    from nexus.paper.single_sol_owner import BudgetedSingleSolBinding, binding_for
+
+    binding = binding_for(row)
+    model = await read_stage_accounting_model(session, row.model_config_id)
+    if (
+        type(binding) is not BudgetedSingleSolBinding
+        or view.research is None
+        or len(view.research.members) != 1
+        or model is None
+        or not sol_business_model_matches(model)
+        or model.max_tool_calls != 0
+    ):
+        raise ValueError(BLOCKED)
+    member = view.research.members[0]
+    scopes = tuple(
+        await session.scalars(
+            text("""
+        SELECT single_sol_day_context_hash(g.budget_day,g.account_id,g.batch_id,g.model_id,
+                 g.calendar_id,g.slot,g.daily_limit,g.maximum)
+        FROM (
+          SELECT budget_day,account_id,batch_id,model_id,calendar_id,slot,daily_limit,maximum
+            FROM single_sol_budget_scopes
+          UNION
+          SELECT budget_day,account_id,batch_id,model_id,calendar_id,slot,daily_limit,maximum
+            FROM routine_budget_scopes WHERE day_is_session
+        ) g
+        JOIN agent_daily_budget_reservations b ON b.business_date=g.budget_day
+        JOIN agent_research_runs r ON r.id=b.run_id
+        WHERE r.id=:run AND g.budget_day=:day AND g.account_id=:account
+          AND g.batch_id=:batch AND g.model_id=:model AND g.calendar_id=:calendar
+          AND r.instrument_id=:instrument AND r.model_config_id=g.model_id
+          AND r.actor_id='local-budgeted-single-sol-v1'
+          AND r.idempotency_key='budgeted-single-sol:'||CAST(CAST(:request AS uuid) AS text)||':'||
+              CAST(CAST(:instrument AS uuid) AS text)
+          AND b.reserved_usd=r.reserved_cost_usd AND b.pricing_version=r.pricing_version
+          AND b.state='reserved' AND b.settled_usd IS NULL
+          AND r.settled_cost_usd IS NULL
+          AND single_sol_day_context_hash(g.budget_day,g.account_id,g.batch_id,g.model_id,
+                g.calendar_id,g.slot,g.daily_limit,g.maximum)=:protection
+    """),
+            dict(
+                run=member.run_id,
+                day=binding.budget_day,
+                account=row.account_id,
+                batch=row.candidate_batch_id,
+                model=row.model_config_id,
+                calendar=binding.calendar_id,
+                instrument=binding.instrument_id,
+                request=row.id,
+                protection=binding.protection_context_hash,
+            ),
+        )
+    )
+    if (
+        member.instrument_id != binding.instrument_id
+        or member.usage_known
+        or scopes != (binding.protection_context_hash,)
+    ):
+        raise ValueError(BLOCKED)
+    return {"intent_hash": binding.intent_hash, "protection_context_hash": scopes[0]}
 
 
 async def load_independent_request(
