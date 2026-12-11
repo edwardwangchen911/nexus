@@ -919,6 +919,8 @@ function managementCycleSemanticsValid(value: Record<string, unknown>): boolean 
     || target === undefined || activation === undefined || blocker === undefined
     || blockingPlan === undefined || plan === undefined) return false;
   const cycle = plainOrNull(value.cycle);
+  const usageDisposition = plainOrNull(value.synthesis_usage_disposition);
+  if (usageDisposition?.reservation != null && usageDisposition.status !== "accepted") return false;
   if (value.synthesis_usage_disposition != null
     && (!["failed", "unavailable"].includes(String(cycle?.status)) || synthesis?.status !== "failed"
       || cycle?.decision !== null || !Array.isArray(value.orders) || value.orders.length !== 0

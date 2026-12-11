@@ -125,8 +125,13 @@ class SavedSecBucketEnvelope(MonitoringViewModel):
     meta: SuccessMetaResponse
 
 
+class DurableSecNoticePermitView(MonitoringViewModel):
+    # A verified read with no effective permit has no expiry.
+    expires_at: datetime | None
+
+
 class DurableSecView(MonitoringViewModel):
-    # Collection readback is negotiated independently of the existing discovery fields.
+    # Additional readbacks are negotiated independently of the existing discovery fields.
     model_config = ConfigDict(json_schema_serialization_defaults_required=False)
 
     observed_at: datetime
@@ -139,3 +144,4 @@ class DurableSecView(MonitoringViewModel):
     events: tuple[DurableSecEventView, ...] = Field(max_length=5)
     execution_locked: Literal[True]
     latest_collection: DurableSecCollectionView | None = None
+    notice_permit: DurableSecNoticePermitView | None = None

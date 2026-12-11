@@ -68,6 +68,7 @@ export function ResearchDisclosureMonitoring({ monitoring, instrumentId }: { mon
         {recent.length ? <details>
           <summary>查看最近 {recent.length} 项披露事件</summary>
           <p>仅显示最近 {recent.length} 项；按原封存批次分组，不表示批次已拆分或重新派发。本区只列披露成员；同批价格触发见价格监控。</p>
+          <p>这里记录通知发送的处理状态。手机实收以单独的确认记录为准。</p>
           {Array.from(batches, ([key, triggers]) => <section key={key} aria-label={triggers[0].batch_id ? `封存批次 ${triggers[0].batch_id}` : "未归入封存批次的事件"}>
             <h4>{triggers[0].batch_id ? "同一封存批次" : "未归入封存批次"}</h4>
             {triggers[0].batch_id ? <p>批次编号：<span className="numeric-data">{triggers[0].batch_id}</span></p> : null}
@@ -85,7 +86,6 @@ export function ResearchDisclosureMonitoring({ monitoring, instrumentId }: { mon
                 : null}
               {trigger.notification_closeout_reason === "lease_expired" ? <p>{noticeLeaseExpiryLabel}</p> : null}
               {trigger.blocked_reason ? <p>{blockedReasons[trigger.blocked_reason]}</p> : null}
-              <p>设备送达状态未知；通知处理状态不能证明设备已收到。</p>
               {trigger.run_id ? <a href={researchHref(instrumentId, trigger.run_id)}>查看本次事件的研究</a> : null}
             </li>)}</ol>
           </section>)}

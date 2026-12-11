@@ -26,6 +26,7 @@ from nexus.agents.paper_context import (
 )
 from nexus.agents.persistence import load_actionable_research_output
 from nexus.agents.portfolio_synthesis_contracts import SYNTHESIS_PROMPT_VERSION
+from nexus.agents.portfolio_synthesis_prompts import select_ordinary_synthesis_prompt
 from nexus.agents.research_maintenance import claim_research_identity as claim_or_lock
 from nexus.domain.ids import new_uuid7
 from nexus.jobs.daily_research import (
@@ -64,7 +65,6 @@ from nexus.paper.agent_decision_store import (
     persist_portfolio_proposal,
 )
 from nexus.paper.candidate_batch import (
-    has_active_portfolio_synthesis_prompt,
     load_agent_paper_candidate_batch,
     validate_agent_paper_candidate_batch,
 )
@@ -510,7 +510,15 @@ async def reserve_schwab_agent_paper_trigger(
                 raise ValueError("FORMAL_BUDGET_TRIGGER_BINDING_INVALID")
             claim.formal_budget_binding_id = binding.id
         if require_synthesis_prompt:
-            if not await has_active_portfolio_synthesis_prompt(session, as_of=now):
+            bound_prompt = (
+                None
+                if binding is None
+                else cast(dict[str, str], binding.payload["synthesis_prompt"])
+            )
+            if (
+                await select_ordinary_synthesis_prompt(session, as_of=now, bound=bound_prompt)
+                is None
+            ):
                 raise ValueError("PORTFOLIO_SYNTHESIS_PROMPT_INVALID")
         if trigger_mode == "manual_recovery":
             existing_cycle = await session.scalar(

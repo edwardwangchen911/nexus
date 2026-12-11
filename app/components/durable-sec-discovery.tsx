@@ -218,6 +218,7 @@ export function DurableSecDiscovery({ discovery, dailyProposal, runId }: {
 }): React.ReactElement {
   const check = discovery.latest_check;
   const collection = discovery.latest_collection;
+  const permit = discovery.notice_permit;
   const collectionSlot = Date.parse(collection?.scheduled_at ?? "");
   const checkSlot = Date.parse(check?.scheduled_at ?? "");
   const differentSlots = Number.isFinite(collectionSlot) && Number.isFinite(checkSlot) && collectionSlot !== checkSlot;
@@ -229,6 +230,9 @@ export function DurableSecDiscovery({ discovery, dailyProposal, runId }: {
       <div><dt>规则生效时间</dt><dd>{formatDisplayTime(discovery.effective_at)}</dd></div>
       <div><dt>公告和通知读取时点</dt><dd>{formatDisplayTime(discovery.observed_at)}</dd></div>
       <div><dt>公告类型</dt><dd>{discovery.forms.length ? discovery.forms.join(" · ") : "待核验"}</dd></div>
+      {permit !== undefined ? <div><dt>SEC 公告推送许可</dt><dd>{permit === null ? "许可状态待核验"
+        : permit.expires_at ? <>许可有效至 <time dateTime={permit.expires_at}>{formatDisplayTime(permit.expires_at)}</time></>
+        : "当前无有效许可"}</dd></div> : null}
     </dl>
     {collection ? <CollectionCard collection={collection} /> : null}
     {differentSlots ? <p role="note">最近采集回执与最近检查属于不同五分钟时段。</p> : null}

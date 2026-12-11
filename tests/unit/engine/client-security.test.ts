@@ -209,6 +209,34 @@ afterEach(() => {
 });
 
 describe("engineFetch runtime boundary", () => {
+  it.each(["deadline", "transport", "response"] as const)(
+    "records only safe research detail failure context for %s",
+    async (phase) => {
+      setEngineEnvironment();
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      if (phase === "deadline") {
+        vi.spyOn(AbortSignal, "timeout").mockReturnValue(AbortSignal.abort());
+      }
+      vi.stubGlobal("fetch", async () => {
+        if (phase === "response") return new Response("private-upstream-payload");
+        throw new TypeError("private-transport-detail");
+      });
+      const runId = "0198f7a0-1111-7777-8111-111111111116";
+      await expectSafeInternalError(await engineFetch({
+        template: "/internal/v1/research-runs/{run_id}",
+        path: `/internal/v1/research-runs/${runId}`,
+      }, { method: "GET", actor }));
+
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(warn.mock.calls[0][0])).toEqual({
+        event: "nexus_research_detail_read_failed",
+        phase,
+        elapsed_ms: expect.any(Number),
+        upstream_status: phase === "response" ? 200 : null,
+      });
+    },
+  );
+
   it.each(["//attacker.invalid", "https://attacker.invalid/x", "/internal/v1/system-status?x=1", "/internal/v1/unknown"])(
     "rejects unsafe path %s before any network call",
     async (path) => {

@@ -259,6 +259,9 @@ async def get_agent_paper_cycle_detail(
 async def get_agent_paper_management_cycle(
     cycle_id: UUID,
     request: Request,
+    synthesis_reservation_view: Annotated[
+        str | None, Header(alias="X-Nexus-Synthesis-Reservation-View")
+    ] = None,
     actor: VerifiedServiceActor = Depends(require_service_actor),
     session: AsyncSession = Depends(transactional_session),
     now: datetime = Depends(_utc_now),
@@ -270,7 +273,9 @@ async def get_agent_paper_management_cycle(
             "The Agent paper management cycle query is invalid.",
             status_code=422,
         )
-    data = await _read_service(session, now, settings).management_cycle_detail(cycle_id)
+    data = await _read_service(session, now, settings).management_cycle_detail(
+        cycle_id, include_synthesis_reservation=synthesis_reservation_view == "1"
+    )
     if data is None:
         raise NexusError(
             ErrorCode.NOT_FOUND,

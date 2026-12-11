@@ -816,6 +816,24 @@ async def test_transport_diagnostic_preserves_stale_unknown_and_original_failed_
         assert failure["sec_failure_code"] == "RETRY_BUDGET_EXHAUSTED"
         assert failure["sec_stage"] == "directory"
         assert failure["http_timeout_phase"] == "before_response_headers"
+        (receipt_log,) = [
+            json.loads(line)
+            for line in log.splitlines()
+            if '"research.monitor.disclosure_failure_receipt_committed"' in line
+        ]
+        assert receipt_log.keys() == {
+            "event",
+            "scheduled_at",
+            "operation_id",
+            "account_turn_wait_ms",
+            "receipt_transaction_ms",
+        }
+        assert receipt_log["scheduled_at"] == failure["scheduled_at"]
+        assert receipt_log["operation_id"] == failure["operation_id"]
+        assert type(receipt_log["account_turn_wait_ms"]) is int
+        assert type(receipt_log["receipt_transaction_ms"]) is int
+        assert receipt_log["account_turn_wait_ms"] >= 0
+        assert receipt_log["receipt_transaction_ms"] >= 0
         async with factory() as session:
             audit = await session.scalar(
                 select(AuditEvent).where(
@@ -824,6 +842,7 @@ async def test_transport_diagnostic_preserves_stale_unknown_and_original_failed_
                 )
             )
             payload = dict(audit.payload)
+            assert receipt_log["operation_id"] == payload["operation_id"]
             assert payload["provider_requests"] == 1
             await require_monitor_probe_idle(session, pointer.account_id)
             receipt_path = Path(payload["archive_dir"]) / "result.json"

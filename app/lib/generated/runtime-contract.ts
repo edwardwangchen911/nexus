@@ -4527,6 +4527,28 @@ export const runtimeContractSchemas = {
     "title": "DurableSecHandsetReceiptView",
     "type": "object"
   },
+  "DurableSecNoticePermitView": {
+    "additionalProperties": false,
+    "properties": {
+      "expires_at": {
+        "anyOf": [
+          {
+            "format": "date-time",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Expires At"
+      }
+    },
+    "required": [
+      "expires_at"
+    ],
+    "title": "DurableSecNoticePermitView",
+    "type": "object"
+  },
   "DurableSecNoticeView": {
     "additionalProperties": false,
     "properties": {
@@ -4790,6 +4812,16 @@ export const runtimeContractSchemas = {
         "anyOf": [
           {
             "$ref": "#/components/schemas/DurableSecCollectionView"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "notice_permit": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/DurableSecNoticePermitView"
           },
           {
             "type": "null"
@@ -18768,6 +18800,28 @@ export const runtimeContractSchemas = {
     "title": "SynthesisClaimReview",
     "type": "object"
   },
+  "SynthesisReservationResponse": {
+    "additionalProperties": false,
+    "properties": {
+      "business_date": {
+        "format": "date",
+        "title": "Business Date",
+        "type": "string"
+      },
+      "reserved_usd": {
+        "maxLength": 40,
+        "pattern": "^(0|[1-9]\\d*)(\\.\\d+)?$",
+        "title": "Reserved Usd",
+        "type": "string"
+      }
+    },
+    "required": [
+      "reserved_usd",
+      "business_date"
+    ],
+    "title": "SynthesisReservationResponse",
+    "type": "object"
+  },
   "SynthesisUsageDispositionResponse": {
     "additionalProperties": false,
     "properties": {
@@ -18780,6 +18834,16 @@ export const runtimeContractSchemas = {
         "const": false,
         "title": "Execution Allowed",
         "type": "boolean"
+      },
+      "reservation": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/SynthesisReservationResponse"
+          },
+          {
+            "type": "null"
+          }
+        ]
       },
       "status": {
         "enum": [

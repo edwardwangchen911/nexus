@@ -137,10 +137,18 @@ def test_monitor_replacement_requires_the_same_origin_and_denied_readiness(
     monkeypatch.setattr(helper, "monitor_replacement_exited_at", lambda *_: 500, raising=False)
 
     async def origin(
-        _settings, prior, *, expected=None, exited_at=None, research_exit=False, source_schema=None
+        _settings,
+        prior,
+        *,
+        expected=None,
+        exited_at=None,
+        research_exit=False,
+        source_schema=None,
+        sealed_monitor_exit=False,
     ):
         assert prior == attempt and exited_at == datetime.fromtimestamp(500, tz=UTC)
         assert research_exit is False and source_schema is None
+        assert sealed_monitor_exit is False
         events.append("old_origin")
         if fault == "changed_origin" and expected is not None:
             raise ValueError("private-origin-detail")
@@ -788,3 +796,282 @@ def test_research_handoff_recognizes_exact_independent_bark_consumer(
             recovery.require_research_bark_disabled(env)
     else:
         recovery.require_research_bark_disabled(env)
+
+
+@pytest.mark.parametrize("recheck_passes", [True, False])
+def test_unpublished_monitor_source_requires_successful_recheck(
+    boundaries, monkeypatch, tmp_path, recheck_passes
+):
+    import hashlib
+
+    adapter, service, _, _, _, _ = boundaries
+    env = tmp_path / "env"
+    env.write_bytes(b"test")
+    registry = tmp_path / ".secrets/nexus-agent-paper/recovery.json"
+    registry.parent.mkdir(parents=True)
+    registry.touch()
+    active = {"id": "active", "revision": "a" * 40, "runtime_mode": "monitor_only"}
+    rejected = {"id": "rejected", "runtime_mode": "monitor_only"}
+    pending = {"id": "next", "runtime_mode": "monitor_only"}
+    state = {
+        "root": str(tmp_path),
+        "env_file": str(env),
+        "config_hash": hashlib.sha256(env.read_bytes()).hexdigest(),
+        "boot": "boot",
+        "active_attempt": active,
+        "attempt": pending,
+        "attempts": [active, rejected, pending],
+    }
+    observations = iter((True, recheck_passes))
+
+    def monitor_never_published(root, actual_state, attempt, boot):
+        assert (root, actual_state, attempt, boot) == (tmp_path, state, rejected, "boot")
+        return next(observations)
+
+    def clean_stop(root, actual_state, *, pending):
+        assert pending is state["attempt"]
+        assert monitor_never_published(root, actual_state, rejected, "boot")
+        return "d" * 64, 500_000_000_000
+
+    manager = SimpleNamespace(
+        read=lambda _: state,
+        boot_id=lambda: "boot",
+        clean_monitor_stop=clean_stop,
+        monitor_attempt_never_published=monitor_never_published,
+    )
+    monkeypatch.setattr(service, "_recovery_module", lambda: manager)
+    monkeypatch.setattr(
+        adapter.subprocess,
+        "check_output",
+        lambda *args, **kwargs: f"CURRENT_MIGRATION_HEAD = {CURRENT_MIGRATION_HEAD!r}",
+    )
+
+    result = adapter.read_clean_monitor_stop(tmp_path, env, pending=pending)
+
+    if recheck_passes:
+        assert result is not None and result[1]["unpublished_monitor_attempt"] == rejected["id"]
+    else:
+        assert result is None
+    assert "unpublished_monitor_attempt" not in active
+
+
+@pytest.mark.parametrize("verified_seal", [True, False])
+def test_abnormal_monitor_exit_inherits_only_its_proven_seal(
+    boundaries, monkeypatch, tmp_path, verified_seal
+):
+    from datetime import UTC, datetime
+
+    adapter, service, helper, config, ready, events = boundaries
+    config = config.model_copy(update={"agent_runtime_mode": AgentRuntimeMode.RESPONSES})
+    attempt = {
+        "id": str(UUID(int=7)),
+        "runtime_mode": "monitor_only",
+        "revision": "a" * 40,
+        "clean_monitor_seal": "c" * 64,
+    }
+    capture = {
+        "producer": {"active_attempt": attempt, "schema": CURRENT_MIGRATION_HEAD},
+        "reconciliation_revision": "a" * 40,
+        "exit_code": 1,
+    }
+    manager = SimpleNamespace(read=lambda _: {"attempt": None, "active_attempt": attempt})
+    monkeypatch.setattr(service, "_recovery_module", lambda: manager)
+    monkeypatch.setattr(helper, "capture_exit", lambda *_: capture)
+    monkeypatch.setattr(helper, "monitor_replacement_exited_at", lambda *_: 500, raising=False)
+    monkeypatch.setattr(helper, "synthesis_successor", lambda *_: (None, None), raising=False)
+    replacement = SimpleNamespace(
+        digest="b" * 64,
+        sealed_history=attempt["clean_monitor_seal"] if verified_seal else None,
+        exited_at=datetime.fromtimestamp(500, tz=UTC),
+        clean_stop=None,
+        synthesis_hold=None,
+        synthesis_ancestry=None,
+        source_is_research=False,
+    )
+
+    async def origin(_settings, old_attempt, **kwargs):
+        assert old_attempt == attempt and kwargs["exited_at"] == replacement.exited_at
+        return replacement
+
+    def quiet(*_args):
+        events.append("restricted_process_check")
+
+    async def inspect(_settings, *, sealed_monitor=None):
+        assert sealed_monitor is None or sealed_monitor is replacement
+        events.append("sealed_readiness" if sealed_monitor is not None else "general_readiness")
+        return {
+            **ready,
+            "status": "monitor_only" if sealed_monitor is not None else "ready",
+            "paid_dispatch_ready": sealed_monitor is None,
+            "scope_hash": adapter.manual_host_scope(config),
+        }
+
+    def publish(*_args, **kwargs):
+        assert kwargs["check_only"] is True
+        assert kwargs["monitor_only_origin"] == replacement.digest
+        assert kwargs["readiness"]["paid_dispatch_ready"] is False
+        events.append("publish")
+        return {"status": "eligible_at_check"}
+
+    monkeypatch.setattr(recovery, "inspect_monitor_replacement", origin)
+    monkeypatch.setattr(recovery, "require_monitor_replacement_process_quiescence", quiet)
+    monkeypatch.setattr(recovery, "require_research_bark_disabled", quiet)
+    monkeypatch.setattr(recovery, "inspect_recovery_readiness", inspect)
+    monkeypatch.setattr(helper, "publish_exit", publish)
+    result = adapter.reconcile_managed_exit(
+        config,
+        repo_root=tmp_path,
+        env_file=tmp_path / "env",
+        project="nexus-fosun-live",
+        check_only=True,
+    )
+    if verified_seal:
+        assert result["status"] == "eligible_at_check"
+        assert "sealed_readiness" in events and "general_readiness" not in events
+    else:
+        assert result["status"] == "blocked"
+        assert "sealed_readiness" not in events and "publish" not in events
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "changed_seal", "legacy_version", "paid"])
+def test_sealed_monitor_exit_proof_format_rejects_omitted_or_changed_authority(fault):
+    source = Path(__file__).resolve().parents[4] / "scripts/macos/agent-paper-reconciliation.py"
+    spec = importlib.util.spec_from_file_location("sealed_exit_test_proof", source)
+    assert spec and spec.loader
+    proof = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(proof)
+    evidence = {
+        "version": 8,
+        "historical_effects": "not_determined",
+        "business_disposition": "unchanged",
+        "execution_locked": True,
+        "replay_authorized": False,
+        "capture": {
+            "producer": {
+                "schema": CURRENT_MIGRATION_HEAD,
+                "active_attempt": {
+                    "runtime_mode": "monitor_only",
+                    "clean_monitor_seal": "a" * 64,
+                    "clean_monitor_stop": "b" * 64,
+                    "clean_monitor_stop_hold": "c" * 64,
+                },
+            },
+            "exit_code": 1,
+            "reconciliation_revision": "d" * 40,
+        },
+        "monitor_only_origin": "e" * 64,
+        "monitor_sealed_exit": {"seal": "a" * 64, "exit_at": 500.0},
+        "observed_readiness": {
+            "status": "monitor_only",
+            "paid_dispatch_ready": False,
+            "migration_head": CURRENT_MIGRATION_HEAD,
+            "blocking_codes": [],
+            "execution_locked": True,
+            "external_requests": 0,
+        },
+    }
+    if fault == "missing":
+        del evidence["monitor_sealed_exit"]
+    elif fault == "changed_seal":
+        evidence["monitor_sealed_exit"]["seal"] = "f" * 64
+    elif fault == "legacy_version":
+        evidence["version"] = 5
+    elif fault == "paid":
+        evidence["observed_readiness"]["paid_dispatch_ready"] = True
+    if fault is None:
+        assert proof._target(evidence) is None
+    else:
+        with pytest.raises(ValueError, match="AGENT_PAPER_EXIT_RECONCILIATION_PROOF_INVALID"):
+            proof._target(evidence)
+
+
+def test_abnormal_exit_of_v8_successor_preserves_restricted_recovery(
+    boundaries, monkeypatch, tmp_path
+):
+    from datetime import UTC, datetime
+
+    adapter, service, helper, config, ready, events = boundaries
+    config = config.model_copy(update={"agent_runtime_mode": AgentRuntimeMode.RESPONSES})
+    attempt = {
+        "id": str(UUID(int=7)),
+        "runtime_mode": "monitor_only",
+        "revision": "a" * 40,
+        "exit_reconciliation_sha256": "b" * 64,
+    }
+    parent = {
+        "attempt_id": str(UUID(int=6)),
+        "evidence_sha256": attempt["exit_reconciliation_sha256"],
+        "consumed_by": attempt["id"],
+        "archive_reason": "SUCCESSOR_ACTIVATED",
+        "consumer_attempt": attempt,
+    }
+    state = {
+        "attempt": None,
+        "active_attempt": attempt,
+        "exit_reconciliation_history": [parent],
+    }
+    capture = {
+        "producer": {"active_attempt": attempt, "schema": CURRENT_MIGRATION_HEAD},
+        "reconciliation_revision": attempt["revision"],
+        "exit_code": 1,
+    }
+    old_exit_at = 560.0
+    seal = "c" * 64
+    proved_lineage = {
+        "exit_at": old_exit_at,
+        "seal": seal,
+        "first_activation": attempt["id"],
+        "root_attempt": parent["attempt_id"],
+        "root_digest": parent["evidence_sha256"],
+    }
+    monkeypatch.setattr(service, "_recovery_module", lambda: SimpleNamespace(read=lambda _: state))
+    monkeypatch.setattr(helper, "capture_exit", lambda *_: capture)
+    monkeypatch.setattr(
+        helper, "monitor_replacement_exited_at", lambda *_: old_exit_at, raising=False
+    )
+    monkeypatch.setattr(helper, "synthesis_successor", lambda *_: (None, None), raising=False)
+    monkeypatch.setattr(helper, "sealed_exit_successor", lambda *_: proved_lineage, raising=False)
+    replacement = SimpleNamespace(
+        digest="d" * 64,
+        sealed_history=seal,
+        exited_at=datetime.fromtimestamp(old_exit_at, tz=UTC),
+        clean_stop=None,
+        synthesis_hold=None,
+        synthesis_ancestry=None,
+        source_is_research=False,
+    )
+
+    async def origin(_settings, old_attempt, **kwargs):
+        assert old_attempt == attempt and kwargs["exited_at"] == replacement.exited_at
+        return replacement
+
+    async def inspect(_settings, *, sealed_monitor=None):
+        if sealed_monitor is replacement:
+            events.append("sealed_readiness")
+        return {
+            **ready,
+            "status": "ready" if sealed_monitor is None else "monitor_only",
+            "paid_dispatch_ready": sealed_monitor is None,
+            "scope_hash": adapter.manual_host_scope(config),
+        }
+
+    def publish(*_args, **kwargs):
+        assert kwargs["check_only"] and not kwargs["readiness"]["paid_dispatch_ready"]
+        assert kwargs["monitor_only_origin"] == replacement.digest
+        events.append("publish")
+        return {"status": "eligible_at_check"}
+
+    monkeypatch.setattr(recovery, "inspect_monitor_replacement", origin)
+    monkeypatch.setattr(recovery, "require_monitor_replacement_process_quiescence", lambda: None)
+    monkeypatch.setattr(recovery, "require_research_bark_disabled", lambda _: None)
+    monkeypatch.setattr(recovery, "inspect_recovery_readiness", inspect)
+    monkeypatch.setattr(helper, "publish_exit", publish)
+    result = adapter.reconcile_managed_exit(
+        config,
+        repo_root=tmp_path,
+        env_file=tmp_path / "env",
+        project="nexus-fosun-live",
+        check_only=True,
+    )
+    assert result["status"] == "eligible_at_check", result
+    assert events == ["sealed_readiness", "publish"]

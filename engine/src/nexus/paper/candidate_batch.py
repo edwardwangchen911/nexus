@@ -13,7 +13,7 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.persistence import select_authoritative_snapshot
-from nexus.agents.portfolio_synthesis_contracts import SYNTHESIS_PROMPT_VERSION
+from nexus.agents.portfolio_synthesis_prompts import select_ordinary_synthesis_prompt
 from nexus.domain.ids import new_uuid7
 from nexus.market.scope import US_EQUITY_EXCHANGES
 from nexus.paper.agent_cycle_authority import select_agent_paper_service_calendar_authority
@@ -21,10 +21,7 @@ from nexus.paper.agent_cycle_models import PAPER_MACRO_SERIES
 from nexus.paper.portfolio_policy import PORTFOLIO_ALLOCATION_V1
 from nexus.paper.universe_scope import is_formal_agent_paper_universe
 from nexus.persistence.idempotency import IdempotencyClaimError, claim_idempotency
-from nexus.persistence.models.agents import (
-    AgentDataSnapshotEvidenceRecord,
-    AgentPromptVersionRecord,
-)
+from nexus.persistence.models.agents import AgentDataSnapshotEvidenceRecord
 from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
 from nexus.persistence.models.data import PriceBarRecord, PriceBarSetAuthority, PriceSeriesManifest
 from nexus.persistence.models.market import (
@@ -130,18 +127,12 @@ def _require_utc(value: datetime) -> datetime:
 
 async def has_active_portfolio_synthesis_prompt(session: AsyncSession, *, as_of: datetime) -> bool:
     """Mirror the formal trigger's prompt authority before its decision window."""
-    prompt = await session.scalar(
-        select(AgentPromptVersionRecord).where(
-            AgentPromptVersionRecord.role == "portfolio_decision",
-            AgentPromptVersionRecord.version == SYNTHESIS_PROMPT_VERSION,
-            AgentPromptVersionRecord.release_channel == "active",
-        )
-    )
-    return (
-        prompt is not None
-        and prompt.created_at <= as_of
-        and sha256(prompt.content.encode()).hexdigest() == prompt.content_hash
-    )
+    try:
+        return await select_ordinary_synthesis_prompt(session, as_of=as_of) is not None
+    except ValueError as error:
+        if str(error) != "PORTFOLIO_SYNTHESIS_PROMPT_INVALID":
+            raise
+        return False
 
 
 def _canonical_hash(

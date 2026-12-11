@@ -45,6 +45,7 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
     headers.set("X-Nexus-Monitor-View", "1");
     if (method === "GET") {
       headers.set("X-Nexus-SEC-Notice-View", "1");
+      headers.set("X-Nexus-SEC-Notice-Permit-View", "1");
       headers.set("X-Nexus-SEC-Notice-Closeout-View", "1");
       headers.set("X-Nexus-SEC-Handset-View", "1");
       headers.set("X-Nexus-SEC-Research-View", "1");
@@ -57,15 +58,39 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
       headers.set("X-Nexus-Daily-SEC-Review-View", "1");
     }
   }
+  if (method === "GET" && /^\/internal\/v1\/paper\/management\/cycles\/[^/?]+$/.test(resolved.pathAndQuery)) {
+    headers.set("X-Nexus-Synthesis-Reservation-View", "1");
+  }
   const protectedHeaders = createEngineHmacHeaders({ keyId: config.keyId, secret: config.secret, method, pathAndQuery: resolved.pathAndQuery, timestamp: Math.floor(Date.now() / 1000), nonce: uuidv7(), actorId: init.actor.userId, requestId: init.actor.requestId || uuidv7(), body });
   for (const name of Object.keys(protectedHeaders)) headers.delete(name);
   for (const [name, value] of Object.entries(protectedHeaders)) headers.set(name, value);
+
+  const researchDetail = method === "GET" && typeof target !== "string" && target.template === "/internal/v1/research-runs/{run_id}";
+  const started = researchDetail ? performance.now() : null;
+  let deadline: AbortSignal | undefined;
+  let upstreamStatus: number | null = null;
+  let result: EngineResponse<Path>;
   try {
-    const response = await fetch(resolved.url, { ...init, method, headers, body: body.byteLength ? body as unknown as BodyInit : undefined, redirect: "manual", signal: AbortSignal.any([init.signal, AbortSignal.timeout(timeoutForMethod(method))].filter(Boolean) as AbortSignal[]) });
-    return resolved.url.pathname === "/internal/v1/risk-audit/export"
+    deadline = AbortSignal.timeout(timeoutForMethod(method));
+    const response = await fetch(resolved.url, { ...init, method, headers, body: body.byteLength ? body as unknown as BodyInit : undefined, redirect: "manual", signal: AbortSignal.any(init.signal ? [init.signal, deadline] : [deadline]) });
+    upstreamStatus = response.status;
+    result = resolved.url.pathname === "/internal/v1/risk-audit/export"
       ? await sanitizeAuditExportResponse<Path>(response, resolved.url.toString(), resolved.url.pathname, method)
       : await sanitizeEngineResponse<Path>(response, resolved.url.toString(), resolved.url.pathname, method);
-  } catch { return internalFailure<Path>(); }
+  } catch { result = internalFailure<Path>(); }
+
+  if (started !== null && result.status >= 500) {
+    let phase = upstreamStatus === null ? "transport" : "response";
+    if (deadline?.aborted) phase = "deadline";
+    else if (init.signal?.aborted) phase = "caller_cancelled";
+    console.warn(JSON.stringify({
+      event: "nexus_research_detail_read_failed",
+      phase,
+      elapsed_ms: Math.round(performance.now() - started),
+      upstream_status: upstreamStatus,
+    }));
+  }
+  return result;
 }
 
 export async function sanitizeEngineResponse<Path extends InternalPath>(
