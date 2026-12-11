@@ -46,6 +46,7 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
     price_version=PLATFORM_PRICE_VERSION,
     purpose=None,
     review_case="insufficient",
+    authorization_refusal=None,
 ):
     settings = EngineSettings(
         database_url=migrated_database_url, agent_daily_budget_usd=Decimal(20)
@@ -71,6 +72,17 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
         raise AssertionError("Platform must never fall back to SDK")
 
     monkeypatch.setattr(codex_staged, "invoke_codex", forbidden)
+    if authorization_refusal is not None:
+        from nexus.agents.research_stages.protocol import ProtocolRejected, StagedProtocol
+
+        authorize = StagedProtocol.authorize
+
+        async def reject_third_stage(self, claim, **kwargs):
+            if kwargs["stage"] == 3:
+                raise ProtocolRejected(authorization_refusal)
+            return await authorize(self, claim, **kwargs)
+
+        monkeypatch.setattr(StagedProtocol, "authorize", reject_third_stage)
     if mode.startswith("wait_"):
         from nexus.agents import platform_funding
         from nexus.ops.platform_credentials import PLATFORM_KEY_PATH
@@ -270,13 +282,60 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
                 raise
             assert readback["status"] == "position_registered"
             assert readback["attempt_count"] == 1 and not readback["replay_allowed"]
-            assert readback["terminal_proof"]["known"] is (mode == "complete")
+            assert readback["terminal_proof"]["known"] is (
+                mode == "complete" or authorization_refusal is not None
+            )
             read_args.command = "close-expired-position"
             assert await native_command(read_args) == readback
             async with f() as s:
                 proof = await read_terminal_proof(
                     s, run_id=UUID(admitted["run_id"]), now=datetime.now(UTC)
                 )
+                if authorization_refusal is not None:
+                    assert proof.known and proof.budget_settled and proof.cleanup_confirmed
+                    assert not proof.orphan
+                    failure = (
+                        await s.execute(
+                            text(
+                                "SELECT payload FROM audit_events "
+                                "WHERE action='research.stage_failure' "
+                                "AND payload->>'run_id'=:run"
+                            ),
+                            {"run": admitted["run_id"]},
+                        )
+                    ).scalar_one()
+                    expected = (
+                        "RESEARCH_FAILURE_UNCLASSIFIED"
+                        if "PRIVATE_SENTINEL" in authorization_refusal
+                        else authorization_refusal
+                    )
+                    assert failure["failure_code"] == expected
+                    assert failure["stage"] == 3 and failure["failure_phase"] == "authorization"
+                    assert failure["exception_kind"] == "protocol_rejected"
+                    assert "PRIVATE_SENTINEL" not in json.dumps(failure)
+                    assert seen == [("platform", "research"), ("platform", "critique")]
+                    assert len(wires) == len(clients) == 2 and all(c.is_closed for c in clients)
+                    assert (
+                        await s.scalar(
+                            text(
+                                "SELECT count(*) FROM research_stage_authorization "
+                                "WHERE run_id=:run AND stage=3"
+                            ),
+                            {"run": UUID(admitted["run_id"])},
+                        )
+                        == 0
+                    )
+                    assert (
+                        await s.scalar(
+                            text(
+                                "SELECT to_jsonb(b) FROM agent_daily_budget_reservations b "
+                                "WHERE id=:id"
+                            ),
+                            {"id": old},
+                        )
+                        == protected
+                    )
+                    return
                 if mode != "complete":
                     assert proof.known is False
                     assert not proof.budget_settled and proof.cleanup_confirmed
@@ -403,6 +462,31 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
         assert all(c.is_closed for c in clients) and len(clients) == 9
     finally:
         await f.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code",
+    [
+        "MANUAL_HOST_NOT_READY",
+        "HOST_READ_PROBE_STATE_INVALID",
+        "STOPPED_OR_DEADLINE",
+        "ORIGIN_STOPPED_OR_UNAVAILABLE",
+        "PRIVATE_SENTINEL arbitrary exception",
+    ],
+)
+async def test_stage_authorization_refusal_preserves_reason_without_third_send(
+    migrated_database_url, monkeypatch, tmp_path, code
+):
+    await test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
+        migrated_database_url,
+        monkeypatch,
+        tmp_path,
+        "authorization_refused",
+        True,
+        price_version=CURRENT_PLATFORM_PRICE_VERSION,
+        authorization_refusal=code,
+    )
 
 
 @pytest.mark.asyncio
