@@ -688,6 +688,7 @@ async def _hydrate_response(
             from nexus.agents.platform_native import native_platform_semantics
             from nexus.agents.platform_profile import read_sol_business_profile
             from nexus.agents.research_stages.proof import read_terminal_proof
+            from nexus.api.research_failure import read_unused_native_cancellation
 
             try:
                 model = await read_sol_business_profile(
@@ -695,8 +696,17 @@ async def _hydrate_response(
                 )
                 if model is None or not await native_platform_semantics(session, run, model):
                     raise ValueError("PLATFORM_NATIVE_SYNTHESIS_AUTHORITY_INVALID")
-                proof = await read_terminal_proof(session, run_id=run.id, now=reader.read_at)
-                if proof is None or (run.settled_cost_usd is not None and not proof.budget_settled):
+                unused = await read_unused_native_cancellation(
+                    session, run=run, output=output, now=reader.read_at
+                )
+                proof = (
+                    None
+                    if unused
+                    else await read_terminal_proof(session, run_id=run.id, now=reader.read_at)
+                )
+                if not unused and (
+                    proof is None or (run.settled_cost_usd is not None and not proof.budget_settled)
+                ):
                     raise ValueError("STAGED_TERMINAL_PROOF_INVALID")
             except ValueError as error:
                 raise _research_usage_unavailable() from error
@@ -704,6 +714,7 @@ async def _hydrate_response(
             if (
                 response.status == "failed"
                 and response.abstention_reason == "model_research_stopped"
+                and proof is not None
             ):
                 from nexus.api.research_failure import read_output_limit_reason
 
