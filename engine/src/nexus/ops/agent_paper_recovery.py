@@ -311,7 +311,7 @@ async def inspect_monitor_replacement(
         else None
     )
     try:
-        timeout_seconds = 10 if ancestry is not None or clean_lineage is not None else 5
+        timeout_seconds = 15 if ancestry is not None or clean_lineage is not None else 5
         async with (
             asyncio.timeout(timeout_seconds),
             factory.begin() as session,
