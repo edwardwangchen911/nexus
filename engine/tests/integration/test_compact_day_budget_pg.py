@@ -99,6 +99,7 @@ async def test_compact_natural_cycle_consumes_existing_legacy_day_protection(
             assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
             assert (blocked.value.statement or "").startswith(
                 (
+                    "LOCK TABLE public.data_snapshots IN SHARE MODE",
                     "LOCK TABLE public.idempotency_records,",
                     "DROP TRIGGER nexus_protect_sec_filing_collection "
                     "ON public.idempotency_records",

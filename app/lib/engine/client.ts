@@ -71,7 +71,7 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
   let upstreamStatus: number | null = null;
   let result: EngineResponse<Path>;
   try {
-    deadline = AbortSignal.timeout(timeoutForMethod(method));
+    deadline = AbortSignal.timeout(timeoutForMethod(method, resolved.url.pathname));
     const response = await fetch(resolved.url, { ...init, method, headers, body: body.byteLength ? body as unknown as BodyInit : undefined, redirect: "manual", signal: AbortSignal.any(init.signal ? [init.signal, deadline] : [deadline]) });
     upstreamStatus = response.status;
     result = resolved.url.pathname === "/internal/v1/risk-audit/export"
@@ -226,7 +226,11 @@ async function boundedResponseBytes(response: Response, limit: number): Promise<
 }
 
 function internalFailure<Path extends InternalPath>(): EngineResponse<Path> { return errorResponse(500, "INTERNAL_ERROR", "The request could not be completed.") as EngineResponse<Path>; }
-export function timeoutForMethod(method: string): number { return ["GET", "HEAD"].includes(method.toUpperCase()) ? 10_000 : 30_000; }
+export function timeoutForMethod(method: string, path = ""): number {
+  if (!["GET", "HEAD"].includes(method.toUpperCase())) return 30_000;
+  // Full persisted-cycle evidence takes 14–16s locally.
+  return /^\/internal\/v1\/paper\/management\/cycles\/[^/]+$/.test(path) ? 25_000 : 10_000;
+}
 function allowedTarget<Path extends InternalPath>(target: EngineTarget<Path>, baseUrl: string): { url: URL; pathAndQuery: string } | null {
   const dynamic = typeof target !== "string"
     ? target as { template: InternalPath; path: string; query?: string }
