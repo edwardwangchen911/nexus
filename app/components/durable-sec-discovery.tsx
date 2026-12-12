@@ -15,7 +15,7 @@ const reasons = {
   coverage_incomplete: "覆盖依据尚不完整；独立可证的新增仍会单独核验，其余保持未知。",
   accepted_cutoff_unproven: "SEC 原件已核验，尚无完整受理截止证明。",
   coverage_conflict: "覆盖记录或公告元数据存在矛盾，受影响部分保持未知。",
-  source_stale: "本次原件已超过新鲜度要求。",
+  source_stale: "此前留存的原件已超过新鲜度要求。",
   collection_failed: "本轮 SEC 原件采集失败，暂时无法确认是否有新公告。",
   source_invalid: "原件或发行人身份未通过核验。",
   time_invalid: "原件接收时间或核对区间未通过核验。",
@@ -126,6 +126,12 @@ function CollectionCard({ collection, historical = false }: { collection: NonNul
 }
 
 function CheckCard({ check, historical = false }: { check: NonNullable<View["latest_check"]>; historical?: boolean }) {
+  const staleOriginals = check.reason === "source_stale";
+  const invalidRows = check.coverage_details?.invalid_rows ?? 0;
+  const rowIssue = staleOriginals
+    ? `此前留存的原件中有 ${invalidRows} 行存在问题`
+    : `${invalidRows} 行原件存在问题`;
+
   return <section className="decision-card__section" aria-label={historical ? "本桶公告发现检查" : "最近公告发现检查"}>
       <h3>{historical ? "本桶保存的检查" : "最近已保存检查"}</h3>
       {!check.evaluation_version && check.coverage === "complete" ? <>
@@ -140,10 +146,12 @@ function CheckCard({ check, historical = false }: { check: NonNullable<View["lat
       </dl>
       <p>这是当时的保存结果，不代表当前资料仍然新鲜。</p>
       {check.result === "true" && check.coverage !== "complete" ? <p>已独立确认的新增公告仍成立；未覆盖部分保持未知。</p> : null}
-      {check.result === "unknown" ? <p>{historical && check.reason === "source_stale" ? "此前留存的原件已超过新鲜度要求。" : reasons[check.reason ?? "evidence_unverified"]}不按“没有公告”处理。</p> : null}
+      {check.result === "unknown" ? <p>{reasons[check.reason ?? "evidence_unverified"]}不按“没有公告”处理。</p> : null}
       {check.coverage_details ? <div>
         {check.coverage_details.unread_history_files ? <p>另有 {check.coverage_details.unread_history_files} 份历史分片未纳入本次核验，不能据此给出完整范围的无新增结论。</p> : null}
-        <p>{check.coverage_details.invalid_rows ? `${check.coverage_details.invalid_rows} 行原件存在问题，受影响记录保持未知。` : (historical && check.reason === "source_stale" ? "此前留存的原件核验时未发现坏行。" : "已核验原件没有发现坏行。")}</p>
+        <p>{invalidRows ? `${rowIssue}，受影响记录保持未知。` : staleOriginals
+          ? "此前留存的原件核验时未发现坏行。"
+          : "已核验原件没有发现坏行。"}</p>
         {!check.coverage_details.coverage_start_known ? <p>本次覆盖起点尚未核验。</p> : null}
       </div> : null}
     </section>;
