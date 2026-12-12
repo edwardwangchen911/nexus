@@ -34,6 +34,8 @@ REVIEW_MATERIAL_SCHEMA_REVISIONS = frozenset(
         "0150_sec_synthesis_timeout_hold",
         "0151_sec_filing_collection_once",
         "0152_sec_saved_bucket_index",
+        "0153_routine_shared_sol_owner",
+        "0154_sec_daily_filing_transport",
     }
 )
 
