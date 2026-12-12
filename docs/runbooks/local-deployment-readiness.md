@@ -23,6 +23,8 @@ API/Worker 健康、源码一致和一次纯研究成功不代表已启用的正
 - 配置停用：宿主必须 inactive/stopped，不要求保留的历史心跳继续新鲜。
 - 两种模式均核对 API、Worker 的精确 release；任何缺失、不一致或宿主状态不符均返回非零。
 
+本机只读环境可能仅运行研究宿主。若 `worker_release` 失败，先核对切换前后的 Compose 服务清单，再通过同源 `/api/v1/readiness` 分查数据库、迁移、对象存储和通用 Worker。仅 `worker` 不可用时，明确报告全栈检查未通过，另列研究宿主接单状态和页面验收结果。若切换前 Worker 在运行，须排查本次回归。不要为通过检查额外启动队列消费者。详见[本地运行手册](local-development.md)。
+
 基础服务 readiness 与必要页面仍需独立验收。不得用基础 API 200、Compose Up、配置 true 或刚退出的一次性研究宿主的 fresh 心跳代替上述检查。`status` 保持逐项诊断用途，部署完成使用 `verify-deployment`。
 
 ## 既有环境切换与清理
