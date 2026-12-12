@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import StrEnum
 from time import monotonic
 from uuid import UUID
 
@@ -53,6 +54,29 @@ TERMINAL_PROOF_STEPS = frozenset(
         "member_disposition",
     }
 )
+
+
+class PauseCheck(StrEnum):
+    MONITOR_ACTIVITY = "monitor_activity"
+    PRICE_HISTORY = "price_history"
+    MARKET_HISTORY = "market_history"
+    MATERIAL_HISTORY = "material_history"
+    DISCLOSURE_EVENT_COUNT = "disclosure_event_count"
+    DISCLOSURE_PAIR = "disclosure_pair"
+    DISCLOSURE_AUDIT = "disclosure_audit"
+    DISCLOSURE_PROVIDER_REQUESTS = "disclosure_provider_requests"
+    DISCLOSURE_HELD_RECEIPT = "disclosure_held_receipt"
+
+
+@dataclass
+class PauseDiagnostic:
+    """One foreground publication only. Never part of the durable probe state."""
+
+    outcome: str | None = None
+    check: PauseCheck | None = None
+
+
+pause_diagnostic: ContextVar[PauseDiagnostic | None] = ContextVar("pause_diagnostic", default=None)
 
 
 @dataclass(frozen=True)

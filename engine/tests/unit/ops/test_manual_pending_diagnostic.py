@@ -5,7 +5,7 @@ import json
 from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -18,8 +18,115 @@ from nexus.paper import formal_intraday_intent
 from nexus.settings import EngineSettings
 
 
+@pytest.fixture
+def pending_read(monkeypatch):
+    transaction = SimpleNamespace(is_active=True)
+    session = SimpleNamespace(
+        info={},
+        sync_session=SimpleNamespace(get_transaction=lambda: transaction),
+        in_nested_transaction=lambda: False,
+        is_active=True,
+        execute=AsyncMock(),
+        scalar=AsyncMock(),
+    )
+
+    @asynccontextmanager
+    async def begin():
+        yield session
+
+    factory = SimpleNamespace(begin=begin, kw={"bind": SimpleNamespace(dispose=AsyncMock())})
+    monkeypatch.setattr(host, "session_factory", lambda _: factory)
+    monkeypatch.setattr(formal_intraday_intent, "due_intent", AsyncMock(return_value=None))
+    account = uuid4()
+    settings = EngineSettings.for_test().model_copy(
+        update={"agent_paper_manual_enabled": True, "agent_paper_account_id": account}
+    )
+
+    async def read(peek):
+        monkeypatch.setattr(host, "peek_manual_request", peek)
+        return await host.manual_work_pending(settings, account_id=account)
+
+    return session, read
+
+
 @pytest.mark.asyncio
-async def test_pending_probe_reuses_cover_syntax_and_rechecks_identity(monkeypatch):
+@pytest.mark.parametrize("current", [True, False])
+async def test_pending_reuses_schema_only_and_rechecks_route_binding(pending_read, current):
+    from nexus.agents.research_stages import catalog, routes
+    from nexus.agents.research_stages.protocol import ProtocolRejected
+
+    session, read = pending_read
+    job = uuid4()
+    row = {"job_id": job, "platform_binding": {"version": 1}}
+    valid = True
+
+    def scalar(statement, *_):
+        if statement is catalog._CHECK:
+            return current
+        if "to_regclass" in str(statement):
+            return "research_stage_route"
+        assert "nexus_sol_native_route_valid" in str(statement)
+        return valid
+
+    def execute(statement, *_):
+        if str(statement) == "SET TRANSACTION READ ONLY":
+            return None
+        result = Mock()
+        result.mappings.return_value.one_or_none.return_value = (
+            dict(row, binding_valid=valid) if statement is routes._CURRENT_ROUTE else row
+        )
+        return result
+
+    session.scalar.side_effect = scalar
+    session.execute.side_effect = execute
+
+    async def peek(session, *, account_id, read_only):
+        nonlocal valid
+        assert read_only
+        assert await routes._selected_route_row(session, job) == row
+        valid = False
+        await routes._selected_route_row(session, job)
+
+    with pytest.raises(ProtocolRejected, match="PLATFORM_NATIVE_ROUTE_INVALID"):
+        await read(peek)
+    assert not await catalog.uses_current_stage_schema(session)
+    assert sum(c.args[0] is catalog._CHECK for c in session.scalar.await_args_list) == 1
+    query = routes._CURRENT_ROUTE if current else routes._LEGACY_ROUTE
+    assert sum(c.args[0] is query for c in session.execute.await_args_list) == 2
+
+
+@pytest.mark.asyncio
+async def test_pending_reuses_sec_rows_but_checks_original_and_receipt_on_every_read(
+    monkeypatch, pending_read
+):
+    from nexus.research import durable_sec_index as sec
+    from unit.test_durable_sec_index import arguments, originals
+
+    _, read = pending_read
+    raw, receipt = originals()
+    parse = Mock(wraps=sec._parse_durable_rows)
+    monkeypatch.setattr(sec, "_parse_durable_rows", parse)
+    now = datetime(2026, 1, 1, 15, 2, tzinfo=UTC)
+
+    async def peek(session, *, account_id, read_only):
+        first = sec.build_durable_index(raw, receipt, **arguments(), now=now)
+        assert sec.build_durable_index(raw, receipt, **arguments(), now=now) == first
+        with pytest.raises(ValueError, match="SEC_INDEX_ARCHIVE_INVALID"):
+            sec.build_durable_index(
+                raw.replace(b"new.htm", b"bad.htm"), receipt, **arguments(), now=now
+            )
+        with pytest.raises(ValueError, match="SEC_INDEX_ARCHIVE_INVALID"):
+            sec.build_durable_index(raw, receipt, **arguments(), now=now.replace(minute=0))
+
+    assert not await read(peek)
+    assert parse.call_count == 1
+    assert not await read(peek)
+    assert parse.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_pending_probe_reuses_cover_syntax_and_rechecks_identity(monkeypatch, pending_read):
+    session, read = pending_read
     sec_raw = filing().replace(b"<html ", f'<html data-cache-case="{uuid4()}" '.encode())
     fmp_raw = profile()
     feed = identity._Cover.feed
@@ -30,33 +137,16 @@ async def test_pending_probe_reuses_cover_syntax_and_rechecks_identity(monkeypat
         feed(parser, raw)
 
     monkeypatch.setattr(identity._Cover, "feed", count_feed)
-    session = SimpleNamespace(execute=AsyncMock(), info={})
-
-    @asynccontextmanager
-    async def begin():
-        yield session
-
-    factory = SimpleNamespace(begin=begin, kw={"bind": SimpleNamespace(dispose=AsyncMock())})
-    monkeypatch.setattr(host, "session_factory", lambda _: factory)
-    monkeypatch.setattr(host, "artifact_read_scope", lambda _: nullcontext())
-    monkeypatch.setattr(host, "evidence_read_scope", lambda _: nullcontext())
-    monkeypatch.setattr(formal_intraday_intent, "due_intent", AsyncMock(return_value=None))
 
     async def peek(*args, **kwargs):
         identity.parse_current_common_stock(symbol="AAPL", fmp_raw=fmp_raw, sec_raw=sec_raw)
 
-    monkeypatch.setattr(host, "peek_manual_request", peek)
-    account = uuid4()
-    settings = EngineSettings.for_test().model_copy(
-        update={"agent_paper_manual_enabled": True, "agent_paper_account_id": account}
-    )
-
-    assert not await host.manual_work_pending(settings, account_id=account)
-    assert not await host.manual_work_pending(settings, account_id=account)
+    assert not await read(peek)
+    assert not await read(peek)
     assert len(parsed) == 1
     fmp_raw = fmp_raw.replace(b"USD", b"EUR")
     with pytest.raises(ValueError, match="CURRENT_IDENTITY_INVALID"):
-        await host.manual_work_pending(settings, account_id=account)
+        await read(peek)
     assert len(parsed) == 1
     assert [str(call.args[0]) for call in session.execute.await_args_list] == [
         "SET TRANSACTION READ ONLY"

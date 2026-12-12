@@ -11,7 +11,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from sqlalchemy import select, text
@@ -37,6 +37,9 @@ from nexus.persistence.models.agents import (
     AgentResearchRunRecord,
 )
 from nexus.persistence.models.runtime import Job, JobAttempt, JobLease
+
+if TYPE_CHECKING:
+    from nexus.agents.platform_stage_accounting import PlatformStageAccounting
 
 
 class ProtocolRejected(ValueError):
@@ -117,23 +120,33 @@ def evidence_digest(rows: Sequence[Mapping[str, Any]]) -> str:
 def usage_known(
     rows: Sequence[Mapping[str, Any]], *, model: AgentModelConfigRecord | None = None
 ) -> bool:
+    return _usage_and_accounting(rows, model=model)[0]
+
+
+def _usage_and_accounting(
+    rows: Sequence[Mapping[str, Any]], *, model: AgentModelConfigRecord | None
+) -> tuple[bool, PlatformStageAccounting | None]:
+    """Return the price proof already derived from these rows, never a caller's estimate."""
     totals_known = bool(rows) and all(
         r["verified"] is True and r["eligible"] and r["input_tokens"] is not None for r in rows
     )
     if totals_known and any(r.get("platform_binding") is not None for r in rows):
-        from nexus.agents.platform_stage_accounting import platform_stage_accounting
+        from nexus.agents.platform_stage_accounting import (
+            platform_accounting_for_model,
+            platform_stage_accounting,
+        )
 
         # Counts may be known while fees are not. Do not label this a known
         # terminal/accounting failure or silently apply the reservation scalar.
         if model is not None:
-            from nexus.agents.platform_stage_accounting import platform_accounting_for_model
-
             try:
-                return platform_accounting_for_model(model, rows).exact_cost_usd is not None
+                accounting = platform_accounting_for_model(model, rows)
             except ValueError:
-                return False
-        return platform_stage_accounting(rows).exact_cost_usd is not None
-    return totals_known
+                return False, None
+        else:
+            accounting = platform_stage_accounting(rows)
+        return accounting.exact_cost_usd is not None, accounting
+    return totals_known, None
 
 
 def known_usage_lower_bound(rows: Sequence[Mapping[str, Any]]) -> UsageSnapshot:

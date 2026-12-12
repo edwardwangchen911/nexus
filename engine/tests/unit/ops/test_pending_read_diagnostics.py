@@ -61,3 +61,146 @@ def test_untrusted_pending_diagnostics_are_not_emitted(capsys):
     )
     data = json.loads(capsys.readouterr().err)
     assert not {"pending_work_kind", "pending_work_code", "pending_read_stage"} & data.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "outcome", "check"),
+    [
+        ("missing_result", "rejected", "disclosure_event_count"),
+        ("unknown_check", "rejected", None),
+        ("write_failed", "commit_unknown", None),
+        ("unconfirmed", None, None),
+    ],
+)
+async def test_pause_diagnostic_requires_exact_denial_readback(
+    monkeypatch, capsys, failure, outcome, check
+):
+    from contextlib import asynccontextmanager
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from nexus.ops import agent_paper_loop as loop
+    from nexus.ops import monitor_probe_idle as idle
+    from nexus.ops.pending_probe import ReadProbeDeadline, pause_diagnostic
+    from nexus.paper import host_probe_state as state
+
+    now = start = datetime(2026, 11, 16, tzinfo=UTC)
+    attempt = str(uuid4())
+    active = state.ResearchOnlyState(
+        worker=f"agent-paper-loop-{attempt}:manual:private-worker",
+        version="private-version",
+        started=start.isoformat(),
+        stage="research_only_startup",
+        reason="RESEARCH_ONLY_ACTIVE",
+        stage_ms=0,
+        elapsed_ms=0,
+        consecutive=0,
+        total=0,
+        operation_id=attempt,
+        recorded_at=start.isoformat(),
+        clean_stop="a" * 64,
+        source_hold="b" * 64,
+        sealed_history="c" * 64,
+        notifications_allowed=False,
+    )
+    deadline = ReadProbeDeadline(
+        "independent_proof",
+        138,
+        15055,
+        "terminal_proof",
+        "lease_attempt" if failure == "missing_result" else "private-proof",
+        (("independent_proof", 14000), ("private-phase", 3)),
+    )
+    claim = SimpleNamespace(
+        action=idle.disclosure.CLAIM, payload={"operation_id": "private-operation"}
+    )
+    session = SimpleNamespace(
+        scalar=AsyncMock(return_value=start),
+        scalars=AsyncMock(return_value=[claim]),
+        execute=AsyncMock(),
+    )
+    saved = []
+
+    @asynccontextmanager
+    async def begin():
+        yield session
+
+    async def store(_session, _account, value, *_args, **_kwargs):
+        saved.append(value)
+
+    async def readback(*_args):
+        return saved[-1] if saved and failure != "unconfirmed" else active
+
+    monkeypatch.setattr(state, "lock_portfolio_account", AsyncMock())
+    monkeypatch.setattr(state, "_verified_host", AsyncMock(return_value=start))
+    monkeypatch.setattr(state, "latest_probe_state", AsyncMock(side_effect=readback))
+    monkeypatch.setattr(state, "_store_state", store)
+    monkeypatch.setattr(idle, "active_monitor_runs", AsyncMock(return_value=False))
+    if failure in {"unknown_check", "write_failed"}:
+        error = (
+            ValueError(state.INVALID) if failure == "unknown_check" else OSError("private-error")
+        )
+        error._nexus_monitor_idle_check = "private-check"
+        monkeypatch.setattr(idle, "require_monitor_probe_idle", AsyncMock(side_effect=error))
+
+    async def publish(value):
+        result = await state.publish_and_confirm_probe_state(
+            SimpleNamespace(begin=begin),
+            account_id=uuid4(),
+            worker=active.worker,
+            started=start,
+            version=active.version,
+            deadline=value,
+            allow_denial=True,
+        )
+        return result is not None
+
+    async def sleep(seconds):
+        nonlocal now
+        now += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(loop, "bounded_probe", AsyncMock(return_value=deadline))
+    monkeypatch.setattr(
+        loop, "choose_loop_action", lambda _: loop.AgentPaperLoopAction.WAIT_FOR_SLOT
+    )
+    restricted = []
+    result = await loop.run_foreground_loop(
+        inspect=AsyncMock(
+            return_value=loop.AgentPaperLoopSnapshot(
+                now=start, enabled=True, next_decision_window_start_at=start + timedelta(hours=2)
+            )
+        ),
+        execute=AsyncMock(side_effect=AssertionError("no dispatch")),
+        sleep=sleep,
+        heartbeat=AsyncMock(),
+        clock=lambda: now,
+        monotonic=lambda: (now - start).total_seconds(),
+        wake_for_pending_work=AsyncMock(),
+        record_probe=publish,
+        kick_restricted_monitor=restricted.append,
+        shutdown_requested=lambda: now >= start + timedelta(minutes=1),
+    )
+    assert result == (
+        loop.AgentPaperLoopAction.STOP_REQUESTED
+        if outcome
+        else loop.AgentPaperLoopAction.STOP_RESULT_UNKNOWN
+    )
+    assert bool(restricted) is bool(outcome)
+    assert len(saved) == 1 and saved[0].reason == state.DENY_REASON
+    assert saved[0].operation_id == attempt and saved[0].consecutive == 1
+    assert state.latest_probe_state.await_count == 4
+    assert pause_diagnostic.get() is None
+    assert "pause_check" not in saved[0].model_dump()
+    logs = capsys.readouterr().err
+    assert "private-" not in logs and attempt not in logs
+    events = [json.loads(line) for line in logs.splitlines()]
+    (timing,) = [event for event in events if event["event"] == "agent_paper_pending_read_deadline"]
+    if outcome:
+        assert len(events) == 1
+    assert timing.get("pause_outcome") == outcome
+    assert timing.get("pause_check") == check
+    assert timing["independent_proof_step"] == "terminal_proof"
+    assert timing.get("terminal_proof_step") == ("lease_attempt" if check else None)

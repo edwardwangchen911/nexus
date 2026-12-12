@@ -68,9 +68,7 @@ def _financial_facts() -> dict[str, object]:
 
 
 def test_trailing_valuation_uses_frozen_schwab_midpoint_and_aligned_eps() -> None:
-    result = codex_sdk.derive_trailing_valuation(
-        _security_snapshot(), _financial_facts()
-    )
+    result = codex_sdk.derive_trailing_valuation(_security_snapshot(), _financial_facts())
 
     assert result == {
         "schema_version": "agent_trailing_valuation_v1",
@@ -278,6 +276,94 @@ def _reviewed_facts() -> dict:
         row["accounting_review_evidence_ref_ids"] = ["00000000-0000-4000-8000-000000000009"]
         row["amendment_evidence_ref_ids"] = ["00000000-0000-4000-8000-000000000010"]
     return facts
+
+
+@pytest.mark.parametrize("currency", ["EUR", "", None])
+def test_valuation_rejects_non_usd_or_unknown_paper_quote_currency(currency):
+    security = _security_snapshot()
+    security["items"][0]["agent_paper_context"]["decision_quote"]["currency"] = currency
+    result = codex_sdk.derive_trailing_valuation(security, _financial_facts())
+    assert result["reason"] == "decision_quote_unavailable"
+
+
+def test_monitor_valuation_still_requires_explicit_usd_quote():
+    security = _security_snapshot()
+    item = security["items"][0]
+    security["purpose"] = "monitor_increment_v2"
+    item["source"] = "nexus_monitor_increment_v2"
+    item["monitor_context"] = item.pop("agent_paper_context")
+    quote = item["monitor_context"]["decision_quote"]
+    quote.update(evidence_status="verified", price_basis="unadjusted_bid_ask_midpoint")
+    facts = _financial_facts()
+    assert (
+        codex_sdk.derive_trailing_valuation(security, facts)["reason"]
+        == "decision_quote_unavailable"
+    )
+    quote["currency"] = "USD"
+    assert codex_sdk.derive_trailing_valuation(security, facts)["status"] == "available"
+
+
+@pytest.mark.parametrize("unit", ["EUR/shares", "USD", "shares", "unknown"])
+def test_matching_units_alone_do_not_establish_usd_per_share(unit):
+    facts = _reviewed_facts()
+    for row in facts["items"]:
+        row["unit"] = unit
+    result = codex_sdk.derive_trailing_valuation(_security_snapshot(), facts)
+    assert result["reason"] == "aligned_diluted_eps_unavailable"
+
+
+@pytest.mark.parametrize("unit", [None, "", "EUR/shares"])
+def test_latest_eps_with_unknown_or_wrong_unit_cannot_fall_back_to_older_period(unit):
+    facts = _multiple_interim_facts()
+    latest = facts["items"][-1]
+    if unit is None:
+        latest.pop("unit")
+    else:
+        latest["unit"] = unit
+    result = codex_sdk.derive_trailing_valuation(_security_snapshot(), facts)
+    assert result["reason"] == "aligned_diluted_eps_unavailable"
+
+
+@pytest.mark.parametrize("component", [0, 1, 2], ids=["annual", "prior_ytd", "current_ytd"])
+def test_conflicting_eps_from_another_filing_blocks_even_without_its_own_pair(component):
+    facts = _reviewed_facts()
+    other = {
+        **facts["items"][component],
+        "value": "9.00",
+        "evidence_ref_id": "another-filing",
+        "revision": "another-revision",
+        "amendment_review_status": "conflict",
+    }
+    facts["items"].append(other)
+    for _ in range(2):
+        result = codex_sdk.derive_trailing_valuation(_security_snapshot(), facts)
+        assert result["reason"] == "aligned_diluted_eps_unavailable"
+        facts["items"].reverse()
+
+
+def test_other_metrics_and_equal_eps_in_another_filing_preserve_selected_components():
+    facts = _reviewed_facts()
+    expected = codex_sdk.derive_trailing_valuation(_security_snapshot(), facts)
+    assert expected["status"] == "available"
+    other = {
+        **facts["items"][2],
+        "evidence_ref_id": "another-filing",
+        "revision": "another-revision",
+        "amendment_review_status": "unverified",
+    }
+    facts["items"].extend(
+        [
+            {**other, "value": "6.8800"},
+            {
+                **other,
+                "fact": "net_income",
+                "raw_tag": "NetIncomeLoss",
+                "unit": "USD",
+                "value": "9",
+            },
+        ]
+    )
+    assert codex_sdk.derive_trailing_valuation(_security_snapshot(), facts) == expected
 
 
 def test_scoped_review_consumes_only_selected_eps_and_labels_narrow_basis():

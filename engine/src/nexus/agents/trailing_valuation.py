@@ -12,7 +12,7 @@ _TWELVE_PLACES = Decimal("0.000000000001")
 class _EpsFact(NamedTuple):
     value: Decimal
     value_text: str
-    unit: str
+    unit: str | None
     period_start: date
     period_end: date
     evidence_ref_id: str
@@ -73,17 +73,18 @@ def _decision_quote(
         quote = context.get("decision_quote")
         if not isinstance(quote, Mapping):
             continue
+        # The USD-only paper cycle omits currency. Monitor quotes carry it explicitly.
         if (
             quote.get("source") != "schwab"
             or quote.get("feed") != "l1"
             or quote.get("delivery_mode") != "real_time"
+            or ((monitor or "currency" in quote) and quote.get("currency") != "USD")
             or (not monitor and quote.get("delayed") is not False)
             or (
                 monitor
                 and (
                     quote.get("evidence_status") != "verified"
                     or quote.get("price_basis") != "unadjusted_bid_ask_midpoint"
-                    or quote.get("currency") != "USD"
                 )
             )
         ):
@@ -102,7 +103,6 @@ def _parse_eps_fact(item: object) -> _EpsFact | None:
         return None
     required_strings = (
         "value",
-        "unit",
         "period_start",
         "period_end",
         "evidence_ref_id",
@@ -127,10 +127,12 @@ def _parse_eps_fact(item: object) -> _EpsFact | None:
         return None
     if period_end < period_start:
         return None
+    # Keep an unknown unit in period selection so it cannot expose an older match.
+    unit = item.get("unit")
     return _EpsFact(
         value=value,
         value_text=value_text,
-        unit=str(item["unit"]),
+        unit=unit if isinstance(unit, str) else None,
         period_start=period_start,
         period_end=period_end,
         evidence_ref_id=str(item["evidence_ref_id"]),
@@ -210,7 +212,21 @@ def _aligned_eps_components(
                     and full_year.raw_tag == current.raw_tag
                 ):
                     matches.append((full_year, prior, current))
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) != 1:
+        return None
+    # Another filing can contradict one component without providing its own YTD pair.
+    # Check the exact periods before applying the scoped amendment review.
+    for selected in matches[0]:
+        if any(
+            fact.period_start == selected.period_start
+            and fact.period_end == selected.period_end
+            and fact.raw_taxonomy == selected.raw_taxonomy
+            and fact.raw_tag == selected.raw_tag
+            and (fact.unit != "USD/shares" or fact.value != selected.value)
+            for fact in facts
+        ):
+            return None
+    return matches[0]
 
 
 def _component(kind: str, fact: _EpsFact) -> dict[str, str]:

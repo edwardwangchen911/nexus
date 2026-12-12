@@ -15,10 +15,10 @@ from nexus.agents.execution import _hash, usage_cost
 from nexus.agents.research_stages.catalog import uses_current_stage_schema
 from nexus.agents.research_stages.protocol import (
     ProtocolRejected,
+    _usage_and_accounting,
     evidence_digest,
     known_usage_lower_bound,
     stage_evidence,
-    usage_known,
 )
 from nexus.agents.research_stages.routes import _selected_route_for_owner, owner
 from nexus.jobs.models import JOB_PRIORITIES, JobKeyV1, JobType, canonical_job_key, job_input_hash
@@ -279,19 +279,21 @@ async def read_terminal_proof(
         or evidence_digest(rows) != terminal["chain_hash"]
         or terminal["observed_stages"]
         != [r["stage"] for r in rows if r["response_hash"] is not None]
-        or terminal["known"] is not usage_known(rows, model=model)
     ):
+        raise ProtocolRejected(invalid)
+    known, accounting = _usage_and_accounting(rows, model=model)
+    if terminal["known"] is not known:
         raise ProtocolRejected(invalid)
     from nexus.agents.platform_stage_accounting import (
         is_platform_stage_model,
         platform_accounting_for_model,
-        require_platform_stage_cost,
     )
 
     probe_terminal_proof_step("accounting")
     platform = is_platform_stage_model(model)
-    accounting = platform_accounting_for_model(model, rows) if platform else None
-    known = terminal["known"]
+    if platform and accounting is None:
+        # Missing totals can still leave a verified prefix or an exceeded limit.
+        accounting = platform_accounting_for_model(model, rows)
     settled = budget.state == "settled"
     held = (
         budget.state == "reserved" and budget.settled_usd is None and run.settled_cost_usd is None
@@ -303,8 +305,8 @@ async def read_terminal_proof(
         if settled:
             try:
                 expected_cost = (
-                    require_platform_stage_cost(model, rows, *tokens)
-                    if platform
+                    accounting._require_settlement_cost(model, *tokens)
+                    if accounting is not None
                     else usage_cost(model, *tokens)
                 )
             except ValueError as error:
