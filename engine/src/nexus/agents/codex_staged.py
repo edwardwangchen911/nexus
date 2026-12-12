@@ -59,6 +59,8 @@ from nexus.agents.sdk_stream_progress import SdkStreamObserver
 from nexus.agents.tools import ReadOnlyToolRegistry
 from nexus.domain.evidence import EvidenceRef
 from nexus.monitoring.contracts import (
+    PRICE_REVIEW_BASIS,
+    PRICE_REVIEW_VERSION,
     DisclosureReviewCondition,
     PriceMonitoringProposal,
     PriceMonitoringReview,
@@ -1025,6 +1027,25 @@ class StagedCodexCommittee(CodexCommittee):
                 "monitoring_adoption_hash for the unchanged proposal, or null. Never infer review "
                 "approval from the synthesis assessment or rewrite an earlier audit vote."
             )
+            basis = security.get(PRICE_REVIEW_BASIS) if isinstance(security, dict) else None
+            if (
+                stage == "research"
+                and paper_context_present
+                and self._prompts["portfolio"].version == DISCLOSURE_SCOPE_PROMPT_VERSION
+                and isinstance(basis, dict)
+                and basis.get("version") == PRICE_REVIEW_VERSION
+            ):
+                payload["instructions"] = cast(str, payload["instructions"]) + (
+                    " For market_state, price_review_basis is the USD midpoint of the frozen "
+                    "Schwab decision_quote at decision_time. Cite its agent_paper_context. "
+                    "This is a review reference, not a trigger or a threshold. Explain why the "
+                    "evidence supports the level, direction and horizon "
+                    "(decision_time < review_due_at <= valid_until). Review must still be due "
+                    "in the future when the plan is installed. Do not copy adjusted price levels "
+                    "or treat volatility_20 (annualized standard deviation of 20 daily returns, "
+                    "in decimal units) as a five-minute move. If unsupported, return null and "
+                    "explain the gap in a claim."
+                )
         if disclosure:
             payload["disclosure_monitoring"] = disclosure_from_inputs(frozen_inputs)
             security = frozen_inputs.get("security_snapshot")

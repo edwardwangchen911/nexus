@@ -39,7 +39,7 @@ def prompts():
     return result
 
 
-def legacy_wire(stage, inline):
+def legacy_wire(stage, inline, *, price_basis=None):
     request, refs, _ = _authority()
     request = request.model_copy(
         update={"instrument_id": UUID(int=1), "data_snapshot_id": UUID(int=2)}
@@ -65,6 +65,8 @@ def legacy_wire(stage, inline):
         },
         "financial_facts": {"items": []},
     }
+    if price_basis is not None:
+        inputs["security_snapshot"]["price_review_basis"] = price_basis
     previous = (
         []
         if stage == "research"
@@ -87,6 +89,31 @@ def legacy_wire(stage, inline):
         previous=previous,
         financial_table_candidate=inline,
     )
+
+
+@pytest.mark.parametrize(
+    "stage,inline", [(s, i) for s in ("research", "critique", "synthesis") for i in (True, False)]
+)
+def test_formal_price_guidance_is_scoped_to_research_and_frozen_version(stage, inline):
+    basis = {
+        "version": "schwab_l1_review_v1",
+        "currency": "USD",
+        "price_basis": "unadjusted_bid_ask_midpoint",
+        "midpoint": "100.5",
+    }
+    original, old_model = legacy_wire(stage, inline)
+    current, model = legacy_wire(stage, inline, price_basis=basis)
+    unknown, _ = legacy_wire(stage, inline, price_basis={**basis, "version": "unknown"})
+    assert unknown["instructions"] == original["instructions"]
+    assert codex_output_schema(model) == codex_output_schema(old_model)
+    if stage == "research":
+        instructions = current["instructions"]
+        assert "price_review_basis" in instructions
+        assert "annualized" in instructions
+        assert "when the plan is installed" in instructions
+        assert "return null" in instructions
+    else:
+        assert current["instructions"] == original["instructions"]
 
 
 async def produce(monkeypatch, *, mutation=None, inline=False):

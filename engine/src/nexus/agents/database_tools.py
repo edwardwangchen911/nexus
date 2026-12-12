@@ -14,8 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from nexus.agents.execution_authority import MAX_FROZEN_EVIDENCE, load_frozen_evidence
+from nexus.agents.paper_context import (
+    SNAPSHOT_SCHEMA,
+    SNAPSHOT_SOURCE,
+    AgentPaperResearchContext,
+    frozen_price_review_basis,
+    read_agent_paper_research_context,
+)
 from nexus.agents.paper_context import SOURCE as PAPER_CONTEXT_SOURCE
-from nexus.agents.paper_context import AgentPaperResearchContext, read_agent_paper_research_context
 from nexus.agents.portfolio_context import (
     ContextDiagnostic,
     PortfolioResearchContext,
@@ -33,6 +39,7 @@ from nexus.market.price_bar_authority import (
     SOURCE_POLICY_V2_ID,
     prepare_price_bar_set,
 )
+from nexus.monitoring.contracts import PRICE_REVIEW_BASIS
 from nexus.monitoring.disclosure_context import DISCLOSURE_REVIEW_TARGET, DisclosureReviewTarget
 from nexus.persistence.models.agents import (
     AgentDataSnapshotEvidenceRecord,
@@ -395,6 +402,19 @@ class _BoundDatabaseExecutors:
                 for record in self._evidence
             ],
         )
+        if (
+            snapshot is not None
+            and paper_context is not None
+            and paper_context_id in self._evidence_ids
+            and (snapshot.source, snapshot.schema_version) == (SNAPSHOT_SOURCE, SNAPSHOT_SCHEMA)
+        ):
+            basis = frozen_price_review_basis(
+                paper_context[0],
+                paper_context[1].content_hash,
+                snapshot.payload.get(PRICE_REVIEW_BASIS),
+            )
+            if basis is not None:
+                result = {**result, PRICE_REVIEW_BASIS: basis}
         if (
             snapshot is not None
             and paper_context_value is not None

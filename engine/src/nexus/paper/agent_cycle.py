@@ -2009,6 +2009,7 @@ async def _admit_cycle_research(
                                 decision_time=authority.decision_time,
                                 candidate=candidate,
                                 projection=projection,
+                                price_review_scope=formal_stage_capacity and disclosure_scope,
                                 disclosure_scope=disclosure_scope,
                                 disclosure_review_target=review_target
                                 if disclosure_scope

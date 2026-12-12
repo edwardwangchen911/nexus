@@ -13,6 +13,9 @@ from nexus.domain.decimal import DecimalString
 from nexus.domain.evidence import EvidenceRef
 from nexus.domain.time import require_utc
 
+PRICE_REVIEW_BASIS = "price_review_basis"
+PRICE_REVIEW_VERSION = "schwab_l1_review_v1"
+
 
 class MonitoringModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
