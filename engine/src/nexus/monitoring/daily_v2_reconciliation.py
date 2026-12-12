@@ -29,8 +29,14 @@ def frozen_daily_predecessor(context: BaseModel, kind: str) -> tuple[UUID | None
 
 
 async def reconcile_daily_event_run(
-    session: AsyncSession, *, account_id: UUID, run: AgentResearchRunRecord, now: datetime
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    run: AgentResearchRunRecord,
+    now: datetime,
+    new_receipts_only: bool = False,
 ) -> tuple[MonitorCoverageReceipt, ...] | None:
+    """Return verified receipts, or only new ones for counters. None means still pending."""
     from nexus.agents.paper_context import read_agent_paper_research_context
     from nexus.audit.service import append_audit_event
     from nexus.monitoring.daily_v2_consumption import (
@@ -71,7 +77,7 @@ async def reconcile_daily_event_run(
         ):
             if not await validate_daily_event_receipt(session, proof.id):
                 raise ValueError("MONITOR_DAILY_EVENT_RESULT_UNVERIFIED")
-        return prior_receipts
+        return () if new_receipts_only else prior_receipts
     if not await _native_finished(session, run, now):
         return None
     reservation = await session.scalar(
