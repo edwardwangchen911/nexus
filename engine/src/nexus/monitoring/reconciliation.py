@@ -486,7 +486,7 @@ async def _reconcile_candidates(
             try:
                 async with session.begin_nested():
                     daily_receipts = await reconcile_daily_event_run(
-                        session, account_id=account_id, run=run, now=now
+                        session, account_id=account_id, run=run, now=now, new_receipts_only=True
                     )
             except DailyEventReplacementRejected:
                 daily_receipts = await record_daily_event_replacement_gap(

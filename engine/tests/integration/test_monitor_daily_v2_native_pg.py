@@ -310,6 +310,7 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
             session, account_id=pointer.account_id, instrument_ids=(pointer.instrument_id,), now=now
         )
         assert report["unverified"] == 0, report
+        assert report["recorded"] == 2, report
     # Reconciliation is a readback on an already persisted terminal result,
     # never another Worker dispatch or a second replacement/consumption attempt.
     from nexus.persistence.models.runtime import AuditEvent, OutboxEvent
@@ -332,6 +333,12 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
             session, account_id=pointer.account_id, instrument_ids=(pointer.instrument_id,), now=now
         )
         assert repeated["unverified"] == 0, repeated
+        assert repeated["awaiting_native_finish"] == 0, repeated
+        assert repeated["recorded"] == 0, repeated
+        assert all(
+            repeated[status] == 0
+            for status in ("installed", "retained", "gap", "unknown", "superseded")
+        ), repeated
     async with factory() as session:
         assert {
             model: await session.scalar(select(func.count()).select_from(model))
@@ -353,6 +360,7 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
             ],
         }
         if mode in {"unresolved", "veto"}:
+            assert report["gap"] == 2
             assert all(row.status == "gap" and row.active_plan_id is None for row in coverage)
             assert {row.reason for row in coverage} == {
                 "MONITOR_KIND_EVENTS_UNRESOLVED"
@@ -383,6 +391,7 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
         )
         readback = await mixed_batch_readback(session, batch_id)
         if mode == "addressed":
+            assert report["installed"] == 2
             assert len(proofs) == 3
             assert all(
                 row.run_id == target.id and row.original_run_id == old_run_id for row in proofs
