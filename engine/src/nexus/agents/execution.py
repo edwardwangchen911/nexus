@@ -697,16 +697,24 @@ async def _terminal_after_committee(
 
 
 def _committee_timing_payload(committee: CommitteeModel) -> dict[str, object]:
+    from nexus.agents.research_timing import NativeTimeline
+
+    payload: dict[str, object] = {}
+    timeline = getattr(committee, "native_timeline_ms", None)
+    if isinstance(timeline, NativeTimeline):
+        payload["native_timeline_ms"] = timeline.model_dump(mode="json")
     timings = getattr(committee, "stage_timings", None)
     if not isinstance(timings, dict):
-        return {}
+        return payload
     serialized = {
         stage: timing.model_dump(mode="json")
         for stage, timing in timings.items()
         if stage in {"research", "critique", "synthesis"}
         and isinstance(timing, StageInvocationTiming)
     }
-    return {"stage_timings": serialized} if serialized else {}
+    if serialized:
+        payload["stage_timings"] = serialized
+    return payload
 
 
 def _committee_usage(

@@ -781,7 +781,9 @@ def _agent_registry(
     async def handle(context: JobHandlerContext) -> JobHandlerResult:
         payload = cast(_AgentResearchJobPayload, context.payload)
         from nexus.agents.research_dispatch import current_dispatch
+        from nexus.agents.research_timing import mark
 
+        mark("handler_entered")
         dispatch = current_dispatch(UUID(payload.run_id))
         if dispatch is not None:
             dispatch.bind_claim(UUID(payload.run_id), context.claim)
@@ -820,6 +822,7 @@ def _agent_registry(
                 context.session, selected, claimed=True
             ):
                 raise UnsafeJobError("CODEX_CAPACITY_AUTHORITY_INVALID")
+        mark("qualified")
         if run.status in TERMINAL:
             return _agent_result(run.status)
         if run.status != "prepared":
@@ -852,6 +855,7 @@ def _agent_registry(
                             - FORMAL_RESEARCH_JOB_TIMEOUT_SECONDS
                         ),
                     )
+                    mark("pool_ready")
                 else:
                     committee = await prepare_cycle_capacity_pool(
                         context.session,

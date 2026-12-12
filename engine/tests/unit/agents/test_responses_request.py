@@ -115,6 +115,8 @@ async def test_redirect_is_not_followed_even_if_client_default_allows_it():
 async def test_cancellation_retains_pending_owner_and_closes_late_headers(
     late_close_fails, client_close_fails
 ):
+    from nexus.agents.research_timing import native_timeline, observe_claim, observe_stage
+
     entered, released, client_closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     late_error = RuntimeError("private late close")
     client_error = RuntimeError("private client close")
@@ -148,9 +150,18 @@ async def test_cancellation_retains_pending_owner_and_closes_late_headers(
     transport = Transport()
     client = httpx.AsyncClient(transport=transport)
     now = asyncio.get_running_loop().time()
-    task = asyncio.create_task(
-        send_response_stage(client, request(), work_deadline=now + 30, cleanup_deadline=now + 60)
-    )
+    snapshots = []
+
+    async def send():
+        with observe_claim(now):
+            with observe_stage(1):
+                result = await send_response_stage(
+                    client, request(), work_deadline=now + 30, cleanup_deadline=now + 60
+                )
+            snapshots.append(native_timeline().model_dump())
+        return result
+
+    task = asyncio.create_task(send())
     try:
         await asyncio.wait_for(entered.wait(), 5)
         task.cancel("primary cancellation")
@@ -166,12 +177,16 @@ async def test_cancellation_retains_pending_owner_and_closes_late_headers(
         else:
             assert result.cleanup.error is result.cleanup.interrupted
         assert result.stage is None and transport.calls == 1
+        points = snapshots[0]["research"]
+        assert "send_started" in points and "client_cleanup_returned" in points
+        assert "stream_wait_ended" not in points and "headers_received" not in points
         released.set()
         await asyncio.gather(*result.cleanup.pending, return_exceptions=True)
         assert body.closes == 1 and result.owner.response.is_closed
         assert result.owner.response_close_error is (late_error if late_close_fails else None)
         # Late local cleanup never upgrades the original returned unknown proof.
         assert not result.cleanup.confirmed and result.stage is None
+        assert "headers_received" not in points
     finally:
         released.set()
         if not task.done():

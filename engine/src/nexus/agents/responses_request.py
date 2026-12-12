@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from nexus.agents.research_timing import mark
 from nexus.agents.responses_stage_stream import HttpStageObservation, collect_response_stage
 from nexus.agents.responses_stream import (
     HttpCleanupResult,
@@ -102,7 +103,9 @@ async def send_response_stage(
         if loop.time() >= work_deadline:
             raise TimeoutError("RESPONSES_WORK_DEADLINE")
         if pre_send is not None:
+            mark("pre_send_started")
             await pre_send()
+            mark("pre_send_returned")
         # A qualification callback may suppress cancellation. Its late return
         # never revives a request whose owner has already begun cleanup.
         if owner.abandoned:
@@ -116,8 +119,11 @@ async def send_response_stage(
             raise TimeoutError("RESPONSES_WORK_DEADLINE")
         if request_fence is not None:
             request_fence.work_deadline = work_deadline
+            mark("fence_started")
             await request_fence.acquire(request)
         try:
+            if request_fence is not None:
+                mark("fence_acquired")
             # No new send window after asynchronous permission checks.
             if owner.abandoned or loop.time() >= work_deadline:
                 raise TimeoutError("RESPONSES_WORK_DEADLINE")
@@ -125,10 +131,12 @@ async def send_response_stage(
                 before_send()
             if owner.abandoned or loop.time() >= work_deadline:
                 raise TimeoutError("RESPONSES_WORK_DEADLINE")
+            mark("send_started")
             owner.send_started = True
             owner.response = await client.send(
                 request, stream=True, follow_redirects=False, auth=None
             )
+            mark("headers_received")
         finally:
             if request_fence is not None:
                 await request_fence.release()
@@ -168,4 +176,5 @@ async def send_response_stage(
             tuple(dict.fromkeys((*cleanup.pending, *owner.stage.cleanup.pending))),
             cleanup.interrupted,
         )
+    mark("client_cleanup_returned")
     return HttpRequestObservation(owner, owner.stage, error, cleanup)
