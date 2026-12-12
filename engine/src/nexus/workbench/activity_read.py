@@ -13,11 +13,16 @@ from sqlalchemy.sql.selectable import CompoundSelect
 
 from nexus.agents.paper_context import verified_paper_context_scope
 from nexus.api.errors import NexusError
-from nexus.backtest.universe import universe_definition_parse_scope
 from nexus.market.current_identity import identity_parse_scope
+from nexus.monitoring.filing_content import filing_text_parse_scope
 from nexus.paper.independent_unknown_acceptance import read_independent_disposition
 from nexus.paper.manual_preparation_close import preparation_closed
-from nexus.paper.manual_request import ManualMode, _require_cycle_jobs_settled, read_manual_request
+from nexus.paper.manual_request import (
+    ManualMode,
+    _require_cycle_jobs_settled,
+    account_history_evidence_scope,
+    read_manual_request,
+)
 from nexus.paper.read_service import PaperReadService
 from nexus.paper.research_request import require_research_jobs_settled
 from nexus.persistence.models.agents import AgentPortfolioSynthesisRunRecord, AgentResearchRunRecord
@@ -29,14 +34,11 @@ from nexus.persistence.models.manual_paper import (
 )
 from nexus.persistence.models.paper import AgentPaperCycleEventRecord, AgentPaperCycleRecord
 from nexus.persistence.models.runtime import Job, JobLease
-from nexus.research.artifact_read_scope import artifact_read_scope
-from nexus.research.identity_sources import identity_source_parse_scope
 from nexus.workbench.activity import ActivityObject, choose_activity
 from nexus.workbench.activity_schema import (
     WorkbenchActivityResponse,
     WorkbenchActivityScopeResponse,
 )
-from nexus.workbench.evidence_read_scope import evidence_read_scope
 from nexus.workbench.research_summary import cycle_candidates, research_candidates
 
 _LIMIT = 20
@@ -103,11 +105,9 @@ async def read_activity(
     # Only pure cover syntax spans refreshes. Context proof reuse stays
     # inside the same database snapshot and exact frozen identity.
     with (
-        universe_definition_parse_scope(),
         identity_parse_scope(reuse_cover_parses=True),
-        identity_source_parse_scope(),
-        artifact_read_scope(session),
-        evidence_read_scope(session),
+        account_history_evidence_scope(session),
+        filing_text_parse_scope(),
     ):
         async with verified_paper_context_scope(session):
             return await _read_activity(session, read_at=read_at, decision_session=decision_session)

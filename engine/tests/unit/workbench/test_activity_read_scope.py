@@ -81,3 +81,33 @@ async def test_activity_reuses_source_parsing_and_registrations_only_within_read
         assert len(parsed) == 2 and session.scalar.await_count == 2 and len(bodies) == 2
     finally:
         await session.close()
+
+
+@pytest.mark.asyncio
+async def test_activity_uses_one_stage_catalog_per_read_without_sharing_between_reads(monkeypatch):
+    from nexus.agents.research_stages.catalog import uses_current_stage_schema
+
+    now = datetime.now(UTC)
+    observed = []
+
+    async def inspect_schema(query):
+        if str(query) == "SHOW transaction_isolation":
+            return "repeatable read"
+        if str(query) == "SHOW transaction_read_only":
+            return "on"
+        assert "nexus_sol_native_route_valid" in str(query)
+        observed.append(True)
+        return len(observed) == 1
+
+    async def body(session, **kwargs):
+        return [await uses_current_stage_schema(session) for _ in range(2)]
+
+    monkeypatch.setattr(activity_read, "_read_activity", body)
+    async with AsyncSession() as session, session.begin():
+        monkeypatch.setattr(session, "scalar", inspect_schema)
+        for expected in (True, False):
+            result = await activity_read.read_activity(session, read_at=now, decision_session=None)
+            assert result == [expected, expected]
+            assert not await uses_current_stage_schema(session)
+            assert session.info == {}
+        assert len(observed) == 2
