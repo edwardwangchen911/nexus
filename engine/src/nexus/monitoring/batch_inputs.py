@@ -4,6 +4,9 @@ A material package grants no budget, lease, model, accounting or execution autho
 """
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
 from typing import Literal
@@ -12,6 +15,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import SessionTransaction
 
 from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.audit.service import append_audit_event
@@ -61,6 +65,43 @@ class MaterialGap(ValueError):
         self.event_ids = event_ids
 
 
+@dataclass(slots=True)
+class _BatchReadback:
+    transaction: SessionTransaction
+    verified: set[tuple[UUID, str, datetime]] = field(default_factory=set)
+
+
+_READBACK_KEY = "nexus_verified_batch_readback"
+
+
+@contextmanager
+def verified_batch_readback(session: AsyncSession) -> Iterator[None]:
+    """Share successful frozen-material checks within one saved-event display read."""
+    transaction = session.sync_session.get_transaction()
+    if transaction is None or session.in_nested_transaction():
+        yield
+        return
+    previous = session.info.get(_READBACK_KEY)
+    session.info[_READBACK_KEY] = _BatchReadback(transaction)
+    try:
+        yield
+    finally:
+        if previous is None:
+            session.info.pop(_READBACK_KEY, None)
+        else:
+            session.info[_READBACK_KEY] = previous
+
+
+async def _validate_batch_membership(session: AsyncSession, batch_id: UUID) -> None:
+    readonly = await session.scalar(text("SELECT current_setting('transaction_read_only')"))
+    validator = (
+        "nexus_monitor_validate_batch_readonly"
+        if readonly == "on"
+        else "nexus_monitor_validate_batch"
+    )
+    await session.execute(text(f"SELECT {validator}(:id)"), {"id": batch_id})
+
+
 async def _inputs(
     session: AsyncSession,
     batch: MonitorObservationBatch,
@@ -79,13 +120,7 @@ async def _inputs(
     from nexus.research.sec_disclosure_index import SecIndexEntry
     from nexus.research.sec_listed_history import SecMetadataEntry
 
-    readonly = await session.scalar(text("SELECT current_setting('transaction_read_only')"))
-    validator = (
-        "nexus_monitor_validate_batch_readonly"
-        if readonly == "on"
-        else "nexus_monitor_validate_batch"
-    )
-    await session.execute(text(f"SELECT {validator}(:id)"), {"id": batch.id})
+    await _validate_batch_membership(session, batch.id)
     if not 1 <= len(batch.trigger_ids) <= 32:
         raise MaterialGap("MONITOR_PENDING_OVERFLOW")
     if max(batch.created_at, batch.sealed_at, batch.checked_at) > now:
@@ -501,9 +536,27 @@ async def read_batch_inputs(
             or batch.instrument_id != original.instrument_id
         ):
             return None
+        scope = session.info.get(_READBACK_KEY)
+        if not (
+            isinstance(scope, _BatchReadback)
+            and scope.transaction is session.sync_session.get_transaction()
+            and session.is_active
+            and not session.in_nested_transaction()
+            and not (session.new or session.dirty or session.deleted)
+        ):
+            scope = None
+        key = (row.id, row.revision, as_of)
+        if scope is not None and key in scope.verified:
+            # Snapshot binding and database membership still have to match.
+            await _validate_batch_membership(session, batch.id)
+            return original
         rebuilt = await _inputs_with_original_reuse(
             session, batch, original.prepared_at, current_eligibility=False
         )
-        return original if rebuilt == original else None
+        if rebuilt != original:
+            return None
+        if scope is not None:
+            scope.verified.add(key)
+        return original
     except (MaterialGap, ValidationError, ValueError, TypeError, KeyError):
         return None

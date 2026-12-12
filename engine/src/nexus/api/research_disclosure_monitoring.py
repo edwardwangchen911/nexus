@@ -18,6 +18,7 @@ from nexus.api.schemas.research_monitoring import (
     UsageStatus,
 )
 from nexus.domain.time import require_utc
+from nexus.monitoring.batch_inputs import verified_batch_readback
 from nexus.monitoring.batches import disclosure_source_current
 from nexus.monitoring.contracts import DisclosureReviewCondition
 from nexus.monitoring.daily_v2_consumption import validate_daily_event_receipt
@@ -175,9 +176,10 @@ async def _mixed_review(
         key = (child.id, output.id)
         source = cache.get(key)
         if source is None:
-            source = await load_qualified_source(
-                session, account_id=trigger.account_id, output_id=output.id, now=job.finished_at
-            )
+            with verified_batch_readback(session):
+                source = await load_qualified_source(
+                    session, account_id=trigger.account_id, output_id=output.id, now=job.finished_at
+                )
             if not isinstance(source.context, MixedMonitorContext):
                 return "unverified"
             cache[key] = source
