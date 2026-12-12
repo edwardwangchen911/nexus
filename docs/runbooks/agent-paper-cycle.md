@@ -594,6 +594,19 @@ macOS 登录用户的 `com.nexus.agent-paper-recovery` 每60秒进行一次只�
 正常start在进程已出现但激活尚未确认时仍返回非成功；若管理状态为START_PENDING，只观察
 同一个attempt的激活回执和新鲜心跳，不重复start或kickstart。精确activated且健康才算确认。
 
+已获准的 `start --resume-research-only` 若在引擎检查时失败，先保留本次命令的
+`diagnostic`，再用 `status` 核对监督状态和待确认尝试。`inspection` 标明了失败轮次。
+
+- `initial` 在登记启用前执行。失败时本次检查不改写原停机证明和管理状态。
+- `recheck` 在登记启用后执行。监督意愿可能已是 `enabled`，这不代表已经启动。
+  外层检查异常会留下 `INSPECTION_UNAVAILABLE`。以本次输出为准，勿把旧诊断当作本次结果。
+
+`engine_inspection` 表示管理器未取得可用回复。`RECOVERY_ENGINE_TIMEOUT` 对应单轮
+45 秒上限，`last_stage` 只表示超时前最后收到的阶段，缺失时保留未知。
+`RECOVERY_ENGINE_REPLY_INVALID` 表示回复无法解析或结构无效。
+`engine_readiness` 表示引擎回复未通过准入，可按 `blocking_codes`、`failed_stage`、
+`safe_code` 和阶段耗时排查。不要仅凭超时推断数据库故障或重复启动。
+
 `stop` 先持久化停用意愿；停止失败也不自动拉起。`disable-recovery` 只关闭监督意愿，
 `maintenance` 表示维护；两者不自动杀业务宿主。`recover` 是监督器自身使用的单次检查，
 只更新私有管理记录，不创建心跳、Job、研究或通知。

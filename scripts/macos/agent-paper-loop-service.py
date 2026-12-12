@@ -290,18 +290,25 @@ def _start_managed(root: Path, env_file: Path, project: str, *, research_only: b
     service = sys.modules[__name__]
     recovery = _recovery_module()
     unconfirmed = {"error_code": "AGENT_PAPER_RECOVERY_START_UNCONFIRMED"}
+    failed: dict[str, object] = {"error_code": "AGENT_PAPER_SERVICE_START_FAILED"}
     try:
         before, _ = _launchctl_inspection("launchctl", root, env_file, project)
-        recovery.enable(
-            service,
-            root,
-            env_file,
-            project,
-            report=False,
-            **({"research_only": True} if research_only else {}),
-        )
+        try:
+            recovery.enable(
+                service,
+                root,
+                env_file,
+                project,
+                report=False,
+                **({"research_only": True} if research_only else {}),
+            )
+        except recovery.StartInspectionFailed as error:
+            if error.diagnostic["inspection"] != "recheck":
+                raise
+            # Management was enabled. Preserve the final owner and pending-attempt checks.
+            failed["diagnostic"] = error.diagnostic
         after, last_exit = _launchctl_inspection("launchctl", root, env_file, project)
-    except recovery.StartDependencyBlocked as error:
+    except (recovery.StartDependencyBlocked, recovery.StartInspectionFailed) as error:
         _emit({"error_code": str(error), "diagnostic": error.diagnostic})
         return 1
     except (RuntimeError, subprocess.TimeoutExpired) as error:
@@ -324,7 +331,7 @@ def _start_managed(root: Path, env_file: Path, project: str, *, research_only: b
         _emit(unconfirmed)
         return 1
     if after != "running" or last_exit == 75:
-        _emit({"error_code": "AGENT_PAPER_SERVICE_START_FAILED"})
+        _emit(failed)
         return 1
     _emit({"label": LABEL, "status": "running" if before == "running" else "started"})
     return 0
