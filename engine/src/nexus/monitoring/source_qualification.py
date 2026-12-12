@@ -38,7 +38,7 @@ from nexus.agents.portfolio_context import read_portfolio_context
 from nexus.agents.research_only import require_formal_research
 from nexus.agents.sol_price_authority import frozen_sol_price_valid
 from nexus.agents.synthesis import domain_evidence, synthesize_intent
-from nexus.api.research_stages import validate_stage_trace
+from nexus.api.research_stages import validate_stage_trace_with_outputs
 from nexus.domain.evidence import EvidenceRef
 from nexus.domain.time import require_utc
 from nexus.jobs.repository import job_lease_consumed
@@ -387,23 +387,19 @@ async def load_qualified_source(
             .limit(9)
         )
     )
-    if (
-        len(records) != len(ROLE_ORDER)
-        or any(
-            row.status != "running" or row.intent is not None or row.created_at > now
-            for row in records
-        )
-        or validate_stage_trace(
-            run,
-            records,
-            evidence,
-            {str(role): prompt.content_hash for role, prompt in prompts.items()},
-            native_platform_semantics_verified=native_platform,
-        ).status
-        != "verified"
+    if len(records) != len(ROLE_ORDER) or any(
+        row.status != "running" or row.intent is not None or row.created_at > now for row in records
     ):
         raise ValueError(invalid)
-    outputs = tuple(CommitteeRoleOutput.model_validate(row.payload) for row in records)
+    trace, outputs = validate_stage_trace_with_outputs(
+        run,
+        records,
+        evidence,
+        {str(role): prompt.content_hash for role, prompt in prompts.items()},
+        native_platform_semantics_verified=native_platform,
+    )
+    if trace.status != "verified" or len(outputs) != len(ROLE_ORDER):
+        raise ValueError(invalid)
     model = await session.get(AgentModelConfigRecord, run.model_config_id)
     snapshot = await session.get(DataSnapshot, run.data_snapshot_id)
     if model is None or snapshot is None:

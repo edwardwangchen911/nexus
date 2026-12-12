@@ -1797,3 +1797,78 @@ async def _assert_formal_source_readback(factory, account_id, output_id, now, mo
                         await load()
             assert (await load()).intent == first.intent
             assert owner_reads() > initial
+
+
+@pytest.mark.asyncio
+async def test_cycle_member_refresh_preserves_order_and_stops_at_first_missing(
+    migrated_database_url, tmp_path
+):
+    from nexus.agents.capacity_cycle import _read_cycle_members
+    from nexus.agents.paper_context import verified_paper_context_scope
+    from nexus.workbench.snapshot_rows import snapshot_rows
+    from sqlalchemy import event
+
+    factory, settings, store, _ = await scope(migrated_database_url, tmp_path)
+    try:
+        request_id = await admit(factory, settings, store, two_flight=False)
+        async with factory.begin() as session:
+            session.info["sec_exhibit_store"] = store
+            result = await prepare_research_request(session, settings, request_id=request_id)
+            ids = tuple(m.run_id for m in reversed(result.research.members))
+            assert len(ids) == 3
+        async with factory.begin() as session:
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            session.info["sec_exhibit_store"] = store
+            runs = [await session.get(AgentResearchRunRecord, rid) for rid in ids]
+            connection = (await session.connection()).sync_connection
+            reads = 0
+
+            @event.listens_for(connection, "before_cursor_execute")
+            def count_members(conn, cursor, statement, parameters, context, executemany):
+                nonlocal reads
+                if "FROM agent_research_runs" in statement:
+                    reads += 1
+
+            async with snapshot_rows(session), verified_paper_context_scope(session):
+                assert await _read_cycle_members(session, ids) == runs
+                assert reads == 3
+            async with (
+                snapshot_rows(session),
+                verified_paper_context_scope(
+                    session, reuse_native_semantics=True, batch_cycle_members=True
+                ),
+            ):
+                for _ in range(2):
+                    reads = 0
+                    for run in runs:
+                        run.prompt_manifest["local"] = True
+                    assert not session.dirty
+                    assert await _read_cycle_members(session, ids) == runs
+                    assert all("local" not in run.prompt_manifest for run in runs)
+                    assert reads == 1
+
+                # Nested settlement checks reuse the workbench's verified snapshot.
+                async with verified_paper_context_scope(
+                    session, reuse_native_semantics=True, reuse_active=True
+                ):
+                    reads = 0
+                    assert await _read_cycle_members(session, ids) == runs
+                    assert reads == 1
+
+                missing = uuid4()
+                for run in runs:
+                    run.prompt_manifest["local"] = True
+                assert await _read_cycle_members(session, (missing, *ids)) is None
+                assert all(run.prompt_manifest["local"] for run in runs)
+                assert await _read_cycle_members(session, (ids[0], missing, ids[2])) is None
+                assert "local" not in runs[0].prompt_manifest
+                assert runs[2].prompt_manifest["local"]
+                reads = 0
+                assert await _read_cycle_members(session, (ids[1], ids[1])) == [runs[1], runs[1]]
+                assert reads == 2
+                async with session.begin_nested():
+                    reads = 0
+                    assert await _read_cycle_members(session, ids) == runs
+                    assert reads == 3
+    finally:
+        await factory.kw["bind"].dispose()
