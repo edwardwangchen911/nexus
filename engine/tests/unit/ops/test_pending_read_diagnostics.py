@@ -71,6 +71,7 @@ def test_untrusted_pending_diagnostics_are_not_emitted(capsys):
         ("unknown_check", "rejected", None),
         ("write_failed", "commit_unknown", None),
         ("unconfirmed", None, None),
+        ("denial_timeout", None, None),
     ],
 )
 async def test_pause_diagnostic_requires_exact_denial_readback(
@@ -132,6 +133,8 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
         saved.append(value)
 
     async def readback(*_args):
+        if saved and failure == "denial_timeout":
+            raise TimeoutError("private-timeout")
         return saved[-1] if saved and failure != "unconfirmed" else active
 
     monkeypatch.setattr(state, "lock_portfolio_account", AsyncMock())
@@ -200,6 +203,18 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
     (timing,) = [event for event in events if event["event"] == "agent_paper_pending_read_deadline"]
     if outcome:
         assert len(events) == 1
+    else:
+        assert len(events) == 2
+        (failed,) = [event for event in events if event["event"] == "agent_paper_loop_failure"]
+        assert failed["pending_probe_step"] == "pause_record"
+        detail = failed["pending_pause_write"]
+        assert detail["phase"] == "denial_readback"
+        assert 0 <= detail["phase_ms"] <= detail["elapsed_ms"]
+        if failure == "denial_timeout":
+            assert failed["failure_kind"] == "timeout"
+        else:
+            assert failed["pending_probe_code"] == "HOST_READ_PROBE_STATE_INVALID"
+    assert "pending_pause_write" not in timing
     assert timing.get("pause_outcome") == outcome
     assert timing.get("pause_check") == check
     assert timing["independent_proof_step"] == "terminal_proof"

@@ -32,6 +32,7 @@ async def test_pulse_reports_failed_phase_without_advancing(
 ):
     account_id = uuid4()
     settings = EngineSettings(
+        database_url="postgresql+asyncpg://localhost/offline",
         agent_paper_account_id=account_id,
         agent_paper_cycle_enabled=True,
         release_revision="a" * 40,
@@ -43,12 +44,13 @@ async def test_pulse_reports_failed_phase_without_advancing(
     )
     activation = Mock(side_effect=[None, error if phase == "activation" else None])
     runtime = AsyncMock(side_effect=[settings, error if phase == "configuration" else settings])
-    heartbeat = AsyncMock(side_effect=error if phase == "heartbeat" else None)
+
+    heartbeat = AsyncMock(wraps=agent_paper_loop.heartbeat_agent_paper_loop)
     coordinator = SimpleNamespace(kick=Mock(), close=AsyncMock())
     monkeypatch.setattr("nexus.ops.research_monitor.load_host_settings", runtime)
     monkeypatch.setattr(agent_paper_loop, "heartbeat_agent_paper_loop", heartbeat)
     monkeypatch.setattr(monitor, "PriceMonitorCoordinator", Mock(return_value=coordinator))
-    marker = object()
+    marker = SimpleNamespace(worker=f"agent-paper-loop-{operation}", consecutive=1, version=version)
     monkeypatch.setattr(monitor, "lock_portfolio_account", AsyncMock())
     monkeypatch.setattr(monitor, "upsert_worker_heartbeat", AsyncMock())
     monkeypatch.setattr(monitor, "publish_monitor_only_start", AsyncMock(return_value=marker))
@@ -69,6 +71,14 @@ async def test_pulse_reports_failed_phase_without_advancing(
         begin=Mock(return_value=transaction),
     )
     monkeypatch.setattr(monitor, "session_factory", Mock(return_value=factory))
+    monkeypatch.setattr(
+        agent_paper_loop, "create_async_engine", Mock(return_value=factory.kw["bind"])
+    )
+    monkeypatch.setattr(agent_paper_loop, "async_sessionmaker", Mock(return_value=factory))
+    monkeypatch.setattr(
+        "nexus.paper.host_probe_state.latest_probe_state", AsyncMock(return_value=marker)
+    )
+    monkeypatch.setattr(agent_paper_loop, "upsert_worker_heartbeat", AsyncMock(side_effect=error))
 
     with pytest.raises(type(error)) as caught:
         await monitor.run_monitor_only(
@@ -91,6 +101,11 @@ async def test_pulse_reports_failed_phase_without_advancing(
     assert report["event"] == "agent_paper.monitor_only.pulse_failed"
     assert report["phase"] == phase and report["code"] == code
     assert report["phase_elapsed_ms"] >= 0
+    if phase == "heartbeat":
+        assert report["heartbeat_phase"] == "heartbeat_write"
+        assert report["heartbeat_phase_elapsed_ms"] >= 0
+    else:
+        assert "heartbeat_phase" not in report
     assert "private" not in output
     assert heartbeat.await_count == int(phase == "heartbeat")
     coordinator.kick.assert_not_called()

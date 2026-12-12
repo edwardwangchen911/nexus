@@ -68,15 +68,49 @@ class PauseCheck(StrEnum):
     DISCLOSURE_HELD_RECEIPT = "disclosure_held_receipt"
 
 
+class PauseWritePhase(StrEnum):
+    ACCOUNT_LOCK = "account_lock"
+    PRIOR_STATE = "prior_state"
+    VERIFY_IDLE = "verify_idle"
+    VERIFY_HOST = "verify_host"
+    CURRENT_STATE = "current_state"
+    PRIMARY_WRITE = "primary_write"
+    PRIMARY_COMMIT = "primary_commit"
+    PRIMARY_READBACK = "primary_readback"
+    DENIAL_WRITE = "denial_write"
+    DENIAL_COMMIT = "denial_commit"
+    DENIAL_READBACK = "denial_readback"
+
+
 @dataclass
 class PauseDiagnostic:
     """One foreground publication only. Never part of the durable probe state."""
 
     outcome: str | None = None
     check: PauseCheck | None = None
+    started: float = field(default_factory=monotonic)
+    since: float = 0.0
+    phase: PauseWritePhase | None = None
+
+    def write_failure_fields(self) -> dict[str, str | int] | None:
+        if not isinstance(self.phase, PauseWritePhase):
+            return None
+        end = monotonic()
+        return {
+            "phase": self.phase.value,
+            "phase_ms": int((end - self.since) * 1000),
+            "elapsed_ms": int((end - self.started) * 1000),
+        }
 
 
 pause_diagnostic: ContextVar[PauseDiagnostic | None] = ContextVar("pause_diagnostic", default=None)
+
+
+def mark_pause_write(phase: PauseWritePhase) -> None:
+    current = pause_diagnostic.get()
+    if current is not None:
+        current.phase = phase
+        current.since = monotonic()
 
 
 @dataclass(frozen=True)
