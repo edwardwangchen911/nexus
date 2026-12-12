@@ -924,6 +924,7 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                         DurableSecPendingContext,
                         validate_durable_sec_pending,
                     )
+                    from nexus.persistence.models.data import DataSnapshot
                     from nexus.research import durable_sec_index, durable_sec_index_storage
 
                     context = DurableSecPendingContext.model_validate(paper["pending_durable_sec"])
@@ -938,23 +939,58 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                         {capture.id, capture_id} if automatic_partial else {capture.id}
                     )
                     assert original_captures == expected_captures
+                    assert len(expected_captures) == (2 if automatic_partial else 1)
+                    receipt_hashes = {}
+                    for key in expected_captures:
+                        source = await db.get(DataSnapshot, key)
+                        assert source is not None
+                        receipt_hashes[key] = source.payload["originals"][3]["sha256"]
+                    assert len(set(receipt_hashes.values())) == len(expected_captures)
                     parse = Mock(wraps=durable_sec_index._parse_durable_rows)
                     read = AsyncMock(wraps=durable_sec_index_storage.read_durable_index_capture)
+                    archive = AsyncMock(wraps=filing_archive.read_monitor_index)
+                    verify = Mock(wraps=durable_sec_index._receipt)
+
+                    def assert_round():
+                        # Both submissions have identical bytes and no acceptance boundary
+                        # between receipts. Only the row parse may be shared.
+                        assert parse.call_count == 1
+                        assert [c.kwargs["snapshot_id"] for c in read.await_args_list] == [
+                            first.capture_id,
+                            second.capture_id,
+                        ]
+                        assert [c.kwargs["snapshot_id"] for c in archive.await_args_list] == [
+                            item.content.archive.index_snapshot_id for item in context.events
+                        ]
+                        # Each event and its filing independently check the submission receipt.
+                        assert verify.call_count == 4
+                        assert all(c.args[0] == raw for c in verify.call_args_list)
+                        assert [sha256(c.args[1]).hexdigest() for c in verify.call_args_list] == [
+                            receipt_hashes[key]
+                            for event_item in context.events
+                            for key in (
+                                event_item.capture_id,
+                                event_item.content.archive.index_snapshot_id,
+                            )
+                        ]
+
                     with monkeypatch.context() as proof_scope:
                         proof_scope.setattr(durable_sec_index, "_parse_durable_rows", parse)
+                        proof_scope.setattr(durable_sec_index, "_receipt", verify)
+                        proof_scope.setattr(filing_archive, "read_monitor_index", archive)
                         proof_scope.setattr(
                             durable_sec_index_storage, "read_durable_index_capture", read
                         )
                         assert await validate_durable_sec_pending(db, context)
-                        assert read.await_count == 2
-                        assert parse.call_count == len(expected_captures)
+                        assert_round()
+                        for spy in (read, archive, verify, parse):
+                            spy.reset_mock()
 
                         wrong_hash = sha256((second.capture_hash + "wrong").encode()).hexdigest()
                         mismatched = second.model_copy(update={"capture_hash": wrong_hash})
                         changed = context.model_copy(update={"events": (first, mismatched)})
                         assert not await validate_durable_sec_pending(db, changed)
-                        assert read.await_count == 4
-                        assert parse.call_count == 2 * len(expected_captures)
+                        assert_round()
             if resolution == "issue":
                 assert [x["event_key"] for x in paper["pending_durable_sec"]["issues"]] == [
                     f"sec:{rule.issuer_cik}:0000123456-26-000098"

@@ -3,6 +3,7 @@ import { engineFetch, sanitizeEngineResponse, timeoutForMethod } from "../../../
 import { ERROR_STATUSES, rebuildAllowedEngineResponse, SAFE_ENGINE_ERROR_MESSAGES } from "../../../app/lib/engine/errors";
 import { createEngineHmacHeaders } from "../../../app/lib/engine/hmac";
 import { agentPaperCycle, olderAgentPaperCycle } from "../paper/fixtures";
+import { decisionTime, instrumentId, researchData, researchEnvelope, runId } from "../research/fixtures";
 
 const actor = { userId: "nexus-test-user", requestId: "0198f7a0-1111-7777-8111-111111111114" };
 const engineRequestId = "0198f7a0-1111-7777-8111-111111111115";
@@ -209,6 +210,35 @@ afterEach(() => {
 });
 
 describe("engineFetch runtime boundary", () => {
+  it.each([
+    { template: "/internal/v1/research-runs/{run_id}", path: `/internal/v1/research-runs/${runId}` },
+    {
+      template: "/internal/v1/instruments/{instrument_id}/research",
+      path: `/internal/v1/instruments/${instrumentId}/research`,
+      query: `as_of=${encodeURIComponent(decisionTime)}`,
+    },
+  ] as const)("requests both daily SEC review sources on $template and bounds their combined size", async target => {
+    setEngineEnvironment();
+    const reviews = Array.from({ length: 64 }, (_, i) => ({
+      event_id: `0198d600-1000-7000-8000-${String(i + 1).padStart(12, "0")}`,
+      event_key: `sec:0000123456:0000123456-26-${String(i + 1).padStart(6, "0")}`,
+      judgment: "unresolved", rationale: "Further review required.",
+      receipt_status: "not_recorded", receipt_at: null,
+    }));
+    let headers = new Headers();
+    vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+      headers = new Headers(init?.headers);
+      return jsonResponse(researchEnvelope(researchData({ daily_sec_reviews: reviews })));
+    });
+    const response = await engineFetch<typeof target.template>(target, { method: "GET", actor });
+    expect(headers.get("X-Nexus-Daily-SEC-Review-View")).toBe("1");
+    expect(headers.get("X-Nexus-Bound-Daily-SEC-Review-View")).toBe("1");
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.daily_sec_reviews).toEqual(reviews);
+    const overflow = researchEnvelope(researchData({ daily_sec_reviews: [...reviews, reviews[0]] }));
+    expect(rebuildAllowedEngineResponse(200, overflow, new Headers(), undefined, target.path)).toBeNull();
+  });
+
   it.each(["deadline", "transport", "response"] as const)(
     "records only safe research detail failure context for %s",
     async (phase) => {

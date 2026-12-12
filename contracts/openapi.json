@@ -17597,7 +17597,7 @@
                 "items": {
                   "$ref": "#/components/schemas/DailySecReviewItem"
                 },
-                "maxItems": 32,
+                "maxItems": 64,
                 "type": "array"
               },
               {
@@ -22915,6 +22915,22 @@
               ],
               "title": "X-Nexus-Daily-Sec-Review-View"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-Nexus-Bound-Daily-SEC-Review-View",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Nexus-Bound-Daily-Sec-Review-View"
+            }
           }
         ],
         "responses": {
@@ -26563,6 +26579,22 @@
                 }
               ],
               "title": "X-Nexus-Daily-Sec-Review-View"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Nexus-Bound-Daily-SEC-Review-View",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Nexus-Bound-Daily-Sec-Review-View"
             }
           }
         ],

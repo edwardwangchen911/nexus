@@ -24,6 +24,9 @@ from nexus.api.schemas.durable_sec import (
 )
 from nexus.domain.evidence import EvidenceRef
 from nexus.domain.time import require_utc
+from nexus.monitoring.daily_contracts import DailyPendingProposal, validate_daily_pending_proposal
+from nexus.monitoring.daily_v2_consumption import validate_daily_event_receipt
+from nexus.monitoring.daily_v2_context import DailyEventContext
 from nexus.monitoring.durable_sec_contracts import ACCEPTED_CUTOFF_EVALUATION, DurableSecPolicy
 from nexus.monitoring.durable_sec_daily import DurableSecPendingContext
 from nexus.monitoring.durable_sec_daily_contracts import (
@@ -32,6 +35,7 @@ from nexus.monitoring.durable_sec_daily_contracts import (
 )
 from nexus.monitoring.durable_sec_refreeze import ACTION as REFREEZE_ACTION
 from nexus.monitoring.durable_sec_refreeze import SCHEMA as REFREEZE_SCHEMA
+from nexus.monitoring.durable_sec_research import POLICY as RESEARCH_BINDING_POLICY
 from nexus.notifications.bark_sec_permits import read_active_permit
 from nexus.notifications.durable_sec import DURABLE_SEC_EVENT, DurableSecNotification
 from nexus.notifications.handset_receipts import eligible_attempt, read_handset_confirmation
@@ -44,7 +48,12 @@ from nexus.persistence.models.manual_paper import (
     ResearchRequestManifest,
     ResearchRequestMember,
 )
-from nexus.persistence.models.monitoring import MonitorCheck, MonitorIncrement, MonitorTrigger
+from nexus.persistence.models.monitoring import (
+    MonitorCheck,
+    MonitorDailyEventReceipt,
+    MonitorIncrement,
+    MonitorTrigger,
+)
 from nexus.persistence.models.runtime import AuditEvent, Job, OutboxDeliveryAttempt, OutboxEvent
 from nexus.persistence.models.sec_daily import SecDurableDailyEventReceipt
 from nexus.persistence.models.sec_monitor import (
@@ -500,6 +509,115 @@ async def _handset_view(
     if confirmed is None:
         return None
     return DurableSecHandsetReceiptView(status="confirmed", confirmed_at=confirmed)
+
+
+async def read_bound_daily_sec_reviews(
+    session: AsyncSession,
+    run: AgentResearchRunRecord,
+    *,
+    output_id: UUID,
+    context: DailyEventContext,
+    proposal: DailyPendingProposal,
+    evidence: tuple[EvidenceRef, ...],
+    now: datetime,
+) -> tuple[DailySecReviewItem, ...]:
+    """Project judgments only for exact SEC events bound to the frozen daily input."""
+    if (context.instrument_id, context.decision_time) != (run.instrument_id, run.decision_time):
+        return ()
+    checks = {
+        check.trigger_id: check
+        for check in context.trigger_checks
+        if check.kind == "disclosure" and check.observation.get("policy") == RESEARCH_BINDING_POLICY
+    }
+    if not checks:
+        return ()
+    context_hash = context.content_hash
+    try:
+        validate_daily_pending_proposal(
+            proposal,
+            context_hash=context_hash,
+            trigger_ids=tuple(check.trigger_id for check in context.trigger_checks),
+            evidence_refs=evidence,
+        )
+    except ValueError:
+        return ()
+
+    bindings = {
+        binding.trigger_id: (binding, event)
+        for binding, event in (
+            await session.execute(
+                select(SecEventResearchBinding, SecDiscoveryEvent)
+                .join(SecDiscoveryEvent, SecDiscoveryEvent.id == SecEventResearchBinding.event_id)
+                .join(
+                    MonitorTrigger, MonitorTrigger.durable_binding_id == SecEventResearchBinding.id
+                )
+                .where(
+                    SecEventResearchBinding.trigger_id.in_(checks),
+                    SecEventResearchBinding.account_id == context.account_id,
+                    SecEventResearchBinding.instrument_id == run.instrument_id,
+                    MonitorTrigger.id == SecEventResearchBinding.trigger_id,
+                    SecDiscoveryEvent.observation_receipt_id.is_(None),
+                )
+            )
+        ).all()
+    }
+    receipts = {
+        row.trigger_id: row
+        for row in await session.scalars(
+            select(MonitorDailyEventReceipt).where(
+                MonitorDailyEventReceipt.trigger_id.in_(bindings),
+                MonitorDailyEventReceipt.run_id == run.id,
+                MonitorDailyEventReceipt.created_at <= now,
+            )
+        )
+    }
+    proposal_hash = proposal.content_hash
+    result: dict[UUID, DailySecReviewItem] = {}
+    for item in proposal.items:
+        match = bindings.get(item.trigger_id)
+        if match is None:
+            continue
+        binding, event = match
+        check = checks[item.trigger_id]
+        if (
+            (binding.check_id, binding.plan_id, binding.batch_id, binding.bound_at)
+            != (check.check_id, check.plan_id, check.batch_id, check.checked_at)
+            or event.event_key != check.event_key
+            or check.observation.get("event_id") != str(event.id)
+            or check.observation.get("binding_id") != str(binding.id)
+            or binding.bound_at > context.decision_time
+            or not await _verified_research_binding(session, binding, event, now)
+            or not await _audited(session, event, now)
+        ):
+            continue
+        receipt = receipts.get(item.trigger_id)
+        verified = (
+            receipt is not None
+            and item.status == "addressed"
+            and (receipt.account_id, receipt.instrument_id, receipt.kind, receipt.event_key)
+            == (context.account_id, run.instrument_id, "disclosure", event.event_key)
+            and (receipt.cycle_id, receipt.output_id, receipt.snapshot_id)
+            == (context.cycle_id, output_id, run.data_snapshot_id)
+            and (receipt.context_hash, receipt.proposal_hash) == (context_hash, proposal_hash)
+            and context.decision_time <= receipt.observed_at <= now
+            and await validate_daily_event_receipt(session, receipt.id)
+        )
+        result.setdefault(
+            event.id,
+            DailySecReviewItem(
+                event_id=event.id,
+                event_key=event.event_key,
+                judgment=item.status,
+                rationale=item.rationale,
+                receipt_status="recorded"
+                if verified
+                else "not_recorded"
+                if receipt is None
+                else "unverified",
+                receipt_at=receipt.observed_at if receipt is not None and verified else None,
+            ),
+        )
+    return tuple(result.values())
 
 
 async def _verified_research_binding(
