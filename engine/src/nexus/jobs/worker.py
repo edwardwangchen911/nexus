@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.agents.budget import ResearchAccountingBusy
 from nexus.agents.codex_versions import BOUNDED_STAGE_BUDGET_CONFIG_VERSION
+from nexus.agents.research_timing import observe_claim
 from nexus.jobs.errors import RetryableJobError, UnsafeJobError
 from nexus.jobs.models import QueueName
 from nexus.jobs.registry import (
@@ -261,7 +262,8 @@ async def run_job_worker_once(
             async with asyncio.timeout_at(handler_deadline):
                 if loop.time() >= handler_deadline:
                     raise TimeoutError
-                await research_executor(claim=claim, clock=clock, execute=execute)
+                with observe_claim(claim_started_at):
+                    await research_executor(claim=claim, clock=clock, execute=execute)
         except BaseException as error:
             stop_current_dispatch(error)
             raise

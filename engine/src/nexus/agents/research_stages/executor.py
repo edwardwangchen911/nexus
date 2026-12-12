@@ -29,6 +29,7 @@ from nexus.agents.research_stages.protocol import (
 )
 from nexus.agents.research_stages.routes import selected_route
 from nexus.agents.research_stages.support import stop_preserving_error
+from nexus.agents.research_timing import NativeTimeline, mark, native_timeline, observe_stage
 from nexus.agents.tools import ReadOnlyTools
 from nexus.jobs.repository import LeaseLostError, _lock_active_claim, execute_and_finalize_job
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
@@ -99,6 +100,7 @@ class FrozenCommittee:
 
     retry_on_error = False
     failure_reason: str | None
+    native_timeline_ms: NativeTimeline | None = None
     usage: Any
 
     def __init__(self, committee: Any, outputs: Any, request: Any, evidence: Any) -> None:
@@ -156,6 +158,7 @@ async def execute_staged_claim(
     if native != (native_settings is not None) or native and comparison is not None:
         raise ProtocolRejected("PLATFORM_NATIVE_EXECUTION_REQUIRED")
 
+    mark("route_checked")
     captured_preparation = False
     with capture_preparation():
         try:
@@ -210,6 +213,7 @@ async def execute_staged_claim(
         else:
             if not captured_preparation:
                 return result
+    mark("inputs_ready")
     committee, run_id = (args["committee"], args["run_id"])
     assert isinstance(committee, codex_staged.StructuredStagedCodexCommittee)
     original_deadline = committee._deadline
@@ -261,6 +265,7 @@ async def execute_staged_claim(
         cleanup_deadline=cleanup_deadline,
     )
 
+    mark("protocol_installed")
     tools = ShortTools(factory, run_id, claim, clock, committee._tools)
     committee._tools = tools
     outputs = {}
@@ -342,6 +347,7 @@ async def execute_staged_claim(
                     raise ProtocolRejected("DURABLE_SEC_SDK_FENCE_UNSUPPORTED")
         failure_phase = "authorization"
         try:
+            mark("authorization_started")
             ticket = await protocol.authorize(
                 claim,
                 stage=stage_number,
@@ -350,6 +356,7 @@ async def execute_staged_claim(
                 not_after=stage_deadline,
                 **({"platform_wire": platform_wire} if platform_wire is not None else {}),
             )
+            mark("authorized")
         except ProtocolRejected as error:
             from nexus.paper.independent_history_scope import SAFE_CODES
             from nexus.paper.research_failure import record_research_failure
@@ -526,7 +533,11 @@ async def execute_staged_claim(
             options,
         )
 
-    committee.stage_invoker = invocation
+    async def timed_invocation(payload: Any, **options: Any) -> Any:
+        with observe_stage(stage_number + 1):
+            return await invocation(payload, **options)
+
+    committee.stage_invoker = timed_invocation if native else invocation
     for role in ROLE_ORDER:
         expected_stage = next(
             index for index, (_, roles) in enumerate(codex_staged.STAGES, start=1) if role in roles
@@ -585,6 +596,8 @@ async def execute_staged_claim(
             break
     assert committee._deadline == original_deadline
     frozen = FrozenCommittee(committee, outputs, request, refs)
+    if native:
+        frozen.native_timeline_ms = native_timeline()
     try:
         async with factory() as final, dispatch_failure_boundary(final):
             await final.begin()

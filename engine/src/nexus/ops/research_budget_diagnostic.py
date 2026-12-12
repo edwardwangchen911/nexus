@@ -159,10 +159,15 @@ def _receipt(path: Path, result: dict[str, object]) -> None:
 
 def timing_metadata(records: list[AgentResearchOutputRecord]) -> dict[str, object]:
     """Return schema-checked timings only, never model content or raw exception text."""
+    from nexus.agents.research_timing import NativeTimeline
+
     timings: dict[str, object] = {}
+    timeline = None
     diagnostic: dict[str, object] | None = None
     try:
         for record in records:
+            if "native_timeline_ms" in record.payload:
+                timeline = NativeTimeline.model_validate(record.payload["native_timeline_ms"])
             stages = record.payload.get("stage_timings", {})
             if not isinstance(stages, dict) or set(stages) - {"research", "critique", "synthesis"}:
                 raise ValueError("invalid stages")
@@ -174,7 +179,10 @@ def timing_metadata(records: list[AgentResearchOutputRecord]) -> dict[str, objec
                 ).model_dump(mode="json", exclude={"response_hash"})
     except ValueError:
         raise ValueError("DIAGNOSTIC_TIMING_INVALID") from None
-    return {"stage_timings": timings, "failure_diagnostic": diagnostic}
+    result: dict[str, object] = {"stage_timings": timings, "failure_diagnostic": diagnostic}
+    if timeline is not None:
+        result["native_timeline_ms"] = timeline.model_dump(mode="json")
+    return result
 
 
 def usage_is_known(run: AgentResearchRunRecord) -> bool:

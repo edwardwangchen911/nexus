@@ -200,6 +200,18 @@ def summarize_inputs(inputs: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _output_digest(record: AgentResearchOutputRecord) -> str:
+    content = {
+        "status": record.status,
+        "role": record.role,
+        "payload": record.payload,
+        "intent": record.intent,
+    }
+    return hashlib.sha256(
+        json.dumps(content, sort_keys=True, separators=(",", ":"), default=str).encode()
+    ).hexdigest()
+
+
 def inspect_critique_request(
     committee: StagedCodexCommittee,
     *,
@@ -214,20 +226,7 @@ def inspect_critique_request(
     unavailable: dict[str, object] = {"status": "unavailable", "code": "PRIOR_RESEARCH_UNVERIFIED"}
     try:
         for record in records:
-            digest = hashlib.sha256(
-                json.dumps(
-                    {
-                        "status": record.status,
-                        "role": record.role,
-                        "payload": record.payload,
-                        "intent": record.intent,
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    default=str,
-                ).encode()
-            ).hexdigest()
-            if record.run_id != run.id or record.content_hash != digest:
+            if record.run_id != run.id or record.content_hash != _output_digest(record):
                 return unavailable
         # Reconstruct critique from its five preceding research roles. A later
         # synthesis assessment is not an input to that original request.
@@ -376,6 +375,40 @@ async def _inspection_committee(
         if formal or flexible
         else None,
     )
+
+
+async def inspect_native_timing(settings: EngineSettings, *, run_id: UUID) -> dict[str, object]:
+    """Read only the stored observation. Never rebuild inputs or infer absent phases."""
+    from nexus.agents.research_timing import NativeTimeline
+
+    factory = session_factory(settings)
+    try:
+        async with factory() as session, session.begin():
+            await session.execute(text("SET TRANSACTION READ ONLY"))
+            if (
+                await session.scalar(
+                    select(AgentResearchRunRecord.id).where(AgentResearchRunRecord.id == run_id)
+                )
+                is None
+            ):
+                raise ValueError("WORKLOAD_RUN_AUTHORITY_INVALID")
+            record = (
+                await session.scalars(
+                    select(AgentResearchOutputRecord).where(
+                        AgentResearchOutputRecord.run_id == run_id,
+                        AgentResearchOutputRecord.role.is_(None),
+                        AgentResearchOutputRecord.payload["native_timeline_ms"].is_not(None),
+                    )
+                )
+            ).one_or_none()
+            if record is None:
+                return {"status": "timing_not_recorded"}
+            if record.content_hash != _output_digest(record):
+                raise ValueError("WORKLOAD_RUN_AUTHORITY_INVALID")
+            timeline = NativeTimeline.model_validate(record.payload["native_timeline_ms"])
+            return {"status": "timing_observed", "native_timeline_ms": timeline.model_dump()}
+    finally:
+        await factory.kw["bind"].dispose()
 
 
 async def inspect_run(
@@ -582,6 +615,7 @@ def main() -> int:
     parser.add_argument("--repo-root", type=Path, required=True)
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--run-id", type=UUID)
+    target.add_argument("--native-timing-run-id", type=UUID)
     target.add_argument("--portfolio-synthesis-run-id", type=UUID)
     target.add_argument("--capacity-cycle-id", type=UUID)
     parser.add_argument("--database-url-file", type=Path)
@@ -591,6 +625,8 @@ def main() -> int:
         help="Compare a readonly presentation candidate; never invoke or activate it.",
     )
     args = parser.parse_args()
+    if args.native_timing_run_id is not None and args.financial_table_candidate:
+        parser.error("timing readback does not construct a presentation candidate")
     if (
         args.capacity_cycle_id is not None or args.portfolio_synthesis_run_id is not None
     ) and args.financial_table_candidate:
@@ -602,7 +638,9 @@ def main() -> int:
                 update={"database_url": read_database_url(args.database_url_file)}
             )
         result = asyncio.run(
-            inspect_portfolio_synthesis_run(settings, run_id=args.portfolio_synthesis_run_id)
+            inspect_native_timing(settings, run_id=args.native_timing_run_id)
+            if args.native_timing_run_id is not None
+            else inspect_portfolio_synthesis_run(settings, run_id=args.portfolio_synthesis_run_id)
             if args.portfolio_synthesis_run_id is not None
             else inspect_capacity_cycle(settings, cycle_id=args.capacity_cycle_id)
             if args.capacity_cycle_id is not None

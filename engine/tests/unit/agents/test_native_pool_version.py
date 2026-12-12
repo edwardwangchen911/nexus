@@ -75,6 +75,9 @@ def saved_pool(monkeypatch, version, *, review_target=False):
         now = datetime(2026, 11, 3, 15, tzinfo=UTC)
         paid_price_status = "ok"
 
+        def __init__(self):
+            self.info: dict[str, object] = {}
+
         async def execute(self, query, params):
             sql = str(query)
             if sql.startswith("SELECT scope_id "):
@@ -142,6 +145,7 @@ async def test_recovered_pool_rebuilds_all_three_stages_with_saved_version(monke
         storage, settings, run, deadline=monotonic() + 120
     )
     assert restored._platform_allocation == allocation
+    assert storage.info == {}
     usage = []
     for index, stage in enumerate(("research", "critique", "synthesis")):
         pair = restored.build_stage_request(
@@ -201,6 +205,7 @@ async def test_recovered_version_keeps_existing_authority_checks(
         await platform_native.prepare_native_pool(
             storage, settings, run, deadline=monotonic() + 120
         )
+    assert storage.info == {}
 
 
 @pytest.mark.asyncio
@@ -243,6 +248,7 @@ async def test_formal_preclaim_rejects_rollback_that_omits_the_frozen_sec_review
         await platform_native.prepare_native_pool(
             storage, settings, run, deadline=monotonic() + 120
         )
+    assert storage.info == {}
     assert original == before
 
 

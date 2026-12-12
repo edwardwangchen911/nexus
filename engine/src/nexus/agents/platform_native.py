@@ -278,6 +278,7 @@ async def prepare_native_pool(
 
     from nexus.agents.platform_wire import native_platform_input_hash
     from nexus.agents.research_stages.routes import selected_route
+    from nexus.paper.manual_request import account_history_evidence_scope
 
     credential = credential_for_preparation(settings)
     async with asyncio.timeout_at(deadline):
@@ -346,84 +347,88 @@ async def prepare_native_pool(
     bound_pool = []
     selected_material = None
     async with asyncio.timeout_at(deadline):
-        for run_id, job_id in members:
-            if monotonic() >= deadline:
-                raise ValueError("CODEX_CAPACITY_PRECLAIM_TIMEOUT")
-            route = await selected_route(session, job_id)
-            member = await session.get(AgentResearchRunRecord, run_id)
-            if route is None or member is None or route.get("platform_binding") is None:
-                raise ValueError("PLATFORM_NATIVE_ROUTE_INVALID")
-            model = await session.get(AgentModelConfigRecord, member.model_config_id)
-            if (
-                model is None
-                or not sol_business_model_matches(model)
-                or member.model_config_id != run.model_config_id
-                or member.model_hash != run.model_hash
-                or member.pricing_version != run.pricing_version
-            ):
-                raise ValueError("PLATFORM_NATIVE_MODEL_BINDING_INVALID")
-            if member.status not in (
-                {"prepared", "running", "completed"} if parallel else {"prepared", "completed"}
-            ):
-                raise ValueError("PLATFORM_NATIVE_POOL_NOT_READY")
-            bound_pool.append(
-                dict(
-                    run_id=str(run_id), allocation_hash=route["platform_binding"]["allocation_hash"]
+        # Preclaim and claimed preparation each get fresh evidence. Recheck
+        # every member, price, allocation and input hash inside the original deadline.
+        with account_history_evidence_scope(session):
+            for run_id, job_id in members:
+                if monotonic() >= deadline:
+                    raise ValueError("CODEX_CAPACITY_PRECLAIM_TIMEOUT")
+                route = await selected_route(session, job_id)
+                member = await session.get(AgentResearchRunRecord, run_id)
+                if route is None or member is None or route.get("platform_binding") is None:
+                    raise ValueError("PLATFORM_NATIVE_ROUTE_INVALID")
+                model = await session.get(AgentModelConfigRecord, member.model_config_id)
+                if (
+                    model is None
+                    or not sol_business_model_matches(model)
+                    or member.model_config_id != run.model_config_id
+                    or member.model_hash != run.model_hash
+                    or member.pricing_version != run.pricing_version
+                ):
+                    raise ValueError("PLATFORM_NATIVE_MODEL_BINDING_INVALID")
+                if member.status not in (
+                    {"prepared", "running", "completed"} if parallel else {"prepared", "completed"}
+                ):
+                    raise ValueError("PLATFORM_NATIVE_POOL_NOT_READY")
+                bound_pool.append(
+                    dict(
+                        run_id=str(run_id),
+                        allocation_hash=route["platform_binding"]["allocation_hash"],
+                    )
                 )
-            )
-            binding, allocation = await read_native_allocation(session, run=member)
-            if member.status == "completed" or (
-                parallel and member.id != run.id and member.status == "running"
-            ):
-                continue
-            if credential.binding_hash != binding["credential_binding_hash"]:
-                raise ValueError("PLATFORM_HTTP_CREDENTIAL_CHANGED")
-            assert model.platform_profile is not None
-            price = sol_price_record(model.platform_profile["price_record"])
-            at = await session.scalar(text("SELECT clock_timestamp()"))
-            from nexus.agents.sol_price_authority import require_sol_paid_price
+                binding, allocation = await read_native_allocation(session, run=member)
+                if member.status == "completed" or (
+                    parallel and member.id != run.id and member.status == "running"
+                ):
+                    continue
+                if credential.binding_hash != binding["credential_binding_hash"]:
+                    raise ValueError("PLATFORM_HTTP_CREDENTIAL_CHANGED")
+                assert model.platform_profile is not None
+                price = sol_price_record(model.platform_profile["price_record"])
+                at = await session.scalar(text("SELECT clock_timestamp()"))
+                from nexus.agents.sol_price_authority import require_sol_paid_price
 
-            await require_sol_paid_price(
-                session,
-                model_id=model.id,
-                now=at,
-                owner_created_at=member.created_at,
-            )
-            compiler, request, refs, inputs = await native_prepared_material(
-                session, run=member, model=model
-            )
-            fresh = freeze_native_platform_allocation(
-                compiler,
-                request=request,
-                evidence_refs=refs,
-                inputs=inputs,
-                profile=allocation.profile,
-                price_record=price,
-                units_version=allocation.units_version,
-            )
-            if (
-                fresh != allocation
-                or native_platform_input_hash(
-                    compiler, request=request, evidence_refs=refs, inputs=inputs
+                await require_sol_paid_price(
+                    session,
+                    model_id=model.id,
+                    now=at,
+                    owner_created_at=member.created_at,
                 )
-                != allocation.input_hash
-            ):
-                raise ValueError("PLATFORM_NATIVE_INPUT_CHANGED")
-            if run_id == run.id:
-                selected_material = (request, refs, inputs)
-                selected = StructuredStagedCodexCommittee(
-                    prompts=compiler._prompts,
-                    tools=compiler._tools,
-                    deadline=deadline,
-                    aggregate_input_tokens=sum(allocation.stage_input_upper_bounds),
-                    max_wire_bytes=max(allocation.stage_input_upper_bounds) - 8192,
-                    inline_citations=True,
-                    paper_stage_scope=True,
-                    stage_time_budget=True,
-                    stage_budget_version=BOUNDED_STAGE_BUDGET_CONFIG_VERSION,
-                    platform_allocation=allocation,
-                    platform_price_record=price,
+                compiler, request, refs, inputs = await native_prepared_material(
+                    session, run=member, model=model
                 )
+                fresh = freeze_native_platform_allocation(
+                    compiler,
+                    request=request,
+                    evidence_refs=refs,
+                    inputs=inputs,
+                    profile=allocation.profile,
+                    price_record=price,
+                    units_version=allocation.units_version,
+                )
+                if (
+                    fresh != allocation
+                    or native_platform_input_hash(
+                        compiler, request=request, evidence_refs=refs, inputs=inputs
+                    )
+                    != allocation.input_hash
+                ):
+                    raise ValueError("PLATFORM_NATIVE_INPUT_CHANGED")
+                if run_id == run.id:
+                    selected_material = (request, refs, inputs)
+                    selected = StructuredStagedCodexCommittee(
+                        prompts=compiler._prompts,
+                        tools=compiler._tools,
+                        deadline=deadline,
+                        aggregate_input_tokens=sum(allocation.stage_input_upper_bounds),
+                        max_wire_bytes=max(allocation.stage_input_upper_bounds) - 8192,
+                        inline_citations=True,
+                        paper_stage_scope=True,
+                        stage_time_budget=True,
+                        stage_budget_version=BOUNDED_STAGE_BUDGET_CONFIG_VERSION,
+                        platform_allocation=allocation,
+                        platform_price_record=price,
+                    )
         if selected is None or selected_material is None or monotonic() >= deadline:
             raise ValueError("PLATFORM_NATIVE_PREPARATION_REQUIRED")
         from nexus.agents.codex_sdk import codex_request_hash
