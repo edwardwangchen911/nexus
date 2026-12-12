@@ -1,8 +1,10 @@
 """Authoritative complete-cycle binding for explicit isolated or formal v9 Workers."""
 
 from collections.abc import Sequence
+from uuid import UUID
 
 from pydantic import TypeAdapter
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.codex_staged import StructuredStagedCodexCommittee
@@ -17,6 +19,41 @@ from nexus.paper.agent_cycle_models import (
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
 from nexus.persistence.models.paper import AgentPaperCycleEventRecord, AgentPaperCycleRecord
 from nexus.settings import EngineSettings
+
+
+async def _read_cycle_members(
+    session: AsyncSession, ids: tuple[UUID, ...]
+) -> list[AgentResearchRunRecord] | None:
+    from nexus.agents.paper_context import can_batch_cycle_members
+
+    if 2 <= len(ids) <= 5 and len(set(ids)) == len(ids) and can_batch_cycle_members(session):
+        # Check completeness in SQL before populating the identity map. The original
+        # loop never refreshes objects after a missing member, even untracked JSON.
+        member_id = AgentResearchRunRecord.id
+        included = member_id.in_(ids)
+        count = (
+            select(func.count())
+            .select_from(AgentResearchRunRecord)
+            .where(included)
+            .correlate(None)
+            .scalar_subquery()
+        )
+        rows = await session.scalars(
+            select(AgentResearchRunRecord)
+            .where(included, count == len(ids))
+            .order_by(case({rid: i for i, rid in enumerate(ids)}, value=member_id))
+            .execution_options(populate_existing=True)
+        )
+        if members := list(rows):
+            return members
+
+    runs = []
+    for rid in ids:
+        member = await session.get(AgentResearchRunRecord, rid, populate_existing=True)
+        if member is None:
+            return None
+        runs.append(member)
+    return runs
 
 
 async def capacity_output_mode_qualified(
@@ -46,12 +83,9 @@ async def capacity_output_mode_qualified(
         ids = _fact_uuids(events, "research_run_ids")
         if run.id not in ids or not 1 <= len(ids) <= 5:
             return False
-        runs = []
-        for rid in ids:
-            member = await session.get(AgentResearchRunRecord, rid, populate_existing=True)
-            if member is None:
-                return False
-            runs.append(member)
+        runs = await _read_cycle_members(session, ids)
+        if runs is None:
+            return False
         paired = derive_cycle_members(cycle, events, runs)
         from nexus.agents.platform_profile import SOL_BUSINESS_CONTRACT, sol_business_model_matches
         from nexus.persistence.models.agents import AgentModelConfigRecord

@@ -74,6 +74,111 @@ def test_complete_stages_keep_citations_review_links_and_usage():
     assert trace.stages[2].roles[0].reviewed_claim_ids == ("bear:0", "evidence_audit:0")
 
 
+@pytest.mark.asyncio
+async def test_source_reuses_roles_and_evidence_only_within_each_trace(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from nexus.agents import platform_native
+    from nexus.agents.committee import MONITORING_SCOPE_PROMPT_VERSION
+    from nexus.monitoring import source_qualification as source
+
+    run, records, evidence, hashes = _case()
+    run.pricing_version = "codex-sdk-chatgpt-v9-full-input-capacity"
+    records[-1].payload["synthesis_assessment"] = _assessment(records, evidence)
+    _sign(records[-1])
+    now = evidence[0].available_at
+    for record in records:
+        record.created_at = now
+    version = MONITORING_SCOPE_PROMPT_VERSION
+    prompts = {k: SimpleNamespace(content_hash=v, version=version) for k, v in hashes.items()}
+    run.schema_hash = source._schema_hash(portfolio_prompt_version=version)
+    run.model_config_id, run.data_snapshot_id, run.instrument_id = uuid4(), uuid4(), uuid4()
+    run.decision_time = now
+    output = SimpleNamespace(run_id=run.id, intent={})
+    session = AsyncMock()
+    session.scalars.return_value = records
+    entities = {
+        source.AgentResearchOutputRecord: output,
+        source.AgentResearchRunRecord: run,
+        source.AgentModelConfigRecord: object(),
+        source.DataSnapshot: object(),
+    }
+    session.get.side_effect = lambda entity, key: entities[entity]
+    intent = Mock(display_symbol="TEST")
+    intent.model_dump.return_value = output.intent
+    monkeypatch.setattr(source.ResearchIntent, "model_validate", Mock(return_value=intent))
+    monkeypatch.setattr(source, "load_frozen_prompts", AsyncMock(return_value=prompts))
+    monkeypatch.setattr(source, "_qualify_source", AsyncMock(return_value=(object(), evidence, ())))
+    monkeypatch.setattr(platform_native, "native_platform_semantics", AsyncMock(return_value=False))
+    monkeypatch.setattr(source, "read_portfolio_context", AsyncMock(return_value=None))
+    synthesize = Mock(return_value=intent)
+    monkeypatch.setattr(source, "synthesize_intent", synthesize)
+    parse = Mock(wraps=CommitteeRoleOutput.model_validate)
+    monkeypatch.setattr(CommitteeRoleOutput, "model_validate", parse)
+    dump = EvidenceRef.model_dump
+    authority_reads = []
+
+    def observed_dump(ref, *args, **kwargs):
+        if ref is evidence[0]:
+            authority_reads.append(ref)
+        return dump(ref, *args, **kwargs)
+
+    monkeypatch.setattr(EvidenceRef, "model_dump", observed_dump)
+    account_id, output_id = uuid4(), uuid4()
+    for count in (1, 2):
+        result = await source.load_qualified_source(
+            session, account_id=account_id, output_id=output_id, now=now
+        )
+        assert synthesize.call_args.args[6] is result.role_outputs
+        assert [item.role for item in result.role_outputs] == [row.role for row in records]
+        assert parse.call_count == count * len(records)
+        assert len(authority_reads) == count
+
+    changed = evidence[0].model_copy(update={"content_hash": "d" * 64})
+    source._qualify_source.return_value = (object(), (changed, *evidence[1:]), ())
+    with pytest.raises(ValueError, match="^MONITOR_SOURCE_INVALID$"):
+        await source.load_qualified_source(
+            session, account_id=account_id, output_id=output_id, now=now
+        )
+    assert synthesize.call_count == 2
+    source._qualify_source.return_value = (object(), evidence, ())
+
+    # A bad review in a later read must not reach synthesis, even with the same IDs.
+    review = records[-1].payload["synthesis_assessment"]["reviews"][-1]
+    review["evidence_refs"][0]["content_hash"] = "f" * 64
+    _sign(records[-1])
+    with pytest.raises(ValueError, match="^MONITOR_SOURCE_INVALID$"):
+        await source.load_qualified_source(
+            session, account_id=account_id, output_id=output_id, now=now
+        )
+    assert synthesize.call_count == 2
+
+
+@pytest.mark.parametrize("damage", ["citation", "fingerprint", "too_many_claims", "partial"])
+def test_trace_never_hands_incomplete_or_corrupt_roles_to_synthesis(damage):
+    from nexus.api.research_stages import validate_stage_trace_with_outputs
+
+    run, records, evidence, prompts = _case()
+    last = records[-1]
+    if damage == "citation":
+        last.payload["claims"][0]["evidence_refs"][0]["location"] = "memory://other"
+    elif damage == "fingerprint":
+        last.payload["frozen_inputs_hash"] = "b" * 64
+    elif damage == "too_many_claims":
+        last.payload["claims"] *= 3
+        assert len(CommitteeRoleOutput.model_validate(last.payload).claims) == 3
+    else:
+        records.pop()
+    _sign(last)
+    trace, outputs = validate_stage_trace_with_outputs(run, records, evidence, prompts)
+    assert not outputs
+    assert trace == validate_stage_trace(run, records, evidence, prompts)
+    if damage == "partial":
+        assert trace.status == "verified" and trace.stages[-1].status == "unavailable"
+    else:
+        assert trace.status == "invalid" and not trace.stages
+
+
 @pytest.mark.parametrize(
     "count,statuses",
     [
@@ -152,20 +257,8 @@ def test_damaged_trace_does_not_display_unverified_model_text(damage):
     assert not trace.stages
 
 
-@pytest.mark.parametrize(
-    "version",
-    [
-        "codex-sdk-chatgpt-v3",
-        "codex-sdk-chatgpt-v7-stage-capacity-candidate",
-        "codex-sdk-chatgpt-v8-stage-capacity",
-        "codex-sdk-chatgpt-v9-full-input-capacity",
-    ],
-)
-@pytest.mark.parametrize("damage", [None, "missing", "citation", "coverage"])
-def test_structured_trace_checks_and_preserves_full_assessment(damage, version):
-    run, records, evidence, prompts = _case()
-    run.pricing_version = version
-    assessment = {
+def _assessment(records, evidence):
+    return {
         "stance": "hold",
         "claims": records[-1].payload["claims"],
         "reviews": [
@@ -183,6 +276,22 @@ def test_structured_trace_checks_and_preserves_full_assessment(damage, version):
         "review_conclusion": "limited",
         "uncertainties": [],
     }
+
+
+@pytest.mark.parametrize(
+    "version",
+    [
+        "codex-sdk-chatgpt-v3",
+        "codex-sdk-chatgpt-v7-stage-capacity-candidate",
+        "codex-sdk-chatgpt-v8-stage-capacity",
+        "codex-sdk-chatgpt-v9-full-input-capacity",
+    ],
+)
+@pytest.mark.parametrize("damage", [None, "missing", "citation", "coverage"])
+def test_structured_trace_checks_and_preserves_full_assessment(damage, version):
+    run, records, evidence, prompts = _case()
+    run.pricing_version = version
+    assessment = _assessment(records, evidence)
     records[-1].payload["synthesis_assessment"] = assessment
     if damage == "missing":
         del records[-1].payload["synthesis_assessment"]

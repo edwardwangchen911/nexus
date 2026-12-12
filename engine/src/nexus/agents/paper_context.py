@@ -537,6 +537,7 @@ class _VerifiedContextRead:
     store: object
     contexts: dict[tuple[UUID, UUID, str], tuple[AgentPaperResearchContext, UUID]]
     reuse_native_semantics: bool = False
+    batch_cycle_members: bool = False
     active: bool = True
     native_semantics: dict[tuple[AgentResearchRunRecord, AgentModelConfigRecord], str] = field(
         default_factory=dict
@@ -554,8 +555,9 @@ async def verified_paper_context_scope(
     *,
     reuse_native_semantics: bool = False,
     reuse_active: bool = False,
+    batch_cycle_members: bool = False,
 ) -> AsyncIterator[None]:
-    """Keep successful context proofs inside one read-only repeatable-read snapshot."""
+    """Keep proofs in one read-only snapshot. Reusing a scope inherits its batching mode."""
     transaction = session.sync_session.get_transaction()
     if (
         transaction is None
@@ -586,6 +588,7 @@ async def verified_paper_context_scope(
         session.info.get("sec_exhibit_store"),
         {},
         reuse_native_semantics,
+        batch_cycle_members,
     )
     token = _verified_context_read.set(scope)
     try:
@@ -626,15 +629,11 @@ def _semantic_input_value(value: object, *, json_only: bool = False) -> object:
     raise TypeError("NATIVE_SEMANTICS_INPUT_NOT_REUSABLE")
 
 
-def _native_semantics_read_slot(
-    session: AsyncSession, run: AgentResearchRunRecord, model: AgentModelConfigRecord
-) -> tuple[_VerifiedContextRead, str] | None:
-    """One original natural member, never a terminal, balance or send permission."""
+def _active_context_read(session: AsyncSession) -> _VerifiedContextRead | None:
     scope = _verified_context_read.get()
     if (
         scope is None
         or not scope.active
-        or not scope.reuse_native_semantics
         or scope.session is not session
         or scope.transaction is not session.sync_session.get_transaction()
         or not scope.transaction.is_active
@@ -645,6 +644,21 @@ def _native_semantics_read_slot(
         or session.dirty
         or session.deleted
     ):
+        return None
+    return scope
+
+
+def can_batch_cycle_members(session: AsyncSession) -> bool:
+    scope = _active_context_read(session)
+    return scope is not None and scope.batch_cycle_members
+
+
+def _native_semantics_read_slot(
+    session: AsyncSession, run: AgentResearchRunRecord, model: AgentModelConfigRecord
+) -> tuple[_VerifiedContextRead, str] | None:
+    """One original natural member, never a terminal, balance or send permission."""
+    scope = _active_context_read(session)
+    if scope is None or not scope.reuse_native_semantics:
         return None
     projections = []
     for row in (run, model):
@@ -688,22 +702,8 @@ async def read_agent_paper_research_context(
     instrument_id: UUID,
     as_of: datetime,
 ) -> tuple[AgentPaperResearchContext, ResearchEvidenceRef] | None:
-    scope = _verified_context_read.get()
+    scope = _active_context_read(session)
     key = (snapshot_id, instrument_id, as_of.isoformat())
-    if (
-        scope is None
-        or not scope.active
-        or scope.session is not session
-        or scope.transaction is not session.sync_session.get_transaction()
-        or not scope.transaction.is_active
-        or not session.is_active
-        or session.in_nested_transaction()
-        or scope.store is not session.info.get("sec_exhibit_store")
-        or session.new
-        or session.dirty
-        or session.deleted
-    ):
-        scope = None
     if scope is not None and (verified := scope.contexts.get(key)) is not None:
         context, evidence_id = verified
         if _has_dynamic_source_dependencies(context):

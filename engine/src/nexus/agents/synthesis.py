@@ -69,7 +69,14 @@ def domain_evidence(record: ResearchEvidenceRef) -> EvidenceRef:
 def citations_bound(
     claims: Sequence[ResearchClaim], evidence_refs: tuple[EvidenceRef, ...]
 ) -> bool:
-    authority = {json.dumps(item.model_dump(mode="json"), sort_keys=True) for item in evidence_refs}
+    return _citations_in(claims, _citation_keys(evidence_refs))
+
+
+def _citation_keys(evidence_refs: tuple[EvidenceRef, ...]) -> set[str]:
+    return {json.dumps(item.model_dump(mode="json"), sort_keys=True) for item in evidence_refs}
+
+
+def _citations_in(claims: Sequence[ResearchClaim], authority: set[str]) -> bool:
     return bool(claims) and all(
         claim.evidence_refs
         and all(

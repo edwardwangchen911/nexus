@@ -20,7 +20,7 @@ from nexus.agents.codex_versions import (
 )
 from nexus.agents.committee import CommitteeRoleOutput
 from nexus.agents.execution_authority import load_frozen_evidence, load_frozen_prompts
-from nexus.agents.synthesis import citations_bound, domain_evidence
+from nexus.agents.synthesis import _citation_keys, _citations_in, domain_evidence
 from nexus.api.schemas.agents import ResearchStageRole, ResearchStageSummary, ResearchStageTrace
 from nexus.domain.evidence import EvidenceRef
 from nexus.persistence.models.agents import (
@@ -108,7 +108,28 @@ def validate_stage_trace(
     native_platform_semantics_verified: bool = False,
 ) -> ResearchStageTrace:
     """Suppress a corrupted trace; never display arbitrary stored JSON as checked research."""
-    invalid = ResearchStageTrace(evidence_hash=run.evidence_hash, status="invalid", stages=())
+    trace, _ = validate_stage_trace_with_outputs(
+        run,
+        records,
+        evidence,
+        prompt_hashes,
+        comparison_semantics_verified=comparison_semantics_verified,
+        native_platform_semantics_verified=native_platform_semantics_verified,
+    )
+    return trace
+
+
+def validate_stage_trace_with_outputs(
+    run: AgentResearchRunRecord,
+    records: Sequence[AgentResearchOutputRecord],
+    evidence: tuple[EvidenceRef, ...],
+    prompt_hashes: dict[str, str],
+    *,
+    comparison_semantics_verified: bool = False,
+    native_platform_semantics_verified: bool = False,
+) -> tuple[ResearchStageTrace, tuple[CommitteeRoleOutput, ...]]:
+    """Keep partial traces visible but release roles only after all checks pass."""
+    invalid = (ResearchStageTrace(evidence_hash=run.evidence_hash, status="invalid", stages=()), ())
     if comparison_semantics_verified:
         from nexus.agents.comparison_manifest import ACTORS
         from nexus.agents.platform_usage import PLATFORM_PRICE_VERSIONS
@@ -131,6 +152,7 @@ def validate_stage_trace(
     outputs = []
     prior_ids: set[str] = set()
     try:
+        authority = _citation_keys(evidence) if records else set()
         for record, (stage, role) in zip(records, expected, strict=False):
             content = {
                 "status": record.status,
@@ -159,7 +181,7 @@ def validate_stage_trace(
                 or output.stage != stage
                 or record.prompt_hash != output.prompt_hash
                 or output.prompt_hash != prompt_hashes.get(role)
-                or not citations_bound(output.claims, evidence)
+                or not _citations_in(output.claims, authority)
                 or not reviewed.issubset(allowed_ids)
                 or (stage == "research" and reviewed)
                 or (stage != "research" and not reviewed)
@@ -186,13 +208,13 @@ def validate_stage_trace(
                     or {item.claim_id for item in assessment.reviews} != required
                     or reviewed != required
                     or output.claims != assessment.claims
-                    or not citations_bound(
+                    or not _citations_in(
                         assessment.claims
                         + tuple(
                             ResearchClaim(text=item.rationale, evidence_refs=item.evidence_refs)
                             for item in assessment.reviews
                         ),
-                        evidence,
+                        authority,
                     )
                 ):
                     return invalid
@@ -216,7 +238,7 @@ def validate_stage_trace(
         )
     ):
         return invalid
-    return ResearchStageTrace(
+    trace = ResearchStageTrace(
         evidence_hash=run.evidence_hash,
         status="verified",
         stages=tuple(
@@ -244,3 +266,4 @@ def validate_stage_trace(
             for stage, roles in STAGES
         ),
     )
+    return trace, tuple(outputs) if len(outputs) == len(expected) else ()
