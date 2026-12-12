@@ -1,7 +1,9 @@
 import type { components } from "../lib/generated/schema";
 import { formatDisplayDecimal } from "../lib/display-decimal";
 import { formatDisplayTime } from "../lib/display-format";
+import { voteLabels } from "../lib/display-labels";
 import { Badge } from "./ui/badge";
+import { Button } from "./ui/button";
 
 export type PriceMonitoringView = components["schemas"]["ResearchMonitoringView"];
 
@@ -54,9 +56,16 @@ export function researchHref(instrumentId: string, runId: string): string {
   return `/research/${encodeURIComponent(instrumentId)}?run_id=${encodeURIComponent(runId)}`;
 }
 
-export function ResearchMonitoring({ monitoring, instrumentId, windows }: { monitoring: PriceMonitoringView; instrumentId: string; windows?: components["schemas"]["PriceCheckWindows"] | null }): React.ReactElement {
+export function ResearchMonitoring({ monitoring, instrumentId, windows, marketReview }: {
+  monitoring: PriceMonitoringView;
+  instrumentId: string;
+  windows?: components["schemas"]["PriceCheckWindows"] | null;
+  marketReview?: { open: () => void; auditVote?: components["schemas"]["RoleVote"]["vote"] };
+}): React.ReactElement {
   const check = monitoring.latest_check;
   const condition = monitoring.condition;
+  const priceGap = monitoring.state === "not_installed" && !monitoring.plan_id && !condition
+    && (monitoring.coverage_reason === "no_condition" || monitoring.coverage_reason === "audit_rejected");
   const recent = [...monitoring.triggers].sort((a, b) => Date.parse(b.checked_at) - Date.parse(a.checked_at)).slice(0, 5);
   return (
     <section className="decision-card" aria-label="价格监控记录">
@@ -73,6 +82,12 @@ export function ResearchMonitoring({ monitoring, instrumentId, windows }: { moni
           <p>Schwab L1 · 未复权买卖报价中间价</p>
           <p>{condition.operator === "gte" ? "不低于" : "不高于"} <span className="numeric-data" title={`精确阈值：${condition.threshold} ${condition.currency}`}>{formatDisplayDecimal(condition.threshold)} {condition.currency}</span></p>
           <p>检查采用的报价须在 {condition.max_age_seconds} 秒以内；达到阈值不等于原研究论点已经失效。</p>
+        </section>
+      ) : priceGap && marketReview ? (
+        <section className="decision-card__section" aria-label="本轮价格监控缺口">
+          <h3>本轮未建立五分钟价格检查</h3>
+          {marketReview.auditVote ? <p>研究整体审计投票为「{voteLabels[marketReview.auditVote]}」。仅凭这张票无法判断价格提案的专项审查结果。</p> : null}
+          <Button size="sm" variant="outline" onClick={marketReview.open}>查看本轮市场状态分析</Button>
         </section>
       ) : <p>当前未读到已安装的价格复核条件。</p>}
       <dl className="decision-card__versions">

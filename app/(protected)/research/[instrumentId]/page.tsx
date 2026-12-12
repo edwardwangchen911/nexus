@@ -135,6 +135,22 @@ function ResearchView({ instrumentId, asOf, runId }: { instrumentId: string; asO
 }
 
 export function ResearchPanel({ state, research, admission, submitting, notice, onRefresh, onRun, replay = false }: Props): React.ReactElement {
+  const marketStateRef = useRef<HTMLElement>(null);
+  const trace = research?.stage_trace;
+  const marketRoles = trace?.status === "verified"
+    ? trace.stages.filter((stage) => stage.stage === "research" && stage.status !== "unavailable")
+      .flatMap((stage) => stage.roles.filter((role) => role.role === "market_state"))
+    : [];
+  const auditVotes = research?.role_votes.filter((vote) => vote.role === "evidence_audit") ?? [];
+  function showMarketState(): void {
+    const section = marketStateRef.current;
+    const details = section?.closest("details");
+    if (!section || !details) return;
+    details.open = true;
+    section.focus({ preventScroll: true });
+    section.scrollIntoView?.({ block: "center" });
+  }
+
   const hasData = research !== null && ["ready", "partial", "stale"].includes(state);
   const inputs = state !== "forbidden" && state !== "loading" ? (replay ? research?.inputs : admission?.inputs) : null;
   const inputsAsOf = replay ? research?.decision_time : admission?.decision_time;
@@ -176,7 +192,7 @@ export function ResearchPanel({ state, research, admission, submitting, notice, 
         ? <p className="research-page__gate" role="note">{hasObservationInputs ? `${observationInputsLabel}${hasActionInputs || hasProviderInputs ? "已冻结" : "已就绪"}，AI 研究尚未生成。可先核验数值、日期与来源；不代表具备历史回测或执行资格。` : admission?.inputs?.filings.some((filing) => ["6-K", "497K"].includes(filing.form)) ? "披露资料已就绪，AI 研究尚未生成。可先核验正文、时间与来源；文本不等于财务指标。" : "财报资料已就绪，AI 研究尚未生成。可先核验数值、期间与来源；模型配置可稍后补充。"}</p>
         : <DataState state={state} title={researchStateTitle(state)} detail={researchStateDetail(state)} />) : <>
         {state !== "ready" ? <p className="research-page__gate" role="note">当前数据为 {dataStateLabels[state]}；保留最后证据供核验，但禁止创建或重跑研究。</p> : null}
-        <DecisionCard research={research} />
+        <DecisionCard research={research} marketStateRef={marketStateRef} />
         {research.daily_monitoring_gap ? <p className="research-page__gate" role="note">
           本轮日研有 {research.daily_monitoring_gap.pending_count} 项监控触发未纳入复核。
           {dailyMonitoringGapReasons[research.daily_monitoring_gap.reason]}。
@@ -218,7 +234,11 @@ export function ResearchPanel({ state, research, admission, submitting, notice, 
             : applicability === "applicable" ? "此版本支持监控，但计划记录暂不可核验。"
             : "缺少可核验的版本信息，监控适用性未知。"}</p>)}
         {research.disclosure_monitoring ? <ResearchDisclosureMonitoring monitoring={research.disclosure_monitoring} instrumentId={research.instrument_id} /> : null}
-        {research.monitoring ? <ResearchMonitoring windows={research.price_check_windows} monitoring={research.monitoring} instrumentId={research.instrument_id} /> : null}
+        {research.monitoring ? <ResearchMonitoring windows={research.price_check_windows}
+          monitoring={research.monitoring} instrumentId={research.instrument_id}
+          marketReview={marketRoles.length === 1 && marketRoles[0].claims.length > 0 ? {
+            open: showMarketState, auditVote: auditVotes.length === 1 ? auditVotes[0].vote : undefined,
+          } : undefined} /> : null}
       </>}
     </section>
   );

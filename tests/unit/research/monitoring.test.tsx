@@ -54,6 +54,54 @@ function trigger(overrides: Partial<PriceMonitoringView["triggers"][number]> = {
     run_id: null, usage_status: "not_started", notification_status: "queued", ...overrides };
 }
 
+describe("a missing price plan and its original research", () => {
+  const props = { state: "partial" as const, admission: null, submitting: false, notice: null, replay: true, onRefresh: vi.fn(), onRun: vi.fn() };
+  const gap = monitoring({ state: "not_installed", plan_id: null, condition: null, valid_until: null, review_due_at: null, coverage_reason: "no_condition" });
+  const claim = { text: "日线趋势不足以支持实时价格阈值。", evidence_refs: researchData().evidence };
+  const role = { role: "market_state", claims: [claim], reviewed_claim_ids: [] };
+  const stage = { stage: "research", status: "complete", roles: [role], input_tokens: 1, output_tokens: 1 };
+  const trace = { status: "verified", evidence_hash: "b".repeat(64), stages: [stage] };
+  const action = "查看本轮市场状态分析";
+
+  it.each([
+    ["no_condition", "support", "支持"],
+    ["audit_rejected", "abstain", "弃权"],
+    ["audit_rejected", "oppose", "反对"],
+  ])("opens the exact saved analysis for %s with %s, without reloading", (reason, vote, label) => {
+    const research = researchData({
+      monitoring: { ...gap, coverage_reason: reason }, stage_trace: trace,
+      role_votes: [{ role: "evidence_audit", vote }],
+    });
+    render(<ResearchPanel {...props} research={research} />);
+    const price = within(screen.getByRole("region", { name: "价格监控记录" }));
+    expect(price.getByText(/研究整体审计/)).toHaveTextContent(label);
+    expect(price.getByText(/研究整体审计/)).toHaveTextContent("价格提案的专项审查结果");
+    expect(price.getByText(/本轮未建立五分钟价格检查/)).toBeVisible();
+    const original = screen.getByText(claim.text);
+    expect(original.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(price.getByRole("button", { name: action }));
+    expect(original.closest("details")).toHaveAttribute("open");
+    expect(original).toBeVisible();
+    expect(screen.getByRole("region", { name: "市场状态阶段论点" })).toHaveFocus();
+    expect(props.onRun).not.toHaveBeenCalled();
+    expect(props.onRefresh).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { stage_trace: null },
+    { stage_trace: { ...trace, status: "invalid" } },
+    { stage_trace: { ...trace, stages: [{ ...stage, roles: [] }] } },
+    { stage_trace: { ...trace, stages: [{ ...stage, roles: [{ ...role, claims: [] }] }] } },
+    { monitoring: monitoring() },
+    { monitoring: { ...gap, coverage_reason: "usage_unknown", state: "unknown" } },
+    { monitoring: { ...gap, coverage_reason: "run_failed" } },
+  ])("does not infer a price proposal or offer unavailable analysis %#", (overrides) => {
+    render(<ResearchPanel {...props} research={researchData({ stage_trace: trace, monitoring: gap, ...overrides })} />);
+    expect(screen.queryByRole("button", { name: action })).not.toBeInTheDocument();
+    expect(screen.queryByText(/研究整体审计/)).not.toBeInTheDocument();
+  });
+});
+
 describe("saved price monitoring readback", () => {
   it.each([
     ["not_installed", "尚未安装监控计划"], ["valid", "计划有效期内"],
