@@ -95,14 +95,16 @@ def test_listed_request_count_requires_exact_separate_attempt_receipt(
 def test_reuse_budget_covers_default_host_preparation_and_scan():
     from inspect import signature
 
-    from nexus.monitoring.host import PriceMonitorCoordinator
+    from nexus.monitoring.host import MONITOR_WORK_BUDGET_SECONDS, PriceMonitorCoordinator
     from nexus.ops.monitor_disclosure_refresh import REUSE_MAX_AGE_SECONDS, TOTAL_TIMEOUT_SECONDS
 
     parameters = signature(PriceMonitorCoordinator).parameters
     preparation = parameters["preparation_timeout_seconds"].default
     scan = parameters["timeout_seconds"].default
     assert TOTAL_TIMEOUT_SECONDS <= preparation
-    assert 0 < REUSE_MAX_AGE_SECONDS + preparation + scan <= 300
+    assert 0 < scan < MONITOR_WORK_BUDGET_SECONDS
+    assert preparation < MONITOR_WORK_BUDGET_SECONDS
+    assert REUSE_MAX_AGE_SECONDS + MONITOR_WORK_BUDGET_SECONDS <= 300
 
 
 @pytest.mark.asyncio

@@ -282,11 +282,22 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
             model: await session.scalar(select(func.count()).select_from(model))
             for model in guarded
         }
-    async with factory() as session, session.begin():
-        repeated = await reconcile_account_results(
-            session, account_id=pointer.account_id, instrument_ids=(pointer.instrument_id,), now=now
-        )
-        assert repeated["unverified"] == 0, repeated
+    # Existing receipts are not a new grant: do not rebuild original source
+    # qualification merely to return the already committed result.
+    from unittest.mock import AsyncMock
+
+    with monkeypatch.context() as repeated_only:
+        scope = AsyncMock(side_effect=AssertionError("unexpected historical rebuild"))
+        repeated_only.setattr("nexus.monitoring.reconciliation._scope_evidence", scope)
+        async with factory() as session, session.begin():
+            repeated = await reconcile_account_results(
+                session,
+                account_id=pointer.account_id,
+                instrument_ids=(pointer.instrument_id,),
+                now=now,
+            )
+            assert repeated["unverified"] == 0, repeated
+        scope.assert_not_awaited()
     async with factory() as session:
         assert {
             model: await session.scalar(select(func.count()).select_from(model))

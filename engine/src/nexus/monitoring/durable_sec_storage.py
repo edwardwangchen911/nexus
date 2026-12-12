@@ -274,6 +274,9 @@ async def _record_discovery_facts(
     if rule is None or rule.account_id != account_id:
         raise ValueError("SEC_DURABLE_SCOPE_INVALID")
     await _lock(session, rule)
+    from nexus.paper.sec_capture_quiescence import require_discovery_can_finish
+
+    await require_discovery_can_finish(session, rule_id=rule.id, scheduled_at=scheduled_at)
     if await rule_state(session, rule) != "active":
         raise ValueError("SEC_DURABLE_RULE_INACTIVE")
     old = await session.scalar(

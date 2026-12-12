@@ -6,7 +6,7 @@ from datetime import datetime
 from time import monotonic_ns
 from uuid import UUID
 
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 
 from nexus.agents.platform_native import native_runtime_matches
 from nexus.jobs.models import QueueName
@@ -24,9 +24,9 @@ from nexus.persistence.session import session_factory
 from nexus.settings import EngineSettings
 
 _BLOCKED = "AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED"
-# Full default-history handoff measured 22.55s; 25% headroom rounded up.
+# Full stopped-cycle handoff measured 30.01s; allow a third for variance.
 # Keep the separate 5s readback and 30s heartbeat freshness checks unchanged.
-_RESEARCH_HANDOFF_SECONDS = 29
+_RESEARCH_HANDOFF_SECONDS = 40
 
 
 class ResearchHandoffUnpublished(ValueError):
@@ -111,6 +111,21 @@ async def start_research_only(
                     assert verify_synthesis_ancestry is not None
                     stage, began = "research_handoff_source_recheck", monotonic_ns()
                     await asyncio.to_thread(verify_synthesis_ancestry)
+                # As for monitor-only recovery, report when the locked proof
+                # actually finished. Both writes disappear on any rollback.
+                stage, began = "research_handoff_completed_heartbeat", monotonic_ns()
+                completed = await session.scalar(select(func.clock_timestamp()))
+                if not isinstance(completed, datetime) or completed < seen_at:
+                    raise ValueError(_BLOCKED)
+                await upsert_worker_heartbeat(
+                    session,
+                    queue=QueueName.AGENT_PAPER,
+                    worker_id=worker,
+                    process_version=version,
+                    migration_head=CURRENT_MIGRATION_HEAD,
+                    started_at=started_at,
+                    seen_at=completed,
+                )
                 # Only failures after this point can be a lost commit acknowledgment.
                 expected = published
         except Exception as error:

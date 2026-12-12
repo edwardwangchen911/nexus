@@ -1,6 +1,14 @@
 """One bounded background price scan per observed UTC five-minute bucket."""
 
-from asyncio import CancelledError, Task, create_task, get_running_loop, shield, timeout
+from asyncio import (
+    CancelledError,
+    Task,
+    create_task,
+    current_task,
+    get_running_loop,
+    shield,
+    timeout,
+)
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from contextvars import ContextVar
@@ -22,12 +30,26 @@ INCREMENT_ACTION_HEADROOM_SECONDS = (
 # One exact filing (60s), one bounded market preparation (300s), short
 # transactions and durable closeout (60s). Worker/model deadlines stay unchanged.
 BATCH_PREPARATION_HEADROOM_SECONDS = 420
+# Reused captures may be 15s old; all remaining work keeps their 300s window.
+MONITOR_WORK_BUDGET_SECONDS = 285.0
 _OBSERVATION_SOURCES = ("disclosure", "research_bridge", "price")
 
 
 preparation_deadline: ContextVar[float | None] = ContextVar(
     "monitor_preparation_deadline", default=None
 )
+
+
+_scan_rollback: ContextVar[tuple[Task[object] | None, bool] | None] = ContextVar(
+    "monitor_scan_rollback", default=None
+)
+
+
+def confirm_scan_rollback() -> None:
+    """Only the scan transaction's owning task can confirm its completed cleanup."""
+    value = _scan_rollback.get()
+    if value is not None and value[0] is current_task():
+        _scan_rollback.set((value[0], True))
 
 
 class PriceMonitorCoordinator:
@@ -42,7 +64,11 @@ class PriceMonitorCoordinator:
         self,
         scan: Callable[[], Awaitable[object]],
         *,
-        timeout_seconds: float = 8.0,
+        # Full persisted-account reconciliation precedes discovery. The current
+        # complete-data path takes 24-59s under observed load. Allow 90s,
+        # capped below by the remaining whole-turn budget. No retry or
+        # catch-up is introduced.
+        timeout_seconds: float = 90.0,
         prepare: Callable[[datetime], Awaitable[object]] | None = None,
         after_scan: Callable[[datetime, object], Awaitable[None]] | None = None,
         preparation_timeout_seconds: float = 240.0,
@@ -70,6 +96,7 @@ class PriceMonitorCoordinator:
         self._timeout_seconds = float(timeout_seconds)
         self._task: Task[None] | None = None
         self._closed = False
+        self._scan_rollback_confirmed = False
         self._last_bucket: datetime | None = None
         self._last_diagnostic: str | None = None
         self._diagnostic_bucket: datetime | None = None
@@ -78,6 +105,14 @@ class PriceMonitorCoordinator:
     @property
     def busy(self) -> bool:
         return self._task is not None and not self._task.done()
+
+    @property
+    def pause_confirmed(self) -> bool:
+        """Execution is quiet; a failed scan is not a successful business check."""
+        return not self.busy and (
+            self._last_diagnostic is None
+            or (self._last_diagnostic == "MONITOR_SCAN_TIMEOUT" and self._scan_rollback_confirmed)
+        )
 
     @property
     def last_bucket(self) -> datetime | None:
@@ -109,13 +144,16 @@ class PriceMonitorCoordinator:
         if self.busy:
             return False
         self._last_diagnostic = None
+        self._scan_rollback_confirmed = False
         self._diagnostic_bucket = None
         self._incomplete_sources = ()
         self._task = create_task(self._run_scan(bucket), name="nexus-price-monitor")
         return True
 
     async def _run_scan(self, bucket: datetime) -> None:
-        deadline_at = get_running_loop().time() + self._preparation_timeout_seconds
+        started = get_running_loop().time()
+        deadline_at = started + self._preparation_timeout_seconds
+        scan_deadline = started + MONITOR_WORK_BUDGET_SECONDS
         phase = "observations" if self._prepare is not None else "scan"
         prepared: object = None
         try:
@@ -156,8 +194,21 @@ class PriceMonitorCoordinator:
                         self._last_diagnostic = "MONITOR_OBSERVATIONS_TIMEOUT"
                         return
                 phase = "scan"
-                async with timeout(self._timeout_seconds):
-                    result = await self._scan()
+                remaining_scan = max(0.0, scan_deadline - get_running_loop().time())
+                scan_timeout = timeout(min(self._timeout_seconds, remaining_scan))
+                rollback_token = _scan_rollback.set((current_task(), False))
+                try:
+                    async with scan_timeout:
+                        result = await self._scan()
+                finally:
+                    proof = _scan_rollback.get()
+                    self._scan_rollback_confirmed = (
+                        scan_timeout.expired()
+                        and proof is not None
+                        and proof[0] is current_task()
+                        and proof[1]
+                    )
+                    _scan_rollback.reset(rollback_token)
             if isinstance(result, dict) and result.get("status") == "missed_bucket":
                 self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
             if (

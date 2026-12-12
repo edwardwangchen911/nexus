@@ -179,6 +179,25 @@ class MonitorReplacement(NamedTuple):
     source_exit_hash: str | None = None
     clean_synthesis: MonitorCleanSynthesis | None = None
 
+    @property
+    def allows_proven_natural_monitor_holds(self) -> bool:
+        """Retain proven holds through research exit or clean monitor succession."""
+        return (
+            self.exited_at is not None
+            and self.sealed_history is not None
+            and self.synthesis_hold is None
+            and self.synthesis_ancestry is None
+            and self.clean_synthesis is None
+            and (
+                (
+                    self.source_is_research
+                    and self.clean_stop is None
+                    and self.source_exit_hash is not None
+                )
+                or (not self.source_is_research and self.clean_stop is not None)
+            )
+        )
+
 
 def _actor(account_id: UUID) -> str:
     return f"host-read-probe:{account_id}"
@@ -1290,7 +1309,12 @@ async def _publish_monitor_only_start(
                 read_only=False,
                 **monitor_options,
             )
-            if replacement is not None and replacement.sealed_history is not None and holds:
+            if (
+                replacement is not None
+                and replacement.sealed_history is not None
+                and holds
+                and not replacement.allows_proven_natural_monitor_holds
+            ):
                 raise ValueError(INVALID)
         if replacement is not None and replacement.sealed_history is not None:
             seal = await read_aapl_monitor_seal(

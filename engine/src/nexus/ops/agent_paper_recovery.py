@@ -5,6 +5,8 @@ import json
 import re
 import shutil
 import subprocess
+import sys
+import traceback
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -591,8 +593,17 @@ async def inspect_recovery_readiness(
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
         stage, started = "database_session", monotonic_ns()
         factory = session_factory(settings)
-        # Full default history precheck measured 18.05s; bounded 25% headroom.
-        deadline = asyncio.timeout(23)
+        # Stopped natural holds add full historical proof work (49.82s on the
+        # current archive; a contended repeat exceeded 65s). Keep a finite bound
+        # only for this explicitly denied, monitor-only recovery.
+        natural_monitor = (
+            not research_only
+            and sealed_monitor is not None
+            and sealed_monitor.allows_proven_natural_monitor_holds
+        )
+        # Full research re-entry measured 24.02s. Leave room for the process
+        # and lineage checks inside the manager's separate 45s deadline.
+        deadline = asyncio.timeout(90 if natural_monitor else 32 if research_only else 23)
         async with deadline:
             async with factory() as session, session.begin(), AsyncExitStack() as sources:
                 synthesis = sealed_monitor.synthesis_hold if sealed_monitor is not None else None
@@ -767,7 +778,13 @@ async def inspect_recovery_readiness(
                             session, account_id=account.id, now=now, read_only=True
                         )
                         if (
-                            monitor_only
+                            (
+                                monitor_only
+                                and (
+                                    research_only
+                                    or not sealed_monitor.allows_proven_natural_monitor_holds
+                                )
+                            )
                             or sealed_monitor.sealed_history is None
                             or seal is None
                             or seal.event_hash != sealed_monitor.sealed_history
@@ -801,6 +818,26 @@ async def inspect_recovery_readiness(
                     safe_code = "RECOVERY_QUERY_CANCELLED"
                 case "55P03":
                     safe_code = "RECOVERY_DB_LOCK_UNAVAILABLE"
+        frames = traceback.extract_tb(error.__traceback__)
+        print(
+            json.dumps(
+                {
+                    "event": "agent_paper.recovery_check_rejected",
+                    "stage": stage,
+                    "safe_code": safe_code,
+                    "checks": [
+                        {
+                            "module": Path(frame.filename).name,
+                            "function": frame.name,
+                            "line": frame.lineno,
+                        }
+                        for frame in frames[-8:]
+                    ],
+                }
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
         diagnostic = {
             "failed_stage": stage,
             "safe_code": safe_code,

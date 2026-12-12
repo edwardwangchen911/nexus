@@ -144,7 +144,7 @@ async def test_total_timeout_cancels_and_collects_only_the_scan(monkeypatch):
     deadline.reschedule(asyncio.get_running_loop().time())
     await collected.wait()
     await monitor.close()
-    assert requested == [8.0]
+    assert requested == [90.0]
     assert monitor.last_diagnostic == "MONITOR_SCAN_TIMEOUT"
     assert not monitor.busy
 
@@ -272,7 +272,7 @@ async def test_observation_preparation_has_separate_deadline_and_never_steals_sc
     release.set()
     await scanned.wait()
     await monitor.close()
-    assert deadlines == [240.0, 8.0]
+    assert deadlines == [240.0, 90.0]
     assert buckets == [NOW.replace(minute=NOW.minute // 5 * 5, second=0, microsecond=0)]
     assert monitor.last_diagnostic == "MONITOR_OBSERVATIONS_INCOMPLETE"
     assert monitor.diagnostic_sources == ("research_bridge",)
@@ -308,7 +308,7 @@ async def test_preparation_timeout_still_checks_persisted_unknown_without_same_b
     preparation_deadline.reschedule(asyncio.get_running_loop().time())
     await scanned.wait()
     await monitor.close()
-    assert collected.is_set() and deadlines == [240.0, 8.0]
+    assert collected.is_set() and deadlines == [240.0, 90.0]
     assert not monitor.kick(NOW + timedelta(minutes=1))
     assert monitor.last_diagnostic == "MONITOR_OBSERVATIONS_TIMEOUT"
 
@@ -348,3 +348,35 @@ async def test_exhausted_preparation_gets_only_immediate_account_turn(monkeypatc
         await monitor.close()
     assert scans == ([] if occupied else ["persisted-unknown-check"])
     assert monitor.last_diagnostic == "MONITOR_OBSERVATIONS_TIMEOUT"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preparation_elapsed,scan_allowance", [(0, 90), (200, 85), (240, 45)])
+async def test_scan_uses_only_remaining_whole_turn_budget(
+    monkeypatch, preparation_elapsed, scan_allowance
+):
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    deadlines = []
+    monkeypatch.setattr(host, "get_running_loop", lambda: SimpleNamespace(time=lambda: clock[0]))
+
+    def controlled_timeout(seconds):
+        deadlines.append(seconds)
+        return asyncio.timeout(None)
+
+    monkeypatch.setattr(host, "timeout", controlled_timeout)
+
+    async def prepare(bucket):
+        clock[0] = preparation_elapsed
+
+    async def scan():
+        return {"status": "scanned"}
+
+    monitor = host.PriceMonitorCoordinator(scan, prepare=prepare)
+    assert monitor.kick(NOW)
+    await monitor.close()
+    assert deadlines == [240.0, scan_allowance]
+    assert preparation_elapsed + scan_allowance <= host.MONITOR_WORK_BUDGET_SECONDS
+    assert monitor.last_diagnostic is None
+    assert not monitor.kick(NOW)

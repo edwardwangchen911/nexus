@@ -440,6 +440,7 @@ class BarkPublisher:
             response = await self.client.post(
                 f"{self.server_url.rstrip('/')}/push",
                 json=request,
+                headers={"X-Nexus-Bark-Event-ID": str(message.event_id)},
             )
         except httpx.HTTPError as error:
             reasons = {

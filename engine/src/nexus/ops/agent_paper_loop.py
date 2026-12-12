@@ -3879,7 +3879,7 @@ async def run_local_agent_paper_loop(
                     if runtime_mode == "research_only"
                     else None,
                     read_initial_pause=lambda: read_initial_probe_pause(settings, account_id),
-                    monitor_confirmed=lambda: not monitor.busy and monitor.last_diagnostic is None,
+                    monitor_confirmed=lambda: monitor.pause_confirmed,
                     execute=execute,
                     sleep=sleep,
                     wait_sleep=wait_sleep,

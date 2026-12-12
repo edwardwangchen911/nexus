@@ -199,6 +199,8 @@ async function boundedResponseBytes(response: Response, limit: number): Promise<
 function internalFailure<Path extends InternalPath>(): EngineResponse<Path> { return errorResponse(500, "INTERNAL_ERROR", "The request could not be completed.") as EngineResponse<Path>; }
 export function timeoutForMethod(method: string, path = ""): number {
   if (!["GET", "HEAD"].includes(method.toUpperCase())) return 30_000;
+  // Verified full research detail reads take 14–16s; preserve bounded read headroom.
+  if (/^\/internal\/v1\/research-runs\/[^/?]+$/.test(path)) return 20_000;
   // Verified full workbench reads take about 15s; allow 5s transport/load
   // headroom below the page deadline. Writes and other reads are unchanged.
   return path === "/internal/v1/workbench" ? 20_000 : 10_000;

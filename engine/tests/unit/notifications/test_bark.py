@@ -327,6 +327,7 @@ async def test_publisher_encrypts_all_notification_content_and_uses_stable_id() 
     requests: list[dict[str, object]] = []
 
     async def endpoint(request: httpx.Request) -> httpx.Response:
+        assert request.headers["X-Nexus-Bark-Event-ID"] == str(_EVENT_ID)
         requests.append(json.loads(request.content))
         return httpx.Response(200, json={"code": 200, "message": "success"})
 

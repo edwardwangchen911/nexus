@@ -46,6 +46,21 @@ def test_no_owner_stays_unattributed(source):
         validate_evidence(claim, evidence, now)
 
 
+def test_unprojected_proof_explicitly_preserves_missing_check(source):
+    claim, evidence, now = source
+    evidence.pop("check_id")
+    evidence.pop("check_hash")
+    evidence["projection"] = "absent"
+    assert validate_evidence(claim, evidence, now) == evidence
+    for field in ("check_id", "check_hash"):
+        bad = {**evidence, field: None}
+        with pytest.raises(ValueError, match="SEC_CAPTURE_CLOSE_BLOCKED"):
+            validate_evidence(claim, bad, now)
+    for value in (None, "unknown", "present"):
+        with pytest.raises(ValueError, match="SEC_CAPTURE_CLOSE_BLOCKED"):
+            validate_evidence(claim, {**evidence, "projection": value}, now)
+
+
 @pytest.mark.parametrize(
     "field",
     [
@@ -124,6 +139,26 @@ def test_managed_producer_must_be_exact_original(source):
         validate_evidence(claim, evidence, now)
 
 
+@pytest.mark.parametrize("suffix", ["", ":manual:" + "a" * 64])
+def test_managed_worker_uses_normal_host_identity_format(source, suffix):
+    claim, evidence, now = source
+    producer = {
+        "activation": evidence["source_attempt"],
+        "worker": "agent-paper-loop-" + evidence["source_attempt"] + suffix,
+        "started_at": (claim.occurred_at - timedelta(minutes=1)).isoformat(),
+        "process_version": "source-version",
+    }
+    claim.payload["managed_capture"] = deepcopy(producer)
+    evidence["producer"] = producer
+    assert validate_evidence(claim, evidence, now) == evidence
+    for worker in (producer["worker"] + "x", "agent-paper-loop-" + str(uuid4())):
+        invalid = deepcopy(evidence)
+        invalid["producer"]["worker"] = worker
+        claim.payload["managed_capture"] = deepcopy(invalid["producer"])
+        with pytest.raises(ValueError, match="SEC_CAPTURE_CLOSE_BLOCKED"):
+            validate_evidence(claim, invalid, now)
+
+
 def test_explicit_invalid_owner_cannot_become_historical_unattributed(source):
     claim, evidence, now = source
     claim.payload["managed_capture"] = "unattributed"
@@ -168,3 +203,60 @@ def test_quiescence_wait_covers_both_bucket_and_last_original(
                 slot + timedelta(seconds=received_offset),
                 slot + timedelta(seconds=recorded_offset),
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_offset", [180, 600])
+async def test_unprojected_snapshot_rejects_exact_upper_boundary(source, monkeypatch, exit_offset):
+    from unittest.mock import AsyncMock
+    from uuid import UUID
+
+    from nexus.paper import sec_capture_quiescence as module
+    from nexus.research.durable_sec_index_storage import SCHEMA, SOURCE
+
+    claim, evidence, now = source
+    slot = claim.occurred_at
+    account, instrument, rule_id = uuid4(), uuid4(), uuid4()
+    claim.payload.update(
+        account_id=str(account),
+        instrument_id=str(instrument),
+        rule_id=str(rule_id),
+        issuer_cik="0001730168",
+    )
+    evidence.pop("check_id")
+    evidence.pop("check_hash")
+    evidence["projection"] = "absent"
+    evidence["exit_at"] = (slot + timedelta(seconds=exit_offset)).isoformat()
+    boundary = slot + timedelta(seconds=min(300, exit_offset))
+    snapshot = SimpleNamespace(
+        id=UUID(evidence["snapshot_id"]),
+        source=SOURCE,
+        schema_version=SCHEMA,
+        revision=evidence["snapshot_revision"],
+        created_at=slot,
+        observed_at=slot,
+        available_at=slot,
+        received_at=boundary,
+    )
+    rule = SimpleNamespace(
+        id=rule_id, account_id=account, instrument_id=instrument, issuer_cik="0001730168"
+    )
+    db = SimpleNamespace(
+        get=AsyncMock(side_effect=[snapshot, rule]), scalar=AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(module, "ordinary_capture_bucket", lambda *_: slot)
+    monkeypatch.setattr(module, "unique_unprojected_snapshot", AsyncMock(return_value=snapshot))
+    with pytest.raises(ValueError, match="SEC_CAPTURE_CLOSE_BLOCKED"):
+        await module.require_evidence_bindings(db, claim, evidence, now)
+
+
+@pytest.mark.asyncio
+async def test_discovery_rejects_stale_transaction_snapshot():
+    from unittest.mock import AsyncMock
+
+    from nexus.paper.sec_capture_quiescence import require_discovery_can_finish
+
+    db = SimpleNamespace(scalar=AsyncMock(return_value="repeatable read"))
+    with pytest.raises(ValueError, match="SEC_CAPTURE_CLOSE_BLOCKED"):
+        await require_discovery_can_finish(db, rule_id=uuid4(), scheduled_at=datetime.now(UTC))
+    assert db.scalar.await_count == 1

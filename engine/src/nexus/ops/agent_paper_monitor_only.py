@@ -141,7 +141,12 @@ async def run_monitor_only(
 
     try:
         try:
-            async with asyncio.timeout(29), factory.begin() as db:
+            first_heartbeat_limit = (
+                90
+                if replacement is not None and replacement.allows_proven_natural_monitor_holds
+                else 29
+            )
+            async with asyncio.timeout(first_heartbeat_limit), factory.begin() as db:
                 head = await db.scalar(text("SELECT version_num FROM alembic_version"))
                 if head != CURRENT_MIGRATION_HEAD:
                     raise ValueError("AGENT_PAPER_RECOVERY_SCHEMA_MISMATCH")
@@ -155,7 +160,7 @@ async def run_monitor_only(
                     started_at=started_at,
                     seen_at=first_seen_at,
                 )
-                expected = await publish_monitor_only_start(
+                candidate = await publish_monitor_only_start(
                     db,
                     account_id=account_id,
                     worker=worker,
@@ -174,6 +179,21 @@ async def run_monitor_only(
                         else {}
                     ),
                 )
+                # The heartbeat reports completion of the actual locked proof,
+                # not the earlier instant when that proof started.
+                await asyncio.to_thread(verify_activation)
+                first_seen_at = clock()
+                await upsert_worker_heartbeat(
+                    db,
+                    queue=QueueName.AGENT_PAPER,
+                    worker_id=worker,
+                    process_version=version,
+                    migration_head=CURRENT_MIGRATION_HEAD,
+                    started_at=started_at,
+                    seen_at=first_seen_at,
+                )
+                await db.flush()
+                expected = candidate
         except Exception:
             if expected is None:
                 raise
