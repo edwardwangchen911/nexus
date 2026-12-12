@@ -38,7 +38,9 @@ class _Scope:
         self.owner = session
         self.limit = limit
         self.active = True
-        self.rows: dict[str, ArtifactRegistration] = {}
+        # ORM projections use a digest. Only a scalar database read may fill
+        # the archive slot, even after a modified mapped object was detached.
+        self.rows: dict[str | tuple[UUID, str], ArtifactRegistration] = {}
         self.transaction: tuple[SessionTransaction | None, SessionTransaction | None] | None = None
 
 
@@ -158,4 +160,59 @@ async def read_artifacts(
             found[row.sha256] = row
             if scope is not None and reusable_scope is scope:
                 _remember(scope, row, row.sha256)
+    return found
+
+
+async def read_archive_registrations(
+    session: AsyncSession, bindings: Iterable[tuple[UUID, str]]
+) -> dict[UUID, ArtifactRegistration]:
+    """Fetch immutable scalar registrations without populating the ORM identity map.
+
+    A missing or mapped ID stays on the caller's session.get path. The caller
+    still checks custody, cutoff and original bytes after every store await.
+    """
+    requested = dict(bindings)
+    if (
+        session.new
+        or session.dirty
+        or session.deleted
+        or any(session.identity_key(DataArtifact, key) in session.identity_map for key in requested)
+    ):
+        return {}
+    scope = _scope_for_read(session)
+    found: dict[UUID, ArtifactRegistration] = {}
+    if scope is not None:
+        for key, digest in requested.items():
+            row = scope.rows.get((key, digest))
+            if row is not None and row.id == key:
+                found[key] = row
+    missing = requested.keys() - found.keys()
+    if not missing:
+        return found
+    rows = await session.execute(
+        select(
+            DataArtifact.id,
+            DataArtifact.uri,
+            DataArtifact.sha256,
+            DataArtifact.byte_size,
+            DataArtifact.mime_type,
+            DataArtifact.schema_version,
+            DataArtifact.source,
+            DataArtifact.observed_at,
+            DataArtifact.available_at,
+            DataArtifact.received_at,
+            DataArtifact.created_at,
+        ).where(DataArtifact.id.in_(missing))
+    )
+    if scope is not None and _scope_for_read(session) is not scope:
+        scope = None
+    for values in rows.mappings():
+        record = ArtifactRegistration(**values)
+        found[record.id] = record
+        if (
+            scope is not None
+            and len(scope.rows) < scope.limit
+            and requested[record.id] == record.sha256
+        ):
+            scope.rows[record.id, record.sha256] = record
     return found

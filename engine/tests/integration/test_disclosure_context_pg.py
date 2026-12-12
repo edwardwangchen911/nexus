@@ -17,9 +17,11 @@ from nexus.persistence.models.data import DataArtifact, DataSnapshot
 from nexus.persistence.models.market import Instrument, InstrumentAlias
 from nexus.persistence.models.runtime import Job, OutboxEvent
 from nexus.persistence.session import session_factory
+from nexus.research.artifact_read_scope import artifact_read_scope, read_artifact
 from nexus.research.durable_sec_index_storage import persist_durable_index_archive
 from nexus.settings import EngineSettings
 from sqlalchemy import event, func, select, text
+from sqlalchemy.orm.attributes import set_committed_value
 
 
 async def fixture(database_url, tmp_path):
@@ -165,28 +167,52 @@ async def test_baseline_checks_original_observation_in_one_registration_read(
         async with factory() as session:
             session.info["sec_exhibit_store"] = store
             cutoff = datetime.now(UTC)
-            frozen = await freeze_disclosure_baseline(
-                session, instrument_id=identity.instrument_id, as_of=cutoff
-            )
-            assert frozen.ready and frozen.baseline.snapshot_id == snapshot_id
-            assert registration_reads == 1
+            with artifact_read_scope(session):
+                frozen = await freeze_disclosure_baseline(
+                    session, instrument_id=identity.instrument_id, as_of=cutoff
+                )
+                assert frozen.ready and frozen.baseline.snapshot_id == snapshot_id
+                assert registration_reads == 1
 
-            snapshot = await session.get(DataSnapshot, snapshot_id)
-            artifact_id = UUID(snapshot.payload["originals"][0]["artifact_id"])
-            artifact = await session.get(DataArtifact, artifact_id)
-            artifact.observed_at = cutoff + timedelta(days=1)
-            # Prove the observed-time gate on an in-memory pending change. The
-            # immutable archive remains untouched, including during rollback.
-            with session.no_autoflush:
-                with pytest.raises(ValueError, match="^SEC_BASELINE_INVALID$"):
-                    await read_monitor_index(
-                        session,
-                        store,
-                        snapshot_id=snapshot_id,
-                        as_of=cutoff,
-                        for_frozen_baseline=True,
-                    )
+                snapshot = await session.get(DataSnapshot, snapshot_id)
+                artifact_id = UUID(snapshot.payload["originals"][0]["artifact_id"])
+                assert session.identity_key(DataArtifact, artifact_id) not in session.identity_map
+                assert await validate_disclosure_baseline(session, frozen)
+                assert registration_reads == 1
+
+                # A registration is not proof that this read still has the same bytes.
+                receipt = snapshot.payload["originals"][1]
+                key = "raw/" + receipt["uri"].split("/raw/", 1)[1].split("?", 1)[0]
+                original = store.objects[key]
+                store.objects[key] = original + b" "
                 assert not await validate_disclosure_baseline(session, frozen)
+                store.objects[key] = original
+                assert await validate_disclosure_baseline(session, frozen)
+                assert registration_reads == 1
+            with artifact_read_scope(session):
+                # A previously read ORM instance can diverge without being dirty.
+                # Detaching it must not let that projection replace a scalar DB row.
+                mapped = await session.get(DataArtifact, artifact_id)
+                set_committed_value(mapped, "observed_at", cutoff + timedelta(days=1))
+                assert not session.dirty
+                assert await read_artifact(session, mapped.sha256) is mapped
+                session.expunge(mapped)
+                assert await validate_disclosure_baseline(session, frozen)
+                assert registration_reads == 2
+                artifact = await session.get(DataArtifact, artifact_id)
+                artifact.observed_at = cutoff + timedelta(days=1)
+                # Prove the observed-time gate on an in-memory pending change. The
+                # immutable archive remains untouched, including during rollback.
+                with session.no_autoflush:
+                    with pytest.raises(ValueError, match="^SEC_BASELINE_INVALID$"):
+                        await read_monitor_index(
+                            session,
+                            store,
+                            snapshot_id=snapshot_id,
+                            as_of=cutoff,
+                            for_frozen_baseline=True,
+                        )
+                    assert not await validate_disclosure_baseline(session, frozen)
     finally:
         await engine.dispose()
 
