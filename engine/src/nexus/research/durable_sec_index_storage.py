@@ -8,12 +8,12 @@ from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import select, text
-from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.audit.service import append_audit_event
 from nexus.domain.time import require_utc
 from nexus.persistence.models.data import DataArtifact, DataSnapshot
+from nexus.research.artifact_read_scope import ArtifactRegistration, read_archive_registrations
 from nexus.research.durable_sec_index import (
     DurableIndexEvidence,
     build_durable_index,
@@ -191,42 +191,11 @@ async def read_durable_index_capture(
         raise ValueError("SEC_INDEX_CAPTURE_INVALID")
     originals = []
     baseline_observed_too_late = False
-    # These rows are immutable in storage. Fetch only scalars so the fast path
-    # does not populate the caller's identity map or change get/autoflush behavior.
-    artifact_values: dict[
-        UUID, Row[tuple[UUID, str, str, str, int, datetime, datetime, datetime, datetime]]
-    ] = {}
-    keys = [
-        session.identity_key(DataArtifact, binding.artifact_id) for binding in capture.originals
-    ]
-    if not (
-        session.new
-        or session.dirty
-        or session.deleted
-        or any(key in session.identity_map for key in keys)
-    ):
-        artifact_values = {
-            value.id: value
-            for value in await session.execute(
-                select(
-                    DataArtifact.id,
-                    DataArtifact.source,
-                    DataArtifact.uri,
-                    DataArtifact.sha256,
-                    DataArtifact.byte_size,
-                    DataArtifact.created_at,
-                    DataArtifact.available_at,
-                    DataArtifact.received_at,
-                    DataArtifact.observed_at,
-                ).where(DataArtifact.id.in_([binding.artifact_id for binding in capture.originals]))
-            )
-        }
+    artifact_values = await read_archive_registrations(
+        session, ((binding.artifact_id, binding.sha256) for binding in capture.originals)
+    )
     for binding in capture.originals:
-        artifact: (
-            DataArtifact
-            | Row[tuple[UUID, str, str, str, int, datetime, datetime, datetime, datetime]]
-            | None
-        )
+        artifact: DataArtifact | ArtifactRegistration | None
         # A store read awaits caller code; re-check state on every iteration.
         if (
             session.new
