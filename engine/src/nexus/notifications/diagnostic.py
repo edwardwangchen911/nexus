@@ -94,15 +94,19 @@ async def read_diagnostic_notification(
     return receipt
 
 
+async def lock_diagnostic_notification(session: AsyncSession, test_id: UUID) -> None:
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"nexus:diagnostic-notification:{test_id}"},
+    )
+
+
 async def enqueue_diagnostic_notification(
     session: AsyncSession, *, test_id: UUID, activated_at: datetime
 ) -> dict[str, object]:
     """Caller owns the transaction; one UUID, one audit, at most one external attempt."""
     require_utc(activated_at)
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-        {"key": f"nexus:diagnostic-notification:{test_id}"},
-    )
+    await lock_diagnostic_notification(session, test_id)
     previous = await session.get(OutboxEvent, test_id, populate_existing=True)
     if previous is not None:
         return await read_diagnostic_notification(session, test_id=test_id)

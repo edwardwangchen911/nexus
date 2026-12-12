@@ -220,3 +220,21 @@ claim 提交但外发前退出可能零次发送，这是保守终态；不为�
 数据库约束及管理入口的兼容性，不能向仍运行 0155 的宿主热写无限期许可或先迁移再测试。
 应用新格式前可正常退回 0155；一旦保存常态许可或新期限绑定，必须保留 0156 兼容读者，
 迁移会拒绝删除这些事实的降级。撤销许可仍走原发送互斥与审计入口，不清理队列或重置次数。
+
+### 独立许可下的明确测试
+
+受管研究宿主仅对已经明确授权的一个测试 UUID 开放这条入口。使用单独的 `0600` 私有
+`diagnostic_operator` 文件，包含本机数据库连接和 `scope`，其中登记原 `test_id`、
+账户、用户授权消息 UUID、当前专用消费者两个身份摘要及本次覆盖的全套 hold UUID。
+文件不挂入消费者。已有普通测试 outbox 不可追授。
+
+- `nexus-engine-bark-sec --config <diagnostic-operator.json> diagnostic-issue --expires-at <UTC>`
+  同事务登记原授权、原诊断 outbox 和审计，期限最多 15 分钟。
+- 单独用已验证的专用消费者配置执行
+  `nexus-engine-bark-sec --config <worker.json> diagnostic-run --test-id <原UUID>`。
+  此进程只领取这一条测试，保留独立 SEC 发送器及原全局禁发。领取即消耗唯一尝试。
+- `diagnostic-status` 读回原授权、outbox 和尝试。未知时继续读同号。
+  `diagnostic-revoke` 追加撤销。发送已经开始时撤销返回忙，继续读回原尝试。
+
+诊断文案仍固定为「NEXUS 测试通知｜非投资预警」。Bark 接受回执与手机实收分别核对。
+旧版本保持全局禁发，回退时保留全部授权、撤销和投递审计。

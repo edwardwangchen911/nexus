@@ -294,8 +294,12 @@ async def dispatch_outbox_once(
     created_at_or_after: datetime | None = None,
     claim_condition: ColumnElement[bool] | None = None,
     claim_guard: ClaimGuard | None = None,
+    event_id: UUID | None = None,
 ) -> bool:
-    """Dispatch at most one event and durably record its delivery attempt."""
+    """Dispatch at most one event and durably record its delivery attempt.
+
+    An exact ID never runs the shared expiry sweep.
+    """
     worker_id = _worker_id(worker_id)
     if not 1 <= lease_seconds <= 60:
         raise ValueError("lease_seconds must be between 1 and 60")
@@ -305,8 +309,14 @@ async def dispatch_outbox_once(
             created_at_or_after,
             field="created_at_or_after",
         )
+    if event_id is not None:
+        event_condition = OutboxEvent.id == event_id
+        claim_condition = (
+            event_condition if claim_condition is None else (event_condition & claim_condition)
+        )
     async with factory() as session, session.begin():
-        await _reclaim_expired(session, now=claim_time)
+        if event_id is None:
+            await _reclaim_expired(session, now=claim_time)
         claim = await _claim(
             session,
             worker_id=worker_id,

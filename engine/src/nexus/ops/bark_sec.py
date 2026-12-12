@@ -17,6 +17,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.api.durable_sec import _audited, _read_notice
 from nexus.domain.time import require_utc
+from nexus.notifications.bark_diagnostic import (
+    DiagnosticScope,
+    issue_diagnostic,
+    read_diagnostic_authority,
+    revoke_diagnostic,
+)
 from nexus.notifications.bark_sec_permits import (
     enable_observation_notices,
     issue_permit,
@@ -35,6 +41,7 @@ from nexus.notifications.handset_receipts import (
 from nexus.notifications.worker import (
     BarkSecWorkerSettings,
     BarkWorkerConfigurationError,
+    run_bark_diagnostic_worker,
     run_bark_sec_worker,
 )
 from nexus.persistence.models.runtime import AuditEvent, OutboxDeliveryAttempt, OutboxEvent
@@ -72,6 +79,13 @@ class ReceiptOperatorSettings(BaseModel):
     approval: HandsetApproval
 
 
+class DiagnosticOperatorSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    database_url: SecretStr = Field(validation_alias="DATABASE_URL", repr=False)
+    scope: DiagnosticScope
+
+
 class ProtectedWorkerSettings(BarkSecWorkerSettings):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
@@ -101,9 +115,15 @@ def load_config(path: Path, role: Literal["operator"]) -> OperatorSettings: ...
 def load_config(path: Path, role: Literal["receipt_operator"]) -> ReceiptOperatorSettings: ...
 
 
+@overload
+def load_config(path: Path, role: Literal["diagnostic_operator"]) -> DiagnosticOperatorSettings: ...
+
+
 def load_config(
-    path: Path, role: Literal["worker", "operator", "receipt_operator"]
-) -> BarkSecWorkerSettings | OperatorSettings | ReceiptOperatorSettings:
+    path: Path, role: Literal["worker", "operator", "receipt_operator", "diagnostic_operator"]
+) -> (
+    BarkSecWorkerSettings | OperatorSettings | ReceiptOperatorSettings | DiagnosticOperatorSettings
+):
     try:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         with os.fdopen(os.open(path, flags), "r", encoding="utf-8") as stream:
@@ -123,6 +143,8 @@ def load_config(
             return ProtectedWorkerSettings.model_validate(raw)
         if role == "receipt_operator":
             return ReceiptOperatorSettings.model_validate(raw)
+        if role == "diagnostic_operator":
+            return DiagnosticOperatorSettings.model_validate(raw)
         return OperatorSettings.model_validate(raw)
     except (OSError, ValueError) as error:
         raise ValueError(CONFIG_INVALID) from error
@@ -158,6 +180,16 @@ def _parser() -> argparse.ArgumentParser:
     receipt.add_argument("--operation-id", type=UUID, required=True)
     receipt_status = commands.add_parser("receipt-status", help="read back the original receipt")
     receipt_status.add_argument("--operation-id", type=UUID, required=True)
+    diag_issue = commands.add_parser(
+        "diagnostic-issue", help="authorize the configured diagnostic once"
+    )
+    diag_issue.add_argument("--expires-at", type=datetime.fromisoformat, required=True)
+    commands.add_parser("diagnostic-status", help="read the configured diagnostic and its grant")
+    commands.add_parser("diagnostic-revoke", help="revoke the configured diagnostic grant")
+    diag_run = commands.add_parser(
+        "diagnostic-run", help="dispatch only one explicitly authorized diagnostic"
+    )
+    diag_run.add_argument("--test-id", type=UUID, required=True)
     return parser
 
 
@@ -284,6 +316,38 @@ async def _manage(settings: OperatorSettings, args: argparse.Namespace) -> dict[
         await factory.kw["bind"].dispose()
 
 
+async def _manage_diagnostic(
+    settings: DiagnosticOperatorSettings, args: argparse.Namespace
+) -> dict[str, object]:
+    factory = session_factory(EngineSettings(database_url=settings.database_url.get_secret_value()))
+    try:
+        if args.command != "diagnostic-status":
+            try:
+                async with asyncio.timeout(8), factory.begin() as session:
+                    await session.execute(text("SET LOCAL statement_timeout='4s'"))
+                    if args.command == "diagnostic-issue":
+                        await issue_diagnostic(session, settings.scope, args.expires_at)
+                    else:
+                        await revoke_diagnostic(session, settings.scope)
+            except (SQLAlchemyError, TimeoutError):
+                # Do not repeat a write after an uncertain commit.
+                pass
+        async with asyncio.timeout(8), factory.begin() as session:
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            await session.execute(text("SET LOCAL statement_timeout='4s'"))
+            result = await read_diagnostic_authority(session, settings.scope)
+            if (
+                args.command == "diagnostic-issue"
+                and result.get("expires_at") != require_utc(args.expires_at).isoformat()
+            ):
+                raise ValueError(RESULT_UNKNOWN)
+            if args.command == "diagnostic-revoke" and result.get("grant_status") != "revoked":
+                raise ValueError(RESULT_UNKNOWN)
+            return result
+    finally:
+        await factory.kw["bind"].dispose()
+
+
 async def _receipt_original(
     session: AsyncSession,
     settings: ReceiptOperatorSettings,
@@ -372,16 +436,31 @@ def main() -> None:
                     }
                 )
             )
-        elif args.command == "run":
+        elif args.command in {"run", "diagnostic-run"}:
             settings = load_config(args.config, "worker")
 
             def verify_config() -> None:
                 if load_config(args.config, "worker") != settings:
                     raise ValueError(CONFIG_INVALID)
 
-            asyncio.run(
-                run_bark_sec_worker(
-                    settings, run_forever=not args.once, verify_config=verify_config
+            if args.command == "diagnostic-run":
+                asyncio.run(
+                    run_bark_diagnostic_worker(
+                        settings, test_id=args.test_id, verify_config=verify_config
+                    )
+                )
+            else:
+                asyncio.run(
+                    run_bark_sec_worker(
+                        settings, run_forever=not args.once, verify_config=verify_config
+                    )
+                )
+        elif args.command in {"diagnostic-issue", "diagnostic-status", "diagnostic-revoke"}:
+            print(
+                json.dumps(
+                    asyncio.run(
+                        _manage_diagnostic(load_config(args.config, "diagnostic_operator"), args)
+                    )
                 )
             )
         elif args.command in {"record-receipt", "receipt-status"}:
@@ -407,6 +486,8 @@ def main() -> None:
             "BARK_SEC_PERMIT_SCOPE_INVALID",
             "BARK_SEC_SEND_FENCE_BUSY",
             "BARK_SEC_PERMIT_NOT_FOUND",
+            "BARK_DIAGNOSTIC_SCOPE_INVALID",
+            "BARK_DIAGNOSTIC_SEND_UNAVAILABLE",
         }
         parser.error(str(error) if str(error) in known_errors else CONFIG_INVALID)
 
