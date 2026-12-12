@@ -118,7 +118,15 @@ index 8da18f4..748dee3 100644
 +}
 +
 +func pushWithNexusObservation(params map[string]interface{}, eventID string) (int, error) {
-@@ -266 +270 @@ func push(params map[string]interface{}) (int, error) {
+@@ -256 +260,6 @@ func push(params map[string]interface{}) (int, error) {
+-		msg.Body = "Empty Message"
++		if encrypted, _ := msg.ExtParams["ciphertext"].(string); eventID != "" && encrypted != "" {
++			msg.Title = "加密通知"
++			msg.Body = "请检查 Bark 加密设置"
++		} else {
++			msg.Body = "Empty Message"
++		}
+@@ -266 +275 @@ func push(params map[string]interface{}) (int, error) {
 -	code, err := apns.Push(&msg)
 +	code, err := apns.PushObserved(&msg, nexusBarkAPNsObserver(eventID))
 diff --git a/router.go b/router.go
