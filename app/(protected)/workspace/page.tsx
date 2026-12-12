@@ -107,7 +107,7 @@ export function WorkbenchPanel({
     <section className="workbench-page" data-state={state} aria-label="交易工作台页面">
       <header className="workbench-page__heading">
         <div><p className="eyebrow">AGENT PAPER WORKBENCH</p><h1>交易工作台</h1><p>查看 Agent 决策、确定性风控、内部模拟执行与账户结果。</p></div>
-        <button className="button button--quiet" type="button" onClick={onRefresh} disabled={refreshing} aria-label="刷新工作台">
+        <button className="button button--quiet" type="button" onClick={onRefresh} disabled={state === "loading" || refreshing} aria-label="刷新工作台">
           <RefreshCw aria-hidden="true" size={17} />{refreshing ? "正在刷新…" : "刷新"}
         </button>
       </header>

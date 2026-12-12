@@ -166,6 +166,67 @@ describe("decision-first trading workbench", () => {
     }
   });
 
+  it("blocks duplicate refreshes during the first read and permits refresh after failure", async () => {
+    const firstRead = Promise.withResolvers<Response>();
+    const workbenchRead = vi.fn()
+      .mockReturnValueOnce(firstRead.promise)
+      .mockResolvedValueOnce(Response.json(readyPayload()));
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      String(input) === "/api/v1/workbench" ? workbenchRead() : new Response(null, { status: 404 })));
+    render(<WorkspacePage />);
+    const refresh = screen.getByRole("button", { name: "刷新工作台" });
+    await waitFor(() => expect(workbenchRead).toHaveBeenCalledTimes(1));
+    expect(refresh).toBeDisabled();
+    fireEvent.click(refresh);
+    expect(workbenchRead).toHaveBeenCalledTimes(1);
+    firstRead.resolve(new Response(null, { status: 503 }));
+    expect(await screen.findByText("工作台加载失败")).toBeVisible();
+    expect(refresh).toBeEnabled();
+    fireEvent.click(refresh);
+    expect(await screen.findByText("工作台已更新")).toBeVisible();
+    expect(workbenchRead).toHaveBeenCalledTimes(2);
+  });
+
+  const timeoutStates = [
+    ["degraded", "SYNTHESIS_TIMEOUT_WAITING", "存活，暂停接单", "暂停研究、通知和 SEC 检查"],
+    ["degraded", "SYNTHESIS_TIMEOUT_SEC_ONLY", "只读 SEC 监控", "研究接单与通知仍暂停"],
+    ["offline", "SYNTHESIS_TIMEOUT_STOPPED", "循环离线", "已记录宿主结束，等待维护"],
+  ] as const;
+
+  it.each(timeoutStates)("shows the saved %s host state for %s", async (status, reason, label, detail) => {
+    const payload = readyPayload();
+    payload.data.loop.status = status;
+    payload.data.loop.reason_code = reason;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      String(input) === "/api/v1/workbench" ? Response.json(payload) : new Response(null, { status: 404 })));
+    render(<WorkspacePage />);
+    expect(await screen.findByText("工作台已更新")).toBeVisible();
+    const mode = screen.getByRole("region", { name: "运行模式" });
+    expect(mode).toHaveTextContent(label);
+    expect(mode).toHaveTextContent("费用仍未知");
+    expect(mode).not.toHaveTextContent(/核验待处理请求后恢复接单|当前无法确认循环心跳/);
+    const readiness = screen.getByRole("region", { name: "运行就绪与阻断" });
+    expect(within(readiness).getByText(detail, { exact: false })).toBeVisible();
+    expect(readiness).toHaveTextContent("费用仍未知");
+    expect(readiness).not.toHaveTextContent(/核验待处理请求后恢复接单|当前无法确认循环心跳/);
+    expect(screen.getByText("实盘锁定")).toBeVisible();
+  });
+
+  it.each(timeoutStates.flatMap(([validStatus, reason]) =>
+    (["online", "offline", "degraded", "unknown"] as const)
+      .filter((status) => status !== validStatus)
+      .map((status) => [status, reason] as const)
+  ))("rejects incompatible host status %s for %s", async (status, reason) => {
+    const payload = readyPayload();
+    payload.data.loop.status = status;
+    payload.data.loop.reason_code = reason;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      String(input) === "/api/v1/workbench" ? Response.json(payload) : new Response(null, { status: 404 })));
+    render(<WorkspacePage />);
+    expect(await screen.findByText("工作台加载失败")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "运行模式" })).not.toBeInTheDocument();
+  });
+
   it("accepts a fresh capture-only host and displays its intake hold", async () => {
     const payload = readyPayload();
     payload.data.loop.status = "degraded";
