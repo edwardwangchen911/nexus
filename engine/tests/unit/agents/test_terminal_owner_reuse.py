@@ -542,13 +542,11 @@ async def test_zero_stage_disposition_has_its_own_probe_step(monkeypatch, invali
         trace.reset(token)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("selected", [False, True])
-async def test_historical_proof_uses_native_closure_with_no_legacy_fallback(monkeypatch, selected):
+@pytest.fixture
+def historical_request(monkeypatch):
     from nexus.agents.research_stages import public
     from nexus.paper import independent_unknown_proof as historical
 
-    now = datetime(2026, 11, 16, tzinfo=UTC)
     row = SimpleNamespace(
         id=uuid4(), account_id=uuid4(), contract_version=3, mode="research_and_monitor"
     )
@@ -561,21 +559,104 @@ async def test_historical_proof_uses_native_closure_with_no_legacy_fallback(monk
     )
     statuses = ["queued", "preparing", "active", "unknown"]
     session = SimpleNamespace(
-        scalars=AsyncMock(side_effect=[statuses, *[[] for _ in historical.FACT_FILTERS]])
+        scalars=AsyncMock(return_value=statuses), execute=AsyncMock(return_value=[])
     )
-    close = AsyncMock(return_value=selected)
+    close = AsyncMock(return_value=True)
     monkeypatch.setattr(historical, "read_manual_request", AsyncMock(return_value=view))
     monkeypatch.setattr(public, "_selected_member_settled", close)
+    return session, row, member, close
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["corrupt", "late"])
+async def test_historical_digests_preserve_original_rows_and_recheck_changes(
+    historical_request, change
+):
+    from nexus.jobs.models import job_input_hash
+    from nexus.paper import independent_unknown_acceptance as acceptance
+
+    session, row, _, _ = historical_request
+    now = datetime(2026, 11, 16, tzinfo=UTC)
+    original = [
+        ("jobs", '{"a": 2}'),
+        ("research_stage_observation", '{"verified": null}'),
+        ("jobs", '{"a": 1}'),
+        ("jobs", '{"a": 2}'),
+    ]
+    changed = list(original)
+    if change == "late":
+        changed.append(("research_stage_cleanup", '{"confirmed": true}'))
+    else:
+        changed[1] = ("research_stage_observation", '{"verified": false}')
+    session.execute.side_effect = [original, list(reversed(original)), changed]
+    first = await acceptance.independent_unknown_proof(session, row=row, now=now)
+    assert first["facts"] == {
+        table: job_input_hash(
+            {"rows": sorted(value for source, value in original if source == table)}
+        )
+        for table in acceptance.FACT_FILTERS
+    }
+    payload = {**first, "proof_hash": job_input_hash(first)}
+    event = acceptance.AuditChainInput(
+        event_seq=1,
+        occurred_at=now,
+        actor_id=acceptance.ACTOR,
+        action=acceptance.ACTION,
+        schema_version=acceptance.SCHEMA,
+        payload=payload,
+    )
+    canonical = acceptance.canonical_audit_event(event)
+    audit = SimpleNamespace(
+        **event.model_dump(),
+        canonical_event=canonical,
+        chain_version="audit_jcs_sha256_v1",
+        previous_hash="0" * 64,
+        event_hash=acceptance.audit_event_hash("0" * 64, canonical),
+    )
+    session.scalar = AsyncMock(return_value=None)
+    args = dict(row=row, audit=audit, now=now, admission=False)
+    assert await acceptance._validate(session, **args) == payload["proof_hash"]
+    with pytest.raises(ValueError, match=acceptance.BLOCKED):
+        await acceptance._validate(session, **args)
+    assert session.execute.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selected", [False, True])
+async def test_historical_proof_uses_native_closure_with_no_legacy_fallback(
+    monkeypatch, historical_request, selected
+):
+    from nexus.jobs.models import job_input_hash
+    from nexus.paper import independent_unknown_proof as historical
+
+    now = datetime(2026, 11, 16, tzinfo=UTC)
+    session, row, member, close = historical_request
+    close.return_value = selected
     duplicate = AsyncMock(side_effect=AssertionError("duplicate preliminary owner resolution"))
     monkeypatch.setattr(historical, "selected_route", duplicate, raising=False)
 
     if selected:
         result = await historical.independent_unknown_proof(session, row=row, now=now)
         assert result["unknown_run_ids"] == [str(member.run_id)]
-        assert result["facts"].keys() == historical.FACT_FILTERS.keys()
+        session.scalars.assert_awaited_once()
+        session.execute.assert_awaited_once()
+        assert result["facts"] == {
+            table: job_input_hash({"rows": []}) for table in historical.FACT_FILTERS
+        }
+        statement, params = session.execute.await_args.args
+        assert params == {
+            "request": row.id,
+            "runs": [member.run_id],
+            "run_strings": [str(member.run_id)],
+            "jobs": [member.job_id],
+        }
+        assert str(statement).count("UNION ALL") == len(historical.FACT_FILTERS) - 1
+        for table, predicate in historical.FACT_FILTERS.items():
+            assert f"FROM {table} t WHERE {predicate}" in str(statement)
     else:
         with pytest.raises(ValueError, match=historical.BLOCKED):
             await historical.independent_unknown_proof(session, row=row, now=now)
+        session.execute.assert_not_awaited()
     close.assert_awaited_once_with(
         session,
         owner_id=row.id,

@@ -19,10 +19,17 @@ from nexus.ops import monitor_batch_prepare as material
 from nexus.ops import monitor_disclosure_refresh as disclosure
 from nexus.ops import monitor_market_prepare as market
 from nexus.ops import monitor_price_refresh as price
+from nexus.ops.pending_probe import PauseCheck
 from nexus.persistence.models.monitoring import MonitorObservationBatch
 from nexus.persistence.models.runtime import AuditEvent
 
 INVALID = "HOST_READ_PROBE_STATE_INVALID"
+
+
+def _idle_rejection(check: PauseCheck) -> ValueError:
+    error = ValueError(INVALID)
+    setattr(error, "_nexus_monitor_idle_check", check)
+    return error
 
 
 # NEXUS-SEC-PROBE-LEGACY-TWO-20261119-R1: pinned original claim/result/receipt
@@ -144,7 +151,7 @@ async def require_held_disclosure_closed(session: AsyncSession, account: UUID) -
         },
     )
     if incomplete is not False:
-        raise ValueError(INVALID)
+        raise _idle_rejection(PauseCheck.DISCLOSURE_HELD_RECEIPT)
 
 
 async def require_monitor_probe_idle(
@@ -163,7 +170,7 @@ async def require_monitor_probe_idle(
     if not isinstance(now, datetime) or await active_monitor_runs(
         session, account_id=account, now=now
     ):
-        raise ValueError(INVALID)
+        raise _idle_rejection(PauseCheck.MONITOR_ACTIVITY)
     items = await session.scalars(
         select(AuditEvent)
         .where(
@@ -193,7 +200,7 @@ async def require_monitor_probe_idle(
             by_market[str(payload.get("batch_id"))].append(item)
         elif item.action in (material.CLAIM, material.RESULT):
             if item.action == material.RESULT and payload.get("status") == "unknown":
-                raise ValueError(INVALID)
+                raise _idle_rejection(PauseCheck.MATERIAL_HISTORY)
             batches.add(UUID(str(payload["batch_id"])))
         else:
             by_disclosure[str(payload.get("operation_id"))].append(item)
@@ -204,27 +211,27 @@ async def require_monitor_probe_idle(
             or result.get("status") not in {"prepared", "blocked"}
             or not isinstance(result.get("provider_requests"), int)
         ):
-            raise ValueError(INVALID)
+            raise _idle_rejection(PauseCheck.PRICE_HISTORY)
     for events in by_market.values():
         if market._history_state(tuple(events), account_id=account) not in {"prepared", "blocked"}:
-            raise ValueError(INVALID)
+            raise _idle_rejection(PauseCheck.MARKET_HISTORY)
     for batch_id in batches:
         batch = await session.get(MonitorObservationBatch, batch_id)
         if batch is None or batch.account_id != account:
-            raise ValueError(INVALID)
+            raise _idle_rejection(PauseCheck.MATERIAL_HISTORY)
         open_claim, latest = await material._history(session, batch)
         if (
             open_claim
             or latest is None
             or latest.get("status") not in {"prepared", "blocked", "preparing"}
         ):
-            raise ValueError(INVALID)
+            raise _idle_rejection(PauseCheck.MATERIAL_HISTORY)
     reviewed: dict[str, str] = {}
     for events in by_disclosure.values():
         if len(events) == 1 and acknowledged is not None and events[0].id == acknowledged.id:
             continue
         if len(events) != 2:
-            raise ValueError(INVALID)
+            raise _idle_rejection(PauseCheck.DISCLOSURE_EVENT_COUNT)
         claim, terminal = events
         if (
             claim.action != disclosure.CLAIM
@@ -232,7 +239,7 @@ async def require_monitor_probe_idle(
             or any(terminal.payload.get(k) != v for k, v in claim.payload.items())
             or terminal.payload.get("status") not in {"refreshed", "failed"}
         ):
-            raise ValueError(INVALID)
+            raise _idle_rejection(PauseCheck.DISCLOSURE_PAIR)
         for event in events:
             canonical = canonical_audit_event(
                 AuditChainInput(
@@ -250,10 +257,10 @@ async def require_monitor_probe_idle(
                 or event.canonical_event != canonical
                 or event.event_hash != audit_event_hash(event.previous_hash, canonical)
             ):
-                raise ValueError(INVALID)
+                raise _idle_rejection(PauseCheck.DISCLOSURE_AUDIT)
         if not isinstance(terminal.payload.get("provider_requests"), int):
             if continuation_repo_root is None:
-                raise ValueError(INVALID)
+                raise _idle_rejection(PauseCheck.DISCLOSURE_PROVIDER_REQUESTS)
             binding = _original_directory_failure_binding(continuation_repo_root, claim, terminal)
             if binding is None:
                 raise ValueError(INVALID)

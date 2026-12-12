@@ -83,11 +83,15 @@ from nexus.ops.openai_local import local_settings
 from nexus.ops.paper_once import PaperAdvanceRequest, read_agent_window_advance_result
 from nexus.ops.paper_once import run_once as run_paper_once
 from nexus.ops.pending_probe import (
+    INDEPENDENT_PROOF_STEPS,
     READ_PHASES,
     STAGES,
+    TERMINAL_PROOF_STEPS,
+    PauseDiagnostic,
     ReadProbeDeadline,
     ReadProbeSaturation,
     bounded_probe,
+    pause_diagnostic,
 )
 from nexus.ops.preparation_diagnostics import (
     PHASES,
@@ -2277,7 +2281,28 @@ class _PendingProbeStep(StrEnum):
     RESUME_RECORD = "resume_record"
 
 
-def _emit_pending_read_deadline(deadline: ReadProbeDeadline) -> None:
+def _deadline_fields(deadline: ReadProbeDeadline) -> dict[str, str | int]:
+    fields: dict[str, str | int] = {
+        "stage": deadline.stage,
+        "stage_ms": deadline.stage_ms,
+        "elapsed_ms": deadline.elapsed_ms,
+    }
+    proof = deadline.independent_proof_step
+    terminal = deadline.terminal_proof_step
+    if (
+        deadline.stage == "independent_proof"
+        and proof is not None
+        and proof in INDEPENDENT_PROOF_STEPS
+    ):
+        fields["independent_proof_step"] = proof
+        if proof == "terminal_proof" and terminal is not None and terminal in TERMINAL_PROOF_STEPS:
+            fields["terminal_proof_step"] = terminal
+    return fields
+
+
+def _emit_pending_read_deadline(
+    deadline: ReadProbeDeadline, pause: PauseDiagnostic | None = None
+) -> None:
     """Record completed read timing even when the durable pause keeps the host running."""
     try:
         if deadline.stage not in STAGES or not 0 <= deadline.stage_ms <= deadline.elapsed_ms:
@@ -2288,14 +2313,17 @@ def _emit_pending_read_deadline(deadline: ReadProbeDeadline) -> None:
             if phase in READ_PHASES and type(value) is int and 0 <= value <= deadline.elapsed_ms
         }
         if timings:
+            fields = _deadline_fields(deadline)
+            if pause is not None and pause.outcome in {"rejected", "commit_unknown"}:
+                fields["pause_outcome"] = pause.outcome
+                if pause.outcome == "rejected" and pause.check is not None:
+                    fields["pause_check"] = pause.check.value
             print(
                 json.dumps(
                     {
                         "event": "agent_paper_pending_read_deadline",
                         "occurred_at": datetime.now(UTC).isoformat(),
-                        "stage": deadline.stage,
-                        "stage_ms": deadline.stage_ms,
-                        "elapsed_ms": deadline.elapsed_ms,
+                        **fields,
                         "read_phase_ms": timings,
                     },
                     sort_keys=True,
@@ -2342,36 +2370,13 @@ def _emit_agent_paper_unknown_failure(
                 PENDING_WORK_KINDS,
                 PENDING_WORK_PHASES,
             )
-            from nexus.ops.pending_probe import (
-                INDEPENDENT_PROOF_STEPS,
-                TERMINAL_PROOF_STEPS,
-            )
 
             if (
                 pending_read_deadline is not None
                 and pending_read_deadline.stage in STAGES
                 and 0 <= pending_read_deadline.stage_ms <= pending_read_deadline.elapsed_ms
             ):
-                deadline_detail: dict[str, str | int] = {
-                    "stage": pending_read_deadline.stage,
-                    "stage_ms": pending_read_deadline.stage_ms,
-                    "elapsed_ms": pending_read_deadline.elapsed_ms,
-                }
-                proof_step = pending_read_deadline.independent_proof_step
-                terminal_step = pending_read_deadline.terminal_proof_step
-                if (
-                    pending_read_deadline.stage == "independent_proof"
-                    and proof_step is not None
-                    and proof_step in INDEPENDENT_PROOF_STEPS
-                ):
-                    deadline_detail["independent_proof_step"] = proof_step
-                    if (
-                        proof_step == "terminal_proof"
-                        and terminal_step is not None
-                        and terminal_step in TERMINAL_PROOF_STEPS
-                    ):
-                        deadline_detail["terminal_proof_step"] = terminal_step
-                payload["pending_read_deadline"] = deadline_detail
+                payload["pending_read_deadline"] = _deadline_fields(pending_read_deadline)
             if (
                 pending_probe_step
                 in {
@@ -2599,6 +2604,7 @@ async def run_foreground_loop(
                     continue
                 probe_step = None
                 read_deadline = None
+                pause = None
                 try:
                     result = await bounded_probe(
                         wake_for_pending_work, asyncio.timeout(interval_seconds)
@@ -2627,11 +2633,16 @@ async def run_foreground_loop(
                         probe_step = _PendingProbeStep.PAUSE_HEARTBEAT
                         await persist_heartbeat()
                         probe_step = _PendingProbeStep.PAUSE_RECORD
-                        async with asyncio.timeout(interval_seconds):
-                            restricted_hold_confirmed = await record_probe(result) is True
+                        pause = PauseDiagnostic()
+                        token = pause_diagnostic.set(pause)
+                        try:
+                            async with asyncio.timeout(interval_seconds):
+                                restricted_hold_confirmed = await record_probe(result) is True
+                        finally:
+                            pause_diagnostic.reset(token)
                         probe_step = _PendingProbeStep.PAUSE_HEARTBEAT
                         await persist_heartbeat()
-                        _emit_pending_read_deadline(result)
+                        _emit_pending_read_deadline(result, pause)
                         paused = must_probe = True
                         continue
                     if paused:
@@ -2651,7 +2662,7 @@ async def run_foreground_loop(
                         break
                 except Exception as error:
                     if read_deadline is not None:
-                        _emit_pending_read_deadline(read_deadline)
+                        _emit_pending_read_deadline(read_deadline, pause)
                     return stop_unknown(
                         "inspect",
                         error=error,

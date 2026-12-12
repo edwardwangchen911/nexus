@@ -15,7 +15,13 @@ from sqlalchemy.sql.selectable import Exists
 from nexus.audit.canonical import AuditChainInput, audit_event_hash, canonical_audit_event
 from nexus.audit.service import append_audit_event
 from nexus.jobs.models import job_input_hash
-from nexus.ops.pending_probe import STAGES, ReadProbeDeadline, ReadProbeSaturation
+from nexus.ops.pending_probe import (
+    STAGES,
+    PauseCheck,
+    ReadProbeDeadline,
+    ReadProbeSaturation,
+    pause_diagnostic,
+)
 from nexus.paper.manual_host_exit import valid_host_exit
 from nexus.paper.target_service import lock_portfolio_account
 from nexus.persistence.models.runtime import AuditEvent, IdempotencyRecord, WorkerHeartbeat
@@ -1417,6 +1423,13 @@ async def publish_and_confirm_probe_state(
             await reader.execute(text("SET TRANSACTION READ ONLY"))
             if await latest_probe_state(reader, account_id) != denial:
                 raise ValueError(INVALID)
+        diagnostic = pause_diagnostic.get()
+        if diagnostic is not None:
+            diagnostic.outcome = denial.pause_outcome
+            if denial.pause_outcome == "rejected" and type(error) is ValueError:
+                check = vars(error).get("_nexus_monitor_idle_check")
+                if isinstance(check, PauseCheck):
+                    diagnostic.check = check
         return denial
     return None
 

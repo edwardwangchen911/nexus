@@ -97,6 +97,9 @@ async def probe_general_worker(
         select(WorkerHeartbeat)
         .where(
             WorkerHeartbeat.queue == "general",
+            # Run-once jobs use the same queue and version but cannot take the next job.
+            WorkerHeartbeat.worker_id.not_like("agent-once-%"),
+            WorkerHeartbeat.worker_id.not_like("portfolio-decision-once-%"),
             WorkerHeartbeat.process_version == CURRENT_GENERAL_WORKER_PROCESS_VERSION,
             WorkerHeartbeat.migration_head == CURRENT_MIGRATION_HEAD,
         )
@@ -108,10 +111,7 @@ async def probe_general_worker(
     observed_at = now if now is not None else (clock or _utc_now)()
     if observed_at.tzinfo is None or observed_at.utcoffset() != UTC.utcoffset(observed_at):
         raise ValueError("readiness time must use UTC")
-    if (
-        heartbeat.seen_at > observed_at
-        or observed_at - heartbeat.seen_at > timedelta(seconds=30)
-    ):
+    if heartbeat.seen_at > observed_at or observed_at - heartbeat.seen_at > timedelta(seconds=30):
         return "stale"
     return "ready"
 

@@ -40,6 +40,32 @@ FACT_FILTERS = {
 }
 
 
+def _fact_projection(table: str) -> str:
+    column = {
+        "research_stage_route": "platform_binding",
+        "research_stage_authorization": "platform_binding",
+        "research_stage_observation": "platform_response",
+    }.get(table)
+    if column is None:
+        return "to_jsonb(t)"
+    # 0106/0113 nullable extensions must not rewrite historical acceptances.
+    # Preserve every other NULL and every non-NULL new value, including late facts.
+    return (
+        f"CASE WHEN to_jsonb(t)->'{column}'='null'::jsonb "
+        f"THEN to_jsonb(t)-'{column}' ELSE to_jsonb(t) END"
+    )
+
+
+# Only fixed table names and predicates enter the SQL. Bind this proof's members on each read.
+_FACT_ROWS = text(
+    " UNION ALL ".join(
+        f"SELECT '{table}'::text, ({_fact_projection(table)})::text "
+        f"FROM {table} t WHERE {predicate}"
+        for table, predicate in FACT_FILTERS.items()
+    )
+)
+
+
 async def independent_unknown_proof(
     session: AsyncSession, *, row: ManualPaperRequest, now: datetime, zero_stage: bool = False
 ) -> dict[str, object]:
@@ -97,28 +123,11 @@ async def independent_unknown_proof(
         "run_strings": [str(m.run_id) for m in view.research.members],
         "jobs": [m.job_id for m in view.research.members],
     }
-    facts = {}
-    for table, predicate in FACT_FILTERS.items():
-        projection = "to_jsonb(t)"
-        column = {
-            "research_stage_route": "platform_binding",
-            "research_stage_authorization": "platform_binding",
-            "research_stage_observation": "platform_response",
-        }.get(table)
-        if column is not None:
-            # 0106/0113 nullable extensions must not rewrite historical acceptances.
-            # Preserve every other NULL and every non-NULL new value: late facts
-            # must still invalidate the original proof rather than disappear.
-            projection = (
-                f"CASE WHEN to_jsonb(t)->'{column}'='null'::jsonb "
-                f"THEN to_jsonb(t)-'{column}' ELSE to_jsonb(t) END"
-            )
-        rows = sorted(
-            await session.scalars(
-                text(f"SELECT ({projection})::text FROM {table} t WHERE {predicate}"), params
-            )
-        )
-        facts[table] = job_input_hash({"rows": rows})
+    # Keep empty tables, duplicate rows and the original Python text ordering in every digest.
+    grouped: dict[str, list[str]] = {table: [] for table in FACT_FILTERS}
+    for table, value in await session.execute(_FACT_ROWS, params):
+        grouped[table].append(value)
+    facts = {table: job_input_hash({"rows": sorted(rows)}) for table, rows in grouped.items()}
     extra = dict(disposition)
     if row.contract_version == 4:
         from nexus.paper.single_sol_disposition import single_sol_history

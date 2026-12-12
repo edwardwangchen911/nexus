@@ -38,6 +38,20 @@ class PlatformStageAccounting:
     exact_cost_usd: Decimal | None
     limit_exceeded: bool
 
+    def _require_settlement_cost(
+        self, model: AgentModelConfigRecord, input_tokens: int, output_tokens: int
+    ) -> Decimal:
+        """Check totals and limits after platform_accounting_for_model binds the price."""
+        if (
+            self.exact_cost_usd is None
+            or self.limit_exceeded
+            or input_tokens > model.max_input_tokens
+            or output_tokens > model.max_output_tokens
+            or (input_tokens, output_tokens) != (self.input_tokens, self.output_tokens)
+        ):
+            raise ValueError("PLATFORM_USAGE_ACCOUNTING_UNCONFIRMED")
+        return self.exact_cost_usd
+
 
 def platform_stage_accounting(
     rows: Sequence[Mapping[str, Any]],
@@ -408,25 +422,8 @@ def require_platform_stage_cost(
     input_tokens: int,
     output_tokens: int,
 ) -> Decimal:
-    from nexus.agents.platform_profile import platform_model_matches, sol_business_model_matches
-
-    normal_sol = sol_business_model_matches(model)
-    record = None
-    if normal_sol:
-        assert model.platform_profile is not None
-        record = model.platform_profile["price_record"]
-    version = sol_price_record(record).version if normal_sol else model.version
-    result = platform_stage_accounting(rows, price_version=version, price_record=record)
-    if (
-        not (normal_sol or platform_model_matches(model))
-        or result.exact_cost_usd is None
-        or result.limit_exceeded
-        or input_tokens > model.max_input_tokens
-        or output_tokens > model.max_output_tokens
-        or (input_tokens, output_tokens) != (result.input_tokens, result.output_tokens)
-    ):
-        raise ValueError("PLATFORM_USAGE_ACCOUNTING_UNCONFIRMED")
-    return result.exact_cost_usd
+    result = platform_accounting_for_model(model, rows)
+    return result._require_settlement_cost(model, input_tokens, output_tokens)
 
 
 async def read_stage_accounting_model(
