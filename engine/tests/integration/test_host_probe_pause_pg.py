@@ -563,6 +563,10 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
         async with factory.begin() as session:
             state = await latest_probe_state(session, account)
             assert isinstance(state, ResearchOnlyState) and state.operation_id == str(attempt)
+            beat = await session.scalar(
+                select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == state.worker)
+            )
+            assert beat.started_at == now and beat.seen_at > now
             assert (
                 await session.scalar(
                     select(func.count())

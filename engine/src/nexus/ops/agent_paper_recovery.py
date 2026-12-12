@@ -601,7 +601,9 @@ async def inspect_recovery_readiness(
             and sealed_monitor is not None
             and sealed_monitor.allows_proven_natural_monitor_holds
         )
-        deadline = asyncio.timeout(90 if natural_monitor else 23)
+        # Full research re-entry measured 24.02s. Leave room for the process
+        # and lineage checks inside the manager's separate 45s deadline.
+        deadline = asyncio.timeout(90 if natural_monitor else 32 if research_only else 23)
         async with deadline:
             async with factory() as session, session.begin(), AsyncExitStack() as sources:
                 synthesis = sealed_monitor.synthesis_hold if sealed_monitor is not None else None
