@@ -615,26 +615,32 @@ async def _require_operation_scope(
             raise ValueError(BLOCKED)
     # Old histories are revalidated under the account/day locks. Accepting their
     # scheduling impact never supplies send authority for the old identities.
-    from nexus.paper.manual_request import require_manual_request_history
+    from nexus.paper.manual_request import (
+        account_history_evidence_scope,
+        require_manual_request_history,
+    )
 
-    await require_manual_request_history(
-        session,
-        account_id=account_id,
-        now=now,
-        excluding_request_id=manual_request_id,
-    )
-    await require_acknowledged_native_claims(
-        session,
-        account_id=account_id,
-        now=now,
-        excluding_request_id=manual_request_id,
-        current_trigger_key=str(manual_request_id)
-        if manual_request_id
-        else slot.isoformat()
-        if slot is not None
-        else None,
-        successor_slot=slot,
-    )
+    # Use the same check-local immutable-input reuse as manual admission. The
+    # history checks, current execution state and locks still run on every send.
+    with account_history_evidence_scope(session):
+        await require_manual_request_history(
+            session,
+            account_id=account_id,
+            now=now,
+            excluding_request_id=manual_request_id,
+        )
+        await require_acknowledged_native_claims(
+            session,
+            account_id=account_id,
+            now=now,
+            excluding_request_id=manual_request_id,
+            current_trigger_key=str(manual_request_id)
+            if manual_request_id
+            else slot.isoformat()
+            if slot is not None
+            else None,
+            successor_slot=slot,
+        )
     if slot is not None:
         from nexus.paper.scheduled_unknown_acceptance import require_scheduled_execution_open
 

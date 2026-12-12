@@ -1034,3 +1034,65 @@ async def test_pending_probe_reads_scheduled_receipt_facts_together(
         assert len(lookups) == 1
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_formal_checks_share_versioned_bytes_only_within_one_admission(
+    migrated_database_url, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from nexus.paper import preparation_unknown_ack as ack
+
+    async def check(sessions, settings, old, clock, _original):
+        store = AsyncMock()
+        store.read_raw.return_value = b"fixture"
+        calls = []
+        history = manual_request.require_manual_request_history
+        claims = ack.require_acknowledged_native_claims
+
+        async def observe(session, name):
+            calls.append(name)
+            reader = session.info["sec_exhibit_store"]
+            for uri in ("s3://fixture/input?versionId=1", "s3://fixture/input"):
+                assert await reader.read_raw("input", uri=uri) == b"fixture"
+
+        async def check_history(session, **kwargs):
+            await observe(session, "history")
+            await history(session, **kwargs)
+
+        async def check_claims(session, **kwargs):
+            await observe(session, "claims")
+            await claims(session, **kwargs)
+            if len(calls) == 4:
+                raise ValueError("CHANGED_CLAIM")
+
+        monkeypatch.setattr(manual_request, "require_manual_request_history", check_history)
+        monkeypatch.setattr(ack, "require_acknowledged_native_claims", check_claims)
+        async with sessions.begin() as session:
+            session.info["sec_exhibit_store"] = store
+            row = await session.get(ManualPaperRequest, old.request_id)
+
+            async def admit():
+                await ack.require_formal_successor_scope(
+                    session,
+                    account_id=row.account_id,
+                    model_config_id=settings.agent_paper_formal_model_config_id,
+                    now=clock[0],
+                )
+
+            await admit()
+            assert session.info["sec_exhibit_store"] is store
+            with pytest.raises(ValueError, match="^CHANGED_CLAIM$"):
+                await admit()
+            assert session.info["sec_exhibit_store"] is store
+            assert calls == ["history", "claims"] * 2
+            assert [call.kwargs["uri"] for call in store.read_raw.await_args_list] == [
+                "s3://fixture/input?versionId=1",
+                "s3://fixture/input",
+                "s3://fixture/input",
+            ] * 2
+
+    await test_explicit_unknown_batch_is_atomic_and_does_not_replay(
+        migrated_database_url, monkeypatch, "sol-successor", after_successor_setup=check
+    )
