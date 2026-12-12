@@ -49,3 +49,17 @@ def test_review_prepare_is_a_fixed_source_export_without_authority_options(tmp_p
                     "x",
                 ]
             )
+
+
+def test_local_review_schema_support_is_checked_for_each_release():
+    from nexus.monitoring.filing_material import REVIEW_MATERIAL_SCHEMA_REVISIONS
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+
+    # A migration must trigger a compatibility review before enabling this reader.
+    assert CURRENT_MIGRATION_HEAD in REVIEW_MATERIAL_SCHEMA_REVISIONS
+    assert "0134_sec_foundation" in REVIEW_MATERIAL_SCHEMA_REVISIONS
+    assert "0146_sec_handset_receipt" in REVIEW_MATERIAL_SCHEMA_REVISIONS
+    assert "0152_sec_saved_bucket_index" in REVIEW_MATERIAL_SCHEMA_REVISIONS
+    assert "0153_routine_shared_sol_owner" in REVIEW_MATERIAL_SCHEMA_REVISIONS
+    assert "9999_future_schema" not in REVIEW_MATERIAL_SCHEMA_REVISIONS
+    assert CURRENT_MIGRATION_HEAD + "_unverified" not in REVIEW_MATERIAL_SCHEMA_REVISIONS

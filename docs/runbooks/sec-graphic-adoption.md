@@ -26,7 +26,7 @@
 不得重生成其时间身份。owner_message_text 保存真实问题及回答的规范 JSON；不得从
 助手草稿、评审建议或 CLI 标记推导授权。全部输入留在受保护的本地业务存储。
 
-入口使用正常本机配置，在 schema 0134/0135 下重新强读全部原件、回执、UU 关系与
+入口使用本机配置。仅接受 [复核材料兼容表](../../engine/src/nexus/monitoring/filing_material.py) 列出的完整数据库版本。登记仍须操作人明确确认，并重新读取全部原件、回执、UU 关系与
 HTML 依赖观察，重建同一冻结材料。完成验证后按真实 DB 时点追加独立
 `nexus_sec_graphic_adoption` DataSnapshot 和同事务全局审计。幂等读回原记录，
 冲突拒绝；提交结果不明时沿原对象读回，不能自动再登记或触发研究。
@@ -51,7 +51,7 @@ HTML 依赖观察，重建同一冻结材料。完成验证后按真实 DB 时�
   publish-reviewed-content --adoption-snapshot-id UUID
 ```
 
-只读检查兼容 0134/0135/0136；发布使用当前完整 schema 0136。发布重新核验完整原件、
+只读检查使用同一兼容表。发布要求数据库与[当前迁移版本](../../engine/src/nexus/persistence/migrations.py)完全一致，并重新核验完整原件、
 所有声明正文、UU 关系、限定图片采纳及本包静态依赖，追加 v3 FilingArchive、evidence ref
 和审计。v1/v2 的 canonical 与嵌套序列化不增加字段。普通 collector 仍不签发采纳权限。
 必要材料有缺口时拒绝；XSD 仅证明格式元数据身份，不声明所有 DataFiles 已语义审查。

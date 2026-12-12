@@ -71,6 +71,14 @@ async def test_current_head_readonly_entries_reach_original_evidence_checks(
         assert str(error.value) != "MONITOR_SCHEMA_UNAVAILABLE"
     assert not (tmp_path / "review").exists()
 
+    # Passing the schema gate never authorizes a registration.
+    args = parser().parse_args(
+        ["register", "--designation", str(tmp_path / "missing"), "--operator-confirmed"]
+    )
+    args.operator_confirmed = False
+    with pytest.raises(ValueError, match="^SEC_GRAPHIC_OPERATOR_CONFIRMATION_REQUIRED$"):
+        await run(settings, args)
+
 
 def test_migration_restores_exact_predecessor_function(temporary_database_url, monkeypatch):
     from alembic import command
