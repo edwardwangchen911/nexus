@@ -64,7 +64,6 @@ from nexus.jobs.repository import (
     execute_and_finalize_job,
     reclaim_expired_jobs,
 )
-from nexus.market.current_identity import identity_parse_scope
 from nexus.persistence.models.agents import (
     AgentModelConfigRecord,
     AgentPortfolioSynthesisBudgetReservationRecord,
@@ -76,7 +75,6 @@ from nexus.persistence.models.agents import (
 )
 from nexus.persistence.models.paper import AgentPaperCycleRecord
 from nexus.persistence.models.runtime import Job, JobAttempt
-from nexus.workbench.evidence_read_scope import evidence_read_scope
 
 
 class SynthesisHandlerResultUnknown(ValueError):
@@ -398,9 +396,12 @@ async def formal_synthesis_job_qualified(
         if expired_recovery and model.platform_profile is not None:
             await require_frozen_sol_sources(session, frozen)
             return True
-        # Share frozen originals within this qualification. Each new call still
-        # revalidates all sources against its own transaction and decision time.
-        with identity_parse_scope(), evidence_read_scope(session):
+        from nexus.monitoring.filing_content import filing_text_parse_scope
+        from nexus.paper.manual_request import account_history_evidence_scope
+
+        # Claim, checkpoint and authorization each verify the full set anew.
+        # Share only immutable source material and transaction-local schema reads.
+        with account_history_evidence_scope(session), filing_text_parse_scope():
             for source in frozen.security_outputs:
                 output = await session.get(
                     AgentResearchOutputRecord, source.research_output_id, populate_existing=True
