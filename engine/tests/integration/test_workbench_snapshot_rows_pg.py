@@ -224,6 +224,14 @@ async def test_refresh_keeps_unrelated_rows_but_invalidates_both_join_dependenci
                 assert len(reads) == 6
                 await session.scalar(third)
                 assert len(reads) == 6
+                refreshed = await session.get(Row, 1, populate_existing=True)
+                refreshed.payload["v"] = "untracked"
+                assert not session.dirty
+                assert await session.get(Row, 1, populate_existing=True) is refreshed
+                assert refreshed.payload == {"v": "original"}
+                await session.execute(pair)
+                await session.scalar(third)
+                assert len(reads) == 9
 
 
 @pytest.mark.asyncio

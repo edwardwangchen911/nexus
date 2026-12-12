@@ -135,8 +135,8 @@ async def _base_identity(
 ) -> tuple[Instrument, InstrumentAlias]:
     member = member_for(identity.symbol)
     day = cutoff.date()
-    # Reuse the statement, not the data: each caller reads current identifiers,
-    # ticker conflicts and prior proofs together at its own database snapshot.
+    # The workbench may reuse these rows within one verified read-only snapshot
+    # for this day and issuer. Recheck the exact cutoff and proof on every call.
     bindings = (
         await session.execute(
             _BASE_IDENTITY_ROWS,
