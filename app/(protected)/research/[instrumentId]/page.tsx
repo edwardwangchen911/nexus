@@ -5,6 +5,7 @@ import { DailySecReviews, DurableSecDiscovery } from "../../../components/durabl
 import { RefreshCw, ScanSearch } from "lucide-react";
 import { useParams, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { validate as validateUuid } from "uuid";
 
 import { DataState, dataStateLabels, type DataStateKind } from "../../../components/data-state";
 import { DecisionCard } from "../../../components/decision-card";
@@ -16,6 +17,7 @@ import { formatDisplayTime } from "../../../lib/display-format";
 import { Badge } from "../../../components/ui/badge";
 import { Button } from "../../../components/ui/button";
 import type { components } from "../../../lib/generated/schema";
+import { sameUuid } from "../../../lib/optimization/uuid";
 
 type Research = components["schemas"]["ResearchRunResponse"];
 type ResearchEnvelope = components["schemas"]["ResearchRunEnvelope"];
@@ -47,6 +49,7 @@ type Props = {
   research: Research | null;
   admission: ResearchAdmission | null;
   submitting: boolean;
+  refreshing?: boolean;
   notice: Notice;
   onRefresh: () => void;
   onRun: () => void;
@@ -68,73 +71,122 @@ function ResearchView({ instrumentId, asOf, runId }: { instrumentId: string; asO
   const [research, setResearch] = useState<Research | null>(null);
   const [admission, setAdmission] = useState<ResearchAdmission | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const researchRef = useRef<Research | null>(null);
   const idempotencyKeys = useRef(new Map<string, string>());
+  const pending = useRef<AbortController | "submit" | null>(null);
+
+  const clearResearch = useCallback((next: "forbidden" | "error") => {
+    researchRef.current = null;
+    setResearch(null);
+    setAdmission(null);
+    setState(next);
+  }, []);
 
   const refresh = useCallback(async () => {
+    if (pending.current) return;
     if (!instrumentId || (!replay && !asOf)) { setResearch(null); setAdmission(null); setState("empty"); return; }
     if (replay && !runId) { setState("error"); return; }
+    const controller = new AbortController();
+    pending.current = controller;
+    setRefreshing(true);
     setNotice(null);
     if (!researchRef.current) setState("loading");
+    const denied = new Error("Research access denied");
+    async function read(url: string) {
+      // A network error on one read must not mask a permission denial on the other.
+      const result = await fetch(url, { headers: { accept: "application/json" }, signal: controller.signal }).catch(() => null);
+      if (result?.status === 401 || result?.status === 403) throw denied;
+      return result;
+    }
     try {
       const suffix = `?as_of=${encodeURIComponent(asOf)}`;
       const [response, admissionResponse] = await Promise.all([
-        fetch(replay ? `/api/v1/research-runs/${encodeURIComponent(runId!)}` : `/api/v1/instruments/${encodeURIComponent(instrumentId)}/research${suffix}`, { headers: { accept: "application/json" } }),
-        replay ? Promise.resolve(null) : fetch(`/api/v1/instruments/${encodeURIComponent(instrumentId)}/research-admission${suffix}`, { headers: { accept: "application/json" } }),
+        read(replay ? `/api/v1/research-runs/${encodeURIComponent(runId!)}` : `/api/v1/instruments/${encodeURIComponent(instrumentId)}/research${suffix}`),
+        replay ? null : read(`/api/v1/instruments/${encodeURIComponent(instrumentId)}/research-admission${suffix}`),
       ]);
-      if (response.status === 403 || admissionResponse?.status === 403) { researchRef.current = null; setResearch(null); setAdmission(null); setState("forbidden"); return; }
+      if (controller.signal.aborted) return;
+      if (!response || (!replay && !admissionResponse)) throw new Error("Research read failed");
       const nextAdmission = admissionResponse?.ok ? (await admissionResponse.json() as ResearchAdmissionEnvelope).data : null;
+      const data = response.ok ? (await response.json() as ResearchEnvelope).data : null;
+      if (controller.signal.aborted) return;
+      if ((admissionResponse?.ok && !sameUuid(nextAdmission?.instrument_id, instrumentId))
+        || (response.ok && (!sameUuid(data?.instrument_id, instrumentId) || (replay && !sameUuid(data?.run_id, runId))))) {
+        clearResearch("error");
+        return;
+      }
       setAdmission(nextAdmission);
       if (response.status === 404) { researchRef.current = null; setResearch(null); setState(replay || admissionResponse?.ok ? "empty" : "error"); return; }
-      if (!response.ok) { setState(researchRef.current ? "stale" : response.status === 409 || response.status === 422 ? "partial" : "error"); return; }
-      const data = (await response.json() as ResearchEnvelope).data;
-      if (replay && (data.run_id.toLowerCase() !== runId!.toLowerCase() || data.instrument_id.toLowerCase() !== instrumentId.toLowerCase())) {
-        researchRef.current = null; setResearch(null); setState("error"); return;
-      }
+      if (!data) { setState(researchRef.current ? "stale" : response.status === 409 || response.status === 422 ? "partial" : "error"); return; }
       researchRef.current = data;
       setResearch(data);
       setState(classifyResearch(data));
-    } catch {
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error === denied) {
+        controller.abort();
+        clearResearch("forbidden");
+        return;
+      }
       setState(researchRef.current ? "stale" : "error");
       setNotice({ kind: "error", text: "研究读取失败；如有最后已知证据会继续保留，但不能创建策略目标。" });
+    } finally {
+      pending.current = null;
+      setRefreshing(false);
     }
-  }, [asOf, instrumentId, replay, runId]);
+  }, [asOf, clearResearch, instrumentId, replay, runId]);
 
-  useEffect(() => { const timer = globalThis.setTimeout(() => void refresh(), 0); return () => globalThis.clearTimeout(timer); }, [refresh]);
+  useEffect(() => {
+    const timer = globalThis.setTimeout(() => void refresh(), 0);
+    return () => {
+      globalThis.clearTimeout(timer);
+      if (pending.current instanceof AbortController) pending.current.abort();
+    };
+  }, [refresh]);
 
   async function runFrozenResearch(): Promise<void> {
-    if (replay) return;
+    if (replay || pending.current) return;
     const canRun = admission?.eligible === true && admission.data_snapshot_id !== null
       && (state === "empty" || state === "ready" && research?.status === "completed");
     if (!canRun) return;
     const body = JSON.stringify({ instrument_id: admission.instrument_id, data_snapshot_id: admission.data_snapshot_id, decision_time: admission.decision_time });
     const key = idempotencyKeys.current.get(body) ?? `research-${globalThis.crypto?.randomUUID?.() ?? Date.now().toString(36)}`;
     idempotencyKeys.current.set(body, key);
+    pending.current = "submit";
     setSubmitting(true);
     setNotice(null);
     try {
       const response = await fetch("/api/v1/research-runs", { method: "POST", headers: { "content-type": "application/json", "idempotency-key": key }, body });
-      if (!response.ok) {
-        if (response.status < 500) idempotencyKeys.current.delete(body);
-        setNotice({ kind: "error", text: response.status === 429 || response.status === 409 ? "研究未创建：预算或时点证据不满足要求。" : "研究结果尚未确定；再次尝试会复用同一幂等键。" });
-        return;
+      if (response.status === 401 || response.status === 403) { clearResearch("forbidden"); return; }
+      if (response.status === 409 || response.status === 429) {
+        const code = (await response.json() as { error?: { code?: string } }).error?.code;
+        if (code === "BUDGET_EXHAUSTED" || code === "DATA_PARTIAL") {
+          setNotice({ kind: "error", text: "研究未创建：预算或时点证据不满足要求。" });
+          return;
+        }
+      }
+      if (response.status !== 202) throw new Error("Missing research receipt");
+      const { data } = await response.json() as ResearchEnvelope;
+      if (!validateUuid(data.run_id) || !sameUuid(data.instrument_id, admission.instrument_id)
+        || !sameUuid(data.data_snapshot_id, admission.data_snapshot_id)
+        || Date.parse(data.decision_time) !== Date.parse(admission.decision_time)) {
+        throw new Error("Mismatched research receipt");
       }
       idempotencyKeys.current.delete(body);
-      const envelope = await response.json() as ResearchEnvelope;
-      researchRef.current = envelope.data;
-      setResearch(envelope.data);
-      setState(classifyResearch(envelope.data));
+      researchRef.current = data;
+      setResearch(data);
+      setState(classifyResearch(data));
       setNotice({ kind: "success", text: "冻结研究已登记；页面只展示可追溯的研究状态，不触发交易。" });
     } catch {
-      setNotice({ kind: "error", text: "研究结果尚未确定；再次尝试会复用同一幂等键。" });
-    } finally { setSubmitting(false); }
+      setNotice({ kind: "error", text: "研究结果尚未确定。请先重新读取。在本页再次提交相同的冻结研究时会复用同一幂等键。" });
+    } finally { pending.current = null; setSubmitting(false); }
   }
 
-  return <ResearchPanel state={state} research={research} admission={admission} submitting={submitting} notice={notice} replay={replay} onRefresh={() => void refresh()} onRun={() => void runFrozenResearch()} />;
+  return <ResearchPanel state={state} research={research} admission={admission} refreshing={refreshing} submitting={submitting} notice={notice} replay={replay} onRefresh={() => void refresh()} onRun={() => void runFrozenResearch()} />;
 }
 
-export function ResearchPanel({ state, research, admission, submitting, notice, onRefresh, onRun, replay = false }: Props): React.ReactElement {
+export function ResearchPanel({ state, research, admission, refreshing = false, submitting, notice, onRefresh, onRun, replay = false }: Props): React.ReactElement {
   const marketStateRef = useRef<HTMLElement>(null);
   const trace = research?.stage_trace;
   const marketRoles = trace?.status === "verified"
@@ -178,8 +230,8 @@ export function ResearchPanel({ state, research, admission, submitting, notice, 
         <div><p className="eyebrow">时点冻结研究</p><h1>个股研究证据页</h1><p>把委员会结论拆成论点、反证、失效条件和不可变证据；没有分数，也不提供交易动作。</p></div>
         <div className="page-actions">
           <Badge data-state={state}>{inputs && state === "empty" ? (hasObservationInputs ? "资料已冻结 · 研究待生成" : "财报已冻结 · 研究待生成") : dataStateLabels[state]}</Badge>
-          <Button variant="outline" onClick={onRefresh}><RefreshCw aria-hidden="true" size={16} />重新读取</Button>
-          {canRun ? <Button onClick={onRun} disabled={submitting} aria-busy={submitting}><ScanSearch aria-hidden="true" size={16} />{submitting ? "正在登记研究" : state === "empty" ? "运行冻结研究" : "重新运行冻结研究"}</Button> : null}
+          <Button variant="outline" onClick={onRefresh} disabled={state === "loading" || refreshing || submitting}><RefreshCw aria-hidden="true" size={16} />重新读取</Button>
+          {canRun ? <Button onClick={onRun} disabled={submitting || refreshing} aria-busy={submitting}><ScanSearch aria-hidden="true" size={16} />{submitting ? "正在登记研究" : state === "empty" ? "运行冻结研究" : "重新运行冻结研究"}</Button> : null}
         </div>
       </header>
       <DecisionPath current="research" />

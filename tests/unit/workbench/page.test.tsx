@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import WorkspacePage, {
@@ -60,6 +60,27 @@ const readyPayload = (): WorkbenchPayload => ({
     attention: [],
   },
   meta: { ...meta(), schema_version: "1" as const },
+});
+
+function stubWorkbenchAndSummary() {
+  const workbenchRead = vi.fn(async () => Response.json(readyPayload()));
+  const summaryRead = vi.fn<(init?: RequestInit) => Promise<Response>>(async () =>
+    Response.json({ data: managementSummary, meta: meta() }));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === "/api/v1/workbench") return workbenchRead();
+    if (String(input) === "/api/v1/paper/management/portfolio") return summaryRead(init);
+    return new Response(null, { status: 404 });
+  }));
+  return { workbenchRead, summaryRead };
+}
+
+const nextSummary = () => Response.json({
+  data: {
+    ...managementSummary,
+    current_target: { ...managementSummary.current_target!, version_seq: 8 },
+    occupying_plan: null,
+  },
+  meta: meta(),
 });
 
 const states: Array<[WorkbenchPageState, string]> = [
@@ -245,40 +266,83 @@ describe("decision-first trading workbench", () => {
   });
 
   it("retains valid facts when refresh fails and marks them stale", async () => {
-    const workbenchRead = vi.fn()
-      .mockResolvedValueOnce(Response.json(readyPayload()))
-      .mockResolvedValueOnce(Response.json({ error: { code: "UNAVAILABLE" } }, { status: 503 }));
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input) === "/api/v1/workbench") return workbenchRead();
-      if (String(input) === "/api/v1/paper/management/portfolio") {
-        return Response.json({ data: managementSummary, meta: meta() });
-      }
-      throw new Error("Unexpected test request");
-    });
-    vi.stubGlobal("fetch", fetchMock);
+    const { workbenchRead, summaryRead } = stubWorkbenchAndSummary();
     render(<WorkspacePage />);
     expect(await screen.findByText("AAPL")).toBeVisible();
     await waitFor(() => expect(screen.getByRole("region", { name: "内部模拟目标与计划摘要" })).toHaveTextContent("目标 V7"));
 
+    workbenchRead.mockResolvedValueOnce(Response.json({ error: { code: "UNAVAILABLE" } }, { status: 503 }));
     fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
     await waitFor(() => expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", "stale"));
     expect(workbenchRead).toHaveBeenCalledTimes(2);
+    expect(summaryRead).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("目标 V7 · 生效")).toBeVisible();
     expect(screen.getByText("AAPL")).toBeVisible();
     expect(screen.getByRole("status", { name: "工作台状态" })).toHaveTextContent("显示上次数据");
   });
 
+  it("replaces the target and plan only after the workbench refresh succeeds", async () => {
+    const { workbenchRead, summaryRead } = stubWorkbenchAndSummary();
+    const main = Promise.withResolvers<Response>();
+    const summary = Promise.withResolvers<Response>();
+    render(<WorkspacePage />);
+    expect(await screen.findByText("目标 V7 · 生效")).toBeVisible();
+    workbenchRead.mockReturnValueOnce(main.promise);
+    summaryRead.mockReturnValueOnce(summary.promise);
+    fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
+    expect(screen.getByText("目标 V7 · 生效")).toBeVisible();
+    expect(summaryRead).toHaveBeenCalledTimes(1);
+    main.resolve(Response.json(readyPayload()));
+    expect(await screen.findByText("正在读取内部模拟目标与计划")).toBeVisible();
+    expect(screen.queryByText("目标 V7 · 生效")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "查看调整计划" })).not.toBeInTheDocument();
+    summary.resolve(nextSummary());
+    expect(await screen.findByText("目标 V8 · 生效")).toBeVisible();
+    expect(screen.getByText("暂无资源占用计划")).toBeVisible();
+    expect(summaryRead).toHaveBeenCalledTimes(2);
+  });
+
+  it("discards an unavailable target summary and recovers on the next successful refresh", async () => {
+    const { summaryRead } = stubWorkbenchAndSummary();
+    render(<WorkspacePage />);
+    expect(await screen.findByText("目标 V7 · 生效")).toBeVisible();
+    summaryRead.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
+    expect(await screen.findByText("内部模拟目标与计划摘要暂不可用")).toBeVisible();
+    expect(screen.queryByText("目标 V7 · 生效")).not.toBeInTheDocument();
+    expect(screen.getByText("工作台已更新")).toBeVisible();
+    summaryRead.mockResolvedValueOnce(nextSummary());
+    fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
+    expect(await screen.findByText("目标 V8 · 生效")).toBeVisible();
+    expect(summaryRead).toHaveBeenCalledTimes(3);
+  });
+
+  it("ignores a late target summary from a superseded workbench read", async () => {
+    const { summaryRead } = stubWorkbenchAndSummary();
+    const old = Promise.withResolvers<Response>();
+    summaryRead.mockReturnValueOnce(old.promise).mockResolvedValueOnce(nextSummary());
+    render(<WorkspacePage />);
+    await waitFor(() => expect(summaryRead).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
+    expect(await screen.findByText("目标 V8 · 生效")).toBeVisible();
+    expect(summaryRead.mock.calls[0][0]?.signal?.aborted).toBe(true);
+    await act(async () => { old.resolve(Response.json({ data: managementSummary, meta: meta() })); });
+    expect(screen.getByText("目标 V8 · 生效")).toBeVisible();
+    expect(screen.queryByText("目标 V7 · 生效")).not.toBeInTheDocument();
+  });
+
   it("clears facts after a forbidden response", async () => {
-    const workbenchRead = vi.fn()
-      .mockResolvedValueOnce(Response.json(readyPayload()))
-      .mockResolvedValueOnce(Response.json({ error: { code: "FORBIDDEN" } }, { status: 403 }));
-    const fetchMock = vi.fn((input: RequestInfo | URL) => String(input) === "/api/v1/workbench" ? workbenchRead() : Promise.resolve(new Response(null, { status: 404 })));
-    vi.stubGlobal("fetch", fetchMock);
+    const { workbenchRead, summaryRead } = stubWorkbenchAndSummary();
     render(<WorkspacePage />);
     expect(await screen.findByText("AAPL")).toBeVisible();
+    expect(await screen.findByText("目标 V7 · 生效")).toBeVisible();
 
+    workbenchRead.mockResolvedValueOnce(Response.json({ error: { code: "FORBIDDEN" } }, { status: 403 }));
     fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
     expect(await screen.findByText("无权访问工作台")).toBeVisible();
     expect(screen.queryByText("AAPL")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "内部模拟目标与计划摘要" })).not.toBeInTheDocument();
+    expect(summaryRead).toHaveBeenCalledTimes(1);
   });
 
   it("rejects malformed responses instead of guessing partial data", async () => {
@@ -373,7 +437,7 @@ it("recognizes a preparing request without a cycle as saved facts and retains th
   fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
   await waitFor(() => expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", "stale"));
   expect(screen.getByRole("region", { name: "本轮运行与研究限制" }).textContent).toBe(before);
-  expect(timeout).toHaveBeenCalledWith(10_000);
+  expect(timeout).toHaveBeenCalledWith(25_000);
 });
 
 it.each([401, 403])("clears frozen round detail after access is lost (%s)", async (status) => {
