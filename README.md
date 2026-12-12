@@ -271,5 +271,4 @@ PostgreSQL 数据库，不能读取真实账户或 Provider 数据。
 接口变更后运行 `npm run generate:client` 并提交生成结果。数据库迁移必须新增正向 migration，
 不得改写已应用历史。风控、回测、交易状态机和财务口径变更必须有对应回归。
 
-更完整的产品边界和协作规则见 [AGENTS.md](AGENTS.md)，任务恢复入口见
-[核心迭代交接](docs/plans/2026-09-02-nexus-core-iteration-handoff.md)。
+项目规则见 [AGENTS.md](AGENTS.md)。跨会话接续且缺少进度时，按主题查[当前交接](docs/HANDOFF.md)。
