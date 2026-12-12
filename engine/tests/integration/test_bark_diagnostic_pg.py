@@ -101,9 +101,7 @@ async def diagnostic_context(database, monkeypatch, tmp_path, *, heartbeat_age=t
                 sealed_history="a" * 64,
                 notifications_allowed=False,
             ),
-            BARK_HOLD_ROUTE,
             RESEARCH_SCHEMA,
-            _append_bark_hold,
             same=False,
         )
     env = {
