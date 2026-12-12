@@ -518,6 +518,7 @@ async def run(
         aapl_seal = args.action == "seal-failed-research" and getattr(
             args, "reviewed_aapl_monitor_recovery", False
         )
+        native_seal = settings if verified_seal and not aapl_seal and not args.same_day else None
         if aapl_seal and (not verified_seal or args.same_day):
             raise ValueError("MANUAL_REQUEST_INVALID")
         if verified_seal:
@@ -601,7 +602,8 @@ async def run(
                 args.env_file,
                 inspector_repo_root=args.repo_root,
                 inspector_revision=settings.release_revision,
-                **({"reviewed_aapl": True} if aapl_seal else {}),
+                reviewed_aapl=aapl_seal,
+                native_synthesis_settings=native_seal,
             )
         async with diagnostic.transaction(factory) as session:
             if args.action in {
@@ -852,6 +854,7 @@ async def run(
                         with_reviewed_independent_history=reviewed_seal,
                         verified_terminal_history=verified_seal,
                         aapl_monitor_origin=monitor_binding,
+                        native_settings=native_seal,
                     )
                     if (
                         aapl_seal

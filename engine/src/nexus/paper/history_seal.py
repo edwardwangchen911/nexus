@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
@@ -1303,6 +1304,7 @@ async def seal_failed_research(
     with_reviewed_independent_history: bool = False,
     verified_terminal_history: bool = False,
     aapl_monitor_origin: tuple[str, str] | None = None,
+    native_settings: EngineSettings | None = None,
 ) -> HistorySealReceipt:
     if (
         accept_unknown_usage is not True
@@ -1320,8 +1322,19 @@ async def seal_failed_research(
         or len(set(run_ids)) != len(run_ids)
     ):
         raise ValueError("MANUAL_REQUEST_INVALID")
-    require_processes_quiet = require_research_processes_quiescent
-    if aapl_monitor_origin is not None:
+    require_processes_quiet: Callable[[], None] = require_research_processes_quiescent
+    if native_settings is not None:
+        if (
+            not verified_terminal_history
+            or same_day
+            or aapl_monitor_origin is not None
+            or native_settings.agent_paper_account_id != account_id
+        ):
+            raise ValueError(_BLOCKED)
+        require_processes_quiet = partial(
+            require_research_intake_processes_quiescent, native_settings
+        )
+    elif aapl_monitor_origin is not None:
         require_aapl_seal_scope(account_id, cycle_id, run_ids[0])
         if any(re.fullmatch(r"[a-f0-9]{64}", value) is None for value in aapl_monitor_origin):
             raise ValueError(_BLOCKED)

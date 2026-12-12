@@ -7,7 +7,6 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from integration.test_bark_sec_permits_pg import _append_hold
 from integration.test_monitor_disclosure_refresh_pg import setup
 from nexus.notifications import bark_diagnostic
 from nexus.notifications.bark_diagnostic import (
@@ -29,16 +28,35 @@ from nexus.ops import bark_sec
 from nexus.outbox.models import PublisherSpec
 from nexus.outbox.registry import PublisherRegistry
 from nexus.paper.host_probe_state import (
+    BARK_HOLD_ROUTE,
     RESEARCH_SCHEMA,
     HostSendBlocked,
     ResearchOnlyState,
+    _append_bark_hold,
     _store_state,
 )
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
-from nexus.persistence.models.runtime import OutboxDeliveryAttempt, OutboxEvent, WorkerHeartbeat
+from nexus.persistence.models.runtime import (
+    IdempotencyRecord,
+    OutboxDeliveryAttempt,
+    OutboxEvent,
+    WorkerHeartbeat,
+)
 from pydantic import SecretStr
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
+
+
+async def _append_hold(db, account_id):
+    attempt = uuid4()
+    _append_bark_hold(db, account_id, attempt, "a" * 64)
+    await db.flush()
+    return await db.scalar(
+        select(IdempotencyRecord.id).where(
+            IdempotencyRecord.route == BARK_HOLD_ROUTE,
+            IdempotencyRecord.idempotency_key == str(attempt),
+        )
+    )
 
 
 async def diagnostic_context(database, monkeypatch, tmp_path, *, heartbeat_age=timedelta()):
@@ -83,7 +101,9 @@ async def diagnostic_context(database, monkeypatch, tmp_path, *, heartbeat_age=t
                 sealed_history="a" * 64,
                 notifications_allowed=False,
             ),
+            BARK_HOLD_ROUTE,
             RESEARCH_SCHEMA,
+            _append_bark_hold,
             same=False,
         )
     env = {
