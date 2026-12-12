@@ -55,6 +55,91 @@ def receipt(raw, url, at=AT):
     ).encode()
 
 
+def test_text_reuse_requires_exact_submission_and_fresh_receipt(monkeypatch):
+    from contextvars import copy_context
+    from datetime import timedelta
+
+    from nexus.monitoring import filing_content, filing_transport
+    from unit.monitoring.test_filing_transport import bundle
+
+    entry, _, _ = source()
+    original, raw, _ = bundle()
+    kwargs = dict(
+        entry=entry,
+        issuer_cik="0000123456",
+        filename="ex99.htm",
+        kind="EX-99.1",
+        size=len(raw),
+        raw=raw,
+        receipt=receipt(raw, BASE + "ex99.htm"),
+        now=AT,
+        submission=(original, receipt(original, BASE + ACCESSION + ".txt")),
+    )
+    parse = filing_transport.prove_document
+    calls = []
+
+    def observed(*args, **options):
+        calls.append(options["filename"])
+        return parse(*args, **options)
+
+    monkeypatch.setattr(filing_transport, "prove_document", observed)
+
+    def verify(**changes):
+        return filing_content.verify_text_document(**(kwargs | changes))
+
+    with filing_content.filing_text_parse_scope():
+        expected = verify()
+        assert verify() == expected and len(calls) == 1
+        inherited = copy_context()
+        for changes in (
+            {"now": AT - timedelta(seconds=1)},
+            {"receipt": receipt(raw, BASE + "other.htm")},
+            {"entry": entry.model_copy(update={"accepted_at": AT + timedelta(seconds=1)})},
+        ):
+            with pytest.raises(ValueError):
+                verify(**changes)
+        assert len(calls) == 1
+        changed = raw.replace(b"revenue", b"results")
+        for changes in (
+            {"submission": (b"invalid", b"")},
+            {"raw": changed, "receipt": receipt(changed, BASE + "ex99.htm")},
+            {"size": len(raw) + 1},
+            {"kind": "EX-99.2"},
+            {"filename": "other.htm", "receipt": receipt(raw, BASE + "other.htm")},
+            {"entry": entry.model_copy(update={"form": "8-K/A"})},
+            {"issuer_cik": "0000123457"},
+        ):
+            with pytest.raises(ValueError, match="SEC_MONITOR_DOCUMENT_SIZE_INVALID"):
+                verify(**changes)
+        assert verify() == expected
+    count = len(calls)
+    assert inherited.run(verify) == expected
+    with filing_content.filing_text_parse_scope():
+        assert verify() == expected
+    assert len(calls) == count + 2
+
+
+def test_warm_bodies_do_not_replace_submission_receipt():
+    from nexus.monitoring.filing_content import filing_text_parse_scope, verify_filing_documents
+    from unit.monitoring.test_filing_originals import package
+
+    entry, inventory, raw = source()
+    _, originals = package()
+    submission = originals[ACCESSION + ".txt"]
+    inputs = dict(
+        entry=entry,
+        issuer_cik="0000123456",
+        inventory=(inventory, receipt(inventory, BASE + ACCESSION + "-index.html")),
+        documents={name: originals[name] for name in raw},
+        now=AT,
+    )
+    with filing_text_parse_scope():
+        assert len(verify_filing_documents(**inputs, submission=submission)) == 3
+        wrong = receipt(submission[0], BASE + "other.txt")
+        with pytest.raises(ValueError, match="SEC_MONITOR_ORIGINAL_INVALID"):
+            verify_filing_documents(**inputs, submission=(submission[0], wrong))
+
+
 @pytest.mark.parametrize("form", ["8-K", "8-K/A"])
 def test_exact_filing_retains_both_exhibits_and_never_infers_accounting_revision(form):
     from nexus.monitoring.filing_content import verify_filing_documents

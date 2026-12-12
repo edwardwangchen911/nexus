@@ -12,6 +12,7 @@ from integration.test_sol_native_stage_pg import (
     test_normal_sol_formal_research_reconciles_monitor_plans_once as scenario,
 )
 from integration.test_sol_portfolio_responses_pg import _run_native_portfolio_http
+from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
@@ -127,7 +128,7 @@ async def test_all_qualified_native_roots_reach_persisted_portfolio(
         async with factory() as session:
             assert (
                 await session.scalar(text("SELECT version_num FROM alembic_version"))
-                == "0120_sol_formal_output_binding"
+                == CURRENT_MIGRATION_HEAD
             )
 
     await scenario(

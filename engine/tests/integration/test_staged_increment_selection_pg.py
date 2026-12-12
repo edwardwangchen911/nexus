@@ -21,12 +21,21 @@ async def test_price_only_normal_entry_selects_same_worker_with_original_usage_g
     from integration import test_monitor_increment_pg as price_cases
 
     original = price_cases.ready_trigger
+    normal_cycle = price_cases.normal_cycle
     captured = {}
+
+    async def capture_shared_clock(*args, before_research, **kwargs):
+        async def remember(settings, sessions, authority, manifest, clock):
+            await before_research(settings, sessions, authority, manifest, clock)
+            captured["clock"] = clock
+
+        return await normal_cycle(*args, before_research=remember, **kwargs)
 
     async def prepare(*args, **kwargs):
         result = await original(*args, **kwargs)
-        factory, _, _, _, now = result
-        captured["fixture"] = (factory, None, None, {"clock": [now]}, None, None, None)
+        factory = result[0]
+        # The worker and the simulated database must advance the same clock.
+        captured["fixture"] = (factory, None, None, {"clock": captured["clock"]}, None, None, None)
         install_increment_preparation(monkeypatch)
         return result
 
@@ -41,6 +50,7 @@ async def test_price_only_normal_entry_selects_same_worker_with_original_usage_g
             settings, monkeypatch=monkeypatch, fixture=captured["fixture"], **kwargs
         )
 
+    monkeypatch.setattr(price_cases, "normal_cycle", capture_shared_clock)
     monkeypatch.setattr(price_cases, "ready_trigger", prepare)
     monkeypatch.setattr("nexus.worker.run_agent_worker_once", worker)
     # Original normal CLI, native once-only claim, financial, usage-unknown,
@@ -49,7 +59,12 @@ async def test_price_only_normal_entry_selects_same_worker_with_original_usage_g
         price_cases,
         "test_normal_trigger_admission_is_single_stock_idempotent_and_blocks_competing_entry",
     )
-    await original_case(migrated_database_url, monkeypatch, unknown)
+    await original_case(
+        migrated_database_url,
+        monkeypatch,
+        unknown,
+        downgrade_rejection="MONITOR_EVIDENCE_DOWNGRADE_FORBIDDEN",
+    )
 
 
 @pytest.mark.asyncio

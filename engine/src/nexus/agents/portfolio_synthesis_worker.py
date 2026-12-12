@@ -396,44 +396,50 @@ async def formal_synthesis_job_qualified(
         if expired_recovery and model.platform_profile is not None:
             await require_frozen_sol_sources(session, frozen)
             return True
-        for source in frozen.security_outputs:
-            output = await session.get(
-                AgentResearchOutputRecord, source.research_output_id, populate_existing=True
-            )
-            research = (
-                None
-                if output is None
-                else await session.get(
-                    AgentResearchRunRecord, output.run_id, populate_existing=True
+        from nexus.monitoring.filing_content import filing_text_parse_scope
+        from nexus.paper.manual_request import account_history_evidence_scope
+
+        # Claim, checkpoint and authorization each verify the full set anew.
+        # Share only immutable source material and transaction-local schema reads.
+        with account_history_evidence_scope(session), filing_text_parse_scope():
+            for source in frozen.security_outputs:
+                output = await session.get(
+                    AgentResearchOutputRecord, source.research_output_id, populate_existing=True
                 )
-            )
-            if (
-                output is None
-                or research is None
-                or output.content_hash != source.content_hash
-                or research.model_config_id != model.id
-                or research.model_hash != model.config_hash
-                or research.pricing_version != model.version
-                or research.actor_id != "local-agent-paper-cycle"
-                or research.instrument_id != source.instrument_id
-                or research.decision_time != frozen.decision_time
-                or research.idempotency_key
-                != f"agent-paper:{frozen.cycle_id}:{source.instrument_id}"
-            ):
-                return False
-            action = await load_actionable_research_output(
-                session,
-                run_id=research.id,
-                decision_time=now,
-                allow_safe_no_trade=True,
-                formal_stage_capacity=True,
-            )
-            if (
-                action.output_id != source.research_output_id
-                or action.intent_hash != source.intent_hash
-                or action.evidence_ref_ids != source.evidence_ref_ids
-            ):
-                return False
+                research = (
+                    None
+                    if output is None
+                    else await session.get(
+                        AgentResearchRunRecord, output.run_id, populate_existing=True
+                    )
+                )
+                if (
+                    output is None
+                    or research is None
+                    or output.content_hash != source.content_hash
+                    or research.model_config_id != model.id
+                    or research.model_hash != model.config_hash
+                    or research.pricing_version != model.version
+                    or research.actor_id != "local-agent-paper-cycle"
+                    or research.instrument_id != source.instrument_id
+                    or research.decision_time != frozen.decision_time
+                    or research.idempotency_key
+                    != f"agent-paper:{frozen.cycle_id}:{source.instrument_id}"
+                ):
+                    return False
+                action = await load_actionable_research_output(
+                    session,
+                    run_id=research.id,
+                    decision_time=now,
+                    allow_safe_no_trade=True,
+                    formal_stage_capacity=True,
+                )
+                if (
+                    action.output_id != source.research_output_id
+                    or action.intent_hash != source.intent_hash
+                    or action.evidence_ref_ids != source.evidence_ref_ids
+                ):
+                    return False
     except ValueError:
         return False
     return True
