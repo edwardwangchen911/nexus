@@ -38,3 +38,19 @@ function belowDisplayPrecision(negative: boolean, digits: number): string {
   const threshold = digits === 0 ? "1" : `0.${"0".repeat(digits - 1)}1`;
   return negative ? `(-${threshold}, 0)` : `<${threshold}`;
 }
+
+/** Subtract canonical decimal strings without rounding. */
+export function decimalDifference(left: string, right: string): string {
+  const parts = (value: string) => {
+    const [whole, fraction = ""] = value.split(".");
+    return { whole, fraction };
+  };
+  const a = parts(left); const b = parts(right);
+  const scale = Math.max(a.fraction.length, b.fraction.length);
+  const units = (value: ReturnType<typeof parts>) => BigInt(`${value.whole}${value.fraction.padEnd(scale, "0")}`);
+  const difference = units(a) - units(b);
+  const negative = difference < BigInt(0); const digits = (negative ? -difference : difference).toString().padStart(scale + 1, "0");
+  const whole = scale ? digits.slice(0, -scale) : digits;
+  const fraction = scale ? digits.slice(-scale).replace(/0+$/, "") : "";
+  return `${negative ? "-" : ""}${whole}${fraction ? `.${fraction}` : ""}`;
+}

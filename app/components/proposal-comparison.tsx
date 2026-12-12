@@ -1,5 +1,6 @@
 "use client";
 
+import { decimalDifference } from "../lib/display-decimal";
 import { formatMetric, formatPercent } from "../lib/display-format";
 import { statusLabel, reasonText, reasonLabel } from "../lib/display-labels";
 import { AlertTriangle, Check, FlaskConical, RefreshCw, X } from "lucide-react";
@@ -336,21 +337,6 @@ function sameTargets(left: Proposal, right: Proposal): boolean {
     item.instrument_id === rightValues[index]?.instrument_id
     && decimalDifference(item.target_weight, rightValues[index].target_weight) === "0"
   ));
-}
-
-function decimalDifference(left: string, right: string): string {
-  const parts = (value: string) => {
-    const [whole, fraction = ""] = value.split(".");
-    return { whole, fraction };
-  };
-  const a = parts(left); const b = parts(right);
-  const scale = Math.max(a.fraction.length, b.fraction.length);
-  const units = (value: ReturnType<typeof parts>) => BigInt(`${value.whole}${value.fraction.padEnd(scale, "0")}`);
-  const difference = units(a) - units(b);
-  const negative = difference < BigInt(0); const digits = (negative ? -difference : difference).toString().padStart(scale + 1, "0");
-  const whole = scale ? digits.slice(0, -scale) : digits;
-  const fraction = scale ? digits.slice(-scale).replace(/0+$/, "") : "";
-  return `${negative ? "-" : ""}${whole}${fraction ? `.${fraction}` : ""}`;
 }
 
 function ProposalBadges({ proposal, shadowEligible }: { proposal: Proposal; shadowEligible: boolean }): React.ReactElement {

@@ -137,6 +137,44 @@ describe("decision records", () => {
     render(<DecisionDetailPanel state="ready" detail={value} onRefresh={vi.fn()} />);
     expect(screen.getByRole("table", { name: "确定性目标对照" })).toHaveTextContent("不更新研究有效期");
   });
+  it("compares matching target versions without treating newly included positions as zero", () => {
+    render(<DecisionDetailPanel state="ready" detail={managementDetail} onRefresh={vi.fn()} />);
+    const table = within(screen.getByRole("table", { name: "确定性目标对照" }));
+    expect(table.getByRole("columnheader", { name: "提案变动" })).toBeVisible();
+    expect(table.getByText("持平")).toBeVisible();
+    expect(table.getByText("新增")).toBeVisible();
+    expect(within(table.getByRole("row", { name: /现金/ })).getByText("−5 个百分点")).toBeVisible();
+  });
+  it.each([
+    ["0.250", "0.75", "+5 个百分点", "−5 个百分点"],
+    ["0.200000000001", "0.799999999999", "<0.001 个百分点", "(-0.001, 0) 个百分点"],
+  ])("calculates proposal changes before display rounding for %s", (weight, cash, increase, decrease) => {
+    const value = structuredClone(managementDetail);
+    const proposal = value.proposal!;
+    proposal.targets = [{ ...proposal.targets[0], target_weight: weight, reason_code: "INCREASE" }];
+    proposal.cash_weight = cash;
+    render(<DecisionDetailPanel state="ready" detail={value} onRefresh={vi.fn()} />);
+    const table = within(screen.getByRole("table", { name: "确定性目标对照" }));
+    expect(table.getByText(increase)).toBeVisible();
+    expect(within(table.getByRole("row", { name: /现金/ })).getByText(decrease)).toBeVisible();
+  });
+  it.each([managementId(5), null])("omits changes for a different or absent baseline %s", (baseline) => {
+    const value = structuredClone(managementDetail);
+    value.proposal!.baseline_target_version_id = baseline;
+    render(<DecisionDetailPanel state="ready" detail={value} onRefresh={vi.fn()} />);
+    const table = within(screen.getByRole("table", { name: "确定性目标对照" }));
+    expect(table.queryByRole("columnheader", { name: "提案变动" })).not.toBeInTheDocument();
+    expect(table.getByText("75%")).toBeVisible();
+    expect(table.getByText("80%")).toBeVisible();
+    if (baseline) expect(screen.getByText(/本轮提案基于另一版目标/)).toBeVisible();
+  });
+  it("keeps a missing proposal weight distinct from a zero target", () => {
+    const value = structuredClone(managementDetail);
+    value.proposal!.targets = [value.proposal!.targets[1]];
+    render(<DecisionDetailPanel state="ready" detail={value} onRefresh={vi.fn()} />);
+    const table = within(screen.getByRole("table", { name: "确定性目标对照" }));
+    expect(within(table.getByRole("row", { name: /未提供/ })).getByText("—")).toBeVisible();
+  });
   it("separates blocked proposal, Agent judgment and deterministic target authority", () => {
     render(<DecisionDetailPanel state="ready" detail={managementDetail} onRefresh={vi.fn()} />);
     const conclusion = screen.getByRole("note", { name: "目标生效结论" });
