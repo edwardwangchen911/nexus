@@ -223,7 +223,31 @@ async def test_daily_shared_mixed_source_rechecks_ancestor_pricing_before_each_m
                 binding_rejections.append(run.id)
             raise
 
+    from nexus.agents.paper_context import (
+        read_agent_paper_research_context,
+        verified_paper_context_scope,
+    )
+    from sqlalchemy import text
+
     monkeypatch.setattr(AsyncSession, "scalar", advancing_clock)
+    async with factory.begin() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+
+        async def read_context():
+            return await read_agent_paper_research_context(
+                session,
+                snapshot_id=run.data_snapshot_id,
+                instrument_id=run.instrument_id,
+                as_of=run.decision_time,
+            )
+
+        # Transaction data is frozen. The ancestor's current price window is not.
+        async with verified_paper_context_scope(session):
+            assert await read_context() is not None
+            expired = True
+            assert await read_context() is None
+            expired = False
+
     monkeypatch.setattr(source_qualification, "load_qualified_source", qualified)
     monkeypatch.setattr(admission, "require_increment_binding", checked_binding)
     try:

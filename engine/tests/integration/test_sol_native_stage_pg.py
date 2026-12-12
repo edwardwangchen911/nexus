@@ -1375,6 +1375,10 @@ async def test_normal_sol_formal_research_reconciles_monitor_plans_once(
                 if call.kwargs["run_id"] == qualified.run.id
             ]
             assert read_times == [checked_at]
+        if portfolio_case == "orphan" and after_admission is None and not all_approved:
+            await _assert_formal_source_readback(
+                factory, cycle.account_id, output.id, checked_at, monkeypatch
+            )
         args = research_monitor.parser().parse_args(["reconcile"])
         result = await research_monitor.run(host, args)
         async with factory() as session:
@@ -1734,3 +1738,62 @@ async def test_late_invalid_history_fences_only_the_unsent_formal_sol_stages(
             )
 
     await prepare(migrated_database_url, monkeypatch, after_prepared=after_prepared)
+
+
+async def _assert_formal_source_readback(factory, account_id, output_id, now, monkeypatch):
+    """A warm ownership proof must never grant a terminal or a price check."""
+    from unittest.mock import AsyncMock
+
+    from nexus.agents import platform_native
+    from nexus.agents.paper_context import verified_paper_context_scope
+    from nexus.agents.research_stages import proof
+    from nexus.monitoring import source_qualification
+
+    async with factory.begin() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+
+        async def load():
+            return await source_qualification.load_qualified_source(
+                session, account_id=account_id, output_id=output_id, now=now
+            )
+
+        native = AsyncMock(wraps=platform_native.native_platform_semantics)
+        price = AsyncMock(wraps=source_qualification.frozen_sol_price_valid)
+        with monkeypatch.context() as patch:
+            patch.setattr(platform_native, "native_platform_semantics", native)
+            patch.setattr(source_qualification, "frozen_sol_price_valid", price)
+            async with verified_paper_context_scope(session, reuse_native_semantics=True):
+                first = await load()
+                assert first.run.actor_id == "local-agent-paper-cycle"
+
+                def owner_reads():
+                    return sum(call.args[1] is first.run for call in native.await_args_list)
+
+                initial = owner_reads()
+                assert initial > 0
+                assert (await load()).intent == first.intent
+                assert owner_reads() == initial
+                assert price.await_count == 2
+
+                from nexus.agents.paper_context import _native_semantics_read_slot
+                from nexus.persistence.models.agents import AgentModelConfigRecord
+
+                model = await session.get(AgentModelConfigRecord, first.run.model_config_id)
+                assert _native_semantics_read_slot(session, first.run, model) is not None
+                session.expire(first.run, ["decision_time"])
+                assert _native_semantics_read_slot(session, first.run, model) is None
+                await session.refresh(first.run)
+                with monkeypatch.context() as deny:
+                    deny.setattr(
+                        source_qualification,
+                        "frozen_sol_price_valid",
+                        AsyncMock(return_value=False),
+                    )
+                    with pytest.raises(ValueError, match="^MONITOR_SOURCE_INVALID$"):
+                        await load()
+                with monkeypatch.context() as deny:
+                    deny.setattr(proof, "read_terminal_proof", AsyncMock(return_value=None))
+                    with pytest.raises(ValueError, match="^MONITOR_SOURCE_INVALID$"):
+                        await load()
+            assert (await load()).intent == first.intent
+            assert owner_reads() > initial

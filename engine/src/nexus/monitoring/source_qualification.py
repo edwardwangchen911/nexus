@@ -363,7 +363,14 @@ async def load_qualified_source(
     from nexus.agents.research_stages.proof import read_terminal_proof
 
     model = await session.get(AgentModelConfigRecord, run.model_config_id)
-    native_platform = model is not None and await native_platform_semantics(session, run, model)
+    if isinstance(context, AgentPaperResearchContext):
+        from nexus.agents.capacity_cycle import _verified_native_semantics
+
+        native_platform = model is not None and await _verified_native_semantics(
+            session, run, model
+        )
+    else:
+        native_platform = model is not None and await native_platform_semantics(session, run, model)
     # Formal sources already proved the terminal with this exact cutoff.
     if native_platform and not isinstance(context, AgentPaperResearchContext):
         proof = await read_terminal_proof(session, run_id=run.id, now=now)
