@@ -42,7 +42,11 @@ from nexus.api.dependencies import (
     require_service_actor,
     transactional_session,
 )
-from nexus.api.durable_sec import read_daily_sec_reviews, read_durable_sec_view
+from nexus.api.durable_sec import (
+    read_bound_daily_sec_reviews,
+    read_daily_sec_reviews,
+    read_durable_sec_view,
+)
 from nexus.api.errors import ErrorCode, NexusError
 from nexus.api.monitoring_applicability import read_applicability
 from nexus.api.price_check_windows import read_run_price_windows
@@ -356,6 +360,9 @@ async def get_research_run(
     daily_sec_review_view: Annotated[
         str | None, Header(alias="X-Nexus-Daily-SEC-Review-View")
     ] = None,
+    bound_daily_sec_review_view: Annotated[
+        str | None, Header(alias="X-Nexus-Bound-Daily-SEC-Review-View")
+    ] = None,
     actor: VerifiedServiceActor = Depends(require_service_actor),
     session: AsyncSession = Depends(transactional_session),
 ) -> JSONResponse:
@@ -381,6 +388,9 @@ async def get_research_run(
                 include_daily_monitoring_partition=daily_monitoring_partition_view == "1",
                 include_daily_sec_input_gap=daily_sec_input_view == "1",
                 include_daily_sec_reviews=daily_sec_review_view == "1",
+                include_bound_daily_sec_reviews=(
+                    daily_sec_review_view == "1" and bound_daily_sec_review_view == "1"
+                ),
             ),
             meta=SuccessMetaResponse(request_id=actor.request_id, as_of=run.decision_time),
         ),
@@ -487,6 +497,9 @@ async def get_instrument_research(
     daily_sec_review_view: Annotated[
         str | None, Header(alias="X-Nexus-Daily-SEC-Review-View")
     ] = None,
+    bound_daily_sec_review_view: Annotated[
+        str | None, Header(alias="X-Nexus-Bound-Daily-SEC-Review-View")
+    ] = None,
     actor: VerifiedServiceActor = Depends(require_service_actor),
     session: AsyncSession = Depends(transactional_session),
 ) -> JSONResponse:
@@ -535,6 +548,9 @@ async def get_instrument_research(
                 include_daily_monitoring_partition=daily_monitoring_partition_view == "1",
                 include_daily_sec_input_gap=daily_sec_input_view == "1",
                 include_daily_sec_reviews=daily_sec_review_view == "1",
+                include_bound_daily_sec_reviews=(
+                    daily_sec_review_view == "1" and bound_daily_sec_review_view == "1"
+                ),
             ),
             meta=SuccessMetaResponse(request_id=actor.request_id, as_of=bounded_as_of),
         ),
@@ -591,6 +607,7 @@ async def _hydrate_response(
     include_daily_monitoring_partition: bool = False,
     include_daily_sec_input_gap: bool = False,
     include_daily_sec_reviews: bool = False,
+    include_bound_daily_sec_reviews: bool = False,
 ) -> ResearchRunResponse:
     with (
         identity_parse_scope(),
@@ -687,14 +704,23 @@ async def _hydrate_response(
             if include_daily_sec_reviews and response.intent is not None
             else None
         )
+        bound_sec_proposal = (
+            response.intent.daily_pending_proposal
+            if include_bound_daily_sec_reviews and response.intent is not None
+            else None
+        )
         daily_context = (
             await read_frozen_daily_monitoring_context(
-                session, run, include_sec_reviews=sec_proposal is not None
+                session,
+                run,
+                include_sec_reviews=sec_proposal is not None,
+                include_bound_sec_reviews=bound_sec_proposal is not None,
             )
             if include_daily_monitoring_gap
             or include_daily_monitoring_partition
             or include_daily_sec_input_gap
             or sec_proposal is not None
+            or bound_sec_proposal is not None
             else None
         )
         daily_sec_reviews = None
@@ -713,6 +739,27 @@ async def _hydrate_response(
                 evidence=response.evidence,
                 now=reader.read_at,
             )
+        if (
+            bound_sec_proposal is not None
+            and output is not None
+            and daily_context is not None
+            and daily_context.pending_monitoring_v2 is not None
+        ):
+            bound_sec_reviews = await read_bound_daily_sec_reviews(
+                session,
+                run,
+                output_id=output.id,
+                context=daily_context.pending_monitoring_v2,
+                proposal=bound_sec_proposal,
+                evidence=response.evidence,
+                now=reader.read_at,
+            )
+            if bound_sec_reviews:
+                reviewed = daily_sec_reviews or ()
+                reviewed_ids = {item.event_id for item in reviewed}
+                daily_sec_reviews = reviewed + tuple(
+                    item for item in bound_sec_reviews if item.event_id not in reviewed_ids
+                )
         partition_view = None
         if include_daily_monitoring_partition and daily_context is not None:
             typed_context = daily_context.pending_monitoring_v2

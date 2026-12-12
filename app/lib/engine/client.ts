@@ -56,6 +56,7 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
       headers.set("X-Nexus-Daily-Monitoring-Partition-View", "1");
       headers.set("X-Nexus-Daily-SEC-Input-View", "1");
       headers.set("X-Nexus-Daily-SEC-Review-View", "1");
+      headers.set("X-Nexus-Bound-Daily-SEC-Review-View", "1");
     }
   }
   if (method === "GET" && /^\/internal\/v1\/paper\/management\/cycles\/[^/?]+$/.test(resolved.pathAndQuery)) {

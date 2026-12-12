@@ -224,3 +224,32 @@ def test_frozen_daily_gap_requires_the_new_readback_header() -> None:
     )
     sec = json.loads(research._research_wire(payload, "1", include_daily_sec_input_gap=True).body)
     assert sec["data"]["daily_sec_input_gap"] == sec_gap.model_dump(mode="json")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_instrument", [False, True])
+@pytest.mark.parametrize(
+    ("daily", "bound", "requested"),
+    [(None, "1", False), ("1", None, False), ("1", "0", False), ("1", "1", True)],
+)
+async def test_bound_sec_reviews_require_both_read_headers(
+    monkeypatch, by_instrument, daily, bound, requested
+):
+    at = datetime(2026, 12, 1, 15, 1, tzinfo=UTC)
+    run = SimpleNamespace(id=uuid4(), decision_time=at, actor_id="research-test")
+    session = SimpleNamespace(get=AsyncMock(return_value=run), scalar=AsyncMock(return_value=run))
+    hydrate = AsyncMock(return_value=ResearchRunResponse.model_construct(daily_sec_reviews=None))
+    monkeypatch.setattr(research, "_latest_output", AsyncMock(return_value=None))
+    monkeypatch.setattr(research, "_hydrate_response", hydrate)
+    options = {
+        "actor": research.VerifiedServiceActor("research-test", uuid4(), "test"),
+        "session": session,
+        "daily_sec_review_view": daily,
+        "bound_daily_sec_review_view": bound,
+    }
+    if by_instrument:
+        response = await research.get_instrument_research(uuid4(), at, **options)
+    else:
+        response = await research.get_research_run(run.id, **options)
+    assert hydrate.await_args.kwargs["include_bound_daily_sec_reviews"] is requested
+    assert ("daily_sec_reviews" in json.loads(response.body)["data"]) is (daily == "1")
