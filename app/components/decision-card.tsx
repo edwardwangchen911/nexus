@@ -3,7 +3,7 @@
 import { formatDisplayTime } from "../lib/display-format";
 
 import { formatMetric } from "../lib/display-format";
-import { statusLabel, reasonLabel, reasonText, operatorLabel, signalLabel } from "../lib/display-labels";
+import { statusLabel, reasonLabel, reasonText, operatorLabel, signalLabel, voteLabels } from "../lib/display-labels";
 import { FileSearch, ShieldAlert } from "lucide-react";
 import { useRef, useState } from "react";
 
@@ -23,10 +23,12 @@ const stanceLabels = {
   watch: "仅观察",
 } as const;
 
-const voteLabels = { support: "支持", oppose: "反对", abstain: "弃权" } as const;
 const stageLabels = { research: "研究", critique: "反证", synthesis: "综合" } as const;
 
-export function DecisionCard({ research }: { research: Research }): React.ReactElement {
+export function DecisionCard({ research, marketStateRef }: {
+  research: Research;
+  marketStateRef?: React.Ref<HTMLElement>;
+}): React.ReactElement {
   const [selected, setSelected] = useState<{ evidence: Evidence; excerpt: string | null } | null>(null);
   const openerRef = useRef<HTMLButtonElement>(null);
   const intent = research.intent;
@@ -117,7 +119,9 @@ export function DecisionCard({ research }: { research: Research }): React.ReactE
               <summary>{stageLabels[stage.stage]} · {({ complete: "已保存完整输出", partial: "仅保存部分输出", unavailable: "未保存有效输出" } as const)[stage.status]}</summary>
               {stage.status !== "unavailable" ? <p>已保存输入 / 输出 tokens：{stage.input_tokens} / {stage.output_tokens}</p> : null}
               {stage.input_hash ? <details><summary>本阶段输入摘要</summary><p>请求与输出格式版本：<code>{stage.input_hash}</code></p><p>同源输入：<code>{stage.frozen_inputs_hash}</code></p></details> : <p>未留存本阶段提交输入摘要。</p>}
-              {stage.roles.map((role) => <section key={role.role} aria-label={`${roleLabel(role.role)}阶段论点`}>
+              {stage.roles.map((role) => <section key={role.role} aria-label={`${roleLabel(role.role)}阶段论点`}
+                ref={stage.stage === "research" && role.role === "market_state" ? marketStateRef : undefined}
+                tabIndex={stage.stage === "research" && role.role === "market_state" ? -1 : undefined}>
                 <h4>{roleLabel(role.role)}</h4>
                 {role.reviewed_claim_ids.length ? <p>回应论点：{role.reviewed_claim_ids.map((id) => {
                   const [reviewedRole, index] = id.split(":");

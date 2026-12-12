@@ -1,5 +1,7 @@
 import { qualityReasonLabel } from "./market-evidence-labels";
 
+export const voteLabels = { support: "支持", oppose: "反对", abstain: "弃权" } as const;
+
 const statuses: Record<string, string> = {
   offline_ready: "离线准备完成", read_only_activated: "只读访问已激活", simulation_write_activated: "模拟交易已激活",
   external_activation_blocked: "外部连接未激活", externally_activated: "外部连接已激活",
