@@ -33,6 +33,20 @@ func (f *nexusFixtureAPNs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	var payload struct {
+		APS struct {
+			Alert   struct{ Title, Body string }
+			Mutable int `json:"mutable-content"`
+		}
+		Ciphertext, IV string
+	}
+	if json.NewDecoder(r.Body).Decode(&payload) != nil ||
+		payload.APS.Mutable != 1 || payload.APS.Alert.Title != "加密通知" ||
+		payload.APS.Alert.Body != "请检查 Bark 加密设置" ||
+		payload.Ciphertext == "" || len(payload.IV) != 16 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
 	f.mu.Lock()
 	f.counts[name]++
 	f.mu.Unlock()
