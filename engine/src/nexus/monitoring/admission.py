@@ -407,6 +407,13 @@ async def _admit_trigger(
         )
     ):
         raise ValueError("MONITOR_SOURCE_INVALID")
+    # The price plan can remain active after its parent research has expired.
+    parent_intent = ResearchIntent.model_validate(output.intent)
+    if (
+        parent_intent.decision_time != parent.decision_time
+        or not parent.decision_time <= now <= parent_intent.valid_until
+    ):
+        raise ValueError("MONITOR_SOURCE_INVALID")
     from nexus.monitoring.single_monitor_limit import require_single_monitor_increment_unused
 
     await require_single_monitor_increment_unused(session, parent_run_id=parent.id)
@@ -432,7 +439,7 @@ async def _admit_trigger(
         parent_run_id=parent.id,
         parent_output_id=output.id,
         parent_output_hash=output.content_hash,
-        parent_intent=ResearchIntent.model_validate(output.intent),
+        parent_intent=parent_intent,
         plan_id=plan.id,
         plan_generation=plan.generation,
         decision_time=now,

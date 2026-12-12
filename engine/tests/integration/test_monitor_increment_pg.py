@@ -116,6 +116,87 @@ async def ready_trigger(database_url, monkeypatch, *, monitoring_lifetime_days=N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [True, False], ids=["expired", "at-expiry"])
+async def test_price_increment_respects_parent_expiry(migrated_database_url, monkeypatch, expired):
+    from helpers.database_clock import is_fixture_clock_read
+    from helpers.durable_session_inputs import (
+        append_prior_session_daily,
+        append_session_fresh_inputs,
+        candidate_input_boundary,
+    )
+    from integration.test_monitor_session_budget_pg import workload_counts
+    from nexus.ops.research_monitor import parser, run
+    from nexus.persistence.models.monitoring import MonitorPlan
+    from nexus.strategy.intents import ResearchIntent
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    factory, settings, trigger, parent, _ = await ready_trigger(
+        migrated_database_url, monkeypatch, monitoring_lifetime_days=9
+    )
+    assert trigger.batch_id is None
+    async with factory.begin() as session:
+        plan = await session.scalar(
+            select(MonitorPlan).where(MonitorPlan.source_run_id == parent.id)
+        )
+        output = await session.get(AgentResearchOutputRecord, plan.source_output_id)
+        expiry = ResearchIntent.model_validate(output.intent).valid_until
+        assert expiry == parent.decision_time + timedelta(days=7)
+        now = expiry + timedelta(microseconds=int(expired))
+        assert plan.kind == "price" and plan.effective_at < now < plan.valid_until
+        for offset in (-3, -2, -1, 0, 3):
+            day = expiry + timedelta(days=offset)
+            session.add(
+                ExchangeCalendarSessionRecord(
+                    calendar_authority_id=CALENDAR_ID,
+                    session=day.date(),
+                    decision_at=day.replace(hour=21),
+                    market_open_at=day.replace(hour=13, minute=30),
+                    market_close_at=day.replace(hour=20),
+                )
+            )
+    await _set_test_insert_clock(factory, now)
+    await append_prior_session_daily(
+        factory, monkeypatch, parent.instrument_id, now.date() - timedelta(days=1)
+    )
+    await append_session_fresh_inputs(
+        factory, parent.instrument_id, now, decision_session=now.date()
+    )
+    inputs = await candidate_input_boundary(
+        factory, settings, parent.instrument_id, now, CALENDAR_ID
+    )
+    assert inputs["same_quote"], inputs
+    scalar = AsyncSession.scalar
+
+    async def fixed_clock(self, statement, *args, **kwargs):
+        if is_fixture_clock_read(statement):
+            return now
+        return await scalar(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "scalar", fixed_clock)
+    args = parser().parse_args(
+        ["admit", "--trigger-id", str(trigger.id), "--calendar-authority-id", str(CALENDAR_ID)]
+    )
+    before = await workload_counts(factory)
+    result = await run(settings, args)
+    assert result["execution_locked"] is True
+    assert result["model_requests"] == result["provider_requests"] == 0
+    if expired:
+        assert result["status"] == "blocked", result
+        assert result["error_code"] == "MONITOR_SOURCE_INVALID", result
+        assert await workload_counts(factory) == before
+        async with factory() as session:
+            saved = await session.get(MonitorTrigger, trigger.id)
+            assert saved.outbox_id == trigger.outbox_id
+            assert saved.status == "blocked" and saved.research_run_id is None
+    else:
+        assert result["status"] == "admitted", result
+        # Crossing expiry must not break idempotent readback of an existing job.
+        now += timedelta(microseconds=1)
+        assert await run(settings, args) == result
+    await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("unknown", [False, True], ids=["settled", "unknown"])
 async def test_normal_trigger_admission_is_single_stock_idempotent_and_blocks_competing_entry(
     migrated_database_url,
