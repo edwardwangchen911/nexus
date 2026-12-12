@@ -43,7 +43,12 @@ async def test_pulse_reports_failed_phase_without_advancing(
     )
     activation = Mock(side_effect=[None, error if phase == "activation" else None])
     runtime = AsyncMock(side_effect=[settings, error if phase == "configuration" else settings])
-    heartbeat = AsyncMock(side_effect=error if phase == "heartbeat" else None)
+
+    async def fail_heartbeat(_settings, **_kwargs):
+        with agent_paper_loop.heartbeat_phase(agent_paper_loop.HeartbeatPhase.WRITE):
+            raise error
+
+    heartbeat = AsyncMock(side_effect=fail_heartbeat if phase == "heartbeat" else None)
     coordinator = SimpleNamespace(kick=Mock(), close=AsyncMock())
     monkeypatch.setattr("nexus.ops.research_monitor.load_host_settings", runtime)
     monkeypatch.setattr(agent_paper_loop, "heartbeat_agent_paper_loop", heartbeat)
@@ -91,6 +96,11 @@ async def test_pulse_reports_failed_phase_without_advancing(
     assert report["event"] == "agent_paper.monitor_only.pulse_failed"
     assert report["phase"] == phase and report["code"] == code
     assert report["phase_elapsed_ms"] >= 0
+    if phase == "heartbeat":
+        assert report["heartbeat_phase"] == "heartbeat_write"
+        assert report["heartbeat_phase_elapsed_ms"] >= 0
+    else:
+        assert "heartbeat_phase" not in report
     assert "private" not in output
     assert heartbeat.await_count == int(phase == "heartbeat")
     coordinator.kick.assert_not_called()
