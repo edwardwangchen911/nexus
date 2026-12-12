@@ -19,8 +19,7 @@ from nexus.agents.models import ResearchRequest
 from nexus.agents.persistence import admit_research_run, select_authoritative_snapshot
 from nexus.agents.snapshots import prepare_research_snapshot
 from nexus.api.research_inputs import read_research_inputs
-from nexus.ops import agent_paper_loop
-from nexus.ops.openai_local import prepare_database
+from nexus.ops import agent_paper_loop, openai_local
 from nexus.paper.candidate_batch import CandidateInstrumentIdentity
 from nexus.persistence.models.agents import AgentDataSnapshotEvidenceRecord
 from nexus.persistence.models.backtest import (
@@ -38,7 +37,22 @@ from .test_current_price_trends import INSTRUMENT, setup_trends
 
 async def setup_frozen_trends(url, directory, monkeypatch, *, has_base=True):
     settings, factory, store, _, archive = await setup_trends(url, directory, monkeypatch)
-    await prepare_database(settings)
+    # Register a separate test model for the two admissions. Keep the original
+    # budget and rates without extending the validity of official price evidence.
+    registered_at = datetime.now(UTC)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            openai_local,
+            "_CONFIG",
+            openai_local._CONFIG
+            | {
+                "model_id": "synthetic-trend-readback",
+                "version": "synthetic-trend-readback-v1",
+                "pricing_available_at": registered_at.isoformat(),
+                "pricing_expires_at": (registered_at + timedelta(days=1)).isoformat(),
+            },
+        )
+        await openai_local.prepare_database(settings)
     async with factory.begin() as session:
         if has_base:
             await seed_filing(session, instrument_id=INSTRUMENT, seed_instrument=False)
@@ -134,6 +148,9 @@ async def test_normal_archive_reaches_exact_frozen_api_without_display_writes(
             for index, path in enumerate(paths):
                 response = await client.get(path, headers=headers("GET", path))
                 assert response.status_code == 200
+                if index == 0:
+                    assert response.json()["data"]["eligible"] is True
+                    assert response.json()["data"]["data_snapshot_id"] == str(frozen.id)
                 inputs = response.json()["data"]["inputs"]
                 assert len(inputs["filings"]) == 1
                 assert inputs["current_price_trends"] == (
@@ -183,7 +200,7 @@ async def test_agent_paper_preparation_binds_existing_trend_without_recollecting
     settings, factory, store, _, archive = await setup_trends(
         migrated_database_url, tmp_path / "archive", monkeypatch
     )
-    await prepare_database(settings)
+    await openai_local.prepare_database(settings)
     async with factory.begin() as session:
         await seed_filing(session, instrument_id=INSTRUMENT, seed_instrument=False)
         old = await prepare_research_snapshot(session, INSTRUMENT, as_of=datetime.now(UTC))
