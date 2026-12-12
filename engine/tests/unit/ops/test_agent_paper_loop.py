@@ -939,6 +939,78 @@ def test_foreground_loop_logs_safe_heartbeat_failure_kind(
     assert "private-" not in captured.err
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "database_transaction",
+        "account_lock",
+        "hold_validation",
+        "heartbeat_write",
+        "database_cleanup",
+    ],
+)
+async def test_foreground_loop_preserves_heartbeat_phase_across_timeout(monkeypatch, capsys, phase):
+    from unittest.mock import AsyncMock, MagicMock, Mock
+
+    from nexus.paper import host_probe_state
+
+    async def timeout(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    settings = loop.EngineSettings(database_url="postgresql+asyncpg://localhost/offline")
+    worker = f"agent-paper-loop-{UUID(int=1)}"
+    account = UUID(int=2)
+    hold = SimpleNamespace(
+        worker=worker, consecutive=1, version=loop.AGENT_PAPER_LOOP_PROCESS_VERSION
+    )
+    engine = SimpleNamespace(dispose=AsyncMock())
+    transaction = MagicMock()
+    session = transaction.__aenter__.return_value
+    session.execute = AsyncMock()
+    latest = AsyncMock(return_value=hold)
+    write = AsyncMock()
+    {
+        "database_transaction": transaction.__aenter__,
+        "account_lock": session.execute,
+        "hold_validation": latest,
+        "heartbeat_write": write,
+        "database_cleanup": engine.dispose,
+    }[phase].side_effect = timeout
+    monkeypatch.setattr(loop, "create_async_engine", Mock(return_value=engine))
+    monkeypatch.setattr(
+        loop, "async_sessionmaker", lambda *a, **kw: SimpleNamespace(begin=lambda: transaction)
+    )
+    monkeypatch.setattr(host_probe_state, "latest_probe_state", latest)
+    monkeypatch.setattr(loop, "upsert_worker_heartbeat", write)
+
+    async def heartbeat(seen_at):
+        async with asyncio.timeout_at(asyncio.get_running_loop().time()):
+            await loop.heartbeat_agent_paper_loop(
+                settings,
+                worker_id=worker,
+                account_id=account,
+                started_at=NOW,
+                seen_at=seen_at,
+                expected_hold=hold,
+            )
+
+    result = await loop.run_foreground_loop(
+        inspect=AsyncMock(side_effect=AssertionError("no inspection")),
+        execute=AsyncMock(side_effect=AssertionError("no dispatch")),
+        sleep=asyncio.sleep,
+        heartbeat=heartbeat,
+        clock=lambda: NOW,
+    )
+    assert result is A.STOP_RESULT_UNKNOWN
+    report = json.loads(capsys.readouterr().err)
+    assert report["failure_kind"] == "timeout"
+    assert report["heartbeat_phase"] == phase
+    assert report["heartbeat_phase_elapsed_ms"] >= 0
+    assert write.await_count == int(phase in {"heartbeat_write", "database_cleanup"})
+    engine.dispose.assert_awaited_once()
+
+
 @pytest.mark.parametrize(
     ("failure", "expected_kind"),
     (
