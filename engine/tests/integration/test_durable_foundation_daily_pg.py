@@ -847,6 +847,21 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 target.data_snapshot_id,
             )
             paper = snapshot.payload["agent_paper_context"]
+            quote = paper["decision_quote"]
+            midpoint = (Decimal(quote["bid"]) + Decimal(quote["ask"])) / 2
+            price_view = {
+                "version": "schwab_l1_review_v1",
+                "currency": "USD",
+                "price_basis": "unadjusted_bid_ask_midpoint",
+                "midpoint": format(midpoint, "f"),
+            }
+            assert "price_review_basis" not in paper
+            assert snapshot.payload["price_review_basis"] == {
+                **price_view,
+                "context_hash": sha256(
+                    json.dumps(paper, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest(),
+            }
             if second_event is not None:
                 review_target = snapshot.payload["disclosure_review_target"]
                 assert review_target == {
@@ -957,6 +972,13 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
         def model_response(body, payload):
             has_event = payload.get("durable_sec_pending_context_hash") is not None
             if has_event:
+                assert (
+                    payload["frozen_inputs"]["security_snapshot"]["price_review_basis"]
+                    == price_view
+                )
+                assert ("price_review_basis" in payload["instructions"]) == (
+                    payload["stage"] == "research"
+                )
                 seen.append(payload["stage"])
                 if second_event is not None:
                     assert (

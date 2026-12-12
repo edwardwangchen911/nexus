@@ -1,8 +1,8 @@
 """Install only an original, audited, fully settled research proposal; no model I/O."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from decimal import Decimal, InvalidOperation, localcontext
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
 from sqlalchemy import select
@@ -13,7 +13,13 @@ from nexus.audit.service import append_audit_event
 from nexus.domain.time import require_utc
 from nexus.monitoring.context import MonitorResearchContext
 from nexus.monitoring.contracts import PriceMonitoringProposal, PriceReviewCondition
-from nexus.monitoring.evaluation import EpisodeState, Result, advance_episode, compile_proposal
+from nexus.monitoring.evaluation import (
+    EpisodeState,
+    Result,
+    advance_episode,
+    compile_proposal,
+    frozen_quote_midpoint,
+)
 from nexus.monitoring.independent_context import IndependentMonitorContext
 from nexus.monitoring.mixed_context import MixedMonitorContext
 from nexus.monitoring.source_qualification import load_qualified_source
@@ -63,26 +69,12 @@ def consumed_baseline(
 
     if isinstance(context, IndependentMonitorContext):
         return "unknown"
-    quote = context.decision_quote
+    midpoint = frozen_quote_midpoint(
+        context.decision_quote, context.decision_time, max_age_seconds=condition.max_age_seconds
+    )
+    if midpoint is None:
+        return "unknown"
     try:
-        observed = require_utc(quote.observed_at)
-        available = require_utc(quote.available_at)
-        received = require_utc(quote.received_at)
-        decision = require_utc(context.decision_time)
-        if quote.bid is None or quote.ask is None:
-            return "unknown"
-        bid, ask = Decimal(quote.bid), Decimal(quote.ask)
-        if (
-            not observed <= available <= received <= decision
-            or decision - observed > timedelta(seconds=condition.max_age_seconds)
-            or not bid.is_finite()
-            or not ask.is_finite()
-            or not Decimal(0) < bid <= ask
-        ):
-            return "unknown"
-        with localcontext() as arithmetic:
-            arithmetic.prec = 50
-            midpoint = (bid + ask) / Decimal(2)
         matched = (
             midpoint >= Decimal(condition.threshold)
             if condition.operator == "gte"

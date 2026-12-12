@@ -2,8 +2,8 @@
 
 from collections.abc import Mapping
 from datetime import datetime, timedelta
-from decimal import Decimal, localcontext
-from typing import Literal
+from decimal import Decimal, InvalidOperation, localcontext
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from pydantic import Field
@@ -17,6 +17,9 @@ from nexus.monitoring.contracts import (
     PriceObservation,
     PriceReviewCondition,
 )
+
+if TYPE_CHECKING:
+    from nexus.agents.paper_context import AgentPaperDecisionQuote
 
 Result = Literal["true", "false", "unknown"]
 Cause = Literal["initial_match", "crossed"]
@@ -34,6 +37,36 @@ class EpisodeState(MonitoringModel):
     sequence: int = Field(default=0, ge=0)
     latched: bool = False
     observed_false: bool = False
+
+
+def frozen_quote_midpoint(
+    quote: "AgentPaperDecisionQuote | PriceObservation",
+    decision_time: datetime,
+    *,
+    max_age_seconds: int,
+) -> Decimal | None:
+    """Use the same cutoff and precision for the review reference and the initial latch."""
+    try:
+        observed = require_utc(quote.observed_at)
+        available = require_utc(quote.available_at)
+        received = require_utc(quote.received_at)
+        decision = require_utc(decision_time)
+        if quote.bid is None or quote.ask is None:
+            return None
+        bid, ask = Decimal(quote.bid), Decimal(quote.ask)
+        if (
+            not observed <= available <= received <= decision
+            or decision - observed > timedelta(seconds=max_age_seconds)
+            or not bid.is_finite()
+            or not ask.is_finite()
+            or not Decimal(0) < bid <= ask
+        ):
+            return None
+        with localcontext() as arithmetic:
+            arithmetic.prec = 50
+            return (bid + ask) / Decimal(2)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
 
 
 def evaluate_price(

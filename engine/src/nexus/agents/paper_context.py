@@ -29,6 +29,7 @@ from sqlalchemy.orm import SessionTransaction
 
 from nexus.agents.execution_authority import MAX_FROZEN_EVIDENCE
 from nexus.backtest.universe import universe_definition_parse_scope
+from nexus.monitoring.contracts import PRICE_REVIEW_BASIS, PRICE_REVIEW_VERSION
 from nexus.monitoring.daily_context import DailyMonitorContext, DailyMonitorGap
 from nexus.monitoring.daily_v2_context import DailyEventContext, DailyEventGap
 from nexus.monitoring.disclosure_context import (
@@ -39,6 +40,8 @@ from nexus.monitoring.disclosure_context import (
     validate_disclosure_baseline,
 )
 from nexus.monitoring.durable_sec_daily import DurableSecPendingContext, DurableSecPendingGap
+from nexus.monitoring.evaluation import frozen_quote_midpoint
+from nexus.monitoring.observations import read_latest_price
 from nexus.paper.agent_cycle_models import CandidateManifestEntry
 from nexus.persistence.models.agents import (
     AgentDataSnapshotEvidenceRecord,
@@ -187,6 +190,67 @@ def _content(context: AgentPaperResearchContext) -> bytes:
     ).encode()
 
 
+def _price_review_view(context: AgentPaperResearchContext) -> dict[str, str] | None:
+    """Express the frozen decision quote on the existing review basis, without a threshold."""
+    midpoint = frozen_quote_midpoint(
+        context.decision_quote, context.decision_time, max_age_seconds=60
+    )
+    if midpoint is None:
+        return None
+    return {
+        "version": PRICE_REVIEW_VERSION,
+        "currency": "USD",
+        "price_basis": "unadjusted_bid_ask_midpoint",
+        "midpoint": format(midpoint, "f"),
+    }
+
+
+def frozen_price_review_basis(
+    context: AgentPaperResearchContext, context_hash: str, stored: object
+) -> dict[str, str] | None:
+    """Never enrich historical snapshots from today's instrument or quote records."""
+    if not isinstance(stored, dict) or stored.get("context_hash") != context_hash:
+        return None
+    view = _price_review_view(context)
+    if view is None or stored != {**view, "context_hash": context_hash}:
+        return None
+    return view
+
+
+async def _verified_price_review_basis(
+    session: AsyncSession, context: AgentPaperResearchContext, candidate: CandidateManifestEntry
+) -> dict[str, str] | None:
+    view = _price_review_view(context)
+    if view is None:
+        return None
+    try:
+        observation = await read_latest_price(
+            session, instrument_id=candidate.instrument_id, now=context.decision_time
+        )
+    except ValidationError:
+        return None
+    quote = context.decision_quote
+    if (
+        observation is None
+        or observation.instrument_id != context.instrument_id
+        or observation.quote_id != candidate.decision_quote_id
+        or observation.artifact_id != candidate.decision_artifact_id
+        or observation.currency != view["currency"]
+        or observation.price_basis != view["price_basis"]
+        or observation.source != quote.source
+        or observation.feed != quote.feed
+        or observation.delivery_mode != quote.delivery_mode
+        or observation.evidence_status != "verified"
+        or observation.observed_at != quote.observed_at
+        or observation.available_at != quote.available_at
+        or observation.received_at != quote.received_at
+        or observation.bid != Decimal(quote.bid)
+        or observation.ask != Decimal(quote.ask)
+    ):
+        return None
+    return view
+
+
 async def prepare_agent_paper_research_snapshot(
     session: AsyncSession,
     *,
@@ -194,6 +258,7 @@ async def prepare_agent_paper_research_snapshot(
     decision_time: datetime,
     candidate: CandidateManifestEntry,
     projection: PaperPortfolioProjection,
+    price_review_scope: bool = False,
     disclosure_scope: bool = False,
     disclosure_review_target: DisclosureReviewTarget | None = None,
     omit_monitor_event_bundle: bool = False,
@@ -386,11 +451,21 @@ async def prepare_agent_paper_research_snapshot(
         **{
             key: value
             for key, value in base.payload.items()
-            if key not in {"portfolio_context", "agent_paper_context", DISCLOSURE_REVIEW_TARGET}
+            if key
+            not in {
+                "portfolio_context",
+                "agent_paper_context",
+                DISCLOSURE_REVIEW_TARGET,
+                PRICE_REVIEW_BASIS,
+            }
         },
         "evidence_ids": [str(item.evidence_ref_id) for item in base_evidence],
         "agent_paper_context": context.model_dump(mode="json"),
     }
+    if price_review_scope:
+        basis = await _verified_price_review_basis(session, context, candidate)
+        if basis is not None:
+            payload[PRICE_REVIEW_BASIS] = {**basis, "context_hash": digest}
     if (
         disclosure is not None
         and disclosure.ready
