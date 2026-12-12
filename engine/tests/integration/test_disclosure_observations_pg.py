@@ -1,7 +1,7 @@
 """Exact SEC observation evidence; normal research and index imports use only local fixtures."""
 
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 from uuid import UUID
 
@@ -117,23 +117,45 @@ async def test_exact_disclosure_observation(migrated_database_url, monkeypatch, 
 
 @pytest.mark.asyncio
 async def test_exact_baseline_and_no_source_fallback(migrated_database_url, monkeypatch, tmp_path):
+    from time import monotonic
+
+    from nexus.persistence.models.agents import AgentResearchOutputRecord
+
+    # Only the fixture's initial clock anchor moves. Setup takes five extra
+    # seconds; subsequent worker ticks still advance at their normal rate.
+    initial_offset = iter((-5.0,))
+    monkeypatch.setattr(
+        "integration.test_candidate_multistock_path.monotonic",
+        lambda: monotonic() + next(initial_offset, 0.0),
+    )
     factory, settings, store, captured, plan = await reader_source(
         migrated_database_url, monkeypatch, tmp_path
     )
+    before_at = plan.effective_at
     async with factory() as session:
         session.info["sec_exhibit_store"] = store
-        before = await read_disclosure_observation(
-            session, plan=plan, now=AT + timedelta(seconds=4)
-        )
-    current = await append_capture(settings, store, captured, factory, tmp_path, "current")
+        output = await session.get(AgentResearchOutputRecord, plan.source_output_id)
+        premature = AT + timedelta(seconds=4)
+        assert premature < output.created_at <= before_at
+        with pytest.raises(ValueError, match="MONITOR_DISCLOSURE_PLAN_INVALID"):
+            await read_disclosure_observation(session, plan=plan, now=premature)
+        before = await read_disclosure_observation(session, plan=plan, now=before_at)
+        assert before.current_snapshot_id == plan.baseline_snapshot_id and before.result == "false"
+    current = await append_capture(
+        settings,
+        store,
+        captured,
+        factory,
+        tmp_path,
+        "current",
+        imported_at=before_at + timedelta(seconds=1),
+    )
     async with factory() as session:
         session.info["sec_exhibit_store"] = store
         # A later capture in the same bucket stays invisible to the older cutoff.
-        assert (
-            await read_disclosure_observation(session, plan=plan, now=AT + timedelta(seconds=4))
-            == before
-        )
-        now = max(captured["clock"][0] + timedelta(seconds=1), AT + timedelta(seconds=10))
+        assert await read_disclosure_observation(session, plan=plan, now=before_at) == before
+        now = datetime.fromisoformat(current["available_at"])
+        assert now > before_at
         observed = await read_disclosure_observation(session, plan=plan, now=now)
         assert observed.result == "true" and observed.current_snapshot_id == UUID(
             current["snapshot_id"]
@@ -154,7 +176,9 @@ async def test_exact_baseline_and_no_source_fallback(migrated_database_url, monk
     )
     async with factory() as session:
         session.info["sec_exhibit_store"] = store
-        again = await read_disclosure_observation(session, plan=plan, now=now)
+        again = await read_disclosure_observation(
+            session, plan=plan, now=datetime.fromisoformat(repeated["available_at"])
+        )
         assert again.current_snapshot_id == UUID(repeated["snapshot_id"])
         assert again.current_snapshot_id != observed.current_snapshot_id
         assert again.added == observed.added
