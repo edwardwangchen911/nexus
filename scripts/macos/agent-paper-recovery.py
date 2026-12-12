@@ -40,11 +40,23 @@ _READINESS_CODES = frozenset(
         "SINGLE_SOL_SERVICE_SCOPE_MISMATCH",
     }
 )
-_READINESS_STAGES = frozenset(
+_RESEARCH_CHECK_STAGES = frozenset(
+    {
+        "configuration",
+        "host_lock",
+        "monitor_origin",
+        "clean_stop_proof",
+        "bark_isolation",
+        "research_processes",
+        "monitor_replacement",
+        "recovery_readiness",
+        "clean_stop_recheck",
+    }
+)
+_READINESS_STAGES = _RESEARCH_CHECK_STAGES | frozenset(
     {
         "account_occupancy",
         "account_scope",
-        "configuration",
         "daily_budget_scope",
         "database_clock",
         "database_close",
@@ -57,6 +69,13 @@ _READINESS_STAGES = frozenset(
     }
 )
 _READINESS_DETAIL_CODES = _READINESS_CODES | {
+    "HOST_SNAPSHOT_UNCONFIRMED",
+    "HOST_MAPPING_UNCONFIRMED",
+    "HOST_SIGNATURE_UNCONFIRMED",
+    "HOST_IDENTITY_UNCONFIRMED",
+    "HOST_CHANGED_DURING_CHECK",
+    "CONTAINER_LIST_UNCONFIRMED",
+    "CONTAINER_PROCESSES_UNCONFIRMED",
     "RECOVERY_CHECK_DEADLINE_EXCEEDED",
     "RECOVERY_DB_LOCK_UNAVAILABLE",
     "RECOVERY_DEPENDENCY_TIMEOUT",
@@ -91,14 +110,43 @@ _HEALTH_DIAGNOSTIC_CODES = frozenset(_HEARTBEAT_STATUS_CODES.values()) | {
 }
 
 
+class StartInspectionFailed(ValueError):
+    """The child did not deliver a usable reply. Never forward its output or command."""
+
+    def __init__(self, inspection, error):
+        super().__init__(
+            "AGENT_PAPER_RECOVERY_INSPECTION_FAILED"
+            if inspection == "initial"
+            else "AGENT_PAPER_SERVICE_START_FAILED"
+        )
+        self.diagnostic = {"check": "engine_inspection", "inspection": inspection}
+        if isinstance(error, subprocess.TimeoutExpired):
+            self.diagnostic["safe_code"] = "RECOVERY_ENGINE_TIMEOUT"
+            # TimeoutExpired can carry partial bytes even when text=True.
+            progress = error.stderr or ""
+            if isinstance(progress, bytes):
+                progress = progress.decode("utf-8", errors="replace")
+            for line in reversed(progress.splitlines()):
+                marker, _, stage = line.partition("=")
+                if marker == "nexus-readiness-stage" and stage in _RESEARCH_CHECK_STAGES:
+                    self.diagnostic["last_stage"] = stage
+                    break
+        elif isinstance(error, ValueError):
+            self.diagnostic["safe_code"] = "RECOVERY_ENGINE_REPLY_INVALID"
+        else:
+            self.diagnostic["safe_code"] = "RECOVERY_ENGINE_UNAVAILABLE"
+
+
 class StartDependencyBlocked(ValueError):
     """Preserve the fixed readiness rejection without exposing the raw engine reply."""
 
-    def __init__(self, check, result):
+    def __init__(self, check, result, *, inspection=None):
         super().__init__("AGENT_PAPER_RECOVERY_DEPENDENCY_BLOCKED")
         self.diagnostic = {"check": check}
         if check != "engine_readiness":
             return
+        if inspection in ("initial", "recheck"):
+            self.diagnostic["inspection"] = inspection
         codes = result.get("blocking_codes")
         if isinstance(codes, list):
             self.diagnostic["blocking_codes"] = list(
@@ -291,6 +339,7 @@ def engine_check(service, root, env_file, argument):
             service._runtime_executable(),
             str(root / ".venv/bin/nexus-engine-agent-paper-loop"),
             argument,
+            *(["--report-readiness-stage"] if argument == "--service-research-only-check" else []),
             *service._engine_arguments(root, env_file),
         ],
         cwd=root,
@@ -607,9 +656,16 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
         check_argument = (
             "--service-research-only-check" if research_only else "--service-recovery-check"
         )
-        checked = engine_check(service, root, env_file, check_argument)
+        try:
+            checked = engine_check(service, root, env_file, check_argument)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if research_only and not report:
+                raise StartInspectionFailed("initial", error) from None
+            raise
         if not _ready_for_start(checked, research_only=research_only):
-            raise StartDependencyBlocked("engine_readiness", checked)
+            raise StartDependencyBlocked(
+                "engine_readiness", checked, inspection="initial" if research_only else None
+            )
         if not clean_monitor_readiness(previous, clean_stop, checked, research_only=research_only):
             raise StartDependencyBlocked("clean_stop_lineage", checked)
         if not isinstance(checked.get("migration_head"), str):
@@ -946,7 +1002,11 @@ def summary(root):
             and 0 <= observed_at <= state["checked_at"]
         ):
             result["last_start_diagnostic"] = {
-                **StartDependencyBlocked(check, diagnostic).diagnostic,
+                **StartDependencyBlocked(
+                    check,
+                    diagnostic,
+                    inspection=diagnostic.get("inspection") if mode == "research_only" else None,
+                ).diagnostic,
                 "mode": mode,
                 "observed_at": observed_at,
             }
@@ -1197,7 +1257,11 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
         return 0
 
     def start_blocked(check_name, checked=None):
-        blocked = StartDependencyBlocked(check_name, checked if checked is not None else {})
+        blocked = StartDependencyBlocked(
+            check_name,
+            checked if checked is not None else {},
+            inspection="recheck" if research_only else None,
+        )
         state["last_start_diagnostic"] = {
             **blocked.diagnostic,
             "mode": "research_only" if research_only else "automatic",
@@ -1388,8 +1452,11 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
             env_file,
             "--service-research-only-check" if research_only else "--service-recovery-check",
         )
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return finish("INSPECTION_UNAVAILABLE")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        result = finish("INSPECTION_UNAVAILABLE")
+        if research_only and not report and state.get("attempt") is None:
+            raise StartInspectionFailed("recheck", error) from None
+        return result
     if not _ready_for_start(check, research_only=research_only):
         return start_blocked("engine_readiness", check)
     if check.get("migration_head") != state["schema"]:

@@ -6070,6 +6070,7 @@ def main(argv: list[str] | None = None) -> int:
     diagnostics.add_argument("--service-research-only-check", action="store_true")
     diagnostics.add_argument("--service-status", action="store_true")
     diagnostics.add_argument("--service-exit-reconciliation", choices=("check", "apply"))
+    parser.add_argument("--report-readiness-stage", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--service-project-name")
     parser.add_argument("--target-model-config-id", type=UUID)
     parser.add_argument("--record-original-nvda-proof")
@@ -6079,6 +6080,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--recovery-generation")
     parser.add_argument("--recovery-attempt")
     args = parser.parse_args(argv)
+    if args.report_readiness_stage and not args.service_research_only_check:
+        parser.error("--report-readiness-stage requires --service-research-only-check")
     if args.record_original_nvda_proof is not None and (
         args.service_exit_reconciliation != "apply" or args.target_model_config_id is not None
     ):
@@ -6223,16 +6226,31 @@ def main(argv: list[str] | None = None) -> int:
                 published_monitor_replacement,
                 read_clean_monitor_stop,
             )
-            from nexus.paper.history_seal import require_research_intake_processes_quiescent
+            from nexus.paper.history_seal import (
+                ResearchProcessDiagnosticError,
+                require_research_intake_processes_quiescent,
+            )
+
+            def checkpoint(name: str) -> tuple[str, float]:
+                if args.report_readiness_stage:
+                    try:
+                        print(f"nexus-readiness-stage={name}", file=sys.stderr, flush=True)
+                    except (OSError, ValueError):
+                        pass  # A closed diagnostic stream cannot decide admission.
+                return name, monotonic_clock()
 
             failure_code = "AGENT_PAPER_RECOVERY_SCOPE_INVALID"
             research_only = args.service_research_only_check
+            stage, started = checkpoint("configuration")
             try:
                 recovery_settings = _FileEngineSettings.model_validate(environment)
                 failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
+                stage, started = checkpoint("host_lock")
                 with acquire_agent_paper_lock():
                     assert env_file is not None
+                    stage, started = checkpoint("monitor_origin")
                     origin = published_monitor_replacement(recovery_settings, root, env_file)
+                    stage, started = checkpoint("clean_stop_proof")
                     clean_stop = (
                         read_clean_monitor_stop(
                             root,
@@ -6250,11 +6268,14 @@ def main(argv: list[str] | None = None) -> int:
                     if clean_stop is not None:
                         if research_only:
                             failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
+                            stage, started = checkpoint("bark_isolation")
                             require_research_bark_disabled(env_file)
                             failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
+                            stage, started = checkpoint("research_processes")
                             require_research_intake_processes_quiescent(recovery_settings)
                         else:
                             require_monitor_replacement_process_quiescence()
+                        stage, started = checkpoint("monitor_replacement")
                         clean_replacement = asyncio.run(
                             inspect_monitor_replacement(
                                 recovery_settings,
@@ -6276,6 +6297,7 @@ def main(argv: list[str] | None = None) -> int:
                             inspect_published_monitor_replacement(recovery_settings, origin)
                         )
                     failure_code = "AGENT_PAPER_RECOVERY_UNAVAILABLE"
+                    stage, started = checkpoint("recovery_readiness")
                     result = asyncio.run(
                         inspect_recovery_readiness(
                             recovery_settings,
@@ -6305,6 +6327,7 @@ def main(argv: list[str] | None = None) -> int:
                         result["monitor_only_origin"] = origin[1]
                     if clean_stop is not None:
                         failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
+                        stage, started = checkpoint("clean_stop_recheck")
                         if (
                             read_clean_monitor_stop(
                                 root,
@@ -6342,6 +6365,15 @@ def main(argv: list[str] | None = None) -> int:
                     "execution_locked": True,
                     "external_requests": 0,
                 }
+                if research_only:
+                    result["failed_stage"] = stage
+                    result["stage_elapsed_ms"] = int((monotonic_clock() - started) * 1000)
+                    if stage == "research_processes" and isinstance(
+                        error, ResearchProcessDiagnosticError
+                    ):
+                        process_code = error.safe_diagnostics().get("diagnostic_code")
+                        if process_code is not None:
+                            result["safe_code"] = process_code
             print(json.dumps(result, sort_keys=True))
             return 0 if result["status"] in {"ready", "monitor_only", "research_only"} else 1
         if args.service_startup_preflight:

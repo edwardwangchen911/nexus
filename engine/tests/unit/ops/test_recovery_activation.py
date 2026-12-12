@@ -70,10 +70,12 @@ def state(tmp_path, *, enabled_for_main=False):
 
 
 @pytest.mark.parametrize("published_origin", [None, ({"runtime_mode": "monitor_only"}, "b" * 64)])
+@pytest.mark.parametrize("broken_progress", [False, True])
 def test_research_only_preflight_cannot_succeed_without_a_clean_stop(
-    tmp_path, monkeypatch, capsys, published_origin
+    tmp_path, monkeypatch, capsys, published_origin, broken_progress
 ):
     from contextlib import nullcontext
+    from unittest.mock import Mock
 
     from nexus.ops import agent_paper_loop as loop
     from nexus.ops import agent_paper_recovery, managed_exit_reconciliation
@@ -94,16 +96,104 @@ def test_research_only_preflight_cannot_succeed_without_a_clean_stop(
         pytest.fail("research-only readiness ran without a proven clean stop")
 
     monkeypatch.setattr(agent_paper_recovery, "inspect_recovery_readiness", unexpected_readiness)
-    assert (
-        loop.main(
-            ["--repo-root", str(tmp_path), "--env-file", str(env), "--service-research-only-check"]
-        )
-        == 1
-    )
-    output = json.loads(capsys.readouterr().out)
+    args = ["--repo-root", str(tmp_path), "--env-file", str(env), "--service-research-only-check"]
+    with monkeypatch.context() as progress:
+        if broken_progress:
+            stream = Mock()
+            stream.write.side_effect = BrokenPipeError()
+            progress.setattr(loop.sys, "stderr", stream)
+            args.append("--report-readiness-stage")
+        assert loop.main(args) == 1
+    reply = capsys.readouterr()
+    assert not reply.err
+    output = json.loads(reply.out)
     assert output["status"] == "blocked"
     assert output["blocking_codes"] == ["AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"]
     assert "checked_config_hash" not in output
+    assert output["failed_stage"] == "clean_stop_proof"
+    assert type(output["stage_elapsed_ms"]) is int and output["stage_elapsed_ms"] >= 0
+    assert "safe_code" not in output
+
+
+@pytest.mark.parametrize(
+    "stage,code",
+    [
+        ("research_processes", "HOST_CHANGED_DURING_CHECK"),
+        ("research_processes", "CONTAINER_PROCESSES_UNCONFIRMED"),
+        ("research_processes", "private-sentinel"),
+        ("monitor_replacement", None),
+        ("clean_stop_recheck", None),
+    ],
+)
+def test_research_inspection_reports_only_fixed_boundaries(
+    tmp_path, monkeypatch, capsys, stage, code
+):
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, Mock
+
+    from nexus.ops import agent_paper_loop as loop
+    from nexus.ops import agent_paper_recovery as recovery
+    from nexus.ops import managed_exit_reconciliation as exits
+    from nexus.paper import history_seal
+
+    env, _, _, target = state(tmp_path, enabled_for_main=True)
+    before = target.read_bytes()
+    (tmp_path / "infra").mkdir()
+    (tmp_path / "infra/compose.yaml").touch()
+    stop = ("synthetic", {}, CURRENT_MIGRATION_HEAD, datetime.now(UTC))
+    monkeypatch.setattr(loop, "_validate_local_env", lambda *_: env)
+    monkeypatch.setattr(loop, "acquire_agent_paper_lock", nullcontext)
+    monkeypatch.setattr(exits, "published_monitor_replacement", lambda *_: None)
+    monkeypatch.setattr(exits, "read_clean_monitor_stop", Mock(side_effect=[stop, None]))
+    monkeypatch.setattr(recovery, "require_research_bark_disabled", lambda *_: None)
+
+    def verify_processes(settings):
+        if stage == "research_processes":
+            raise history_seal.ResearchProcessDiagnosticError(code, reason="private-sentinel")
+
+    async def replacement(*args, **kwargs):
+        if stage == "monitor_replacement":
+            raise ValueError("private-sentinel")
+        return Mock(sealed_history=None)
+
+    readiness = AsyncMock(return_value={"status": "research_only", "paid_dispatch_ready": True})
+    monkeypatch.setattr(
+        history_seal, "require_research_intake_processes_quiescent", verify_processes
+    )
+    monkeypatch.setattr(recovery, "inspect_monitor_replacement", replacement)
+    monkeypatch.setattr(recovery, "inspect_recovery_readiness", readiness)
+    result = loop.main(
+        [
+            "--repo-root",
+            str(tmp_path),
+            "--env-file",
+            str(env),
+            "--service-research-only-check",
+            "--report-readiness-stage",
+        ]
+    )
+    reply = capsys.readouterr()
+    assert result == 1 and target.read_bytes() == before
+    assert "private-sentinel" not in reply.out + reply.err
+    assert reply.err.splitlines()[-1] == f"nexus-readiness-stage={stage}"
+    output = json.loads(reply.out)
+    assert output["status"] == "blocked" and output["external_requests"] == 0
+    assert output["execution_locked"] is True
+    assert output["blocking_codes"] == ["AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"]
+    assert output["failed_stage"] == stage
+    assert type(output["stage_elapsed_ms"]) is int and output["stage_elapsed_ms"] >= 0
+    assert output.get("safe_code") == (code if code != "private-sentinel" else None)
+    assert "checked_config_hash" not in output
+    assert readiness.await_count == int(stage == "clean_stop_recheck")
+
+
+def test_stage_reporting_is_not_a_start_action(capsys):
+    from nexus.ops import agent_paper_loop as loop
+
+    with pytest.raises(SystemExit) as error:
+        loop.main(["--report-readiness-stage"])
+    assert error.value.code == 2
+    assert "requires --service-research-only-check" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("outcome", ["monitor_only", "paid", "changed_origin"])

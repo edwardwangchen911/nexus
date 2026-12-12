@@ -1223,6 +1223,63 @@ def test_prior_boot_reenable_rechecks_evidence_after_external_boundaries(tmp_pat
     assert after["desired"] == ("maintenance" if boundary == "admission" else "disabled")
 
 
+def _start_with_inspection_timeout(root, env, *, recheck):
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+    from unittest.mock import patch
+
+    from nexus.ops.managed_exit_reconciliation import _load_service
+
+    original = subprocess.run
+    inspections = 0
+    final_inspection = False
+
+    def run(command, **kwargs):
+        nonlocal inspections, final_inspection
+        if inspections == 2 and command[:2] == ["launchctl", "print"]:
+            final_inspection = True
+        if "--service-research-only-check" in command:
+            inspections += 1
+            assert kwargs["timeout"] == 45
+            assert "--report-readiness-stage" in command
+            if inspections == (2 if recheck else 1):
+                raise subprocess.TimeoutExpired(
+                    ["private-sentinel"],
+                    45,
+                    output=b"private-sentinel",
+                    stderr=(
+                        b"private-sentinel\nnexus-readiness-stage=host_lock\n"
+                        b"nexus-readiness-stage=monitor_replacement\n"
+                        b"nexus-readiness-stage=private-sentinel\n"
+                    )
+                    if recheck
+                    else None,
+                )
+        return original(command, **kwargs)
+
+    args = [
+        "start",
+        "--resume-research-only",
+        "--repo-root",
+        str(root),
+        "--env-file",
+        "infra/.env.test",
+        "--project-name",
+        "nexus-fosun-live",
+    ]
+    with (
+        patch.dict(os.environ, env, clear=True),
+        patch.dict(sys.modules),
+        patch.object(subprocess, "run", run),
+        redirect_stdout(StringIO()) as out,
+        redirect_stderr(StringIO()) as err,
+    ):
+        code = _load_service(root).main(args)
+    assert inspections == (2 if recheck else 1)
+    assert final_inspection == recheck
+    return subprocess.CompletedProcess(args, code, out.getvalue(), err.getvalue())
+
+
 @pytest.mark.parametrize(
     "case",
     (
@@ -1249,6 +1306,10 @@ def test_prior_boot_reenable_rechecks_evidence_after_external_boundaries(tmp_pat
         "research_commit_unknown",
         "research_config_changed_after_check",
         "research_first_nasdaq_port",
+        "research_initial_timeout",
+        "research_recheck_timeout",
+        "research_invalid_reply",
+        "research_process_failure",
     ),
 )
 def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, case):
@@ -1291,6 +1352,10 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         "research_commit_unknown",
         "research_config_changed_after_check",
         "research_first_nasdaq_port",
+        "research_initial_timeout",
+        "research_recheck_timeout",
+        "research_invalid_reply",
+        "research_process_failure",
     }:
         target_boot = state["boot"]
         _executable(tmp_path / "bin/sysctl", f"print({target_boot!r})\n")
@@ -1334,6 +1399,7 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
             "verified_seal": "d" * 64,
             "explicit_research": "d" * 64,
             "research_second_check_timeout": "d" * 64,
+            "research_recheck_timeout": "d" * 64,
             "research_other_boot": "d" * 64,
             "research_unpublished": "d" * 64,
             "research_commit_unknown": "d" * 64,
@@ -1360,19 +1426,84 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
                 "    else: marker.touch()\n",
             )
         )
+    if case == "research_process_failure":
+        options(
+            root,
+            recovery_status="blocked",
+            blocking_codes=["AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED", "private-sentinel"],
+            failed_stage="research_processes",
+            safe_code="HOST_CHANGED_DURING_CHECK",
+            stage_elapsed_ms=123,
+        )
+    if case == "research_invalid_reply":
+        engine = root / ".venv/bin/nexus-engine-agent-paper-loop"
+        engine.write_text(
+            engine.read_text().replace(
+                RECOVERY_CHECK_BRANCH,
+                RECOVERY_CHECK_BRANCH + "    print('private-sentinel'); sys.exit(1)\n",
+            )
+        )
     if case == "research_first_nasdaq_port":
         with Path(state["env_file"]).open("ab") as stream:
             stream.write(b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n")
     action = ("start", "--resume-research-only") if research else ("enable-recovery",)
-    result = _invoke(root, env, *action, "--project-name", "nexus-fosun-live")
+    if case in {"research_initial_timeout", "research_recheck_timeout"}:
+        result = _start_with_inspection_timeout(
+            root, env, recheck=case == "research_recheck_timeout"
+        )
+    else:
+        result = _invoke(root, env, *action, "--project-name", "nexus-fosun-live")
     after = json.loads(target.read_text())
     assert receipt.read_bytes() == before_receipt
     assert after["stop_proof"] == state["stop_proof"]
     assert after["active_attempt"] == old
+    if case in {
+        "research_initial_timeout",
+        "research_recheck_timeout",
+        "research_invalid_reply",
+        "research_process_failure",
+    }:
+        assert result.returncode == 1 and starts(root) == []
+        assert "private-sentinel" not in result.stdout + result.stderr + target.read_text()
+        recheck = case == "research_recheck_timeout"
+        if recheck:
+            assert after["desired"] == "enabled"
+            assert after["reason"] == "INSPECTION_UNAVAILABLE"
+            assert after["attempt"] is None and after["attempts"] == state["attempts"]
+        else:
+            assert after == state
+        if case == "research_process_failure":
+            assert json.loads(result.stdout) == {
+                "error_code": "AGENT_PAPER_RECOVERY_DEPENDENCY_BLOCKED",
+                "diagnostic": {
+                    "check": "engine_readiness",
+                    "inspection": "initial",
+                    "blocking_codes": ["AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"],
+                    "failed_stage": "research_processes",
+                    "safe_code": "HOST_CHANGED_DURING_CHECK",
+                    "stage_elapsed_ms": 123,
+                },
+            }
+        else:
+            assert json.loads(result.stdout) == {
+                "error_code": "AGENT_PAPER_SERVICE_START_FAILED"
+                if recheck
+                else "AGENT_PAPER_RECOVERY_INSPECTION_FAILED",
+                "diagnostic": {
+                    "check": "engine_inspection",
+                    "inspection": "recheck" if recheck else "initial",
+                    "safe_code": "RECOVERY_ENGINE_REPLY_INVALID"
+                    if case == "research_invalid_reply"
+                    else "RECOVERY_ENGINE_TIMEOUT",
+                    **({"last_stage": "monitor_replacement"} if recheck else {}),
+                },
+            }
+        return
     if timeout:
         assert result.returncode == 1
         diagnostic = {
             "check": "engine_readiness",
+            "inspection": "initial" if case == "research_dependency_timeout" else "recheck",
             "blocking_codes": ["AGENT_PAPER_RECOVERY_UNAVAILABLE"],
             "failed_stage": "account_occupancy",
             "safe_code": "RECOVERY_CHECK_DEADLINE_EXCEEDED",
