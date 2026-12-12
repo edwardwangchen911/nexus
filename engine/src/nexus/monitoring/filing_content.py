@@ -4,6 +4,9 @@ This does not infer amendment relationships, replace accounting facts, or admit 
 """
 
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from hashlib import sha256
 from html.parser import HTMLParser
@@ -19,6 +22,28 @@ from nexus.research.sec_index_storage import _receipt
 
 MAX_DOCUMENTS = 17
 MAX_ARCHIVE_BYTES = 8 * 1024 * 1024
+
+
+class _TextParseScope:
+    def __init__(self) -> None:
+        self.active = True
+        self.bodies: dict[tuple[bytes, bytes, str, str, str, str, str, int], str] = {}
+
+
+_TEXT_SCOPE: ContextVar[_TextParseScope | None] = ContextVar("filing_text_parse", default=None)
+
+
+@contextmanager
+def filing_text_parse_scope() -> Iterator[None]:
+    """Keep only the text of exact submission members within a single source check."""
+    scope = _TextParseScope()
+    token = _TEXT_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        scope.active = False
+        scope.bodies.clear()
+        _TEXT_SCOPE.reset(token)
 
 
 def require_html_entry(entry: SecIndexEntry) -> None:
@@ -273,11 +298,36 @@ def verify_text_document(
     """The existing exact body proof, shared by complete inventory consumers."""
     if not 0 < size <= MAX_ARCHIVE_BYTES or not 0 < len(raw) <= MAX_ARCHIVE_BYTES:
         raise ValueError("SEC_MONITOR_DOCUMENT_SIZE_INVALID")
+    scope = _TEXT_SCOPE.get()
+    key = None
+    body = None
+    # Bound retained originals to 8 pairs of at most 2 MiB each. The key
+    # includes every input to prove_document. Receipts and time are never reused.
+    if (
+        scope is not None
+        and scope.active
+        and submission is not None
+        and type(submission[0]) is bytes
+        and type(raw) is bytes
+        and type(size) is int
+        and len(submission[0]) + len(raw) <= 2 * 1024 * 1024
+    ):
+        key = (
+            submission[0],
+            raw,
+            entry.accession_number,
+            issuer_cik,
+            entry.form,
+            filename,
+            kind,
+            size,
+        )
+        body = scope.bodies.get(key)
     content = raw
     if submission is None:
         if size != len(raw):
             raise ValueError("SEC_MONITOR_DOCUMENT_SIZE_INVALID")
-    else:
+    elif body is None:
         from nexus.monitoring.filing_transport import prove_document
 
         content = prove_document(
@@ -298,12 +348,15 @@ def verify_text_document(
         or max(entry.accepted_at, entry.filed_at) > now
     ):
         raise ValueError("SEC_MONITOR_DOCUMENT_TIME_INVALID")
-    parser = _VisibleText()
-    parser.feed(content.decode("utf-8-sig"))
-    parser.close()
-    body = " ".join(" ".join(parser.parts).split())
-    if not 20 <= len(body) <= 32000:
-        raise ValueError("SEC_MONITOR_CONTENT_CAPACITY")
+    if body is None:
+        parser = _VisibleText()
+        parser.feed(content.decode("utf-8-sig"))
+        parser.close()
+        body = " ".join(" ".join(parser.parts).split())
+        if not 20 <= len(body) <= 32000:
+            raise ValueError("SEC_MONITOR_CONTENT_CAPACITY")
+        if key is not None and scope is not None and len(scope.bodies) < 8:
+            scope.bodies[key] = body
     return FilingDocument(
         filename=filename,
         document_type=kind,

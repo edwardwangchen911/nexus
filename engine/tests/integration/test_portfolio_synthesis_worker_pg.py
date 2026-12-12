@@ -2,6 +2,7 @@
 
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 from helpers.paper_batch import INSTRUMENTS
@@ -14,7 +15,7 @@ from nexus.persistence.models.agents import (
     AgentPortfolioSynthesisRunRecord,
 )
 from nexus.persistence.models.runtime import Job
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select
 
 
 async def _seed_normal_synthesis(
@@ -32,8 +33,8 @@ async def _seed_normal_synthesis(
 
     normal = await seed_normal_path(url, monkeypatch, candidate_instruments=candidate_instruments)
     # The real host publishes a due prior close before starting new research.
-    # Match that order so a late historical publication cannot alter this test's
-    # already-frozen research projection during an unrelated resume assertion.
+    # Match both that order and the fixture's historical clock. Live PostgreSQL
+    # time would make the snapshot invisible to the frozen proposal readback.
     _, sessions, authority, _ = normal
     async with sessions.begin() as session:
         prior_close = await session.scalar(
@@ -43,9 +44,19 @@ async def _seed_normal_synthesis(
             )
         )
         if prior_close is not None:
-            await publish_paper_performance_snapshot(
-                session, account_id=authority.account_id, as_of=prior_close
-            )
+            with monkeypatch.context() as publication_clock:
+                publication_clock.setattr(
+                    "nexus.paper.performance.func",
+                    SimpleNamespace(
+                        max=func.max,
+                        clock_timestamp=lambda: literal(
+                            authority.decision_time - timedelta(seconds=1)
+                        ),
+                    ),
+                )
+                await publish_paper_performance_snapshot(
+                    session, account_id=authority.account_id, as_of=prior_close
+                )
     seeded = await seed_synthesis(
         url,
         normal_path=normal,

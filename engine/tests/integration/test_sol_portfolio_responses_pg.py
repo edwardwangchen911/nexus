@@ -32,6 +32,7 @@ from sqlalchemy import select, text
         "cleanup_not_saved",
         "wrong_scope",
         "source_expired",
+        "source_revoked",
         "prepared_orphan",
         "illegal_action",
         "cancel_after_terminal",
@@ -71,8 +72,9 @@ async def test_guided_prompt_uses_normal_native_portfolio_lifecycle(
     from integration.test_portfolio_synthesis_persistence_pg import (
         fixture_synthesis_prompt_publication,
     )
-    from nexus.agents import portfolio_synthesis_prompts
+    from nexus.agents import portfolio_synthesis_prompts, portfolio_synthesis_worker
     from nexus.agents.platform_portfolio import compile_request, read_receipt, wire_digest
+    from nexus.agents.research_stages import catalog
     from nexus.paper import agent_cycle
     from nexus.persistence.models.agents import (
         AgentModelConfigRecord,
@@ -124,7 +126,34 @@ async def test_guided_prompt_uses_normal_native_portfolio_lifecycle(
             assert prepared is not None and prepared["body_hash"] == wire_digest(wire)
             assert hold is not None and hold.state == "reserved"
             assert hold.reserved_usd == model.worst_case_cost_usd
+        # A schema lookup must be shared by the frozen sources of one check,
+        # then repeated under the new transaction before each subsequent gate.
+        from sqlalchemy import event
+
+        reads = []
+        qualify = portfolio_synthesis_worker.formal_synthesis_job_qualified
+
+        async def observe_qualification(session, selected, **kwargs):
+            connection = (await session.connection()).sync_connection
+            lookups = []
+
+            def observe(conn, clause, *args):
+                if clause is catalog._CHECK:
+                    lookups.append(clause)
+
+            event.listen(connection, "before_execute", observe)
+            try:
+                result = await qualify(session, selected, **kwargs)
+                reads.append((selected.status, len(lookups)))
+                return result
+            finally:
+                event.remove(connection, "before_execute", observe)
+
+        monkeypatch.setattr(
+            portfolio_synthesis_worker, "formal_synthesis_job_qualified", observe_qualification
+        )
         await _run_native_portfolio_http(*args)
+        assert reads == [("queued", 1), ("running", 1), ("running", 1)]
 
     monkeypatch.setattr(agent_cycle, "resume_schwab_agent_paper_cycle", publish_before_admission)
     await normal_research(
@@ -319,6 +348,30 @@ async def _run_native_portfolio_http(
         monkeypatch.setattr(
             portfolio_responses.NativePortfolioTransport, "_write_evidence", broken_receipt
         )
+    blocked_before_authorization = case in {"source_expired", "source_revoked"}
+    if case == "source_revoked":
+        from nexus.agents import codex_formal_stage
+
+        # Both earlier gates saw valid outputs. Revoke the first stock only
+        # during the actual authorization callback, before any HTTP request.
+        send = portfolio_responses.send_response_stage
+        revoked = []
+
+        async def revoke_at_send(*args, pre_send, **kwargs):
+            async def recheck():
+                async def no_longer_qualified(session, run_id, **options):
+                    revoked.append(run_id)
+                    return False
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        codex_formal_stage, "formal_stage_output_qualified", no_longer_qualified
+                    )
+                    await pre_send()
+
+            return await send(*args, pre_send=recheck, **kwargs)
+
+        monkeypatch.setattr(portfolio_responses, "send_response_stage", revoke_at_send)
     if case == "source_expired":
         original_check = portfolio_responses.NativePortfolioTransport.require_job
 
@@ -467,7 +520,7 @@ async def _run_native_portfolio_http(
             "cancel_after_terminal",
         }:
             assert reservation.state == "settled" and result.settled_cost_usd == Decimal("0.0299")
-        elif case in {"wrong_scope", "source_expired"}:
+        elif case == "wrong_scope" or blocked_before_authorization:
             assert reservation.state == "released" and result.settled_cost_usd == 0
         else:
             assert reservation.state == "reserved" and result.settled_cost_usd is None
@@ -504,9 +557,15 @@ async def _run_native_portfolio_http(
                     pricing_version="legacy-sdk",
                     pricing_fresh=True,
                 )
+    if case == "source_revoked":
+        from nexus.persistence.models.agents import AgentResearchOutputRecord
+
+        async with factory() as session:
+            first = await session.get(AgentResearchOutputRecord, portfolio.research_output_ids[0])
+            assert first is not None and revoked == [first.run_id]
     assert actual == (
         []
-        if case in {"wrong_key", "auth_lost", "wrong_scope", "source_expired"}
+        if case in {"wrong_key", "auth_lost", "wrong_scope"} or blocked_before_authorization
         else ["/v1/responses"]
     )
     assert all(c.is_closed for c in clients)
@@ -525,13 +584,13 @@ async def _run_native_portfolio_http(
             )
         ).all()
         names = [r.action for r in rows]
-        if case == "source_expired":
+        if blocked_before_authorization:
             assert names == ["portfolio.responses.prepared", "portfolio.responses.cleanup"]
         else:
             assert names[:2] == ["portfolio.responses.prepared", "portfolio.responses.authorized"]
         assert names.count("portfolio.responses.terminal") == int(
-            case
-            not in {"timeout", "wrong_scope", "auth_lost", "terminal_not_saved", "source_expired"}
+            case not in {"timeout", "wrong_scope", "auth_lost", "terminal_not_saved"}
+            and not blocked_before_authorization
         )
         if case == "cleanup_not_saved":
             assert names[-1] == "portfolio.responses.terminal"
@@ -545,7 +604,7 @@ async def _run_native_portfolio_http(
 
         attempt = await session.scalar(select(JobAttempt).where(JobAttempt.job_id == job.id))
         read_at = await session.scalar(select(func.clock_timestamp()))
-        if case in {"close_failed", "cleanup_not_saved", "source_expired"}:
+        if case in {"close_failed", "cleanup_not_saved"} or blocked_before_authorization:
             with pytest.raises(
                 ValueError, match="PORTFOLIO_SYNTHESIS_PLATFORM_USAGE_PROOF_REQUIRED"
             ):
