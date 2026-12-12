@@ -14,6 +14,7 @@ from typing import Any, cast, get_args
 import httpx
 
 from nexus.agents.http_failure import HttpResponseRejected, ProviderErrorCode
+from nexus.agents.research_timing import mark
 from nexus.agents.responses_stream import (
     HttpCleanupResult,
     ResponsesStreamFacts,
@@ -34,6 +35,8 @@ async def _sse_lines(stream: httpx.AsyncByteStream, deadline: float) -> AsyncIte
     event_remaining = _MAX_EVENT_WIRE_BYTES
     stream_remaining = _MAX_STREAM_WIRE_BYTES
     async for chunk in stream:
+        if chunk:
+            mark("first_body_chunk")
         if not chunk and loop.time() >= deadline:
             raise TimeoutError("RESPONSES_WORK_DEADLINE")
         offset = 0
@@ -183,7 +186,9 @@ async def collect_response_stage(
                 if loop.time() >= work_deadline:
                     raise TimeoutError("RESPONSES_WORK_DEADLINE")
                 facts.observe(event)
+                mark("first_event")
                 if facts.terminal_status is not None:
+                    mark("terminal_seen")
                     terminal = event["response"]
                     if on_terminal is not None:
                         on_terminal(terminal, facts)
@@ -219,6 +224,7 @@ async def collect_response_stage(
             primary = rejection
         else:
             primary = error
+    mark("stream_wait_ended")
     cleanup = await close_owned_stream(response, task, deadline=cleanup_deadline)
     if cleanup.confirmed:
         facts.confirm_local_cleanup(stream_closed=response.is_closed, request_task_done=task.done())

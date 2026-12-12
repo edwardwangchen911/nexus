@@ -182,6 +182,34 @@ uv run --project engine nexus-engine-agent-paper-once trigger \
 
 ## 3. Run research：逐个消费该周期已持久化的 Job
 
+### 原生单股研究的只读耗时诊断
+
+按已有研究 Run 读取本机记录的计时。此命令只读数据库，不重建输入、不领取任务，也不调用模型。
+
+```bash
+uv run --project engine nexus-engine-research-workload-inspection \
+  --repo-root "$PWD" --native-timing-run-id "$RUN_ID"
+```
+
+在 `timing_observed` 结果中，`native_timeline_ms` 的所有时间都从 Worker 开始领取任务时算起，
+单位为毫秒。后一个值减前一个值才是区间耗时。领取前的整池预检不在此时钟内。
+
+| 需要定位的区间 | 起点 | 终点 |
+| --- | --- | --- |
+| 领取过程及进入执行器 | 0 | `preparation.executor_entered` |
+| 处理器读取与资格核验 | `preparation.handler_entered` | `preparation.qualified` |
+| 领取后的整池准备 | `preparation.qualified` | `preparation.pool_ready` |
+| 每阶段授权 | `authorization_started` | `authorized` |
+| 发送前复核与权限锁 | `pre_send_started` | `fence_acquired` |
+| 本地开始发送到收到响应头 | `send_started` | `headers_received` |
+| 首个非空数据块到观察到终态 | `first_body_chunk` | `terminal_seen` |
+
+`research`、`critique` 和 `synthesis` 三个阶段分别记录。首个数据块可能只有注释，
+`first_event` 才表示解析到首个事件。`stream_wait_ended` 和 `client_cleanup_returned`
+只表示等待或清理调用返回。核实终态、清理确认和计费仍须查原回执与预留。
+缺失的时间点保持未知。整次研究没有保存计时时返回 `timing_not_recorded`。
+不能据此推断零用量、远端取消或供应商耗时，也不能重新发送请求。
+
 ### 已有研究请求的只读大小诊断
 
 在调用或重放模型之前，可针对已有 Run 读取冻结输入并重建请求：

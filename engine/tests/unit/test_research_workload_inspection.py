@@ -8,6 +8,29 @@ import pytest
 from nexus.ops.research_workload_inspection import summarize_inputs
 
 
+def test_native_timing_command_only_reads_existing_observations(monkeypatch, capsys):
+    import sys
+    from uuid import uuid4
+
+    from nexus.ops import research_workload_inspection as inspection
+
+    run_id = uuid4()
+    settings = object()
+    reader = AsyncMock(return_value={"status": "timing_not_recorded"})
+    monkeypatch.setattr(inspection, "local_settings", lambda *_a, **_k: settings)
+    monkeypatch.setattr(inspection, "inspect_native_timing", reader)
+    monkeypatch.setattr(
+        sys, "argv", ["inspect", "--repo-root", ".", "--native-timing-run-id", str(run_id)]
+    )
+    assert inspection.main() == 0
+    reader.assert_awaited_once_with(settings, run_id=run_id)
+    assert json.loads(capsys.readouterr().out) == {"status": "timing_not_recorded"}
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--financial-table-candidate"])
+    with pytest.raises(SystemExit):
+        inspection.main()
+    assert reader.await_count == 1
+
+
 def test_stage_summary_measures_full_wire_and_schema_without_exporting_contents():
     from nexus.agents.codex_sdk import codex_output_schema, codex_request_wire
     from nexus.ops.research_workload_inspection import summarize_stage_request

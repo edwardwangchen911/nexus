@@ -298,6 +298,56 @@ def install_sol_http(
 
 
 @pytest.mark.asyncio
+async def test_native_pool_shares_originals_but_revalidates_each_member_on_next_check(
+    migrated_database_url, tmp_path, monkeypatch
+):
+    from time import monotonic
+
+    from nexus.agents import platform_native
+    from nexus.research.sec_exhibit_storage import configured_exhibit_store
+
+    factory, settings, store, _ = await scope(migrated_database_url, tmp_path)
+    try:
+        request_id = await admit(factory, settings, store, two_flight=False)
+        async with factory.begin() as session:
+            session.info["sec_exhibit_store"] = store
+            result = await prepare_research_request(session, settings, request_id=request_id)
+        members = result.research.members
+        assert len(members) == 3
+        calls, reads = [], []
+        material = platform_native.native_prepared_material
+        read = store.read_raw
+        key, uri = "raw/shared", "s3://fixture/raw/shared?versionId=v1"
+
+        async def counted(name, *, uri):
+            if name == key:
+                reads.append(uri)
+                return b"same immutable original"
+            return await read(name, uri=uri)
+
+        async def checked(session, *, run, model):
+            calls.append(run.id)
+            reader = configured_exhibit_store(session)
+            assert await reader.read_raw(key, uri=uri) == b"same immutable original"
+            return await material(session, run=run, model=model)
+
+        monkeypatch.setattr(store, "read_raw", counted)
+        monkeypatch.setattr(platform_native, "native_prepared_material", checked)
+        for _ in range(2):
+            async with factory.begin() as session:
+                session.info["sec_exhibit_store"] = store
+                run = await session.get(AgentResearchRunRecord, members[0].run_id)
+                await platform_native.prepare_native_pool(
+                    session, settings, run, deadline=monotonic() + 120
+                )
+                assert configured_exhibit_store(session) is store
+        assert calls == sorted(member.run_id for member in members) * 2
+        assert reads == [uri, uri]
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("audit_veto, expired", [(False, False), (True, False), (False, True)])
 async def test_normal_worker_sends_native_sol_three_stages_and_settles_original_price(
     migrated_database_url, tmp_path, monkeypatch, audit_veto, expired
@@ -349,6 +399,48 @@ async def test_normal_worker_sends_native_sol_three_stages_and_settles_original_
                 assert len(rows) == 3, (run.status, facts, rows)
                 assert run.status == "completed", (run.status, facts)
                 assert run.settled_cost_usd == Decimal("0.0897")
+                from nexus.ops.research_budget_diagnostic import timing_metadata
+                from nexus.persistence.models.agents import AgentResearchOutputRecord
+
+                records = list(
+                    await session.scalars(
+                        select(AgentResearchOutputRecord).where(
+                            AgentResearchOutputRecord.run_id == run.id
+                        )
+                    )
+                )
+                timing = timing_metadata(records)["native_timeline_ms"]
+                assert {r.status for r in records if "native_timeline_ms" in r.payload} == {
+                    "synthesized"
+                }
+                prepare = timing["preparation"]
+                assert prepare["executor_entered"] <= prepare["route_checked"]
+                assert prepare["handler_entered"] <= prepare["qualified"] <= prepare["pool_ready"]
+                previous = prepare["pool_ready"]
+                for name in ("research", "critique", "synthesis"):
+                    stage = timing[name]
+                    steps = [
+                        stage[key]
+                        for key in (
+                            "invocation",
+                            "authorization_started",
+                            "authorized",
+                            "pre_send_started",
+                            "pre_send_returned",
+                            "fence_started",
+                            "fence_acquired",
+                            "send_started",
+                            "headers_received",
+                            "first_body_chunk",
+                            "first_event",
+                            "terminal_seen",
+                            "stream_wait_ended",
+                            "client_cleanup_returned",
+                            "invocation_finished",
+                        )
+                    ]
+                    assert previous <= steps[0] and steps == sorted(steps)
+                    previous = steps[-1]
                 intent = await session.scalar(
                     text(
                         "SELECT intent FROM agent_research_outputs "
@@ -641,6 +733,7 @@ async def test_verified_sol_overrun_fences_scope_and_preserves_original_hold(
     "fault",
     [
         "timeout",
+        "stream_timeout",
         "cache_unknown",
         "incomplete_known",
         "output_limit",
@@ -668,6 +761,12 @@ async def test_native_worker_failure_never_retries_or_falls_back_and_preserves_a
         calls.append(request)
         if fault == "timeout":
             raise httpx.ReadTimeout("controlled offline timeout")
+        if fault == "stream_timeout":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=Body(b": private-canary\n\n", after=TimeoutError("RESPONSES_WORK_DEADLINE")),
+            )
         value = terminal(
             "incomplete" if fault in {"incomplete_known", "output_limit"} else "completed"
         )
@@ -763,6 +862,30 @@ async def test_native_worker_failure_never_retries_or_falls_back_and_preserves_a
                     now=await session.scalar(text("SELECT clock_timestamp()")),
                 )
                 assert proof is not None and proof.known is known
+                if fault in {"timeout", "stream_timeout"}:
+                    from nexus.ops.research_budget_diagnostic import timing_metadata
+                    from nexus.ops.research_workload_inspection import inspect_native_timing
+                    from nexus.persistence.models.agents import AgentResearchOutputRecord
+
+                    failed = await session.scalar(
+                        select(AgentResearchOutputRecord).where(
+                            AgentResearchOutputRecord.run_id == member.run_id,
+                            AgentResearchOutputRecord.status == "failed",
+                        )
+                    )
+                    assert failed is not None
+                    trace = timing_metadata([failed])["native_timeline_ms"]
+                    assert await inspect_native_timing(settings, run_id=member.run_id) == {
+                        "status": "timing_observed",
+                        "native_timeline_ms": trace,
+                    }
+                    assert set(trace) == {"preparation", "research"}
+                    points = trace["research"]
+                    assert points["send_started"] <= points["client_cleanup_returned"]
+                    assert ("headers_received" in points) is (fault == "stream_timeout")
+                    assert ("first_body_chunk" in points) is (fault == "stream_timeout")
+                    assert "first_event" not in points and "terminal_seen" not in points
+                    assert "private-canary" not in json.dumps(failed.payload)
                 if fault in {"incomplete_known", "output_limit"}:
                     from nexus.api.routes.research import _hydrate_response
                     from nexus.persistence.models.agents import AgentResearchOutputRecord
