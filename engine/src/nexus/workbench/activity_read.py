@@ -109,7 +109,7 @@ async def read_activity(
         account_history_evidence_scope(session),
         filing_text_parse_scope(),
     ):
-        async with verified_paper_context_scope(session):
+        async with verified_paper_context_scope(session, reuse_native_semantics=True):
             return await _read_activity(session, read_at=read_at, decision_session=decision_session)
 
 

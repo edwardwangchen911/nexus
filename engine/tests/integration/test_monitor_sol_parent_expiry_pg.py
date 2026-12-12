@@ -119,6 +119,30 @@ async def test_completed_sol_source_survives_expiry_and_fee_change(
             before = await original_rows(session, old.id)
             old_id, output_id = old.id, output.id
 
+        # An independent source always re-reads its own platform authority.
+        from unittest.mock import AsyncMock
+
+        from nexus.agents import platform_native
+        from nexus.agents.paper_context import verified_paper_context_scope
+
+        async with factory.begin() as session:
+            await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            session.info["sec_exhibit_store"] = store
+            native = AsyncMock(wraps=platform_native.native_platform_semantics)
+            with monkeypatch.context() as patch:
+                patch.setattr(platform_native, "native_platform_semantics", native)
+                async with verified_paper_context_scope(session, reuse_native_semantics=True):
+                    for _ in range(2):
+                        prior = native.await_count
+                        again = await load_qualified_source(
+                            session,
+                            account_id=settings.agent_paper_account_id,
+                            output_id=output_id,
+                            now=now,
+                        )
+                        assert again.intent == source.intent
+                        assert native.await_count > prior
+
         # Register and publish at real database time. Advancing the readiness
         # clock must not create a future-dated price audit event.
         document = _DOCUMENT.replace("$10.00", "$11.00", 1)

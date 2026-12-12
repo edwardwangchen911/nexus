@@ -82,8 +82,10 @@ def _assert_safe(value: object) -> None:
     elif isinstance(value, list | tuple | set | frozenset):
         for nested in value:
             _assert_safe(nested)
-    elif isinstance(value, str) and any(token in value.lower() for token in _UNSAFE_TEXT):
-        raise ValueError("research intent contains unsafe text")
+    elif isinstance(value, str):
+        lowered = value.lower()
+        if any(token in lowered for token in _UNSAFE_TEXT):
+            raise ValueError("research intent contains unsafe text")
 
 
 class ResearchClaim(_IntentModel):
