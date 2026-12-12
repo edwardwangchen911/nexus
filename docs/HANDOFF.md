@@ -2,13 +2,13 @@
 
 仅在当前任务缺少上下文时读对应条目。先核实版本和原记录，旧条目不会自动启动任务。
 
-## 工作台读取性能 · 2026-12-12
+## 工作台读取性能 · 2026-12-13
 
-- [#416](https://github.com/edwardwangchen911/nexus/pull/416) 和 [#417](https://github.com/edwardwangchen911/nexus/pull/417) 已合入。本机上次验收到 `c49676d5`，工作台和两条历史详情通过。8 组同快照对照输出一致，未证实整体提速。
-- 主要耗时在历史结算核验。[研究成员核验](../engine/src/nexus/agents/capacity_cycle.py)的批量刷新实验未上线。首个成员缺失时，批量读取会提前覆盖后一个已加载对象的未标脏改动。继续优化时先保留缺失即止、原顺序和显式刷新语义，再比对完整响应和耗时。
-- 本机在 `outputs/acceptance/` 下按 `workbench-read-c49676d5.json` 定位证据，否决案例见同目录 `RESULT.md`。
+- [#419](https://github.com/edwardwangchen911/nexus/pull/419) 已合入。本机 `771742a0` 通过工作台和两条历史详情验收。成员齐全时按事件顺序批量刷新，缺失仍逐条读到首个缺口。同次校验复用已核验角色。
+- 8 组只读对照完整响应一致，SQL 从 3,252 降至 3,184 条，耗时中位数 7.15 → 7.16 秒，未证实整体提速。后续先量历史结算各步耗时。SEC 整份深复制实测更慢。证据在本机 `outputs/acceptance/` 下的 `workbench-read-771742a0.json` 和同目录 `RESULT.md`。
+- 研究宿主可接单。切换前后通用 Worker 均未运行，全栈检查仍未通过。按[部署手册](runbooks/local-deployment-readiness.md)分项核对。
 
-## 监控自然验收 · 2026-12-12
+## 监控自然验收 · 2026-12-13
 
 上次切换后研究宿主健康，发送尝试未增加。尚缺新价格复核样本及自然公告到通知、增量研究和结算的完整证据。沿原事件和请求编号核对，按[通知手册](runbooks/bark-read-only-notifications.md)区分发送回执和手机实收，不为补证据重发。
 
