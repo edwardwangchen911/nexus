@@ -191,6 +191,35 @@ async def test_unused_cancellation_releases_only_own_reserve_and_allows_new_inte
                 account_id=settings.agent_paper_account_id,
                 now=await db.scalar(text("SELECT clock_timestamp()")),
             )
+        from uuid import uuid4
+
+        from nexus.api.auth import VerifiedServiceActor
+        from nexus.api.routes.research import get_research_run
+
+        async with factory() as db:
+            await db.execute(text("SET TRANSACTION READ ONLY"))
+            detail = await get_research_run(
+                member.run_id,
+                actor=VerifiedServiceActor(actor_id="test", request_id=uuid4(), key_id="test"),
+                session=db,
+            )
+            data = json.loads(bytes(detail.body))["data"]
+            assert data["run_id"] == str(member.run_id)
+            assert data["status"] == "abstained" and data["intent"] is None
+            assert data["abstention_reason"] == "manual_unused_research_cancelled"
+            assert data["billing_mode"] == "platform_responses"
+            trace = data["stage_trace"]
+            assert trace["status"] == "verified"
+            assert [stage["stage"] for stage in trace["stages"]] == [
+                "research",
+                "critique",
+                "synthesis",
+            ]
+            for stage in trace["stages"]:
+                assert stage["status"] == "unavailable" and stage["roles"] == []
+                assert stage["input_tokens"] == stage["output_tokens"] == 0
+                assert stage["input_hash"] is None and stage["frozen_inputs_hash"] is None
+            assert await hold(db, member.run_id) == ("released", Decimal("2.12192"), None)
         next_offer = await call(
             "inspect-single-sol-intent",
             "--instrument-id",
