@@ -297,3 +297,90 @@ async def test_revision_reader_rejects_snapshot_created_after_cutoff(
     finally:
         event.remove(DataSnapshot, "before_insert", future_row)
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_listing_rows_reused_only_inside_readonly_snapshot(migrated_database_url, tmp_path):
+    from nexus.market.current_listing_revision import (
+        _BASE_IDENTITY_ROWS,
+        _base_identity,
+        read_listing_revision,
+    )
+    from nexus.workbench.snapshot_rows import snapshot_rows
+
+    factory = session_factory(config(migrated_database_url))
+    store = MemoryStore()
+    await seed(factory)
+    fm, sc = archives(tmp_path / "new")
+    ops = importlib.import_module("nexus.ops.instrument_identity_local")
+    result = await ops.revise_listing(
+        config(migrated_database_url),
+        symbol="AAPL",
+        fmp_archive=fm,
+        sec_archive=sc,
+        store=store,
+    )
+    async with factory() as session, session.begin():
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        connection = (await session.connection()).sync_connection
+        reads = clocks = 0
+
+        @event.listens_for(connection, "before_cursor_execute")
+        def count(_conn, _cursor, statement, _parameters, _context, _executemany):
+            nonlocal reads, clocks
+            reads += "jsonb_agg" in statement and "FROM instrument_aliases" in statement
+            clocks += "clock_timestamp()" in statement
+
+        async def read():
+            return await read_listing_revision(session, store, snapshot_id=result.snapshot_id)
+
+        async with snapshot_rows(session):
+            first = await read()
+            assert await read() == first
+            assert clocks == 2
+            assert reads == 1
+            # Aggregate JSON returned to one consumer cannot contaminate a later read.
+            params = {
+                "expected_instrument_id": first.definition_instrument_id,
+                "ticker": first.identity.symbol,
+                "listing_day": first.checked_at.date(),
+                "identity_object_id": f"identity:{first.identity.symbol}",
+            }
+            binding = (await session.execute(_BASE_IDENTITY_ROWS, params)).one()
+            binding[5][0][1]["identity"]["cik"] = "0000000001"
+            assert await read() == first
+            assert reads == 1
+            # Another day and a conflicting identity still run independently.
+            await _base_identity(session, first.identity, first.checked_at + timedelta(days=1))
+            assert reads == 2
+            with pytest.raises(ValueError, match="CURRENT_LISTING_SOURCE_CONFLICT"):
+                await _base_identity(
+                    session,
+                    first.identity.model_copy(update={"cik": "0000000001"}),
+                    first.checked_at,
+                )
+            assert reads == 2
+            # A cached join is not proof of archive integrity.
+            original = store.objects.copy()
+            store.objects.update(dict.fromkeys(original, b"corrupt"))
+            with pytest.raises(ValueError, match="CURRENT_LISTING_READBACK_INVALID"):
+                await read()
+            store.objects.update(original)
+            assert await read() == first
+            assert reads == 2
+            session.expire_all()
+            assert await read() == first
+            assert reads == 3
+            await session.get(DataSnapshot, result.snapshot_id, populate_existing=True)
+            assert await read() == first
+            assert reads == 4
+        assert await read() == first
+        assert reads == 5
+        # The rows fit without the aggregate, but the nested proofs alone
+        # consume this entire budget. No other queries compete for capacity.
+        aggregate_size = len(repr(binding[2:]).encode())
+        assert aggregate_size > 1024
+        async with snapshot_rows(session, max_bytes=aggregate_size):
+            for _ in range(2):
+                assert (await session.execute(_BASE_IDENTITY_ROWS, params)).one()[5]
+            assert reads == 7

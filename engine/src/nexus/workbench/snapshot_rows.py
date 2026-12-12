@@ -1,11 +1,12 @@
 """Bounded row reuse inside one verified read-only repeatable-read transaction.
 
-Only ordinary SELECTs of one or two complete ORM entities participate. Callers still run every
+Reuse complete ORM entities and the fixed listing query with its JSON aggregates. Callers run every
 binding, time, hash, policy and qualification check. Nothing survives the scope.
 """
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +16,9 @@ from sqlalchemy.orm import Mapper, ORMExecuteState
 from sqlalchemy.sql import Select, visitors
 from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.sql.functions import FunctionElement
+
+from nexus.market.current_listing_revision import _BASE_IDENTITY_ROWS
+from nexus.persistence.models.data import DataSnapshot
 
 
 @dataclass(frozen=True)
@@ -27,7 +31,14 @@ class _Rows:
 
 
 def _objects(value: Any, width: int) -> tuple[Any, ...]:
-    return tuple(item for item in ((value,) if width == 1 else value) if item is not None)
+    return tuple(item for item in ((value,) if width == 1 else value[:width]) if item is not None)
+
+
+def _read_rows(result: Any, listing: bool) -> Any:
+    if not listing:
+        return result()
+    # Never hand the shared JSON arrays or nested proof payloads to a caller.
+    return result.with_new_rows([(*row[:2], *deepcopy(row[2:])) for row in result.data])()
 
 
 def _simple(mapper: Mapper[Any]) -> bool:
@@ -84,20 +95,23 @@ async def snapshot_rows(
             rows = size = 0
             return None
         statement = state.statement
+        # Session.get(populate_existing=True) puts this flag on the ORM load
+        # options rather than on the statement's execution options.
+        refresh = state.execution_options.get("populate_existing") or (
+            state.is_select and getattr(state.load_options, "_populate_existing", False)
+        )
         if (
             not isinstance(statement, Select)
             or not state.is_select
             or not state.is_orm_statement
+            or refresh
             or state.is_column_load
             or state.is_relationship_load
             or getattr(statement, "_for_update_arg", None) is not None
-            or any(
-                state.execution_options.get(k)
-                for k in ("populate_existing", "yield_per", "stream_results")
-            )
+            or any(state.execution_options.get(k) for k in ("yield_per", "stream_results"))
         ):
             # Explicit refresh must invalidate previously retained objects.
-            if state.execution_options.get("populate_existing") or state.is_column_load:
+            if refresh or state.is_column_load:
                 refreshed = frozenset(mapper.base_mapper for mapper in state.all_mappers)
                 if (
                     not refreshed
@@ -110,7 +124,12 @@ async def snapshot_rows(
                 else:
                     discard([key for key, entry in cache.items() if entry.models & refreshed])
             return None
+        # Only this exact, fixed query joins two entities with two existence
+        # flags and two JSON aggregates. Its day and issuer are bound parameters.
+        listing = statement is _BASE_IDENTITY_ROWS
         descriptions = statement.column_descriptions
+        if listing:
+            descriptions = descriptions[:2]
         if (
             not 1 <= len(descriptions) <= 2
             or statement._with_options
@@ -118,13 +137,20 @@ async def snapshot_rows(
         ):
             return None
         models = frozenset(inspect(item["expr"]).base_mapper for item in descriptions)
+        if listing:
+            models |= {inspect(DataSnapshot)}
         if any(not _simple(mapper) for mapper in models):
             return None
         width = len(descriptions)
         # Database clocks and other evaluated expressions are never memoized,
         # even when they occur inside a predicate of an entity SELECT.
         if any(
-            isinstance(node, FunctionElement | TextClause) for node in visitors.iterate(statement)
+            isinstance(node, TextClause)
+            or (
+                isinstance(node, FunctionElement)
+                and not (listing and node.name in ("jsonb_agg", "jsonb_build_array"))
+            )
+            for node in visitors.iterate(statement)
         ):
             return None
         compiled = statement._generate_cache_key()
@@ -144,7 +170,7 @@ async def snapshot_rows(
                 for row in cached.result.data
                 for item in _objects(row, cached.width)
             ):
-                return cached.result()
+                return _read_rows(cached.result, listing)
             discard([key])
         # Freeze database rows, not the result of any domain validator.
         result = state.invoke_statement().freeze()
@@ -161,12 +187,14 @@ async def snapshot_rows(
             + len(values)
             + 32 * len(result.data)
         )
+        if listing:
+            retained += sum(len(repr(row[2:]).encode()) for row in result.data)
         count = sum(max(1, len(_objects(value, width))) for value in result.data)
         if len(cache) < max_entries and rows + count <= max_rows and size + retained <= max_bytes:
             cache[key] = _Rows(result, models, width, count, retained)
             rows += count
             size += retained
-        return result()
+        return _read_rows(result, listing)
 
     event.listen(owner, "do_orm_execute", execute, retval=True)
     try:
