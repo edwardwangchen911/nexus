@@ -105,7 +105,13 @@ def projection(monkeypatch):
             monkeypatch.setattr(session, "execute", execute)
             async with read.verified_paper_context_scope(session, reuse_daily_sec_parses=enabled):
                 work = read._scope(
-                    session, state.paper, uuid4(), "research_and_paper", NOW, NOW.date()
+                    session,
+                    state.paper,
+                    uuid4(),
+                    "research_and_paper",
+                    NOW,
+                    NOW.date(),
+                    read.HistoryRead(),
                 )
                 return await asyncio.create_task(work) if child else await work
 
@@ -409,3 +415,69 @@ async def test_request_preview_is_a_snapshot_not_an_admission(monkeypatch, usage
     compatible.side_effect = ValueError
     assert await saved.research_preview(session, account, NOW) is None
     ledger.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["research", "synthesis"])
+async def test_only_released_historical_members_skip_proof_expansion(projection, monkeypatch, kind):
+    p = projection
+    scheduled(p, 4, unknown=4, kind=kind)
+    today, lease, released, pending = p.rows
+    for row in p.rows:
+        if row is not today:
+            row.decision_time -= timedelta(days=2)
+            row.decision_session = row.decision_time.date()
+        inputs = p.inputs[row.id]
+        p.inputs[row.id] = read._TerminalCycleRuns(
+            {run.id for run in inputs.research},
+            inputs.research,
+            inputs.synthesis,
+            (),
+            [object()] if row is lease else [],
+            None,
+        )
+    p.busy.add(pending.id)
+    delta = SimpleNamespace(released={today.id, lease.id, released.id}, active=lambda _: True)
+    monkeypatch.setattr(read.HistoryRead, "open", AsyncMock(return_value=delta))
+    result = await p.run()
+    assert result.occupancy == "unresolved" and result.cycle_id == pending.id
+    assert [key for key, _ in p.checked] == [today.id, lease.id, pending.id]
+    assert pending.id not in delta.released
+    p.checked.clear()
+    delta.released.clear()
+    p.busy = {released.id}
+    changed = await p.run()
+    assert changed.occupancy == "unresolved" and changed.cycle_id == released.id
+    assert [key for key, _ in p.checked] == [row.id for row in p.rows]
+    assert delta.released == {pending.id}
+
+
+@pytest.mark.asyncio
+async def test_manual_receipt_rechecks_manifest_and_event_horizon_before_reuse(
+    projection, monkeypatch
+):
+    p = projection
+    row = SimpleNamespace(id=uuid4(), contract_version=3, requested_at=NOW - timedelta(days=3))
+    p.requests = [row]
+    view = SimpleNamespace(status="unknown", cycle_id=None, research=object())
+    manifest = AsyncMock(return_value=view)
+    receipt = AsyncMock(return_value="unknown_acknowledged")
+    delta = SimpleNamespace(manual=set())
+    monkeypatch.setattr(read, "read_manual_request", manifest)
+    monkeypatch.setattr(read, "read_independent_disposition", receipt)
+    monkeypatch.setattr(read, "research_candidates", AsyncMock(return_value=()))
+    monkeypatch.setattr(read.HistoryRead, "open", AsyncMock(return_value=delta))
+    result = await p.run()
+    assert delta.manual == {row.id}
+    assert await p.run() == result
+    assert manifest.await_count == 2 and receipt.await_count == 1
+    p.future.add(row.id)
+    with pytest.raises(ValueError, match="WORKBENCH_ACTIVITY_UNVERIFIED"):
+        await p.run()
+    assert receipt.await_count == 1
+    p.future.clear()
+    delta.manual.clear()
+    receipt.return_value = "recheck_required"
+    view.code = "MANUAL_UNKNOWN"
+    assert (await p.run()).occupancy == "unresolved"
+    assert receipt.await_count == 2 and not delta.manual

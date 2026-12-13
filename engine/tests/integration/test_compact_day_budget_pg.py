@@ -94,6 +94,7 @@ def legacy_day_guard(monkeypatch, request):
 async def test_compact_natural_cycle_consumes_existing_legacy_day_protection(
     migrated_database_url, monkeypatch, tmp_path, legacy_day_guard, downgrade_race
 ):
+    from integration.test_research_accounting_mutex_pg import accounting_locks
     from nexus.paper import single_sol_budget
 
     convert = single_sol_budget._convert
@@ -110,23 +111,17 @@ async def test_compact_natural_cycle_consumes_existing_legacy_day_protection(
             assert getattr(credit.value.orig, "sqlstate", None) == "55P03"
             assert credit.value.statement == _BUDGET_LOCK
 
+            # 0158 takes the same accounting lock before any older migration
+            # runs. Verify the exact holder before testing the full rollback.
+            owner = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert await accounting_locks(session, "agent-budget:accounting") == [(owner, True)]
             with pytest.raises(DBAPIError) as blocked:
                 await asyncio.to_thread(
                     command.downgrade, Config("engine/alembic.ini"), "0118_compact_sol_profile"
                 )
             assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
-            # 0156 also needs the calendar authority referenced by this cycle.
-            statement = blocked.value.statement or ""
-            assert statement == (
-                "ALTER TABLE bark_sec_notice_bindings DROP CONSTRAINT fk_bark_sec_binding_calendar"
-            ) or statement.startswith(
-                (
-                    "LOCK TABLE public.data_snapshots IN SHARE MODE",
-                    "LOCK TABLE public.idempotency_records,",
-                    "DROP TRIGGER nexus_protect_sec_filing_collection "
-                    "ON public.idempotency_records",
-                    "DROP INDEX public.ix_sec_refresh_claim_bucket",
-                )
+            assert blocked.value.statement == (
+                "SELECT pg_advisory_xact_lock(hashtext('agent-budget:accounting'))"
             )
             fenced.append(True)
 
