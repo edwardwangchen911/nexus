@@ -1,0 +1,17 @@
+.dialog.nexus-confirm-dialog {
+  position: fixed;
+  inset: 50% auto auto 50%;
+  z-index: 101;
+  transform: translate(-50%, -50%);
+  inline-size: min(34rem, calc(100% - 2rem));
+  max-block-size: calc(100dvh - 2rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+}
+
+.dialog.nexus-confirm-dialog[data-danger="true"] {
+  border-block-start-color: var(--color-danger);
+}
