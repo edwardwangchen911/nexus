@@ -3,13 +3,15 @@
 import asyncio
 import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from nexus.monitoring import batch_inputs
 from nexus.persistence.models.data import DataArtifact
 from nexus.research import identity_sources
-from nexus.research.artifact_read_scope import read_artifact
+from nexus.research.artifact_read_scope import read_archive_registrations, read_artifact
 from nexus.workbench import activity_read
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -111,3 +113,87 @@ async def test_activity_uses_one_stage_catalog_per_read_without_sharing_between_
             assert not await uses_current_stage_schema(session)
             assert session.info == {}
         assert len(observed) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    ["same", "live", "write", "task", "store", "transaction", "nested", "pending", "digest"],
+)
+async def test_activity_frozen_batches_repeat_checks_and_share_only_immutable_registrations(
+    monkeypatch, change
+):
+    now = datetime.now(UTC)
+    artifact = dict(
+        id=uuid4(),
+        sha256="a" * 64,
+        uri="s3://synthetic/a?versionId=fixed",
+        byte_size=8,
+        mime_type="application/json",
+        schema_version="test",
+        source="sec",
+        observed_at=now,
+        available_at=now,
+        received_at=now,
+        created_at=now,
+    )
+    assemblies = []
+    registrations = AsyncMock(return_value=SimpleNamespace(mappings=lambda: [artifact]))
+
+    async def settings(query):
+        return {
+            "SHOW transaction_isolation": "repeatable read",
+            "SHOW transaction_read_only": "off" if change == "write" else "on",
+        }[str(query)]
+
+    async def inputs(session, batch, now, *, current_eligibility, **kwargs):
+        assemblies.append(current_eligibility)
+        digest = "b" * 64 if change == "digest" and len(assemblies) == 2 else artifact["sha256"]
+        rows = await read_archive_registrations(session, [(artifact["id"], digest)])
+        if change == "pending" and len(assemblies) == 2:
+            assert not rows
+        else:
+            assert rows[artifact["id"]].uri == artifact["uri"]
+        if len(assemblies) % 2 == 0:
+            raise batch_inputs.MaterialGap("MONITOR_SOURCE_INVALID")
+        return batch
+
+    async def body(session, **kwargs):
+        async def read(*, live=False):
+            return await batch_inputs._inputs_with_original_reuse(
+                session, batch, now, current_eligibility=live
+            )
+
+        assert await read() is batch
+        if change == "store":
+            session.info["sec_exhibit_store"] = object()
+        elif change == "transaction":
+            next_tx = SimpleNamespace(is_active=True)
+            monkeypatch.setattr(session.sync_session, "get_transaction", lambda: next_tx)
+        elif change == "nested":
+            monkeypatch.setattr(session, "in_nested_transaction", lambda: True)
+        elif change == "pending":
+            session.add(DataArtifact(**artifact))
+        with pytest.raises(batch_inputs.MaterialGap, match="MONITOR_SOURCE_INVALID"):
+            if change == "task":
+                await asyncio.create_task(read())
+            else:
+                await read(live=change == "live")
+
+    batch = object()
+    monkeypatch.setattr(activity_read, "_read_activity", body)
+    monkeypatch.setattr(batch_inputs, "_inputs", inputs)
+    async with AsyncSession() as session, session.begin():
+        store = object()
+        session.info["sec_exhibit_store"] = store
+        monkeypatch.setattr(session, "scalar", settings)
+        monkeypatch.setattr(session, "execute", registrations)
+        await activity_read.read_activity(session, read_at=now, decision_session=None)
+        assert assemblies == [False, change == "live"]
+        assert registrations.await_count == (1 if change in {"same", "pending"} else 2)
+        assert session.info == {"sec_exhibit_store": store}
+        if change == "pending":
+            session.expunge_all()
+        if change == "same":
+            await activity_read.read_activity(session, read_at=now, decision_session=None)
+            assert registrations.await_count == 2

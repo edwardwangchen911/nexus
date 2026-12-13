@@ -673,6 +673,15 @@ def can_batch_cycle_members(session: AsyncSession) -> bool:
     return scope is not None and scope.batch_cycle_members
 
 
+def can_reuse_batch_registrations(session: AsyncSession) -> bool:
+    # Daily syntax and immutable archive registrations have the same task,
+    # session, store and read-only transaction lifetime in the workbench.
+    scope = _active_context_read(session)
+    return (
+        scope is not None and scope.daily_sec_parses is not None and scope.daily_sec_parses.usable()
+    )
+
+
 def _native_semantics_read_slot(
     session: AsyncSession, run: AgentResearchRunRecord, model: AgentModelConfigRecord
 ) -> tuple[_VerifiedContextRead, str] | None:
