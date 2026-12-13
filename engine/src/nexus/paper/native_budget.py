@@ -6,7 +6,8 @@ from decimal import Decimal
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from nexus.agents.platform_pricing import ASTRA_MODEL, SOL_MODEL
+from nexus.agents.platform_pricing import ASTRA_MODEL as ASTRA_MODEL
+from nexus.agents.platform_pricing import SOL_MODEL as SOL_MODEL
 from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.settings import EngineSettings

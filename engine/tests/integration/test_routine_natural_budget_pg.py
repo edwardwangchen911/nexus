@@ -192,6 +192,14 @@ async def test_normal_scheduled_cycle_initializes_protection_and_funds_three_tas
                 "agent_daily_budget_usd": limit,
             }
         )
+        # The production Worker reads wall time, the isolated DB is on a synthetic trading day.
+        class TradingClock:
+            @staticmethod
+            def now(tz):
+                return clock.now().astimezone(tz)
+
+        monkeypatch.setattr(worker, "datetime", TradingClock)
+        monkeypatch.setattr(worker, "_ONCE_STARTED_AT", clock.now())
         requests, _ = install_sol_http(monkeypatch, None, wire_model=selected)
         for rid, jid in routes:
             assert await worker.run_agent_worker_once(
