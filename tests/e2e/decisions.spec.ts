@@ -76,8 +76,10 @@ test("opens the latest decision from the workbench as an ordered read-only ledge
     if (response.status() >= 400) failedResponses.push(`${response.status()} ${new URL(response.url()).pathname}`);
   });
   await installFixtures(page, methods);
+  const overviewResponse = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/workbench/overview");
   const currentCashResponse = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/paper/actual");
   await page.goto("/workspace");
+  expect((await overviewResponse).status()).toBe(200);
   expect((await currentCashResponse).status()).toBe(200);
   const currentCash = page.getByRole("region", { name: "当前账本现金（内部模拟）" });
   await expect(currentCash.getByText("USD 3,500", { exact: true })).toBeVisible();
@@ -133,6 +135,11 @@ async function installFixtures(page: Page, methods: string[]): Promise<void> {
       meta: meta(),
     }),
   }));
+  await page.route("**/api/v1/workbench/overview", async (route) => {
+    methods.push(route.request().method());
+    const overview = workbenchPayload();
+    await route.fulfill({ json: { ...overview, data: { ...overview.data, activity: null } } });
+  });
   await page.route("**/api/v1/workbench", async (route) => {
     methods.push(route.request().method());
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(workbenchPayload()) });
