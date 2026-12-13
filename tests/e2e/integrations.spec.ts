@@ -29,7 +29,7 @@ for (const viewport of [
     await expect(card).toContainText("FOSUN");
     await expect(card).toContainText("离线示例");
     await expect(page.getByText(/api_key|account_id|secret|token/i)).toHaveCount(0);
-    await expect(page.getByRole("link", { name: "实盘逐笔批准" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "查看实盘锁定条件" })).toBeVisible();
 
     expect(apiWrites).toEqual([]);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);

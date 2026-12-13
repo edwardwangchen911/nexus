@@ -1,5 +1,6 @@
 "use client";
 
+import "./evaluation.css";
 import { LockKeyhole } from "lucide-react";
 import { useEffect, useState } from "react";
 
@@ -45,9 +46,9 @@ export default function LiveApprovalsPage(): React.ReactElement {
   }, []);
 
   return (
-    <section className="locked-page" aria-labelledby="live-approvals-title">
+    <section className="locked-page live-evaluation" aria-labelledby="live-approvals-title">
       <LockKeyhole aria-hidden="true" size={28} />
-      <p className="eyebrow">实盘能力 · 逐笔批准</p>
+      <p className="eyebrow">实盘锁定条件 · 只读</p>
       <h1 id="live-approvals-title">实盘评估门禁</h1>
       <p className="state-chip" data-state="locked">实盘交易未启用</p>
       <p><strong>执行锁定 · 实盘写入关闭</strong></p>

@@ -14,6 +14,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { DataState, dataStateLabels, type DataStateKind } from "../../components/data-state";
 import { AgentPaperCycle, AgentPaperSessionSummary, AgentPaperVersionHistory, type AgentPaperCycleFact, type AgentPaperSessionSummaryFact, type AgentPaperVersionObservationFact } from "../../components/agent-paper-cycle";
 import { AgentVersionEvaluation, type AgentVersionEvaluationFact } from "../../components/agent-version-evaluation";
+import { useSectionAnchor } from "../../lib/use-section-anchor";
 import { DecisionPath } from "../../components/decision-path";
 import { AdjustmentPlanLoader } from "../../components/paper/adjustment-plan";
 import { EconomicEvidenceLoader } from "../../components/paper/economic-evidence";
@@ -330,6 +331,7 @@ function DefaultPaperPage(): React.ReactElement {
 
 export function PaperPanel({ state, portfolio, orders, nextCursor, statusFilter, loadingMore, notice, cycles = [], cycleSummary = null, versionObservation = null, versionHistory = [], versionEvaluation = null, cycleUnavailable = false, currentCycleSession = null, selectedCycleSession = null, management, actual, onRefresh, onCycleSessionChange = () => {}, onStatusFilter, onLoadMore, onCancel }: PaperPanelProps): React.ReactElement {
   const hasFacts = portfolio !== null && ["ready", "partial", "stale", "empty"].includes(state);
+  useSectionAnchor(hasFacts, "#paper-comparison-title, #paper-orders-title");
   return (
     <section className="page-stack paper-page" aria-label="内部模拟盘控制台" data-state={state}>
       <header className="page-heading">
@@ -363,8 +365,14 @@ export function PaperPanel({ state, portfolio, orders, nextCursor, statusFilter,
         </section>
         <Attributions portfolio={portfolio} />
         </>}
+        {(!portfolio.performance || !portfolio.comparison) && (
+          <section className="paper-table-section" aria-labelledby="paper-comparison-title">
+            <h2 id="paper-comparison-title" tabIndex={-1}>连续模拟对照</h2>
+            <p className="paper-orders__empty">尚无可展示的同窗对照记录。历史回测不会填入当前前向结果。</p>
+          </section>
+        )}
         <section className="paper-orders" aria-labelledby="paper-orders-title">
-          <header className="paper-orders__heading"><div><p className="eyebrow">已保存的订单记录</p><h2 id="paper-orders-title">订单与模拟成交</h2><p>订单状态与可取消性以已保存的最新记录为准。</p></div><label className="paper-orders__filter">订单状态筛选<select value={statusFilter} onChange={(event) => onStatusFilter(event.target.value as "" | OrderStatus)} disabled={loadingMore}>{statusOptions.map(([value, label]) => <option key={value || "all"} value={value}>{label}</option>)}</select></label></header>
+          <header className="paper-orders__heading"><div><p className="eyebrow">已保存的订单记录</p><h2 id="paper-orders-title" tabIndex={-1}>订单与模拟成交</h2><p>订单状态与可取消性以已保存的最新记录为准。</p></div><label className="paper-orders__filter">订单状态筛选<select value={statusFilter} onChange={(event) => onStatusFilter(event.target.value as "" | OrderStatus)} disabled={loadingMore}>{statusOptions.map(([value, label]) => <option key={value || "all"} value={value}>{label}</option>)}</select></label></header>
           {orders.length === 0 ? <p className="paper-orders__empty">当前筛选下没有订单事实。</p> : <div className="paper-order-list">{orders.map((order) => <OrderTimeline key={order.order_id} order={order} allowCancel={state === "ready" && !loadingMore} onCancel={onCancel} />)}</div>}
           {nextCursor ? <button className="button button--quiet paper-orders__more" type="button" onClick={onLoadMore} disabled={loadingMore}>{loadingMore ? "正在加载" : "加载更多订单"}</button> : null}
         </section>
@@ -418,7 +426,7 @@ function PaperComparison({ comparison }: { comparison: NonNullable<PaperPortfoli
     UNAVAILABLE: "缺少同窗前向事实",
   };
   // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- The wide comparison table needs keyboard focus for horizontal scrolling.
-  return <section className="paper-table-section paper-comparison" aria-labelledby="paper-comparison-title"><header><div><p className="eyebrow">同起点 · 同一观察窗</p><h2 id="paper-comparison-title">连续模拟对照</h2></div><p>{formatPaperTime(comparison.window_start)} 至 {formatPaperTime(comparison.as_of)}</p></header><p className="paper-comparison__note">只比较同窗持久化事实；历史回测不会填入当前前向结果。</p><div className="table-scroll" role="region" aria-label="连续模拟四方对照表，可横向滚动" tabIndex={0}><table className="paper-comparison-table numeric-data" aria-label="连续模拟四方对照"><caption>Agent、保持不动、固定策略与市场基准的统一口径。</caption><thead><tr><th scope="col">对照</th><th scope="col">数据完整性</th><th scope="col">净值</th><th scope="col">累计收益</th><th scope="col">最大回撤</th><th scope="col">换手</th><th scope="col">累计成本</th></tr></thead><tbody>{comparison.rows.map((row) => <tr key={row.key} data-state={row.data_state.toLowerCase()}><th scope="row">{labels[row.key]}</th><td><span className="paper-comparison__state">{row.reason_code === "MIXED_STRATEGY_FACTS_UNAVAILABLE" ? "账户含非 Agent 成交" : stateLabels[row.data_state]}</span></td><td>{row.nav === null ? "—" : `USD ${formatPaperDecimal(row.nav, 2)}`}</td><td>{row.total_return_ratio === null ? "—" : formatPercent(row.total_return_ratio)}</td><td>{row.max_drawdown_ratio === null ? "—" : formatPercent(row.max_drawdown_ratio)}</td><td>{row.turnover_ratio === null ? "—" : formatPercent(row.turnover_ratio)}</td><td>{row.total_cost === null ? "—" : `USD ${formatPaperDecimal(row.total_cost, 2)}`}</td></tr>)}</tbody></table></div></section>;
+  return <section className="paper-table-section paper-comparison" aria-labelledby="paper-comparison-title"><header><div><p className="eyebrow">同起点 · 同一观察窗</p><h2 id="paper-comparison-title" tabIndex={-1}>连续模拟对照</h2></div><p>{formatPaperTime(comparison.window_start)} 至 {formatPaperTime(comparison.as_of)}</p></header><p className="paper-comparison__note">只比较同窗持久化事实；历史回测不会填入当前前向结果。</p><div className="table-scroll" role="region" aria-label="连续模拟四方对照表，可横向滚动" tabIndex={0}><table className="paper-comparison-table numeric-data" aria-label="连续模拟四方对照"><caption>Agent、保持不动、固定策略与市场基准的统一口径。</caption><thead><tr><th scope="col">对照</th><th scope="col">数据完整性</th><th scope="col">净值</th><th scope="col">累计收益</th><th scope="col">最大回撤</th><th scope="col">换手</th><th scope="col">累计成本</th></tr></thead><tbody>{comparison.rows.map((row) => <tr key={row.key} data-state={row.data_state.toLowerCase()}><th scope="row">{labels[row.key]}</th><td><span className="paper-comparison__state">{row.reason_code === "MIXED_STRATEGY_FACTS_UNAVAILABLE" ? "账户含非 Agent 成交" : stateLabels[row.data_state]}</span></td><td>{row.nav === null ? "—" : `USD ${formatPaperDecimal(row.nav, 2)}`}</td><td>{row.total_return_ratio === null ? "—" : formatPercent(row.total_return_ratio)}</td><td>{row.max_drawdown_ratio === null ? "—" : formatPercent(row.max_drawdown_ratio)}</td><td>{row.turnover_ratio === null ? "—" : formatPercent(row.turnover_ratio)}</td><td>{row.total_cost === null ? "—" : `USD ${formatPaperDecimal(row.total_cost, 2)}`}</td></tr>)}</tbody></table></div></section>;
 }
 
 function PerformanceFacts({ portfolio }: { portfolio: PaperPortfolio }): React.ReactElement {
