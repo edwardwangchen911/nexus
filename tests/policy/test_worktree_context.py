@@ -1,3 +1,6 @@
+import json
+import subprocess
+
 import pytest
 
 from scripts import worktree_context as context
@@ -42,3 +45,75 @@ def test_no_untrusted_fallback_or_link_following(tmp_path):
     (root / "docs").symlink_to(old, target_is_directory=True)
     with pytest.raises(ValueError):
         context.describe(root, old, show=True)
+
+
+@pytest.fixture
+def checkouts(tmp_path, monkeypatch):
+    root, current = (tmp_path / name for name in ("主工作区", "交付 目录"))
+    for checkout in (root, current):
+        for relative in context.BASE + context.DELIVERY:
+            path = checkout / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("primary content")
+
+    def listing(args):
+        if args[1] == "worktree":
+            return f"worktree {root}\0HEAD aaa\0detached\0\0worktree {current}\0".encode()
+        assert args[1:] == ["rev-parse", "--show-toplevel"]
+        return f"{current}\n".encode()
+
+    def rev_parse(args, **kwargs):
+        assert args[:2] == ["git", "-C"]
+        if args[-1] == "refs/remotes/origin/main":
+            return subprocess.CompletedProcess(args, 1, b"")
+        assert args[-1] == "HEAD"
+        return subprocess.CompletedProcess(args, 0, b"aaa\n" if args[2] == root else b"bbb\n")
+
+    monkeypatch.setattr(context.subprocess, "check_output", listing)
+    monkeypatch.setattr(context.subprocess, "run", rev_parse)
+    return root, current
+
+
+def test_document_check_accepts_different_versions_and_absent_tracking_ref(checkouts, capsys):
+    assert context.main(["--check", "--json", "--delivery"]) == 0
+    output = capsys.readouterr().out
+    report = json.loads(output)
+    assert report["documents_match"]
+    assert report["revisions"] == {"primary": "aaa", "current": "bbb", "origin_main_local": None}
+    assert "primary content" not in output
+
+
+def test_default_remains_informational_and_check_fails_without_writes(checkouts, capsys):
+    root, current = checkouts
+    (current / "AGENTS.md").write_text("obsolete")
+    local = current / "docs/HANDOFF.md"
+    local.unlink()
+    local.symlink_to(root / "docs/HANDOFF.md")
+    assert context.main([]) == 0
+    assert capsys.readouterr().out == context.describe(root, current, show=False) + "\n"
+    assert context.main(["--check", "--json"]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert not report["documents_match"]
+    assert report["documents"] == {
+        "AGENTS.md": "different",
+        "docs/HANDOFF.md": "missing_or_unsafe",
+    }
+    assert local.is_symlink() and (current / "AGENTS.md").read_text() == "obsolete"
+
+
+@pytest.mark.parametrize("manual", context.DELIVERY)
+def test_only_delivery_includes_manuals(checkouts, capsys, manual):
+    _, current = checkouts
+    (current / manual).write_text("obsolete")
+    assert context.main(["--check"]) == 0
+    assert manual not in capsys.readouterr().out
+    assert context.main(["--delivery", "--check", "--show"]) == 2
+    output = capsys.readouterr().out
+    assert f"{manual}  不同" in output and "obsolete" not in output
+
+
+def test_missing_primary_document_reports_error_without_local_fallback(checkouts, capsys):
+    root, _ = checkouts
+    (root / "AGENTS.md").unlink()
+    assert context.main(["--json"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "context_unavailable"}

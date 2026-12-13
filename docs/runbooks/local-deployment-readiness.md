@@ -42,6 +42,8 @@ API/Worker 健康、源码一致和一次纯研究成功不代表已启用的正
 
 本机只读环境可能仅运行研究宿主。若 `worker_release` 失败，先核对切换前后的 Compose 服务清单，再通过同源 `/api/v1/readiness` 分查数据库、迁移、对象存储和通用 Worker。仅 `worker` 不可用时，明确报告全栈检查未通过，另列研究宿主接单状态和页面验收结果。若切换前 Worker 在运行，须排查本次回归。不要为通过检查额外启动队列消费者。详见[本地运行手册](local-development.md)。
 
+研究宿主存活与接单分开判断。`--service-status` 的心跳即使是 `fresh`，若 `dispatch_ready=false` 仍应报告暂停接单，核对 `dispatch_reason` 与原实例。不要只看 `runtime_ready` 或为清除暂停而重启。仅在实际版本支持且准入通过时按恢复手册处理。
+
 基础服务 readiness 与必要页面仍需独立验收。不得用基础 API 200、Compose Up、配置 true 或刚退出的一次性研究宿主的 fresh 心跳代替上述检查。`status` 保持逐项诊断用途，部署完成使用 `verify-deployment`。
 
 ## 既有环境切换与清理
@@ -66,7 +68,16 @@ IFS= read -r -d '' first < <(git worktree list --porcelain -z) &&
   "$primary/.venv/bin/python" -B "$primary/scripts/worktree_context.py"
 ```
 
-有差异时用同一命令加 `--show` 读取主工作区现行约定与交接。也可直接读主工作区的 `AGENTS.md` 和 `docs/HANDOFF.md`。未找到主工作区时先核对登记路径。脚本只比较文件，不变更分支、暂存区或历史副本。旧交接仅供定位证据，保留适用的子目录约束。主工作区与 GitHub 主线、运行版本分别核对。
+默认只展示规则与交接差异。加 `--show` 读取主工作区原文，也可直接读取主工作区的 `AGENTS.md` 和所需交接条目。保留适用的子目录约束。未找到主工作区时先查登记路径。旧交接仅供定位证据。
+
+交付时可从目标工作区复用上面的 `primary` 变量运行以下命令。
+
+```bash
+"$primary/.venv/bin/python" -B "$primary/scripts/worktree_context.py" --delivery --check --json
+```
+
+- `--delivery` 加查本手册和 CI 手册。`--check` 在所选文件全部一致时返回 0，读取主文档或 Git 失败返回 1，当前副本有差异、缺失或不安全的链接返回 2。仅阻塞依赖差异的操作，规则变更按本次授权核对后同步，不批量改写历史副本。
+- `--json` 只输出摘要，与 `--show` 互斥。`documents_match` 只反映所选文件。版本信息分别列出两个检出的 HEAD 与本地缓存的 `origin/main`，缺少跟踪引用时为 `null`。不联网，不要求提交相同。另核对未提交改动、远端主线、运行版本和兼容性。
 
 ## 历史风险接受记录
 
