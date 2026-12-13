@@ -94,5 +94,5 @@ it("economic detail plan and unknown-result links retain pair and lane", async (
   render(<EconomicContextBoundary view="detail"><p>ordinary account</p></EconomicContextBoundary>);
   const link = await screen.findByRole("link", { name: "核对原操作结果" });
   expect(link).toHaveAttribute("href", `/paper?pair_slot_id=${value.data.pair.pair_slot_id}&lane=incumbent`);
-  expect(screen.getByRole("link", { name: "查看调整计划" })).toHaveAttribute("href", `/paper?pair_slot_id=${value.data.pair.pair_slot_id}&lane=incumbent`);
+  expect(screen.getByRole("link", { name: "查看前序调整计划" })).toHaveAttribute("href", `/paper?pair_slot_id=${value.data.pair.pair_slot_id}&lane=incumbent`);
 });

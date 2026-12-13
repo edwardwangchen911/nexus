@@ -201,7 +201,7 @@ describe("decision records", () => {
     value.proposal!.targets = [value.proposal!.targets[1]];
     render(<DecisionDetailPanel state="ready" detail={value} onRefresh={vi.fn()} />);
     const table = within(screen.getByRole("table", { name: "确定性目标对照" }));
-    expect(within(table.getByRole("row", { name: /未提供/ })).getByText("—")).toBeVisible();
+    expect(within(table.getByRole("row", { name: /未列入提案/ })).getByText("未列入提案")).toBeVisible();
   });
   it("separates blocked proposal, Agent judgment and deterministic target authority", () => {
     render(<DecisionDetailPanel state="ready" detail={managementDetail} onRefresh={vi.fn()} />);
@@ -213,9 +213,10 @@ describe("decision records", () => {
     expect(screen.getByRole("table", { name: "确定性目标对照" })).toHaveTextContent("标的 …0009");
     expect(screen.getAllByTitle(managementId(9)).length).toBeGreaterThan(0);
     const headings = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
-    expect(headings.indexOf("本轮组合取舍")).toBeLessThan(headings.indexOf("当前目标与提案对照"));
+    expect(headings.indexOf("本轮投资判断")).toBeGreaterThanOrEqual(0);
+    expect(headings.indexOf("本轮投资判断")).toBeLessThan(headings.indexOf("配置权重对比"));
     expect(screen.getByRole("table", { name: "确定性目标对照" })).toHaveTextContent("不更新研究有效期");
-    expect(screen.getByRole("link", { name: "查看调整计划" })).toHaveAttribute("href", `/paper?plan=${managementId(10)}`);
+    expect(screen.getByRole("link", { name: "查看前序调整计划" })).toHaveAttribute("href", `/paper?plan=${managementId(10)}`);
     expect(screen.queryByRole("button", { name: /批准|立即生效/ })).not.toBeInTheDocument();
   });
   it("shows an unavailable portfolio cycle's saved research rejection in the visible conclusion", () => {

@@ -1,3 +1,4 @@
+import { ChevronDown } from "lucide-react";
 import { formatDisplayTime } from "../../lib/display-format";
 import { reasonLabel } from "../../lib/display-labels";
 
@@ -57,9 +58,11 @@ export function ActivitySummary({ activity }: { activity: unknown }): React.Reac
   const present = activity !== undefined && activity !== null;
   const valid = validActivity(activity);
   return <section className="workbench-panel workbench-activity" aria-label="本轮运行与研究限制">
-    <header className="workbench-panel__heading"><div><p className="eyebrow">已保存的本轮事实</p><h2>本轮运行与研究限制</h2></div></header>
+    <header className="workbench-panel__heading">
+      <h2>本轮运行与研究限制</h2>
+      {valid ? <time dateTime={activity.read_at}>{formatDisplayTime(activity.read_at)}</time> : null}
+    </header>
     {!valid ? <p>{present ? "本轮摘要格式不可核验；未展示未核验正文。" : "当前服务尚未提供本轮运行摘要。"}</p> : <>
-      <p>读回时间：{formatDisplayTime(activity.read_at)}。服务在线不代表业务已启动。</p>
       {activity.read_status === "partial" && <p>本轮读回不完整；已核验部分仍按原时点展示。</p>}
       {activity.scopes.map((scope) => <ScopeSummary key={scope.mode} scope={scope} />)}
     </>}
@@ -70,32 +73,49 @@ function ScopeSummary({ scope }: { scope: ActivityScope }): React.ReactElement {
   const title = scope.mode === "research_only" ? "纯研究" : scope.mode === "research_and_monitor" ? "独立研究与持续监控" : "正式研究与内部模拟";
   const scopeHref = safeDetailHref(scope.href);
   const uncertain = ["ambiguous", "unavailable"].includes(scope.selection);
-  return <section aria-label={title} className="workbench-activity__scope">
-    <h3>{title}</h3>
-    <p>手动登记统计日期（纽约）：{scope.registration_date} · {countCopy(scope.today_registered, "今日手动", "登记", "请求")} · {countCopy(scope.today_started, scope.mode !== "research_and_paper" ? "今日" : "本交易日", "启动", scope.mode !== "research_and_paper" ? "研究请求" : "周期")}</p>
+  const archived = scope.selection === "historical" && scope.status === "completed"
+    && ["released", "not_indicated"].includes(scope.occupancy);
+  const details = scope.selection === "none" ? null : <>
     <p>启动计数交易日：{scope.mode !== "research_and_paper" ? "本模式不适用，按纽约登记日期统计" : scope.decision_session ?? "尚未确定"}</p>
-    <p><strong>{selections[scope.selection]}</strong>{scope.historical && scope.selection !== "historical_unresolved" ? "（历史记录）" : ""}
-      {scope.selection !== "none" && <> · {uncertain ? "当前状态待核对" : statuses[scope.status ?? ""] ?? "运行状态待核对"}
-        {!uncertain && scope.status === "preparing" && scope.cycle_id === null ? "；尚未创建周期" : ""}</>}</p>
-    {scope.selection !== "none" && <>
-      <dl className="workbench-readiness-facts">
-        <div><dt>触发来源</dt><dd>{scope.trigger === "manual" ? "手动登记" : scope.trigger === "scheduled" ? "定时调度" : "尚未核验"}</dd></div>
-        <div><dt>请求登记时间</dt><dd>{formatDisplayTime(scope.requested_at)}</dd></div>
-        <div><dt>选中周期交易日</dt><dd>{scope.mode !== "research_and_paper" ? "本模式不适用" : scope.selected_decision_session ?? "尚未提供"}</dd></div>
-        <div><dt>历史占用</dt><dd>{occupancyCopy[scope.occupancy]}</dd></div>
-      </dl>
-      <p>{scope.mode !== "research_and_paper" ? "组合决策与执行：本模式不适用" : uncertain ? "组合结论尚未核验" : portfolioStatuses[scope.portfolio_status ?? ""] ?? "组合结论尚未核验"}</p>
-      {scope.reason_code && <Reason code={scope.reason_code} />}
-      {scope.portfolio_reason_code && scope.portfolio_reason_code !== scope.reason_code && <Reason code={scope.portfolio_reason_code} />}
-      {scope.candidates.length > 0 ? <div className="workbench-activity__candidates">
-        {scope.candidates.map((candidate) => <CandidateSummary key={candidate.instrument_id} candidate={candidate} />)}
-      </div> : <p>尚无可核验的冻结候选；不使用当前股票池补填。</p>}
-      {scopeHref && !uncertain ? <p><a href={scopeHref}>查看本轮原记录</a></p> : <p>详情暂无法定位；请核对下方已保存的对象信息。</p>}
-      <details><summary>查看本轮对象信息</summary><dl>
-        <dt>请求</dt><dd><code>{scope.request_id ?? "未关联"}</code></dd>
-        <dt>周期</dt><dd><code>{scope.cycle_id ?? "未关联"}</code></dd>
-      </dl></details>
-    </>}
+    <dl className="workbench-readiness-facts">
+      <div><dt>触发来源</dt><dd>{scope.trigger === "manual" ? "手动登记" : scope.trigger === "scheduled" ? "定时调度" : "尚未核验"}</dd></div>
+      <div><dt>请求登记时间</dt><dd>{formatDisplayTime(scope.requested_at)}</dd></div>
+      <div><dt>选中周期交易日</dt><dd>{scope.mode !== "research_and_paper" ? "本模式不适用" : scope.selected_decision_session ?? "尚未提供"}</dd></div>
+      <div><dt>历史占用</dt><dd>{occupancyCopy[scope.occupancy]}</dd></div>
+    </dl>
+    <p>{scope.mode !== "research_and_paper" ? "组合决策与执行：本模式不适用" : uncertain ? "组合结论尚未核验" : portfolioStatuses[scope.portfolio_status ?? ""] ?? "组合结论尚未核验"}</p>
+    {scope.reason_code && <Reason code={scope.reason_code} />}
+    {scope.portfolio_reason_code && scope.portfolio_reason_code !== scope.reason_code && <Reason code={scope.portfolio_reason_code} />}
+    {scope.candidates.length > 0 ? <div className="workbench-activity__candidates">
+      {scope.candidates.map((candidate) => <CandidateSummary key={candidate.instrument_id} candidate={candidate} />)}
+    </div> : <p>尚无可核验的冻结候选；不使用当前股票池补填。</p>}
+    {!scopeHref || uncertain ? <p>详情暂无法定位；请核对下方已保存的对象信息。</p> : null}
+    <details><summary>查看本轮对象信息</summary><dl>
+      <dt>请求</dt><dd><code>{scope.request_id ?? "未关联"}</code></dd>
+      <dt>周期</dt><dd><code>{scope.cycle_id ?? "未关联"}</code></dd>
+    </dl></details>
+  </>;
+  return <section aria-label={title} className="workbench-activity__scope">
+    <header className="workbench-activity__scope-header">
+      <h3>{title}</h3>
+      <span className="workbench-activity__state">
+        {selections[scope.selection]}{scope.historical && !["historical", "historical_unresolved"].includes(scope.selection) ? "（历史记录）" : ""}
+        {scope.selection !== "none" && <> · {uncertain ? "当前状态待核对" : statuses[scope.status ?? ""] ?? "运行状态待核对"}
+          {!uncertain && scope.status === "preparing" && scope.cycle_id === null ? "；尚未创建周期" : ""}</>}
+      </span>
+    </header>
+    <div className="workbench-activity__counts">
+      <span>{countCopy(scope.today_registered, "今日手动", "登记", "请求")}</span>
+      <span>{countCopy(scope.today_started, scope.mode !== "research_and_paper" ? "今日" : "本交易日", "启动", scope.mode !== "research_and_paper" ? "研究请求" : "周期")}</span>
+      <span>统计日期（纽约） <time dateTime={scope.registration_date}>{scope.registration_date}</time></span>
+    </div>
+    {scopeHref && scope.selection !== "none" && !uncertain ? <a href={scopeHref}>查看本轮原记录</a> : null}
+    {archived ? (
+      <details className="decision-disclosure workbench-activity__archive">
+        <summary>查看历史研究明细<ChevronDown aria-hidden="true" size={15} /></summary>
+        {details}
+      </details>
+    ) : details}
   </section>;
 }
 

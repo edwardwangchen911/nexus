@@ -183,3 +183,15 @@ it("labels saved audit state without presenting it as new independent verificati
   expect(card).not.toHaveTextContent("系统核验");
   expect(within(card).queryByRole("button")).not.toBeInTheDocument();
 });
+
+it("summarizes completed historical research until its evidence is opened", () => {
+  const prior = activityScope({ selection: "historical", status: "completed", occupancy: "not_indicated", candidates: [candidate()] });
+  render(<ActivitySummary activity={activity(prior)} />);
+  const scope = within(screen.getByRole("region", { name: "正式研究与内部模拟" }));
+  const reason = scope.getByText("历史分母适用范围仍需核对");
+
+  expect(scope.getByText(/最近历史记录 · 本轮运行已完成/)).toBeVisible();
+  expect(reason).not.toBeVisible();
+  fireEvent.click(scope.getByText("查看历史研究明细"));
+  expect(reason).toBeVisible();
+});

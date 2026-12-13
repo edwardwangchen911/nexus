@@ -122,10 +122,10 @@ export function loopPresentation(loop: Loop, session: Session): ProductPresentat
       return presentation("degraded", "只读 SEC 监控", "宿主在线，按有效时段检查 SEC。付费研究和通知当前关闭。", "warning", loop.reason_code);
     }
     if (loop.reason_code === "SYNTHESIS_TIMEOUT_WAITING") {
-      return presentation("degraded", "存活，暂停接单", "组合请求已超时，费用仍未知。研究、通知和 SEC 检查已暂停。", "warning", loop.reason_code);
+      return presentation("degraded", "存活，暂停接单", "组合请求已超时，费用仍未知。宿主保持心跳，暂停研究、通知和 SEC 检查，等待原任务租约到期及采集收尾核验。", "warning", loop.reason_code);
     }
     if (loop.reason_code === "SYNTHESIS_TIMEOUT_SEC_ONLY") {
-      return presentation("degraded", "只读 SEC 监控", "仅恢复 SEC 检查，研究与通知仍暂停。原组合费用仍未知。", "warning", loop.reason_code);
+      return presentation("degraded", "只读 SEC 监控", "宿主已恢复后续五分钟 SEC 检查。研究接单与通知仍暂停，原组合费用仍未知。", "warning", loop.reason_code);
     }
     return presentation("degraded", "存活，暂停接单", "宿主仍在发送心跳，完整核验待处理请求后恢复接单。", "warning", loop.reason_code);
   }
@@ -133,7 +133,7 @@ export function loopPresentation(loop: Loop, session: Session): ProductPresentat
     return presentation("online", "循环在线", `30 秒内收到心跳；已保存会话状态为${sessionLabel}。`, "positive", loop.reason_code);
   }
   if (loop.reason_code === "SYNTHESIS_TIMEOUT_STOPPED") {
-    return presentation("offline", "循环离线", "宿主已停止，原组合费用仍未知。", "warning", loop.reason_code);
+    return presentation("offline", "循环离线", "已记录宿主结束，等待维护。原组合费用仍未知。", "warning", loop.reason_code);
   }
   if (loop.reason_code === "HEARTBEAT_INCOMPATIBLE") {
     return presentation("offline", "循环版本不兼容", `循环报告的版本与当前代码预期不匹配，或数据库迁移不兼容；已保存会话状态为${sessionLabel}。`, "warning", loop.reason_code);

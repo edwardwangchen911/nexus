@@ -1,6 +1,5 @@
 import { Activity, LockKeyhole } from "lucide-react";
 
-import { formatDisplayTime } from "../../lib/display-format";
 import { loopPresentation } from "../../lib/product-status";
 import type { components } from "../../lib/generated/schema";
 
@@ -16,12 +15,8 @@ export function ModeStrip({ workbench }: { workbench: Workbench }): React.ReactE
       </div>
       <div className="workbench-mode__loop" data-tone={loop.tone}>
         <span className="workbench-status-dot" aria-hidden="true" />
-        <span><strong>{loop.label}</strong><small>{loop.detail}</small></span>
+        <strong>{loop.label}</strong>
       </div>
-      <dl>
-        <div><dt>最近心跳</dt><dd className="numeric-data">{formatDisplayTime(workbench.loop.last_seen_at)}</dd></div>
-        <div><dt>决策会话</dt><dd className="numeric-data">{workbench.session.decision_session ?? "尚未开始"}</dd></div>
-      </dl>
     </section>
   );
 }

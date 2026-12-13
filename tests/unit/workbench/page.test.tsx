@@ -142,6 +142,101 @@ describe("decision-first trading workbench", () => {
     expect(screen.queryByRole("button", { name: /运行|停止|批准/ })).not.toBeInTheDocument();
   });
 
+  it("places the current outcome before the explicit activity check", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 404 })));
+    render(<WorkbenchPanel state="ready" payload={readyPayload()} refreshing={false} onRefresh={vi.fn()}
+      activityCheck="unchecked" onVerify={vi.fn()} />);
+    const readiness = screen.getByRole("region", { name: "运行就绪与阻断" });
+    const decision = screen.getByRole("region", { name: "最新决策" });
+    const start = screen.getByRole("button", { name: "核验活动与研究限制" });
+
+    expect(readiness.compareDocumentPosition(decision) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(decision.compareDocumentPosition(start) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "开始研究与内部模拟" })).toBeNull();
+    await screen.findByText("内部模拟目标与计划摘要暂不可用");
+  });
+
+  it("uses the latest saved cycle and its own orders when the current session has no cycle", async () => {
+    const payload = readyPayload();
+    payload.data.latest_cycle = null;
+    const previous = {
+      ...agentPaperCycle, decision_session: "2026-08-25", status: "completed", result_code: "PAPER_CYCLE_COMPLETED",
+      order_ids: [cancellableOrder.order_id],
+    };
+    const filled = { ...cancellableOrder, status: "filled", filled_quantity: cancellableOrder.quantity, remaining_quantity: "0" };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      switch (String(input)) {
+        case "/api/v1/workbench/overview": return Response.json(payload);
+        case "/api/v1/paper/cycles/latest": return Response.json({ data: previous, meta: meta() });
+        case `/api/v1/paper/cycles/${previous.cycle_id}`: return Response.json({ data: { cycle: previous, orders: [filled] }, meta: meta() });
+        default: return new Response(null, { status: 404 });
+      }
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<WorkspacePage />);
+    const decision = within(await screen.findByRole("region", { name: "最新决策" }));
+    expect(await decision.findByText("历史记录")).toBeVisible();
+    expect(decision.getByText("交易日 2026-08-25")).toBeVisible();
+    expect(decision.getByText("已成交")).toBeVisible();
+    expect(decision.getByRole("link", { name: "查看完整决策" })).toHaveAttribute("href", `/decisions/${previous.cycle_id}`);
+    expect(screen.getByRole("region", { name: "运行就绪与阻断" })).toHaveTextContent("2026-08-26 交易日");
+  });
+
+  it("leads with the saved trading day, the number deferred, and the absence of paper orders", async () => {
+    const payload = readyPayload();
+    payload.data.latest_cycle = null;
+    const saved = {
+      ...agentPaperCycle, decision_session: "2026-08-25", status: "completed",
+      result_code: "PORTFOLIO_ASSESSMENT_DEFERRED", order_ids: [],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/v1/workbench/overview"
+      ? Response.json(payload)
+      : String(input) === "/api/v1/paper/cycles/latest"
+      ? Response.json({ data: saved, meta: meta() })
+      : new Response(null, { status: 404 })));
+    render(<WorkspacePage />);
+    const decision = within(await screen.findByRole("region", { name: "最新决策" }));
+    expect(await decision.findByText("1 只标的暂缓")).toBeVisible();
+    expect(decision.getByText("交易日 2026-08-25")).toBeVisible();
+    expect(decision.getByText("未生成模拟订单")).toBeVisible();
+    expect(decision.queryByRole("list", { name: "决策候选" })).not.toBeInTheDocument();
+  });
+
+  it("reads saved history when the overview fails without masking its error", async () => {
+    const saved = {
+      ...agentPaperCycle, decision_session: "2026-08-25", status: "completed",
+      result_code: "PORTFOLIO_ASSESSMENT_DEFERRED", order_ids: [],
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/v1/workbench/overview"
+      ? new Response(null, { status: 500 })
+      : String(input) === "/api/v1/paper/cycles/latest"
+      ? Response.json({ data: saved, meta: meta() })
+      : new Response(null, { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(<WorkspacePage />);
+    const decision = within(await screen.findByRole("region", { name: "最新决策" }));
+    expect(await decision.findByText("交易日 2026-08-25")).toBeVisible();
+    expect(decision.getByText("未生成模拟订单")).toBeVisible();
+    expect(decision.getByText("已保存记录")).toBeVisible();
+    expect(screen.getByRole("status", { name: "工作台状态" })).toHaveTextContent("工作台加载失败");
+    expect(screen.queryByRole("region", { name: "运行就绪与阻断" })).not.toBeInTheDocument();
+  });
+
+  it.each([[404, "尚无已保存的决策记录"], [503, "最近决策暂不可读取"]] as const)(
+    "distinguishes the archive response %s from a saved outcome",
+    async (status, message) => {
+      const payload = readyPayload();
+      payload.data.latest_cycle = null;
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input) === "/api/v1/workbench/overview"
+        ? Response.json(payload)
+        : new Response(null, { status: String(input) === "/api/v1/paper/cycles/latest" ? status : 404 })));
+      render(<WorkspacePage />);
+      const decision = within(await screen.findByRole("region", { name: "最新决策" }));
+      expect(await decision.findByText(message, { exact: true })).toBeVisible();
+      expect(decision.queryByRole("link", { name: "查看完整决策" })).not.toBeInTheDocument();
+    },
+  );
+
   it("distinguishes offline, unknown, no-order, and result-unknown states", () => {
     const offline = readyPayload();
     offline.data.loop.status = "offline";
@@ -222,10 +317,7 @@ describe("decision-first trading workbench", () => {
       String(input) === "/api/v1/workbench/overview" ? Response.json(payload) : new Response(null, { status: 404 })));
     render(<WorkspacePage />);
     expect(await screen.findByText("概览已就绪")).toBeVisible();
-    const mode = screen.getByRole("region", { name: "运行模式" });
-    expect(mode).toHaveTextContent(label);
-    expect(mode).toHaveTextContent("费用仍未知");
-    expect(mode).not.toHaveTextContent(/核验待处理请求后恢复接单|当前无法确认循环心跳/);
+    expect(screen.getByRole("region", { name: "运行模式" })).toHaveTextContent(label);
     const readiness = screen.getByRole("region", { name: "运行就绪与阻断" });
     expect(within(readiness).getByText(detail, { exact: false })).toBeVisible();
     expect(readiness).toHaveTextContent("费用仍未知");
@@ -465,7 +557,7 @@ it("explains the saved precycle quote failure without inventing an OAuth cause o
   };
   render(<WorkbenchPanel state="ready" payload={payload} refreshing={false} onRefresh={vi.fn()} />);
   const readiness = screen.getByRole("region", { name: "运行就绪与阻断" });
-  expect(readiness).toHaveTextContent("自然启动已记录行情准备失败");
+  expect(within(readiness).getByText(/自动启动时行情准备失败，本轮未创建研究周期/)).toBeVisible();
   expect(readiness).toHaveTextContent("不能据此推断授权过期或行情源的具体原因");
   expect(within(readiness).queryByRole("button")).not.toBeInTheDocument();
   expect(readiness).not.toHaveTextContent("invalid_grant");

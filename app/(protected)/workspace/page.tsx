@@ -12,6 +12,7 @@ import { AccountSummary } from "../../components/workbench/account-summary";
 import { ManagementSummaryCard } from "../../components/paper/management-summary";
 import { AttentionList } from "../../components/workbench/attention-list";
 import { LatestDecision } from "../../components/workbench/latest-decision";
+import { LatestSavedDecision } from "../../components/workbench/latest-saved-decision";
 import { ModeStrip } from "../../components/workbench/mode-strip";
 import { ReadinessSummary } from "../../components/workbench/readiness-summary";
 import { OrderSummary } from "../../components/workbench/order-summary";
@@ -195,15 +196,34 @@ export function WorkbenchPanel({
   return (
     <section className="workbench-page" data-state={state} aria-label="交易工作台页面">
       <header className="workbench-page__heading">
-        <div><p className="eyebrow">AGENT PAPER WORKBENCH</p><h1>交易工作台</h1><p>查看 Agent 决策、确定性风控、内部模拟执行与账户结果。</p></div>
+        <div>
+          <h1>交易工作台</h1>
+          <p className="workbench-announcement" role="status" aria-label="工作台状态" aria-live="polite" aria-atomic="true">
+            <strong>{label}</strong>
+            {!refreshing && payload && (state === "stale" || state === "partial") ? <span>{copy.detail}</span> : null}
+          </p>
+        </div>
         <button className="button button--quiet" type="button" onClick={onRefresh} disabled={state === "loading" || refreshing} aria-label="刷新工作台">
           <RefreshCw aria-hidden="true" size={17} />{refreshing ? "正在刷新…" : "刷新"}
         </button>
       </header>
 
-      <p className="workbench-announcement" role="status" aria-label="工作台状态" aria-live="polite" aria-atomic="true">
-        <strong>{label}</strong>{(state !== "ready" || !activityCheck || checked) && <span>{refreshing ? "保留当前事实，等待只读刷新结果。" : copy.detail}</span>}
-      </p>
+      {payload ? <>
+        <ModeStrip workbench={payload.data} />
+        <ReadinessSummary workbench={payload.data} />
+        <div className="workbench-primary-grid">
+          {payload.data.latest_cycle
+            ? <LatestDecision cycle={payload.data.latest_cycle} orders={payload.data.active_orders} />
+            : <LatestSavedDecision readVersion={cardVersion ?? payload} currentSession={payload.data.session.decision_session} />}
+          <div className="workbench-primary-grid__side">
+            <AttentionList items={payload.data.attention} />
+            <ManagementSummaryCard compact readVersion={cardVersion ?? payload} />
+          </div>
+        </div>
+      </> : <>
+        {state === "error" || state === "partial" ? <LatestSavedDecision readVersion={state} currentSession={null} /> : null}
+        <DataState state={state} title={copy.title} detail={copy.detail} announce={false} />
+      </>}
 
       {payload && activityCheck && onVerify && <ActivityCheckBar stage={activityCheck} restriction={restriction}
         disabled={refreshing} onVerify={onVerify} />}
@@ -211,18 +231,11 @@ export function WorkbenchPanel({
         canStart={!!payload && checked && !restriction} onInvalidate={onInvalidate} onForbidden={onForbidden} />}
 
       {payload ? <>
-        <ModeStrip workbench={payload.data} />
-        {(!activityCheck || checked) && <ActivitySummary activity={"activity" in payload.data ? payload.data.activity : undefined} />}
-        <ManagementSummaryCard readVersion={cardVersion ?? payload} />
-        <ReadinessSummary workbench={payload.data} />
-        <div className="workbench-primary-grid">
-          <LatestDecision cycle={payload.data.latest_cycle} orders={payload.data.active_orders} />
-          <AttentionList items={payload.data.attention} />
-        </div>
+        {(!activityCheck || checked) && <ActivitySummary activity={payload.data.activity} />}
         <OrderSummary orders={payload.data.active_orders} latestCycle={payload.data.latest_cycle} />
         <CurrentCash readVersion={cardVersion ?? payload} />
         <AccountSummary account={payload.data.account} />
-      </> : <DataState state={state} title={copy.title} detail={copy.detail} announce={false} />}
+      </> : null}
     </section>
   );
 }
