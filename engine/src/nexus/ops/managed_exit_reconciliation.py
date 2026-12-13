@@ -166,6 +166,7 @@ def read_clean_monitor_stop(
     pending: dict[str, object] | None = None,
     same_boot: bool = False,
     checked_config_hash: str | None = None,
+    profile_settings: EngineSettings | None = None,
 ) -> tuple[str, dict[str, object], str, datetime] | None:
     if not (repo_root / ".secrets/nexus-agent-paper/recovery.json").is_file():
         return None
@@ -239,14 +240,49 @@ def read_clean_monitor_stop(
     ):
         return None
     old_digest = state.get("config_hash")
-    if not _same_config_or_bark_disabled(contents, old_digest, clean_stopped=stopped_same_boot):
+    attempt = state["active_attempt"]
+    staged = state.get("research_profile_transition")
+    if staged is not None:
+        # The manager has rebound to the target. Reconstruct the original binding
+        # on its second inspection and in the child, until the successor is healthy.
         if (
-            not stopped_same_boot
-            or checked_config_hash is None
+            not isinstance(staged, dict)
+            or staged.get("attempt") != attempt.get("id")
+            or staged.get("stop") != proof[0]
+            or staged.get("target") != old_digest
+            or profile_settings is None
             or not same_boot
+            or checked_config_hash is None
+        ):
+            return None
+        old_digest = staged.get("source")
+        if checked_config_hash != staged["target"] and not (
+            checked_config_hash == old_digest
+            and pending is None
+            and stopped_same_boot
+            and state.get("desired") == "disabled"
+        ):
+            return None
+    if not _same_config_or_bark_disabled(contents, old_digest, clean_stopped=stopped_same_boot):
+        activating = (
+            staged is not None
+            and pending is not None
+            and pending.get("runtime_mode") == "research_only"
+            and pending.get("clean_monitor_stop") == proof[0]
+            and state.get("desired") == "enabled"
+            and state.get("attempt") == pending
+        )
+        if (
+            not same_boot
+            or checked_config_hash is None
             or state.get("project") != "nexus-fosun-live"
-            or state.get("desired") != "disabled"
-            or state.get("attempt") is not None
+            or not activating
+            and (
+                not stopped_same_boot
+                or state.get("desired") != "disabled"
+                and staged is None
+                or state.get("attempt") is not None
+            )
             or env_file != repo_root / "infra/.env.local"
             or env_file.resolve() != env_file
         ):
@@ -257,10 +293,32 @@ def read_clean_monitor_stop(
             or stat.S_IMODE(identity.st_mode) != 0o600
             or identity.st_uid != os.getuid()
             or identity.st_nlink != 1
-            or not _is_first_nasdaq_port_append(contents, old_digest)
         ):
             return None
-    attempt = state["active_attempt"]
+        if staged is not None or not _is_first_nasdaq_port_append(contents, old_digest):
+            from nexus.ops.research_profile_transition import prepare_profile_transition
+
+            if (
+                profile_settings is None
+                or not activating
+                and state.get("stopped_confirmed") is not True
+                or attempt.get("runtime_mode") != "research_only"
+                or "profile_transition" in attempt
+            ):
+                return None
+            transition = prepare_profile_transition(
+                env_file,
+                contents,
+                old_digest,
+                profile_settings,
+                stop=proof[0],
+                rollback_hash=state.get("previous_research_config_hash"),
+            )
+            if transition is None:
+                return None
+            # In-memory only. inspect_monitor_replacement verifies the frozen
+            # records and original hash before accepting the source heartbeat.
+            attempt = {**attempt, "profile_transition": transition}
     current_boot = manager.boot_id()
     if (
         attempt.get("runtime_mode") == "monitor_only"

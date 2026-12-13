@@ -291,11 +291,7 @@ async def inspect_monitor_replacement(
         raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
     _validate_local_database(settings.database_url)
     attempt = UUID(str(old_attempt["id"]))
-    worker, version = agent_paper_host_identity(
-        settings.model_copy(update={"release_revision": revision}),
-        worker_id=f"agent-paper-loop-{attempt}",
-        account_id=account,
-    )
+    transition = old_attempt.get("profile_transition")
     factory = session_factory(settings)
     sealed = None
     synthesis = None
@@ -306,7 +302,35 @@ async def inspect_monitor_replacement(
     )
     try:
         async with asyncio.timeout(5), factory.begin() as session:
-            await session.execute(text("SET TRANSACTION READ ONLY"))
+            source_settings = settings
+            if transition is not None:
+                from nexus.ops.research_profile_transition import (
+                    ProfileTransition,
+                    proven_source_settings,
+                )
+
+                if (
+                    not isinstance(transition, ProfileTransition)
+                    or not source_is_research
+                    or transition.stop != clean_stop
+                    or research_exit
+                    or sealed_monitor_exit
+                    or synthesis_ancestry is not None
+                    or old_attempt.get("unpublished_monitor_attempt") is not None
+                ):
+                    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                await session.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                )
+                await session.execute(text("SET LOCAL lock_timeout='1s'"))
+                source_settings = await proven_source_settings(session, transition, settings)
+            else:
+                await session.execute(text("SET TRANSACTION READ ONLY"))
+            worker, version = agent_paper_host_identity(
+                source_settings.model_copy(update={"release_revision": revision}),
+                worker_id=f"agent-paper-loop-{attempt}",
+                account_id=account,
+            )
             if rejected_attempt := old_attempt.get("unpublished_monitor_attempt"):
                 rejected_worker = f"agent-paper-loop-{UUID(str(rejected_attempt))}"
                 heartbeat = select(WorkerHeartbeat.id).where(
