@@ -90,6 +90,51 @@ def capture_key(claim: AuditEvent) -> str:
     return f"{claim.payload['instrument_id']}:{ORIGINALS['AAPL-submissions-receipt.json']}"
 
 
+async def has_pending_capture(
+    session: AsyncSession,
+    account: UUID,
+    started: datetime,
+    *,
+    excluding: str | None,
+    quiesced: tuple[str, ...] = (),
+    until: datetime | None = None,
+    worker: str | None = None,
+) -> bool:
+    return (
+        await session.scalar(
+            text("""
+            SELECT EXISTS (
+                SELECT FROM audit_events claim
+                WHERE claim.action = 'research.monitor.disclosure_refresh_claimed'
+                  AND claim.payload->>'account_id' = :account
+                  AND claim.occurred_at >= :started
+                  AND (CAST(:until AS timestamptz) IS NULL OR claim.occurred_at <= :until
+                       OR claim.payload->>'restricted_worker' = :worker
+                       OR claim.payload->'managed_capture'->>'worker' = :worker)
+                  AND claim.event_hash IS DISTINCT FROM :closed_hash
+                  AND NOT (claim.event_hash = ANY(CAST(:quiesced AS text[])))
+                  AND NOT EXISTS (
+                      SELECT FROM audit_events result
+                      WHERE result.action = 'research.monitor.disclosure_refresh_result'
+                        AND result.payload->>'account_id' = :account
+                        AND result.payload->>'operation_id' = claim.payload->>'operation_id'
+                        AND result.occurred_at >= claim.occurred_at
+                  )
+            )
+            """),
+            {
+                "account": str(account),
+                "started": started,
+                "until": until,
+                "worker": worker,
+                "closed_hash": excluding,
+                "quiesced": list(quiesced),
+            },
+        )
+        is not False
+    )
+
+
 async def _no_conflicting_result(session: AsyncSession, claim: AuditEvent) -> None:
     conflict = await session.scalar(
         text("""

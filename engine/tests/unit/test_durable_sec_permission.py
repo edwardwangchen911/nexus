@@ -171,11 +171,15 @@ async def test_native_headers_reject_invalidated_v5_acceptance(monkeypatch, sess
     from nexus.paper import (
         host_probe_state,
         independent_unknown_acceptance,
+        synthesis_prepared_disposition,
     )
 
     session.scalar.return_value = datetime.now(UTC)
     monkeypatch.setattr(host_probe_state, "_host_send_fence", AsyncMock())
     monkeypatch.setattr(host_probe_state, "latest_probe_state", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        synthesis_prepared_disposition, "require_prepared_dispositions_for_send", AsyncMock()
+    )
     history = AsyncMock(side_effect=[None, ValueError("INDEPENDENT_UNKNOWN_ACCEPTANCE_BLOCKED")])
     monkeypatch.setattr(
         independent_unknown_acceptance, "require_shared_single_sol_send_history", history

@@ -841,11 +841,15 @@ async def check_host_send_state(
         from nexus.paper.independent_unknown_acceptance import (
             require_shared_single_sol_send_history,
         )
+        from nexus.paper.synthesis_prepared_disposition import (
+            require_prepared_dispositions_for_send,
+        )
 
         now = await session.scalar(select(func.clock_timestamp()))
         if not isinstance(now, datetime) or now.utcoffset() is None:
             raise HostSendBlocked(INVALID)
         try:
+            await require_prepared_dispositions_for_send(session, account_id, now=now)
             await require_shared_single_sol_send_history(session, account_id=account_id, now=now)
         except ValueError as error:
             raise HostSendBlocked(PAUSED) from error

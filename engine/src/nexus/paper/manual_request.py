@@ -1224,9 +1224,12 @@ async def _legacy_require_cycle_jobs_settled(
         raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
     for candidate_run in runs:
         if isinstance(candidate_run, AgentPortfolioSynthesisRunRecord):
+            from nexus.paper.synthesis_prepared_disposition import prepared_synthesis_disposed
             from nexus.paper.synthesis_usage_acceptance import synthesis_usage_accepted
 
-            if await synthesis_usage_accepted(
+            if await prepared_synthesis_disposed(
+                session, cycle_id=cycle_id, run_id=candidate_run.id, now=now
+            ) or await synthesis_usage_accepted(
                 session, cycle_id=cycle_id, run_id=candidate_run.id, now=now
             ):
                 if not allow_accepted_synthesis:
