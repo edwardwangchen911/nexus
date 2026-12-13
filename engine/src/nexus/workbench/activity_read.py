@@ -11,7 +11,11 @@ from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import CompoundSelect
 
-from nexus.agents.paper_context import can_reuse_batch_registrations, verified_paper_context_scope
+from nexus.agents.paper_context import (
+    can_reuse_batch_registrations,
+    current_daily_sec_parses,
+    verified_paper_context_scope,
+)
 from nexus.api.errors import NexusError
 from nexus.api.schemas.paper import AgentPaperCycleResponse
 from nexus.market.current_identity import identity_parse_scope
@@ -46,6 +50,7 @@ from nexus.workbench.activity_schema import (
 from nexus.workbench.research_summary import cycle_candidates, research_candidates
 
 _LIMIT = 20
+_SCHEDULED_SCAN_LIMIT = 40
 _NY = ZoneInfo("America/New_York")
 _CLOSED = frozenset({"completed", "unavailable", "failed"})
 
@@ -101,10 +106,16 @@ async def _cycle_display(paper: PaperReadService, cycle_id: UUID) -> AgentPaperC
 
 
 async def _scheduled_inputs(
-    session: AsyncSession, displays: dict[UUID, AgentPaperCycleResponse], now: datetime
+    session: AsyncSession,
+    displays: dict[UUID, AgentPaperCycleResponse],
+    now: datetime,
+    *,
+    expanded: bool = False,
 ) -> dict[UUID, _TerminalCycleRuns]:
     closed = [key for key, cycle in displays.items() if cycle.status in _CLOSED]
-    if len(closed) < 2 or not can_reuse_batch_registrations(session):
+    # Twenty live candidates can coexist with just one closed, disposed cycle.
+    minimum = 1 if expanded else 2
+    if len(closed) < minimum or not can_reuse_batch_registrations(session):
         return {}
     # Occupancy checks the entire history, including events beyond the display cutoff.
     facts: dict[UUID, list[dict[str, object]]] = {key: [] for key in closed}
@@ -421,6 +432,8 @@ async def _scope(
                 active_event,
             )
         )
+    overflow: WorkbenchActivityScopeResponse | None = None
+    scan_owner = current_daily_sec_parses(session) if mode == "research_and_paper" else None
     cycle_rows = {}
     displays: dict[UUID, AgentPaperCycleResponse] = {}
     if mode == "research_and_paper":
@@ -436,6 +449,7 @@ async def _scope(
             .correlate(AgentPaperCycleRecord)
             .scalar_subquery()
         )
+        scan_limit = _SCHEDULED_SCAN_LIMIT if scan_owner is not None else _LIMIT
         scheduled = tuple(
             await session.scalars(
                 select(AgentPaperCycleRecord)
@@ -448,21 +462,23 @@ async def _scope(
                         AgentPaperCycleRecord.id.in_(_unsettled_cycles(now)),
                     ),
                 )
-                .order_by(AgentPaperCycleRecord.decision_time.desc())
-                .limit(_LIMIT + 1)
+                .order_by(
+                    AgentPaperCycleRecord.decision_time.desc(), AgentPaperCycleRecord.id.desc()
+                )
+                .limit(scan_limit + 1)
             )
         )
         if len(scheduled) > _LIMIT:
-            return result.model_copy(
+            overflow = result.model_copy(
                 update={
                     "selection": "unavailable",
                     "reason_code": "WORKBENCH_ACTIVITY_LIMIT",
                     "occupancy": "unverified",
-                    "portfolio_status": "unavailable"
-                    if mode == "research_and_paper"
-                    else "not_applicable",
+                    "portfolio_status": "unavailable",
                 }
             )
+            if len(scheduled) > scan_limit or current_daily_sec_parses(session) is not scan_owner:
+                return overflow
         last_cycle = await session.scalar(
             select(AgentPaperCycleRecord)
             .where(*cyclebase, ~manual_cycle)
@@ -476,23 +492,63 @@ async def _scope(
             if not can_reuse_batch_registrations(session):
                 break
             displays[key] = await _cycle_display(paper, key)
-        groups = await _scheduled_inputs(session, displays, now)
-        for cycle_row in cycle_rows.values():
-            if not can_reuse_batch_registrations(session):
-                displays.clear()
-                groups.clear()
-            display = displays.get(cycle_row.id) or await _cycle_display(paper, cycle_row.id)
-            objects.append(
-                ActivityObject(
-                    cycle_row.id,
-                    cycle_row.decision_time,
-                    cycle_row.decision_session == decision_session,
-                    display.status not in _CLOSED
-                    or not await _cycle_settled(
-                        session, cycle_row.id, now, groups.get(cycle_row.id)
-                    ),
+        groups = await _scheduled_inputs(session, displays, now, expanded=overflow is not None)
+        must_close: set[UUID] = set()
+        if overflow is not None:
+            if (
+                current_daily_sec_parses(session) is not scan_owner
+                or displays.keys() != cycle_rows.keys()
+                or any(
+                    display.status in _CLOSED and key not in groups
+                    for key, display in displays.items()
                 )
-            )
+            ):
+                return overflow
+            # A missing cost only identifies a possible disposition. Each such
+            # cycle must pass the normal occupancy proof below, even if the
+            # other dispositions alone would have been enough to fit.
+            must_close = {
+                key
+                for key, group in groups.items()
+                if any(run.settled_cost_usd is None for run in group.research)
+                or any(run.settled_cost_usd is None for run in group.synthesis)
+            }
+            # The separately selected latest cycle never consumes a scan slot.
+            if sum(row.id not in must_close for row in scheduled) > _LIMIT:
+                return overflow
+        from nexus.paper.history_seal import history_seal_rows
+
+        unknown = {
+            run.id
+            for group in groups.values()
+            for run in group.research
+            if run.settled_cost_usd is None
+        }
+        async with history_seal_rows(session, unknown):
+            for cycle_row in cycle_rows.values():
+                if overflow is not None and current_daily_sec_parses(session) is not scan_owner:
+                    return overflow
+                if not can_reuse_batch_registrations(session):
+                    displays.clear()
+                    groups.clear()
+                display = displays.get(cycle_row.id) or await _cycle_display(paper, cycle_row.id)
+                unresolved = display.status not in _CLOSED or not await _cycle_settled(
+                    session, cycle_row.id, now, groups.get(cycle_row.id)
+                )
+                if overflow is not None and (
+                    current_daily_sec_parses(session) is not scan_owner
+                    or (unresolved and cycle_row.id in must_close)
+                ):
+                    return overflow
+                # Disposed cycles remain eligible for today/historical display.
+                objects.append(
+                    ActivityObject(
+                        cycle_row.id,
+                        cycle_row.decision_time,
+                        cycle_row.decision_session == decision_session,
+                        unresolved,
+                    )
+                )
     selected, selection = choose_activity(objects)
     result.selection = selection
     if selected is None:
@@ -572,4 +628,6 @@ async def _scope(
                 if selected_display.status in {"unavailable", "failed"}
                 else "pending"
             )
+    if overflow is not None and current_daily_sec_parses(session) is not scan_owner:
+        return overflow
     return result

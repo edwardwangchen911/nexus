@@ -23,11 +23,14 @@ def projection(monkeypatch):
     ]
     state = SimpleNamespace(
         rows=rows,
+        latest=None,
+        scan_limits=[],
+        seal_batches=[],
         statuses={row.id: "completed" for row in rows},
         busy=set(),
         future=set(),
         facts={row.id: [{}, {"research_run_ids": [str(uuid4())]}] for row in rows},
-        inputs={row.id: object() for row in rows},
+        inputs={row.id: SimpleNamespace(research=()) for row in rows},
         requests=[],
         single_future=[],
         batch_future=[],
@@ -57,7 +60,7 @@ def projection(monkeypatch):
             return "on"
         expr = query.column_descriptions[0]["expr"]
         if expr is read.AgentPaperCycleRecord:
-            return rows[0] if rows else None
+            return state.latest or (rows[0] if rows else None)
         if expr is read.ManualPaperRequest:
             return state.requests[-1] if state.requests else None
         if str(query).startswith("SELECT EXISTS"):
@@ -70,12 +73,23 @@ def projection(monkeypatch):
         if expr is read.ManualPaperRequest:
             return state.requests[:-1]
         if expr is read.AgentPaperCycleRecord:
-            return rows
+            limit = query._limit_clause.value
+            assert [str(x) for x in query._order_by_clauses] == [
+                str(read.AgentPaperCycleRecord.decision_time.desc()),
+                str(read.AgentPaperCycleRecord.id.desc()),
+            ]
+            state.scan_limits.append(limit)
+            return rows[:limit]
         assert expr is read.ManualPaperRequestEvent.request_id
         state.batch_future.append(query)
         return state.future
 
     async def execute(query):
+        from nexus.persistence.models.runtime import AuditEvent
+
+        if query.column_descriptions[1]["expr"] is AuditEvent:
+            state.seal_batches.append(query)
+            return SimpleNamespace(all=lambda: [])
         assert query.column_descriptions[1]["expr"] is read.AgentPaperCycleEventRecord.fact_ids
         keys = next(iter(query.compile().params.values()))
         assert set(keys) == {key for key, status in state.statuses.items() if status != "active"}
@@ -192,3 +206,159 @@ async def test_single_scheduled_cycle_does_not_preload_or_hide_missing_detail(pr
     p.paper.agent_cycle_detail.return_value = None
     with pytest.raises(ValueError, match="WORKBENCH_ACTIVITY_UNVERIFIED"):
         await p.run()
+
+
+def scheduled(p, count, *, unknown, kind="research", separate_latest=False):
+    p.rows.clear()
+    p.statuses.clear()
+    for index in range(count + int(separate_latest)):
+        row = SimpleNamespace(
+            id=uuid4(), decision_time=NOW - timedelta(minutes=index), decision_session=NOW.date()
+        )
+        if separate_latest and index == 0:
+            p.latest = row
+        else:
+            p.rows.append(row)
+        missing = index >= count + int(separate_latest) - unknown
+        run = SimpleNamespace(id=uuid4(), settled_cost_usd=None if missing else 0)
+        p.statuses[row.id] = "failed"
+        p.inputs[row.id] = SimpleNamespace(
+            research=(run,) if kind == "research" else (),
+            synthesis=(run,) if kind == "synthesis" else (),
+        )
+        p.facts[row.id] = [{"research_run_ids": [str(run.id)] if kind == "research" else []}]
+
+
+def assert_limit(result):
+    assert result.selection == "unavailable" and result.occupancy == "unverified"
+    assert result.reason_code == "WORKBENCH_ACTIVITY_LIMIT"
+    assert result.portfolio_status == "unavailable"
+    assert result.cycle_id is result.request_id is result.href is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["research", "synthesis"])
+@pytest.mark.parametrize("count,unknown,separate", [(21, 1, True), (40, 20, False), (40, 40, True)])
+async def test_disposed_overflow_keeps_latest_and_checks_every_cycle_once(
+    projection, kind, count, unknown, separate
+):
+    p = projection
+    scheduled(p, count, unknown=unknown, kind=kind, separate_latest=separate)
+    result = await p.run()
+    assert result.selection == "today" and result.occupancy == "not_indicated"
+    assert result.cycle_id == (p.latest or p.rows[0]).id
+    assert p.scan_limits == [41]
+    expected = [*p.rows, p.latest] if separate else p.rows
+    assert p.checked == [(row.id, p.inputs[row.id]) for row in expected]
+    assert p.paper.agent_cycle_detail.await_count == count + int(separate)
+    assert len(p.seal_batches) == int(kind == "research" and unknown > 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count,unknown", [(21, 0), (40, 19), (41, 41)])
+async def test_disposition_capacity_and_raw_sentinel_are_both_bounded(projection, count, unknown):
+    p = projection
+    scheduled(p, count, unknown=unknown)
+    assert_limit(await p.run())
+    assert p.scan_limits == [41]
+    assert not p.checked
+    if count == 41:
+        p.paper.agent_cycle_detail.assert_not_awaited()
+        p.load.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["research", "synthesis"])
+async def test_any_denied_disposition_blocks_overflow_even_when_others_would_fit(projection, kind):
+    p = projection
+    scheduled(p, 21, unknown=21, kind=kind)
+    p.busy.add(p.rows[-1].id)
+    assert_limit(await p.run())
+    assert len(p.checked) == 21
+
+
+@pytest.mark.asyncio
+async def test_expansion_keeps_the_oldest_unresolved_candidate_and_today_count(projection):
+    p = projection
+    scheduled(p, 40, unknown=39)
+    p.statuses[p.rows[0].id] = "active"
+    p.rows[0].decision_time -= timedelta(days=2)
+    p.rows[0].decision_session = p.rows[0].decision_time.date()
+    p.rows.append(p.rows.pop(0))
+    result = await p.run()
+    assert result.selection == "historical_unresolved" and result.occupancy == "unresolved"
+    assert result.cycle_id == p.rows[-1].id and len(p.checked) == 39
+    assert result.today_started == 0
+
+
+@pytest.mark.asyncio
+async def test_twenty_candidates_keep_original_unresolved_selection(projection):
+    p = projection
+    scheduled(p, 20, unknown=20)
+    p.busy.add(p.rows[-1].id)
+    result = await p.run()
+    assert result.selection == "active" and result.occupancy == "unresolved"
+    assert result.cycle_id == p.rows[-1].id and len(p.checked) == 20
+
+
+@pytest.mark.asyncio
+async def test_one_closed_disposition_can_leave_twenty_genuinely_active(projection):
+    p = projection
+    scheduled(p, 21, unknown=1)
+    for row in p.rows[:-1]:
+        p.statuses[row.id] = "active"
+    result = await p.run()
+    assert result.selection == "ambiguous" and result.occupancy == "unverified"
+    assert p.checked == [(p.rows[-1].id, p.inputs[p.rows[-1].id])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled,child", [(False, False), (True, True)])
+async def test_untrusted_scope_keeps_original_sentinel(projection, enabled, child):
+    p = projection
+    scheduled(p, 21, unknown=21)
+    assert_limit(await p.run(enabled=enabled, child=child))
+    assert p.scan_limits == [21]
+    p.paper.agent_cycle_detail.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_overflow_fails_on_missing_group_or_loss_of_last_proof_scope(projection, monkeypatch):
+    p = projection
+    scheduled(p, 21, unknown=21)
+    p.facts[p.rows[-1].id] = [{"research_run_ids": ["invalid"]}]
+    assert_limit(await p.run())
+    assert not p.checked
+    scheduled(p, 21, unknown=21)
+    check = read._require_cycle_jobs_settled
+
+    async def lose_store(session, **kwargs):
+        await check(session, **kwargs)
+        if kwargs["cycle_id"] == p.rows[-1].id:
+            session.info["sec_exhibit_store"] = object()
+
+    monkeypatch.setattr(read, "_require_cycle_jobs_settled", lose_store)
+    assert_limit(await p.run())
+    assert len(p.checked) == 21
+
+
+@pytest.mark.asyncio
+async def test_pending_manual_limit_is_never_expanded(projection):
+    p = projection
+    p.requests = [SimpleNamespace(id=uuid4()) for _ in range(22)]
+    assert_limit(await p.run())
+    assert not p.scan_limits and not p.checked
+
+
+@pytest.mark.asyncio
+async def test_disposed_overflow_preserves_tie_breaking_and_ambiguity(projection):
+    p = projection
+    scheduled(p, 21, unknown=21)
+    for row in p.rows:
+        row.decision_time = NOW
+    result = await p.run()
+    assert result.cycle_id == max(row.id for row in p.rows)
+    for row in p.rows[-2:]:
+        p.statuses[row.id] = "active"
+    result = await p.run()
+    assert result.selection == "ambiguous" and result.occupancy == "unverified"

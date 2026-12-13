@@ -9,10 +9,11 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -20,9 +21,10 @@ from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, ValidationError
-from sqlalchemy import select, text
+from sqlalchemy import String, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstanceState, aliased
 
 from nexus.agents.codex_formal_stage import formal_preparation_model_matches
 from nexus.agents.codex_sdk import MODEL_ID
@@ -855,6 +857,99 @@ async def _require_reviewed_history_receipt(
         raise ValueError(_BLOCKED)
 
 
+@dataclass(frozen=True)
+class _SealRows:
+    audit: AuditEvent
+    previous: str | None
+    reservation: AgentDailyBudgetReservationRecord
+    job: Job
+    attempt: JobAttempt
+    lease: JobLease
+
+
+_SealLookup = Callable[[AsyncSession, UUID], _SealRows | None]
+_seal_rows: ContextVar[_SealLookup | None] = ContextVar("history_seal_rows", default=None)
+
+
+@asynccontextmanager
+async def history_seal_rows(session: AsyncSession, ids: set[UUID]) -> AsyncIterator[None]:
+    """Fetch original rows once. Every consumer still replays all proof checks."""
+    from nexus.agents.paper_context import current_daily_sec_parses
+
+    scope = current_daily_sec_parses(session)
+    if not 2 <= len(ids) <= 200 or scope is None:
+        yield
+        return
+    previous = aliased(AuditEvent)
+    run_key = AuditEvent.payload["run_id"].as_string()
+    rows = await session.execute(
+        select(
+            run_key,
+            AuditEvent,
+            previous.event_hash,
+            AgentDailyBudgetReservationRecord,
+            Job,
+            JobAttempt,
+            JobLease,
+        )
+        .select_from(AuditEvent)
+        .outerjoin(previous, previous.event_seq == AuditEvent.event_seq - 1)
+        .outerjoin(
+            AgentDailyBudgetReservationRecord,
+            AgentDailyBudgetReservationRecord.run_id.cast(String) == run_key,
+        )
+        .outerjoin(
+            Job,
+            (Job.payload["run_id"].as_string() == run_key)
+            & (Job.job_type == "agent.paper.research"),
+        )
+        .outerjoin(JobAttempt, JobAttempt.job_id == Job.id)
+        .outerjoin(JobLease, JobLease.job_id == Job.id)
+        .where(AuditEvent.action == _ACTION, run_key.in_([str(rid) for rid in ids]))
+        .limit(len(ids) + 1)
+    )
+    by_run: dict[str, _SealRows | None] = {}
+    # Missing rows, duplicates or overflow use the original independent
+    # queries. Never collapse extra job/attempt rows with unique() or LIMIT 1.
+    if len(loaded := rows.all()) <= len(ids):
+        for key, audit, prior, budget, job, attempt, lease in loaded:
+            if key in by_run or budget is None or job is None or attempt is None or lease is None:
+                by_run[key] = None
+            else:
+                by_run[key] = _SealRows(audit, prior, budget, job, attempt, lease)
+
+    def lookup(owner: AsyncSession, rid: UUID) -> _SealRows | None:
+        if owner is not session or current_daily_sec_parses(session) is not scope:
+            return None
+        value = by_run.get(str(rid))
+        if value is not None:
+            for entity in (value.audit, value.reservation, value.job, value.attempt, value.lease):
+                state = inspect(entity)
+                if (
+                    not isinstance(state, InstanceState)
+                    or state.session is not session.sync_session
+                    or not state.persistent
+                    or state.expired
+                    or state.expired_attributes
+                    or state.unloaded
+                ):
+                    by_run.pop(str(rid), None)
+                    return None
+        return value
+
+    token = _seal_rows.set(lookup)
+    try:
+        yield
+    finally:
+        by_run.clear()
+        _seal_rows.reset(token)
+
+
+def _prefetched(session: AsyncSession, rid: UUID, read_only: bool) -> _SealRows | None:
+    get = _seal_rows.get()
+    return get(session, rid) if read_only and get is not None else None
+
+
 async def _legacy_proof(
     session: AsyncSession,
     *,
@@ -937,8 +1032,13 @@ async def _legacy_proof(
     reservation_query = select(AgentDailyBudgetReservationRecord).where(
         AgentDailyBudgetReservationRecord.run_id == run_id
     )
-    reservation = await session.scalar(
-        reservation_query if read_only else reservation_query.with_for_update()
+    batch = _prefetched(session, run_id, read_only)
+    reservation = (
+        batch.reservation
+        if batch
+        else await session.scalar(
+            reservation_query if read_only else reservation_query.with_for_update()
+        )
     )
     if (
         model is None
@@ -993,7 +1093,12 @@ async def _legacy_proof(
         Job.job_type == "agent.paper.research",
         Job.payload["run_id"].as_string() == str(run_id),
     )
-    jobs = tuple(await session.scalars(jobs_query if read_only else jobs_query.with_for_update()))
+    batch = _prefetched(session, run_id, read_only)
+    jobs = (
+        (batch.job,)
+        if batch
+        else tuple(await session.scalars(jobs_query if read_only else jobs_query.with_for_update()))
+    )
     if len(jobs) != 1:
         raise ValueError(_BLOCKED)
     job = jobs[0]
@@ -1012,8 +1117,16 @@ async def _legacy_proof(
         or job.manual_retry_count != 0
     ):
         raise ValueError(_BLOCKED)
-    attempts = tuple(await session.scalars(select(JobAttempt).where(JobAttempt.job_id == job.id)))
-    leases = tuple(await session.scalars(select(JobLease).where(JobLease.job_id == job.id)))
+    attempts = (
+        (batch.attempt,)
+        if batch
+        else tuple(await session.scalars(select(JobAttempt).where(JobAttempt.job_id == job.id)))
+    )
+    leases = (
+        (batch.lease,)
+        if batch
+        else tuple(await session.scalars(select(JobLease).where(JobLease.job_id == job.id)))
+    )
     outputs = tuple(
         await session.scalars(
             select(AgentResearchOutputRecord)
@@ -1127,11 +1240,16 @@ async def _legacy_proof(
 async def legacy_research_sealed(
     session: AsyncSession, *, cycle_id: UUID, run_id: UUID, now: datetime, read_only: bool = False
 ) -> bool:
-    rows = tuple(
-        await session.scalars(
-            select(AuditEvent).where(
-                AuditEvent.action == _ACTION,
-                AuditEvent.payload["run_id"].as_string() == str(run_id),
+    batch = _prefetched(session, run_id, read_only)
+    rows = (
+        (batch.audit,)
+        if batch
+        else tuple(
+            await session.scalars(
+                select(AuditEvent).where(
+                    AuditEvent.action == _ACTION,
+                    AuditEvent.payload["run_id"].as_string() == str(run_id),
+                )
             )
         )
     )
@@ -1165,8 +1283,13 @@ async def legacy_research_sealed(
             payload=row.payload,
         )
     )
-    previous = await session.scalar(
-        select(AuditEvent.event_hash).where(AuditEvent.event_seq == row.event_seq - 1)
+    batch = _prefetched(session, run_id, read_only)
+    previous = (
+        batch.previous
+        if batch
+        else await session.scalar(
+            select(AuditEvent.event_hash).where(AuditEvent.event_seq == row.event_seq - 1)
+        )
     )
     if (
         row.actor_id != _ACTOR

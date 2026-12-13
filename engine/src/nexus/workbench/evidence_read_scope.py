@@ -37,11 +37,13 @@ class _ReadStore:
         return await self._read("evidence", key, uri)
 
     async def _read(self, kind: Literal["raw", "evidence"], key: str, uri: str) -> bytes:
+        # Only exact versioned URIs are admitted below. A hit needs no
+        # second URL parse, including for nested checks of the same evidence.
+        identity = (kind, key, uri)
+        if self.active and identity in self.cache:
+            return self.cache[identity]
         versions = parse_qs(urlsplit(uri).query).get("versionId", [])
         reusable = self.active and len(versions) == 1 and versions[0] not in {"", "null"}
-        identity = (kind, key, uri)
-        if reusable and identity in self.cache:
-            return self.cache[identity]
         if self.source is None:
             self.source = self.create_store()
         method = self.source.read_raw if kind == "raw" else self.source.read_evidence

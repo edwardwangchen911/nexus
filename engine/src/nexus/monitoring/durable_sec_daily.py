@@ -30,6 +30,7 @@ from nexus.persistence.models.sec_research import (
 
 if TYPE_CHECKING:
     from nexus.monitoring.source_qualification import QualifiedSource
+    from nexus.research.durable_sec_index_storage import DurableIndexCapture
 
 _EVIDENCE_READ_ERRORS = (
     ValueError,
@@ -297,10 +298,12 @@ class DailySecParses:
         self.usable = usable
         self.mappings = IdentitySourceParses(usable)
         self.index = DurableSecRowParses(usable)
+        self.captures: dict[bytes, DurableIndexCapture] = {}
 
     def clear(self) -> None:
         self.mappings.clear()
         self.index.rows.clear()
+        self.captures.clear()
 
 
 async def validate_durable_sec_pending(
