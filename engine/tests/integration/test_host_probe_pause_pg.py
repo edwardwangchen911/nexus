@@ -206,6 +206,18 @@ async def test_monitor_claim_without_known_closure_blocks_pause(
         await factory.kw["bind"].dispose()
 
 
+async def _handoff_model_id(database_url):
+    # Match the Sol/$13 selection with a registered synthetic profile before
+    # deriving the worker identity and simulating handoff transaction failures.
+    from integration.test_sol_profile_pg import current_record, register
+
+    factory = session_factory(EngineSettings(database_url=database_url))
+    try:
+        return await register(factory, await current_record(factory))
+    finally:
+        await factory.kw["bind"].dispose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("monitor_commit", ["confirmed", "lost_ack", "rolled_back"])
 async def test_research_handoff_requires_and_preserves_independent_bark_hold(
@@ -244,7 +256,7 @@ async def test_research_handoff_requires_and_preserves_independent_bark_hold(
         database_url=migrated_database_url,
         release_revision="a" * 40,
         agent_paper_account_id=account,
-        agent_paper_formal_model_config_id=uuid4(),
+        agent_paper_formal_model_config_id=await _handoff_model_id(migrated_database_url),
         agent_paper_candidate_batch_id=uuid4(),
         agent_paper_cycle_enabled=True,
         agent_paper_manual_enabled=True,
