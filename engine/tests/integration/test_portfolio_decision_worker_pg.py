@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
+from integration.test_job_scope import _enqueue, _state
 from nexus.agents.portfolio_decision_contracts import (
     AgentScenarioProjectionV1,
     PortfolioDecisionModelContextV1,
@@ -34,6 +35,8 @@ from nexus.diagnostics.policy import (
     REAL_ADVISORY_POLICY_VERSION,
     RealAdvisoryPolicy,
 )
+from nexus.jobs.models import JobType, QueueName
+from nexus.jobs.repository import claim_next_job
 from nexus.optimizer.scenario_contracts import (
     AdjustmentScenarioConstraintsV1,
     PortfolioScenarioRequestV1,
@@ -190,6 +193,54 @@ async def test_worker_rejects_an_unbound_transport_before_provider_call(
     assert stored is not None
     assert (stored.status, stored.provider_phase) == ("failed", "none")
     assert client.responses.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["queue", "mixed", "unrelated"])
+async def test_portfolio_recovery_only_expires_owned_decisions(
+    migrated_database_url: str, monkeypatch: pytest.MonkeyPatch, scope: str
+) -> None:
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    await _seed_authority(factory)
+    await _admit(factory, monkeypatch)
+    unrelated = await _enqueue(factory, "unrelated-expired", JobType.QUALITY_FREEZE)
+    async with factory.begin() as session:
+        decision = await session.scalar(
+            select(Job.id).where(Job.job_type == JobType.AGENT_PORTFOLIO_DECISION.value)
+        )
+        assert decision is not None
+        for job_id in (unrelated, decision):
+            claim = await claim_next_job(
+                session,
+                queue=QueueName.GENERAL,
+                worker_id="prior-owner",
+                now=NOW,
+                job_ids=(job_id,),
+            )
+            assert claim is not None and claim.job_id == job_id
+    before = await _state(factory, unrelated)
+    owned_before = await _state(factory, decision)
+    scopes = {"queue": None, "mixed": (unrelated, decision), "unrelated": (unrelated,)}
+    client = AsyncMock()
+    assert not await run_core_worker_once(
+        factory,
+        responses_client=client,
+        worker_id="decision-owner",
+        worker_started_at=NOW,
+        process_version="test-worker-v1",
+        migration_head="0049_pd_terminal_phases",
+        clock=lambda: NOW + timedelta(seconds=61),
+        scenario_evidence_store=object(),  # type: ignore[arg-type]
+        job_ids=scopes[scope],
+    )
+    assert await _state(factory, unrelated) == before
+    after = await _state(factory, decision)
+    if scope == "unrelated":
+        assert after == owned_before
+    else:
+        assert after[:2] == ("dead_letter", 1)
+        assert after[-1][0].outcome == "lost"
+    assert not client.mock_calls
 
 
 @pytest.mark.asyncio

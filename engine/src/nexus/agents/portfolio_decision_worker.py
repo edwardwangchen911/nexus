@@ -58,6 +58,7 @@ async def run_portfolio_decision_worker_once(
     job_ids: tuple[UUID, ...] | None = None,
 ) -> bool:
     """Claim and complete at most one portfolio decision with no provider transaction."""
+    job_types = (JobType.AGENT_PORTFOLIO_DECISION.value,)
     claim_time = clock()
     async with factory() as session, session.begin():
         await upsert_worker_heartbeat(
@@ -73,6 +74,7 @@ async def run_portfolio_decision_worker_once(
             session,
             queue=QueueName.GENERAL,
             now=claim_time,
+            job_types=job_types,
             job_ids=job_ids,
         )
         await reconcile_orphaned_portfolio_decisions(session, now=claim_time)
@@ -82,7 +84,7 @@ async def run_portfolio_decision_worker_once(
             worker_id=worker_id,
             now=claim_time,
             lease_seconds=PORTFOLIO_DECISION_LEASE_SECONDS,
-            job_types=(JobType.AGENT_PORTFOLIO_DECISION.value,),
+            job_types=job_types,
             job_ids=job_ids,
         )
     if claim is None:
