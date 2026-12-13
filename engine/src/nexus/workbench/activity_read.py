@@ -47,6 +47,7 @@ from nexus.workbench.activity_schema import (
     WorkbenchActivityResponse,
     WorkbenchActivityScopeResponse,
 )
+from nexus.workbench.cycle_display_rows import cycle_display_rows
 from nexus.workbench.research_summary import cycle_candidates, research_candidates
 
 _LIMIT = 20
@@ -488,10 +489,11 @@ async def _scope(
         cycle_rows = {row.id: row for row in scheduled}
         if last_cycle is not None:
             cycle_rows[last_cycle.id] = last_cycle
-        for key in cycle_rows:
-            if not can_reuse_batch_registrations(session):
-                break
-            displays[key] = await _cycle_display(paper, key)
+        async with cycle_display_rows(session, account_id, set(cycle_rows), now):
+            for key in cycle_rows:
+                if not can_reuse_batch_registrations(session):
+                    break
+                displays[key] = await _cycle_display(paper, key)
         groups = await _scheduled_inputs(session, displays, now, expanded=overflow is not None)
         must_close: set[UUID] = set()
         if overflow is not None:
