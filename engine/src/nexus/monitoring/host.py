@@ -77,6 +77,7 @@ class PriceMonitorCoordinator:
         self._task: Task[None] | None = None
         self._closed = False
         self._last_bucket: datetime | None = None
+        self._scan_bucket: datetime | None = None
         self._last_diagnostic: str | None = None
         self._diagnostic_bucket: datetime | None = None
         self._incomplete_sources: tuple[str, ...] = ()
@@ -88,6 +89,11 @@ class PriceMonitorCoordinator:
     @property
     def last_bucket(self) -> datetime | None:
         return self._last_bucket
+
+    @property
+    def scan_bucket(self) -> datetime | None:
+        """The running task's UTC bucket, even if preparation never started."""
+        return self._scan_bucket
 
     @property
     def last_diagnostic(self) -> str | None:
@@ -135,6 +141,8 @@ class PriceMonitorCoordinator:
         clock = get_running_loop().time
         phase = "observations" if self._prepare is not None else "scan"
         prepared: object = None
+        # A busy kick still consumes last_bucket but cannot retarget this scan.
+        self._scan_bucket = bucket
         try:
             if clock() >= work_deadline:
                 self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
@@ -221,6 +229,7 @@ class PriceMonitorCoordinator:
             # Never retain or expose provider/DB exception text or callback data.
             self._last_diagnostic = "MONITOR_SCAN_FAILED"
         finally:
+            self._scan_bucket = None
             if self._last_diagnostic is not None:
                 self._diagnostic_bucket = bucket
 

@@ -881,9 +881,11 @@ async def test_transport_diagnostic_preserves_stale_unknown_and_original_failed_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("age_seconds", [52, 53, 299])
+@pytest.mark.parametrize(
+    ("age_seconds", "expected_requests"), [(15, 0), (16, 2), (52, 2), (53, 2), (299, 2)]
+)
 async def test_reuse_keeps_full_host_preparation_and_scan_freshness_budget(
-    migrated_database_url, monkeypatch, tmp_path, age_seconds
+    migrated_database_url, monkeypatch, tmp_path, age_seconds, expected_requests
 ):
     from nexus.monitoring.disclosure_observations import read_disclosure_observation
     from nexus.persistence.models.monitoring import MonitorPlan
@@ -910,13 +912,12 @@ async def test_reuse_keeps_full_host_preparation_and_scan_freshness_budget(
 
         monkeypatch.setattr(refresh, "_scope", scope_at_business_time)
         result = await invoke()
-        if age_seconds <= 52:
-            assert result["provider_requests"] == 0 and not calls
-        else:
-            assert result["provider_requests"] == 2 and len(calls) == 2, result
+        assert result["provider_requests"] == len(calls) == expected_requests, result
+        if expected_requests:
             assert any(item["status"] == "refreshed" for item in result["items"])
         async with factory() as session:
-            checked_at = now + timedelta(seconds=240 + 8)
+            # A reused observation must still be fresh at the full work deadline.
+            checked_at = now + timedelta(seconds=285)
             observed = await read_disclosure_observation(session, plan=plan, now=checked_at)
             assert observed.reason != "SEC_INDEX_STALE"
             assert observed.received_at is not None
@@ -926,9 +927,9 @@ async def test_reuse_keeps_full_host_preparation_and_scan_freshness_budget(
                     select(AuditEvent).where(AuditEvent.action.in_((refresh.CLAIM, refresh.RESULT)))
                 )
             )
-            assert len(audits) == (0 if age_seconds <= 52 else 2)
+            assert len(audits) == (2 if expected_requests else 0)
         assert (await invoke())["provider_requests"] == 0
-        assert len(calls) == (0 if age_seconds <= 52 else 2)
+        assert len(calls) == expected_requests
     finally:
         await client.aclose()
         await factory.kw["bind"].dispose()
