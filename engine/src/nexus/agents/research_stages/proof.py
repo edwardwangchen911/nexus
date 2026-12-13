@@ -26,6 +26,7 @@ from nexus.jobs.repository import job_attempt_consumed_lease
 from nexus.ops.pending_probe import probe_terminal_proof_step
 from nexus.persistence.models.agents import (
     AgentDailyBudgetReservationRecord,
+    AgentModelConfigRecord,
     AgentResearchEventRecord,
     AgentResearchOutputRecord,
     AgentResearchRunRecord,
@@ -126,10 +127,28 @@ async def read_terminal_proof(
         and await _selected_route_for_owner(session, run, job, scope, kind) is None
     ):
         raise ProtocolRejected(invalid)
+    from nexus.agents.paper_context import can_reuse_batch_registrations
     from nexus.agents.platform_stage_accounting import read_stage_accounting_model
 
     probe_terminal_proof_step("job_reservation")
-    model = await read_stage_accounting_model(session, run.model_config_id)
+    # Only these two reads explicitly reload the identity map. Keep the
+    # budget and lease reads separate, including their original refresh policy.
+    paired = (
+        tuple(
+            await session.execute(
+                select(AgentModelConfigRecord, JobAttempt)
+                .join(JobAttempt, JobAttempt.job_id == job.id)
+                .where(AgentModelConfigRecord.id == run.model_config_id)
+                .execution_options(populate_existing=True)
+            )
+        )
+        if can_reuse_batch_registrations(session)
+        else ()
+    )
+    # If either side is missing, preserve the original independent reloads.
+    model = (
+        paired[0][0] if paired else await read_stage_accounting_model(session, run.model_config_id)
+    )
     budget = await session.scalar(
         select(AgentDailyBudgetReservationRecord).where(
             AgentDailyBudgetReservationRecord.run_id == run.id
@@ -137,11 +156,15 @@ async def read_terminal_proof(
     )
     probe_terminal_proof_step("lease_attempt")
     leases = tuple(await session.scalars(select(JobLease).where(JobLease.job_id == job.id)))
-    attempts = tuple(
-        await session.scalars(
-            select(JobAttempt)
-            .where(JobAttempt.job_id == job.id)
-            .execution_options(populate_existing=True)
+    attempts = (
+        tuple(row[1] for row in paired)
+        if paired
+        else tuple(
+            await session.scalars(
+                select(JobAttempt)
+                .where(JobAttempt.job_id == job.id)
+                .execution_options(populate_existing=True)
+            )
         )
     )
     probe_terminal_proof_step("job_reservation")

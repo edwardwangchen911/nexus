@@ -1277,6 +1277,54 @@ async def test_native_formal_worker_retains_original_cycle_and_output_gate(
                             account_id=uuid4(),
                             now=now,
                         )
+        # The workbench may combine original rows, never the qualification.
+        # Replay a duplicate attempt in the result only, without a business write.
+        from nexus.persistence.models.runtime import JobAttempt
+        from nexus.workbench.snapshot_rows import snapshot_rows
+        from sqlalchemy import event
+
+        async with factory.begin() as reader:
+            await reader.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            calls = []
+            duplicate = False
+
+            @event.listens_for(reader.sync_session, "do_orm_execute", retval=True)
+            def observe(state):
+                if state.is_select and state.is_orm_statement:
+                    fields = tuple(x["expr"] for x in state.statement.column_descriptions)
+                    if len(fields) == 2 and fields[1] is AgentModelConfigRecord:
+                        calls.append("run")
+                    if (
+                        len(fields) == 2
+                        and fields[0] is AgentModelConfigRecord
+                        and fields[1] is JobAttempt
+                    ):
+                        calls.append("attempt")
+                        if duplicate:
+                            frozen = state.invoke_statement().freeze()
+                            assert len(frozen.data) == 1
+                            return frozen.with_new_rows([tuple(frozen.data[0])] * 2)()
+                return None
+
+            async def check():
+                return await formal_stage_output_qualified(reader, rid, decision_time=now)
+
+            async with snapshot_rows(reader):
+                assert await check()
+                assert not calls
+                async with paper_context.verified_paper_context_scope(
+                    reader, reuse_daily_sec_parses=True
+                ):
+                    assert await check()
+                    assert calls == ["run", "attempt"]
+                    duplicate = True
+                    assert not await check()
+                    assert calls == ["run", "attempt"] * 2
+                    duplicate = False
+                    assert await check()
+                    assert calls == ["run", "attempt"] * 3
+                assert await check()
+                assert calls == ["run", "attempt"] * 3
         assert len(requests) == 9 and all(c.is_closed for c in clients)
 
     await prepare(migrated_database_url, monkeypatch, after_prepared=validate)

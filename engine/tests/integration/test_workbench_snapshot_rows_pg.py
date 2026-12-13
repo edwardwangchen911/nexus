@@ -422,3 +422,82 @@ async def test_stage_rows_are_bound_to_exact_snapshot_parameters_and_task(tempor
             await auth(db)
             await auth(db)
             assert len(reads) == 15
+
+
+@pytest.mark.asyncio
+async def test_copied_task_and_nested_scope_cannot_reuse_entities(temporary_database_url):
+    async with database(temporary_database_url) as (factory, reads):
+        async with factory.begin() as db:
+            await readonly(db)
+            stmt = select(Row).where(Row.id == 1)
+            async with snapshot_rows(db):
+                await db.scalar(stmt)
+                await asyncio.create_task(db.scalar(stmt))
+                await db.scalar(stmt)
+                assert len(reads) == 2
+            async with db.begin_nested(), snapshot_rows(db):
+                await db.scalar(stmt)
+                await db.scalar(stmt)
+                assert len(reads) == 4
+
+
+@pytest.mark.asyncio
+async def test_raw_columns_keep_parameters_task_refresh_and_clock_boundaries(
+    temporary_database_url,
+):
+    from uuid import uuid4
+
+    from nexus.persistence.models.market import InstrumentAlias
+
+    first, second = uuid4(), uuid4()
+    async with database(temporary_database_url) as (factory, _):
+        async with factory.begin() as db:
+            await db.execute(
+                text("CREATE TABLE instrument_aliases (instrument_id uuid, symbol text)")
+            )
+            await db.execute(
+                text("INSERT INTO instrument_aliases VALUES (:a,'AAA'),(:b,'BBB')"),
+                {"a": first, "b": second},
+            )
+        reads = []
+
+        def count(_conn, _cursor, statement, *_):
+            if "instrument_aliases" in statement and statement.strip().startswith("SELECT"):
+                reads.append(statement)
+
+        event.listen(factory.kw["bind"].sync_engine, "before_cursor_execute", count)
+
+        def lookup(key):
+            return select(InstrumentAlias.symbol).where(InstrumentAlias.instrument_id == key)
+
+        async with factory.begin() as db:
+            await readonly(db)
+            async with snapshot_rows(db):
+                assert await db.scalar(lookup(first)) == "AAA"
+                assert (await db.execute(lookup(first))).one().symbol == "AAA"
+                assert await db.scalar(lookup(second)) == "BBB"
+                assert len(reads) == 2
+                assert await asyncio.create_task(db.scalar(lookup(first))) == "AAA"
+                assert len(reads) == 3
+                for _ in range(2):
+                    assert (
+                        await db.scalar(lookup(first).where(func.clock_timestamp().is_not(None)))
+                        == "AAA"
+                    )
+                assert len(reads) == 5
+                assert (
+                    await db.scalar(lookup(first).execution_options(populate_existing=True))
+                    == "AAA"
+                )
+                assert await db.scalar(lookup(first)) == "AAA"
+                assert len(reads) == 7
+                for _ in range(2):
+                    assert await db.scalar(select(func.count()).select_from(InstrumentAlias)) == 2
+                assert len(reads) == 9
+
+        async with factory.begin() as db:
+            await readonly(db)
+            async with snapshot_rows(db, max_bytes=1):
+                for _ in range(2):
+                    assert await db.scalar(lookup(first)) == "AAA"
+                assert len(reads) == 11
