@@ -67,6 +67,10 @@ def test_untrusted_pending_diagnostics_are_not_emitted(capsys):
 @pytest.mark.parametrize(
     ("failure", "outcome", "check"),
     [
+        ("direct", "rejected", "disclosure_provider_requests"),
+        ("direct_commit_unknown", "rejected", "disclosure_provider_requests"),
+        ("direct_timeout", None, None),
+        ("direct_mismatch", None, None),
         ("missing_result", "rejected", "disclosure_event_count"),
         ("unknown_check", "rejected", None),
         ("write_failed", "commit_unknown", None),
@@ -119,8 +123,9 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
     claim = SimpleNamespace(
         action=idle.disclosure.CLAIM, payload={"operation_id": "private-operation"}
     )
+    direct = failure.startswith("direct")
     session = SimpleNamespace(
-        scalar=AsyncMock(return_value=start),
+        scalar=AsyncMock(return_value=True if direct else start),
         scalars=AsyncMock(return_value=[claim]),
         execute=AsyncMock(),
     )
@@ -145,10 +150,15 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
 
     session.stream_scalars = stream_history
 
+    transactions = []
+
     @asynccontextmanager
     async def begin():
+        transactions.append(len(transactions))
         try:
             yield session
+            if failure == "direct_commit_unknown" and len(transactions) == 1:
+                raise OSError("private-commit")
         except asyncio.CancelledError:
             sequence.append("unwound")
             raise
@@ -159,9 +169,9 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
 
     async def readback(*_args):
         sequence.append("read")
-        if saved and failure == "denial_timeout":
+        if saved and failure in {"denial_timeout", "direct_timeout"}:
             raise TimeoutError("private-timeout")
-        return saved[-1] if saved and failure != "unconfirmed" else active
+        return saved[-1] if saved and failure not in {"unconfirmed", "direct_mismatch"} else active
 
     monkeypatch.setattr(state, "lock_portfolio_account", AsyncMock())
     monkeypatch.setattr(state, "_verified_host", AsyncMock(return_value=start))
@@ -220,7 +230,15 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
     assert bool(restricted) is bool(outcome)
     assert len(saved) == 1 and saved[0].reason == state.DENY_REASON
     assert saved[0].operation_id == attempt and saved[0].consecutive == 1
-    assert state.latest_probe_state.await_count == 4
+    if direct:
+        assert len(transactions) == 2
+        assert sequence == ["read", "read", "denial", "read"]
+        idle.active_monitor_runs.assert_not_awaited()
+        session.scalar.assert_awaited_once()
+        session.execute.assert_awaited_once()
+        assert str(session.execute.await_args.args[0]) == "SET TRANSACTION READ ONLY"
+    else:
+        assert state.latest_probe_state.await_count == 4
     if failure == "verify_idle_timeout":
         assert primary.expired()
         assert sequence == ["read", "cursor_closed", "unwound", "read", "read", "denial", "read"]
@@ -239,7 +257,7 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
         detail = failed["pending_pause_write"]
         assert detail["phase"] == "denial_readback"
         assert 0 <= detail["phase_ms"] <= detail["elapsed_ms"]
-        if failure == "denial_timeout":
+        if failure in {"denial_timeout", "direct_timeout"}:
             assert failed["failure_kind"] == "timeout"
         else:
             assert failed["pending_probe_code"] == "HOST_READ_PROBE_STATE_INVALID"
@@ -247,4 +265,6 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
     assert timing.get("pause_outcome") == outcome
     assert timing.get("pause_check") == check
     assert timing["independent_proof_step"] == "terminal_proof"
-    assert timing.get("terminal_proof_step") == ("lease_attempt" if check else None)
+    assert timing.get("terminal_proof_step") == (
+        "lease_attempt" if failure == "missing_result" else None
+    )

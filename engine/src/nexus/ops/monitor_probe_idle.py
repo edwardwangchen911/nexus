@@ -219,6 +219,21 @@ async def _material_states(
             yield material._history_state(by_id[batch_id], histories[str(batch_id)])
 
 
+async def has_null_disclosure_requests(session: AsyncSession, account: UUID) -> bool:
+    """Positive evidence against ordinary pause only. A miss never proves idle."""
+    null_requests = await session.scalar(
+        text("""
+        SELECT EXISTS (
+          SELECT FROM public.audit_events
+          WHERE action=:result AND payload->>'account_id'=:account
+            AND jsonb_typeof(payload->'provider_requests')='null'
+        )
+        """),
+        {"result": disclosure.RESULT, "account": str(account)},
+    )
+    return null_requests is True
+
+
 async def require_monitor_probe_idle(
     session: AsyncSession,
     account: UUID,
@@ -241,17 +256,7 @@ async def require_monitor_probe_idle(
         # Report it before other history errors if several defects coexist.
         # Only a hit rejects. A miss proves nothing at READ COMMITTED, so the
         # full check below still reads and verifies every applicable event.
-        null_requests = await session.scalar(
-            text("""
-            SELECT EXISTS (
-              SELECT FROM public.audit_events
-              WHERE action=:result AND payload->>'account_id'=:account
-                AND jsonb_typeof(payload->'provider_requests')='null'
-            )
-            """),
-            {"result": disclosure.RESULT, "account": str(account)},
-        )
-        if null_requests is True:
+        if await has_null_disclosure_requests(session, account):
             raise _idle_rejection(PauseCheck.DISCLOSURE_PROVIDER_REQUESTS)
     # One ordered statement under the existing account lock. Bound the work
     # between cancellation points without splitting the history across snapshots.

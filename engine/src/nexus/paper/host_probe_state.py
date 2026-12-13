@@ -1429,6 +1429,10 @@ async def publish_and_confirm_probe_state(
     allow_denial: bool = False,
 ) -> ProbeState | None:
     """Return the verified durable state only when publication needed safe recovery."""
+    from nexus.ops.monitor_probe_idle import has_null_disclosure_requests
+
+    direct_denial = False
+    denial = None
     expected = None
     previous = None
     previous_read = False
@@ -1443,16 +1447,48 @@ async def publish_and_confirm_probe_state(
                 mark_pause_write(PauseWritePhase.PRIOR_STATE)
                 previous = await latest_probe_state(session, account_id)
                 previous_read = True
-            expected = await publish_probe_state(
-                session,
-                account_id=account_id,
-                worker=worker,
-                started=started,
-                version=version,
-                deadline=deadline,
-            )
-            mark_pause_write(PauseWritePhase.PRIMARY_COMMIT)
+                # This account already has conclusive evidence that an ordinary
+                # pause cannot be recorded. No primary write has started. Keep
+                # the account lock and use the normal denial writer, including
+                # its host, previous-state and send-fence checks. Never apply
+                # this shortcut to a resume, recovery, or an existing hold.
+                if (
+                    type(previous) is ResearchOnlyState
+                    and previous.pause_outcome is None
+                    and await has_null_disclosure_requests(session, account_id)
+                ):
+                    direct_denial = True
+                    mark_pause_write(PauseWritePhase.DENIAL_WRITE)
+                    denial = await publish_probe_denial(
+                        session,
+                        account_id=account_id,
+                        worker=worker,
+                        started=started,
+                        version=version,
+                        previous=previous,
+                        deadline=deadline,
+                        operation_id=uuid4(),
+                        pause_outcome="rejected",
+                    )
+                    mark_pause_write(PauseWritePhase.DENIAL_COMMIT)
+            if not direct_denial:
+                expected = await publish_probe_state(
+                    session,
+                    account_id=account_id,
+                    worker=worker,
+                    started=started,
+                    version=version,
+                    deadline=deadline,
+                )
+                mark_pause_write(PauseWritePhase.PRIMARY_COMMIT)
     except (SQLAlchemyError, OSError, TimeoutError, RuntimeError, ValueError) as error:
+        if direct_denial:
+            # Never publish a second denial on an ambiguous write or commit.
+            if denial is None:
+                raise
+            return await _confirm_denial(
+                factory, account_id, denial, PauseCheck.DISCLOSURE_PROVIDER_REQUESTS
+            )
         if deadline is None or (expected is None and not previous_read):
             raise
         mark_pause_write(PauseWritePhase.PRIMARY_READBACK)
@@ -1463,7 +1499,6 @@ async def publish_and_confirm_probe_state(
             return expected
         if not previous_read or not allow_denial or observed != previous:
             raise
-        denial = None
         try:
             mark_pause_write(PauseWritePhase.DENIAL_WRITE)
             async with factory.begin() as session:
@@ -1484,20 +1519,32 @@ async def publish_and_confirm_probe_state(
         except (SQLAlchemyError, OSError, TimeoutError, RuntimeError, ValueError):
             if denial is None:
                 raise
-        mark_pause_write(PauseWritePhase.DENIAL_READBACK)
-        async with factory.begin() as reader:
-            await reader.execute(text("SET TRANSACTION READ ONLY"))
-            if await latest_probe_state(reader, account_id) != denial:
-                raise ValueError(INVALID)
-        diagnostic = pause_diagnostic.get()
-        if diagnostic is not None:
-            diagnostic.outcome = denial.pause_outcome
-            if denial.pause_outcome == "rejected" and type(error) is ValueError:
-                check = vars(error).get("_nexus_monitor_idle_check")
-                if isinstance(check, PauseCheck):
-                    diagnostic.check = check
-        return denial
+        check = vars(error).get("_nexus_monitor_idle_check") if type(error) is ValueError else None
+        return await _confirm_denial(factory, account_id, denial, check)
+    if denial is not None:
+        return await _confirm_denial(
+            factory, account_id, denial, PauseCheck.DISCLOSURE_PROVIDER_REQUESTS
+        )
     return None
+
+
+async def _confirm_denial(
+    factory: async_sessionmaker[AsyncSession],
+    account_id: UUID,
+    denial: DeniedProbeState | ResearchOnlyState,
+    check: object,
+) -> DeniedProbeState | ResearchOnlyState:
+    mark_pause_write(PauseWritePhase.DENIAL_READBACK)
+    async with factory.begin() as reader:
+        await reader.execute(text("SET TRANSACTION READ ONLY"))
+        if await latest_probe_state(reader, account_id) != denial:
+            raise ValueError(INVALID)
+    diagnostic = pause_diagnostic.get()
+    if diagnostic is not None:
+        diagnostic.outcome = denial.pause_outcome
+        if denial.pause_outcome == "rejected" and isinstance(check, PauseCheck):
+            diagnostic.check = check
+    return denial
 
 
 async def publish_and_confirm_saturation_hold(
