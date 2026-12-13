@@ -11,12 +11,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
-from hashlib import sha256
 from typing import Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
+from nexus.market.current_identity import identity_original_digest
 from nexus.research.sec_disclosure_index import (
     MAX_ENTRIES,
     MAX_RAW_BYTES,
@@ -133,7 +133,7 @@ def durable_sec_row_parse_scope(*, reuse: DurableSecRowParses | None = None) -> 
 
 def coverage_details(raw: bytes, evidence: DurableIndexEvidence) -> dict[str, object]:
     """Explain this verified capture only; never infer completeness or eligibility."""
-    if sha256(raw).hexdigest() != evidence.raw_content_hash:
+    if identity_original_digest(raw) != evidence.raw_content_hash:
         raise ValueError("SEC_DURABLE_SOURCE_INVALID")
     files = _object(raw).get("filings", {}).get("files")
     return {
@@ -159,7 +159,7 @@ def build_durable_index(
     )
     parse = _ROW_PARSER.get() or _parse_durable_rows
     rows = parse(raw, issuer_cik, received)
-    content_hash = sha256(raw).hexdigest()
+    content_hash = identity_original_digest(raw)
     index = SecDisclosureIndex(
         instrument_id=instrument_id,
         identity_snapshot_id=identity_snapshot_id,

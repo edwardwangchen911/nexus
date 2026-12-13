@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.audit.service import append_audit_event
 from nexus.domain.time import require_utc
+from nexus.market.current_identity import identity_original_digest
 from nexus.persistence.models.data import DataArtifact, DataSnapshot
 from nexus.research.artifact_read_scope import ArtifactRegistration, read_archive_registrations
 from nexus.research.identity_sources import (
@@ -68,7 +69,7 @@ def _receipt(raw: bytes, receipt: bytes, *, source_url: str, now: datetime) -> d
         or value["http_status"] != 200
         or type(value["byte_length"]) is not int
         or value["byte_length"] != len(raw)
-        or value["sha256"] != sha256(raw).hexdigest()
+        or value["sha256"] != identity_original_digest(raw)
         or not isinstance(value["received_at"], str)
     ):
         raise ValueError("SEC_INDEX_ARCHIVE_INVALID")
@@ -83,7 +84,7 @@ async def _original(store: ExhibitStore, binding: IndexArchiveBinding) -> bytes:
     if "/raw/" not in path:
         raise ValueError("SEC_INDEX_ARTIFACT_INVALID")
     raw = await store.read_raw("raw/" + path.split("/raw/", 1)[1], uri=binding.uri)
-    if len(raw) != binding.byte_size or sha256(raw).hexdigest() != binding.sha256:
+    if len(raw) != binding.byte_size or identity_original_digest(raw) != binding.sha256:
         raise ValueError("SEC_INDEX_ARTIFACT_INVALID")
     return raw
 

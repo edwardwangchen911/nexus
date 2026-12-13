@@ -250,3 +250,34 @@ def test_unsafe_non_target_path_stays_local_unknown(primary):
         raw, json.dumps(proof).encode(), **arguments(), now=datetime(2026, 1, 1, 15, 2, tzinfo=UTC)
     )
     assert len(result.issues) == 1 and len(result.index.entries) == 1
+
+
+def test_same_original_digest_never_substitutes_for_current_receipt(monkeypatch):
+    from nexus.market import current_identity
+
+    raw, receipt = originals()
+    now = datetime(2026, 1, 8, tzinfo=UTC)
+    expected = build_durable_index(raw, receipt, **arguments(), now=now)
+    calls = []
+
+    def counted(value):
+        if value is raw:
+            calls.append(len(raw))
+        return sha256(value)
+
+    monkeypatch.setattr(current_identity, "sha256", counted)
+    for reads in (1, 2):
+        with current_identity.identity_parse_scope():
+            for _ in range(2):
+                assert build_durable_index(raw, receipt, **arguments(), now=now) == expected
+            for damaged in (
+                json.dumps(dict(json.loads(receipt), sha256="0" * 64)).encode(),
+                receipt.replace(b'"http_status": 200', b'"http_status": 503'),
+            ):
+                with pytest.raises(ValueError, match="SEC_INDEX_ARCHIVE_INVALID"):
+                    build_durable_index(raw, damaged, **arguments(), now=now)
+            with pytest.raises(ValueError, match="SEC_INDEX_ARCHIVE_INVALID"):
+                build_durable_index(
+                    raw.replace(b"old.htm", b"alt.htm"), receipt, **arguments(), now=now
+                )
+            assert calls == [len(raw)] * reads
