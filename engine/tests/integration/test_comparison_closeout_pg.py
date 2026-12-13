@@ -191,18 +191,42 @@ async def test_concurrent_closeout_one_terminal_and_one_original_attempt(
 ):
     factory = session_factory(EngineSettings(database_url=migrated_database_url))
     _, manifest, _, _, _, _ = await arrange(factory, monkeypatch, tmp_path)
-    barrier = asyncio.Barrier(2)
+    before = await facts(factory)
+    commit = AsyncSession.commit
+    at_commit = asyncio.Event()
+    commits = 0
+
+    async def commit_after_contention(session):
+        nonlocal commits
+        commits += 1
+        # The production lock timeout is 1s. Contend at commit, without counting
+        # the first caller's entire closeout against the second caller's wait.
+        at_commit.set()
+        while not await session.scalar(
+            text(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+            )
+        ):
+            await asyncio.sleep(0)
+        await commit(session)
+
+    monkeypatch.setattr(AsyncSession, "commit", commit_after_contention)
 
     async def close():
-        await barrier.wait()
         return await comparison_closeout.close_expired_comparison_position(
             factory, manifest.experiment_id, 1
         )
 
-    first, second = await asyncio.gather(close(), close())
-    assert first == second
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(close())
+        await at_commit.wait()
+        second = tasks.create_task(close())
+    assert first.result() == second.result()
+    assert commits == 1
     after = await facts(factory)
     assert len(after["research_stage_terminal"]) == len(after["job_attempts"]) == 1
+    assert after["job_attempts"][0]["id"] == before["job_attempts"][0]["id"]
     assert len(after["research_comparison_chain_stop"]) == 1
 
 
