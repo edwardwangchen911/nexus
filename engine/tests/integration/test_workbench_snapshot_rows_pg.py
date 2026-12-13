@@ -332,3 +332,93 @@ async def test_partially_expired_member_is_loaded_by_entity_select(temporary_dat
                     "v": "other" if dual else "original"
                 }
                 assert len(reads) == 2
+
+
+@pytest.mark.asyncio
+async def test_stage_rows_are_bound_to_exact_snapshot_parameters_and_task(temporary_database_url):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from nexus.agents.research_stages.proof import _AUTHORIZATIONS, _CLEANUP
+    from nexus.agents.research_stages.protocol import stage_evidence
+
+    run, other = uuid4(), uuid4()
+    now = datetime(2026, 12, 13, tzinfo=UTC)
+    async with database(temporary_database_url) as (factory, _):
+        engine = factory.kw["bind"]
+        reads = []
+
+        def count(_conn, _cursor, statement, *_):
+            if "research_stage_" in statement and statement.strip().startswith("SELECT"):
+                reads.append(statement)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", count)
+        async with factory.begin() as db:
+            for table, fields in (
+                (
+                    "authorization",
+                    "wire_hash text, schema_hash text, platform_binding jsonb, "
+                    "authorized_at timestamptz",
+                ),
+                (
+                    "observation",
+                    "response_hash text, input_tokens int, output_tokens int, "
+                    "eligible bool, valid bool, platform_response text",
+                ),
+                ("verification", "verified bool"),
+                ("cleanup", "confirmed bool, observed_at timestamptz"),
+            ):
+                await db.execute(
+                    text(f"CREATE TABLE research_stage_{table} (run_id uuid, stage int, {fields})")
+                )
+            await db.execute(
+                text("""INSERT INTO research_stage_authorization
+                        VALUES (:run,1,'wire','schema','{"v":[1]}',:at)"""),
+                {"run": run, "at": now},
+            )
+            await db.execute(
+                text("INSERT INTO research_stage_cleanup VALUES (:run,1,true,:at)"),
+                {"run": run, "at": now},
+            )
+
+        async def auth(db, ident=run):
+            return (await db.execute(_AUTHORIZATIONS, {"run": ident})).mappings().one_or_none()
+
+        async with factory.begin() as db:
+            await readonly(db)
+            async with snapshot_rows(db):
+                first = await auth(db)
+                first["platform_binding"]["v"].append(2)
+                assert (await auth(db))["platform_binding"] == {"v": [1]}
+                assert len(reads) == 1
+                assert await auth(db, other) is None
+                assert len(reads) == 2
+                assert (await asyncio.create_task(auth(db)))["stage"] == 1
+                assert len(reads) == 3
+                for at, expected in ((now, 1), (now, 1), (now - timedelta(seconds=1), 0)):
+                    rows = await db.execute(_CLEANUP, {"run": run, "now": at})
+                    assert len(rows.all()) == expected
+                assert len(reads) == 5
+                stage = dict(stage=1, response_hash=None, verified=None, confirmed=None)
+                for value in (None, True, None):
+                    result = await stage_evidence(db, run, [dict(stage, confirmed=value)])
+                    assert result[0]["confirmed"] is value
+                assert len(reads) == 7
+                for _ in range(2):
+                    assert (await stage_evidence(db, run))[0]["confirmed"] is True
+                assert len(reads) == 9
+            await auth(db)
+            assert len(reads) == 10
+        async with factory.begin() as db:
+            await readonly(db)
+            async with snapshot_rows(db, max_bytes=1):
+                await auth(db)
+                await auth(db)
+            async with snapshot_rows(db):
+                await auth(db)
+                await auth(db)
+            assert len(reads) == 13
+        async with factory.begin() as db, snapshot_rows(db):
+            await auth(db)
+            await auth(db)
+            assert len(reads) == 15

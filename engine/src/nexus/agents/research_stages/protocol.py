@@ -16,6 +16,7 @@ from uuid import UUID
 
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql.elements import TextClause
 
 from nexus.agents.execution import _persist_terminal, _settle_or_hold_usage
 from nexus.agents.persistence import require_reserved_daily_budget
@@ -67,6 +68,29 @@ class Ticket:
     claim: ClaimedJob
 
 
+def _evidence_query(*, frozen: bool) -> TextClause:
+    joins = []
+    for table, alias in (("observation", "o"), ("verification", "v"), ("cleanup", "c")):
+        condition = f" AND {alias}.stage=ANY(:{alias})" if frozen else ""
+        joins.append(
+            f"LEFT JOIN research_stage_{table} {alias} ON a.run_id={alias}.run_id "
+            f"AND a.stage={alias}.stage{condition}"
+        )
+    return text(
+        "SELECT a.stage,a.wire_hash,a.schema_hash,o.response_hash,o.input_tokens,"
+        "o.output_tokens,o.eligible,o.valid,v.verified,c.confirmed, "
+        "to_jsonb(a)->'platform_binding' AS platform_binding, "
+        "to_jsonb(o)->>'platform_response' AS platform_response "
+        "FROM research_stage_authorization a "
+        + " ".join(joins)
+        + " WHERE a.run_id=:run ORDER BY a.stage"
+    )
+
+
+_FROZEN_EVIDENCE = _evidence_query(frozen=True)
+_CURRENT_EVIDENCE = _evidence_query(frozen=False)
+
+
 async def stage_evidence(
     session: AsyncSession, run_id: UUID, snapshot: Sequence[Mapping[str, Any]] | None = None
 ) -> list[dict[str, Any]]:
@@ -76,31 +100,11 @@ async def stage_evidence(
     at the same timestamp cannot retroactively change its accounting evidence.
     """
     params: dict[str, Any] = {"run": run_id}
-    joins = []
-    for table, alias, field in (
-        ("observation", "o", "response_hash"),
-        ("verification", "v", "verified"),
-        ("cleanup", "c", "confirmed"),
-    ):
-        condition = ""
-        if snapshot is not None:
+    if snapshot is not None:
+        for alias, field in (("o", "response_hash"), ("v", "verified"), ("c", "confirmed")):
             params[alias] = [r["stage"] for r in snapshot if r[field] is not None]
-            condition = f" AND {alias}.stage=ANY(:{alias})"
-        joins.append(
-            f"LEFT JOIN research_stage_{table} {alias} ON a.run_id={alias}.run_id "
-            f"AND a.stage={alias}.stage{condition}"
-        )
     result = await session.execute(
-        text(
-            "SELECT a.stage,a.wire_hash,a.schema_hash,o.response_hash,o.input_tokens,"
-            "o.output_tokens,o.eligible,o.valid,v.verified,c.confirmed, "
-            "to_jsonb(a)->'platform_binding' AS platform_binding, "
-            "to_jsonb(o)->>'platform_response' AS platform_response "
-            "FROM research_stage_authorization a "
-            + " ".join(joins)
-            + " WHERE a.run_id=:run ORDER BY a.stage"
-        ),
-        params,
+        _CURRENT_EVIDENCE if snapshot is None else _FROZEN_EVIDENCE, params
     )
     rows = [dict(r) for r in result.mappings()]
     for row in rows:
