@@ -17,6 +17,15 @@ def _service_block(compose: str, service: str) -> str:
     return match.group(0)
 
 
+def test_general_worker_has_a_signal_forwarding_init_and_normal_stop() -> None:
+    worker = _service_block((ROOT / "infra/compose.yaml").read_text(), "worker")
+
+    assert 'command: ["nexus-engine-worker"]' in worker
+    assert "    init: true\n" in worker
+    assert "    stop_signal: SIGINT\n" in worker
+    assert "restart:" not in worker
+
+
 def test_app_worker_has_no_provider_capability_or_secrets() -> None:
     compose = (ROOT / "infra/compose.yaml").read_text()
     worker = _service_block(compose, "worker")
