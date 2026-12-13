@@ -1,5 +1,6 @@
 """Recheck durable monitor activity under the same account lock used for new claims."""
 
+import asyncio
 import os
 import stat
 from collections import defaultdict
@@ -24,6 +25,7 @@ from nexus.persistence.models.monitoring import MonitorObservationBatch
 from nexus.persistence.models.runtime import AuditEvent
 
 INVALID = "HOST_READ_PROBE_STATE_INVALID"
+_AUDIT_PAGE_SIZE = 128
 
 
 def _idle_rejection(check: PauseCheck) -> ValueError:
@@ -171,7 +173,9 @@ async def require_monitor_probe_idle(
         session, account_id=account, now=now
     ):
         raise _idle_rejection(PauseCheck.MONITOR_ACTIVITY)
-    items = await session.scalars(
+    # One ordered statement under the existing account lock. Bound the work
+    # between cancellation points without splitting the history across snapshots.
+    items = await session.stream_scalars(
         select(AuditEvent)
         .where(
             AuditEvent.payload["account_id"].astext == str(account),
@@ -187,24 +191,44 @@ async def require_monitor_probe_idle(
             ),
         )
         .order_by(AuditEvent.event_seq)
+        .execution_options(yield_per=_AUDIT_PAGE_SIZE)
     )
     by_price: dict[str, list[AuditEvent]] = defaultdict(list)
     by_market: dict[str, list[AuditEvent]] = defaultdict(list)
     by_disclosure: dict[str, list[AuditEvent]] = defaultdict(list)
     batches: set[UUID] = set()
-    for item in items:
-        payload = item.payload
-        if item.action == price._ACTION:
-            by_price[str(payload.get("scheduled_at"))].append(item)
-        elif item.action == market._ACTION:
-            by_market[str(payload.get("batch_id"))].append(item)
-        elif item.action in (material.CLAIM, material.RESULT):
-            if item.action == material.RESULT and payload.get("status") == "unknown":
-                raise _idle_rejection(PauseCheck.MATERIAL_HISTORY)
-            batches.add(UUID(str(payload["batch_id"])))
-        else:
-            by_disclosure[str(payload.get("operation_id"))].append(item)
+    cancelled = None
+    try:
+        async for page in items.partitions(_AUDIT_PAGE_SIZE):
+            for item in page:
+                payload = item.payload
+                if item.action == price._ACTION:
+                    by_price[str(payload.get("scheduled_at"))].append(item)
+                elif item.action == market._ACTION:
+                    by_market[str(payload.get("batch_id"))].append(item)
+                elif item.action in (material.CLAIM, material.RESULT):
+                    if item.action == material.RESULT and payload.get("status") == "unknown":
+                        raise _idle_rejection(PauseCheck.MATERIAL_HISTORY)
+                    batches.add(UUID(str(payload["batch_id"])))
+                else:
+                    by_disclosure[str(payload.get("operation_id"))].append(item)
+            await asyncio.sleep(0)
+    except asyncio.CancelledError as error:
+        cancelled = error
+        raise
+    finally:
+        try:
+            await items.close()
+        except Exception as cleanup_error:
+            # A close failure must not turn external cancellation into an
+            # ordinary publication failure eligible for denial readback.
+            if cancelled is not None:
+                raise cancelled from cleanup_error
+            raise
+
+    # These validators can hash many groups without any asynchronous I/O.
     for events in by_price.values():
+        await asyncio.sleep(0)
         result = price._prior(tuple(events))
         if (
             result is None
@@ -213,9 +237,11 @@ async def require_monitor_probe_idle(
         ):
             raise _idle_rejection(PauseCheck.PRICE_HISTORY)
     for events in by_market.values():
+        await asyncio.sleep(0)
         if market._history_state(tuple(events), account_id=account) not in {"prepared", "blocked"}:
             raise _idle_rejection(PauseCheck.MARKET_HISTORY)
     for batch_id in batches:
+        await asyncio.sleep(0)
         batch = await session.get(MonitorObservationBatch, batch_id)
         if batch is None or batch.account_id != account:
             raise _idle_rejection(PauseCheck.MATERIAL_HISTORY)
@@ -240,6 +266,7 @@ async def require_monitor_probe_idle(
             or terminal.payload.get("status") not in {"refreshed", "failed"}
         ):
             raise _idle_rejection(PauseCheck.DISCLOSURE_PAIR)
+        await asyncio.sleep(0)
         for event in events:
             canonical = canonical_audit_event(
                 AuditChainInput(
