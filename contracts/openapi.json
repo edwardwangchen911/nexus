@@ -14360,6 +14360,73 @@
         "title": "ResearchAdmissionResponse",
         "type": "object"
       },
+      "ResearchBudgetPreview": {
+        "additionalProperties": false,
+        "properties": {
+          "budget_day": {
+            "format": "date",
+            "title": "Budget Day",
+            "type": "string"
+          },
+          "daily_limit_usd": {
+            "maxLength": 40,
+            "pattern": "^-?(0|[1-9]\\d*)(\\.\\d+)?$",
+            "title": "Daily Limit Usd",
+            "type": "string"
+          },
+          "ledger_remaining_usd": {
+            "anyOf": [
+              {
+                "maxLength": 40,
+                "pattern": "^-?(0|[1-9]\\d*)(\\.\\d+)?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ledger Remaining Usd"
+          },
+          "model": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Model",
+            "type": "string"
+          },
+          "research_max_usd": {
+            "maxLength": 40,
+            "pattern": "^-?(0|[1-9]\\d*)(\\.\\d+)?$",
+            "title": "Research Max Usd",
+            "type": "string"
+          },
+          "symbols": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "title": "Symbols",
+            "type": "array"
+          },
+          "with_synthesis_max_usd": {
+            "maxLength": 40,
+            "pattern": "^-?(0|[1-9]\\d*)(\\.\\d+)?$",
+            "title": "With Synthesis Max Usd",
+            "type": "string"
+          }
+        },
+        "required": [
+          "budget_day",
+          "symbols",
+          "model",
+          "research_max_usd",
+          "with_synthesis_max_usd",
+          "daily_limit_usd",
+          "ledger_remaining_usd"
+        ],
+        "title": "ResearchBudgetPreview",
+        "type": "object"
+      },
       "ResearchClaim": {
         "additionalProperties": false,
         "properties": {
@@ -18355,6 +18422,64 @@
         "title": "RollbackRequest",
         "type": "object"
       },
+      "SavedRequestSummary": {
+        "additionalProperties": false,
+        "description": "Last recorded event only. Not an execution or settlement verdict.",
+        "properties": {
+          "cycle_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cycle Id"
+          },
+          "mode": {
+            "enum": [
+              "research_only",
+              "research_and_monitor",
+              "research_and_paper"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "request_id": {
+            "format": "uuid",
+            "title": "Request Id",
+            "type": "string"
+          },
+          "requested_at": {
+            "format": "date-time",
+            "title": "Requested At",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "preparing",
+              "active",
+              "completed",
+              "unavailable",
+              "unknown"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "requested_at",
+          "mode",
+          "status",
+          "cycle_id"
+        ],
+        "title": "SavedRequestSummary",
+        "type": "object"
+      },
       "SavedSecBucketEnvelope": {
         "additionalProperties": false,
         "properties": {
@@ -21813,6 +21938,31 @@
             "anyOf": [
               {
                 "$ref": "#/components/schemas/WorkbenchReadinessResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recent_requests": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SavedRequestSummary"
+                },
+                "maxItems": 6,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recent Requests"
+          },
+          "research_preview": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResearchBudgetPreview"
               },
               {
                 "type": "null"

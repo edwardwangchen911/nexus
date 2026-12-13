@@ -362,3 +362,47 @@ async def test_disposed_overflow_preserves_tie_breaking_and_ambiguity(projection
         p.statuses[row.id] = "active"
     result = await p.run()
     assert result.selection == "ambiguous" and result.occupancy == "unverified"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usage,expected", [("7.2", "35.8"), ("43", "0"), (None, None)])
+async def test_request_preview_is_a_snapshot_not_an_admission(monkeypatch, usage, expected):
+    from decimal import Decimal
+
+    from nexus.settings import EngineSettings
+    from nexus.workbench import saved_requests as saved
+
+    account = uuid4()
+    settings = EngineSettings.for_test().model_copy(
+        update={
+            "agent_paper_account_id": account,
+            "agent_paper_formal_model_config_id": uuid4(),
+            "agent_paper_candidate_batch_id": uuid4(),
+            "agent_daily_budget_usd": Decimal("43"),
+            "formal_budget_protection_enabled": False,
+        }
+    )
+    session = SimpleNamespace(info={"engine_settings": settings})
+    model = SimpleNamespace(model_id="example", worst_case_cost_usd=Decimal("8.48768"))
+    members = tuple(SimpleNamespace(symbol=s) for s in ("AAA", "BBB", "CCC"))
+    monkeypatch.setattr(
+        saved, "validate_agent_paper_candidate_batch", AsyncMock(return_value=(None, members))
+    )
+    monkeypatch.setattr(saved, "require_formal_stage_model_profile", AsyncMock(return_value=model))
+    monkeypatch.setattr(saved, "credentialless_read_only", AsyncMock(return_value=True))
+    monkeypatch.setattr(saved, "native_budget_matches", lambda *a, **kw: True)
+    compatible = AsyncMock()
+    monkeypatch.setattr(saved, "require_compatible_budget_day", compatible)
+    ledger = AsyncMock(return_value=Decimal(usage)) if usage else AsyncMock(side_effect=ValueError)
+    monkeypatch.setattr(saved, "_shared_daily_budget_used", ledger)
+    assert await saved.research_preview(session, uuid4(), NOW) is None
+    ledger.assert_not_called()
+    preview = await saved.research_preview(session, account, NOW)
+    assert preview is not None and preview.symbols == ("AAA", "BBB", "CCC")
+    assert preview.research_max_usd == "25.46304"
+    assert preview.with_synthesis_max_usd == "33.95072"
+    assert preview.ledger_remaining_usd == expected
+    ledger.assert_awaited_once_with(session, business_date=NOW.date())
+    compatible.side_effect = ValueError
+    assert await saved.research_preview(session, account, NOW) is None
+    ledger.assert_awaited_once()

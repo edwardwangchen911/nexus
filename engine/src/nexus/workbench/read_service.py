@@ -37,6 +37,7 @@ from nexus.persistence.migrations import (
 from nexus.persistence.models.runtime import IdempotencyRecord, WorkerHeartbeat
 from nexus.workbench.activity_read import read_activity
 from nexus.workbench.readiness import cycle_blocker, runtime_readiness
+from nexus.workbench.saved_requests import read_recent_requests, research_preview
 
 
 class WorkbenchReadService:
@@ -54,7 +55,7 @@ class WorkbenchReadService:
         self._expected_release_revision = expected_release_revision
 
     async def read(self, *, include_activity: bool = True) -> WorkbenchResponse:
-        """Project one snapshot. Only the dedicated overview omits historical activity."""
+        """Project one snapshot. Overview includes a small event index, never admission checks."""
         paper = PaperReadService(self._session, self._request_time)
         cycles = await paper.agent_cycles(decision_session=None, limit=20)
         portfolio = await paper.portfolio()
@@ -63,6 +64,13 @@ class WorkbenchReadService:
         account, _ = await paper.account()
         loop, compatibility = await self._loop_status(account.id)
         return WorkbenchResponse(
+            recent_requests=await read_recent_requests(
+                self._session, account.id, self._request_time
+            ),
+            research_preview=await research_preview(self._session, account.id, self._request_time)
+            if include_activity
+            and compatibility.database_migration_heads == (CURRENT_MIGRATION_HEAD,)
+            else None,
             activity=await read_activity(
                 self._session,
                 read_at=self._request_time,

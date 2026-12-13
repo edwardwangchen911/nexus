@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Literal
 from uuid import UUID
 
@@ -121,7 +122,29 @@ class WorkbenchCompatibilityResponse(_StrictSchema):
     database_migration_heads: tuple[str, ...] = Field(max_length=10)
 
 
+class SavedRequestSummary(_StrictSchema):
+    """Last recorded event only. Not an execution or settlement verdict."""
+
+    request_id: UUID
+    requested_at: AwareDatetime
+    mode: Literal["research_only", "research_and_monitor", "research_and_paper"]
+    status: Literal["queued", "preparing", "active", "completed", "unavailable", "unknown"]
+    cycle_id: UUID | None
+
+
+class ResearchBudgetPreview(_StrictSchema):
+    budget_day: date
+    symbols: tuple[str, ...] = Field(min_length=1, max_length=5)
+    model: str = Field(min_length=1, max_length=80)
+    research_max_usd: DecimalString
+    with_synthesis_max_usd: DecimalString
+    daily_limit_usd: DecimalString
+    ledger_remaining_usd: DecimalString | None
+
+
 class WorkbenchResponse(_StrictSchema):
+    recent_requests: tuple[SavedRequestSummary, ...] | None = Field(default=None, max_length=6)
+    research_preview: ResearchBudgetPreview | None = None
     activity: WorkbenchActivityResponse | None = None
     mode: Literal["internal_paper"]
     execution_locked: Literal[True]
