@@ -72,6 +72,7 @@ def test_untrusted_pending_diagnostics_are_not_emitted(capsys):
         ("write_failed", "commit_unknown", None),
         ("unconfirmed", None, None),
         ("denial_timeout", None, None),
+        ("verify_idle_timeout", "commit_unknown", None),
     ],
 )
 async def test_pause_diagnostic_requires_exact_denial_readback(
@@ -124,15 +125,40 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
         execute=AsyncMock(),
     )
     saved = []
+    sequence = []
+    if failure == "verify_idle_timeout":
+        primary = asyncio.timeout(None)
+        monkeypatch.setattr(state, "asyncio", SimpleNamespace(timeout=lambda _: primary))
+
+    async def stream_history(statement):
+        events = await session.scalars(statement)
+
+        async def partitions(size):
+            if failure == "verify_idle_timeout":
+                primary.reschedule(asyncio.get_running_loop().time())
+            yield events
+
+        async def close():
+            sequence.append("cursor_closed")
+
+        return SimpleNamespace(partitions=partitions, close=close)
+
+    session.stream_scalars = stream_history
 
     @asynccontextmanager
     async def begin():
-        yield session
+        try:
+            yield session
+        except asyncio.CancelledError:
+            sequence.append("unwound")
+            raise
 
     async def store(_session, _account, value, *_args, **_kwargs):
+        sequence.append("denial")
         saved.append(value)
 
     async def readback(*_args):
+        sequence.append("read")
         if saved and failure == "denial_timeout":
             raise TimeoutError("private-timeout")
         return saved[-1] if saved and failure != "unconfirmed" else active
@@ -195,6 +221,9 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
     assert len(saved) == 1 and saved[0].reason == state.DENY_REASON
     assert saved[0].operation_id == attempt and saved[0].consecutive == 1
     assert state.latest_probe_state.await_count == 4
+    if failure == "verify_idle_timeout":
+        assert primary.expired()
+        assert sequence == ["read", "cursor_closed", "unwound", "read", "read", "denial", "read"]
     assert pause_diagnostic.get() is None
     assert "pause_check" not in saved[0].model_dump()
     logs = capsys.readouterr().err
