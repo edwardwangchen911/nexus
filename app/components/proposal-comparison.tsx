@@ -3,9 +3,10 @@
 import { decimalDifference } from "../lib/display-decimal";
 import { formatMetric, formatPercent } from "../lib/display-format";
 import { statusLabel, reasonText, reasonLabel } from "../lib/display-labels";
-import { AlertTriangle, Check, FlaskConical, RefreshCw, X } from "lucide-react";
-import { useState } from "react";
+import { AlertTriangle, FlaskConical, RefreshCw, X } from "lucide-react";
+import { useRef, useState } from "react";
 import type { components } from "../lib/generated/schema";
+import { ConfirmDialog } from "./ui/confirm-dialog";
 import { ProposalResearchContext } from "./proposal-research-context";
 
 type ProposalGroup = components["schemas"]["OptimizationProposalGroupResponse"];
@@ -47,9 +48,11 @@ const rankedDimensionNames = [
 ] as const;
 
 export function ProposalComparison({ group, startShadowEnabled = true, rejectEnabled = true, onStartShadow, onReject }: Props): React.ReactElement {
-  const [confirming, setConfirming] = useState(false);
+  const submitting = useRef(false);
+  const review = `${group.proposal_group_id}:${group.version}:${group.status}`;
   const [pending, setPending] = useState<"shadow" | "reject" | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; reload: boolean } | null>(null);
+  const blocked = pending !== null || notice?.reload === true;
   const ordered = variants.map((variant) => group.proposals.find((proposal) => proposal.variant === variant));
   const complete = ordered.every((proposal): proposal is Proposal => proposal !== undefined);
   const shadowReason = group.shadow_eligibility.eligible
@@ -67,34 +70,27 @@ export function ProposalComparison({ group, startShadowEnabled = true, rejectEna
         ? "至少一个方案不具备排名或执行适用性；只能核对已保存内容。"
         : shadowReason;
 
-  async function startShadow(): Promise<void> {
-    if (!canShadow) return;
-    setPending("shadow"); setNotice(null);
+  async function submit(action: "shadow" | "reject"): Promise<void> {
+    if (blocked || submitting.current || !(action === "shadow" ? canShadow : canReject)) return;
+    submitting.current = true;
+    setPending(action);
+    setNotice(null);
     try {
-      await onStartShadow(group.proposal_group_id, group.version);
-      setConfirming(false);
-      setNotice("影子验证已启动；不会创建券商订单。");
+      const submitAction = action === "shadow" ? onStartShadow : onReject;
+      await submitAction(group.proposal_group_id, group.version);
+      setNotice({
+        text: action === "shadow" ? "影子验证已启动；不会创建券商订单。" : "方案组已拒绝。如需恢复，请创建新的方案组。",
+        reload: false,
+      });
     } catch (error) {
-      setConfirming(false);
-      setNotice(String(error).includes("VERSION_CONFLICT")
-        ? "方案版本已变化。保留当前比较，请重新加载方案。"
-        : "影子验证未启动。请检查资格原因后重试。");
+      const code = error instanceof Error ? error.message : "";
+      if (code === "LIFECYCLE_READBACK") return; // Page shows the readback and holds unresolved actions.
+      const text = code === "VERSION_CONFLICT" ? "方案版本已变化。保留当前比较，请重新加载方案。"
+        : code === "LIFECYCLE_DECLINED" ? "服务端未接受本次操作。请重新加载方案，核对资格与版本。"
+          : "操作结果待核对。请重新读取原方案记录，避免重复提交。";
+      setNotice({ text, reload: true });
     } finally {
-      setPending(null);
-    }
-  }
-
-  async function reject(): Promise<void> {
-    if (!canReject) return;
-    setPending("reject"); setNotice(null);
-    try {
-      await onReject(group.proposal_group_id, group.version);
-      setNotice("方案组已拒绝；如需恢复，请创建新的方案组。");
-    } catch (error) {
-      setNotice(String(error).includes("VERSION_CONFLICT")
-        ? "方案版本已变化。保留当前比较，请重新加载方案。"
-        : "方案组未拒绝，请重试。");
-    } finally {
+      submitting.current = false;
       setPending(null);
     }
   }
@@ -168,8 +164,8 @@ export function ProposalComparison({ group, startShadowEnabled = true, rejectEna
 
       {notice ? (
         <div className="proposal-comparison__notice" role="status" aria-live="polite">
-          <span>{notice}</span>
-          {notice.includes("版本已变化") ? (
+          <span>{notice.text}</span>
+          {notice.reload ? (
             <button className="button button--quiet" type="button" onClick={() => globalThis.location.reload()}>
               <RefreshCw aria-hidden="true" size={17} />重新加载方案
             </button>
@@ -179,36 +175,44 @@ export function ProposalComparison({ group, startShadowEnabled = true, rejectEna
 
       <div className="proposal-comparison__actions">
         {canShadow ? (
-          <button className="button button--primary" type="button" disabled={pending !== null} onClick={() => setConfirming(true)}>
-            <FlaskConical aria-hidden="true" size={17} />启动影子验证
-          </button>
+          <ConfirmDialog
+            key={review}
+            title="确认启动影子验证"
+            description={<>
+              <p>方案组 {group.proposal_group_id} · 版本 {group.version}</p>
+              <p>三个方案将从同一起点开始前向观察，不会创建券商订单。</p>
+            </>}
+            confirmLabel="确认启动影子验证"
+            onConfirm={() => void submit("shadow")}
+          >
+            <button className="button button--primary" type="button" disabled={blocked}>
+              <FlaskConical aria-hidden="true" size={17} />{pending === "shadow" ? "正在启动" : "启动影子验证"}
+            </button>
+          </ConfirmDialog>
         ) : (
           <p className="proposal-comparison__blocked"><AlertTriangle aria-hidden="true" size={17} />{blockedReason}</p>
         )}
         {canReject ? (
           <div className="proposal-comparison__reject">
             <p>拒绝后只能通过创建新方案组恢复。</p>
-            <button className="button button--danger" type="button" disabled={pending !== null} onClick={() => void reject()}>
-              <X aria-hidden="true" size={17} />{pending === "reject" ? "正在拒绝" : "拒绝方案组"}
-            </button>
+            <ConfirmDialog
+              key={review}
+              title="确认拒绝方案组"
+              description={<>
+                <p>方案组 {group.proposal_group_id} · 版本 {group.version}</p>
+                <p>{group.status === "shadowing" ? "正在进行的影子验证也将结束。" : ""}拒绝后无法撤销。如需恢复，请创建新的方案组。</p>
+              </>}
+              danger
+              confirmLabel="确认拒绝方案组"
+              onConfirm={() => void submit("reject")}
+            >
+              <button className="button button--danger" type="button" disabled={blocked}>
+                <X aria-hidden="true" size={17} />{pending === "reject" ? "正在拒绝" : "拒绝方案组"}
+              </button>
+            </ConfirmDialog>
           </div>
         ) : null}
       </div>
-
-      {confirming && canShadow ? (
-        <div className="confirmation-dialog" role="dialog" aria-modal="true" aria-labelledby="shadow-confirm-title">
-          <div>
-            <h3 id="shadow-confirm-title">确认启动影子验证</h3>
-            <p>三个方案将从同一起点开始前向观察；不会创建券商订单。</p>
-            <div className="confirmation-dialog__actions">
-              <button className="button button--quiet" type="button" onClick={() => setConfirming(false)}>取消</button>
-              <button className="button button--primary" type="button" disabled={pending === "shadow"} onClick={() => void startShadow()}>
-                <Check aria-hidden="true" size={17} />{pending === "shadow" ? "正在启动" : "确认启动影子验证"}
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : null}
     </section>
   );
 }

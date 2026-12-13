@@ -49,7 +49,7 @@ for (const viewport of [{ width: 1280, height: 910 }, { width: 390, height: 844 
     const table = page.getByRole("table", { name: "确定性目标对照" });
     expect((await conclusion.boundingBox())!.y).toBeLessThan((await table.boundingBox())!.y);
     await expect(table).toContainText("不更新研究有效期");
-    const disclosure = page.getByText("查看政策版本与证据依据", { exact: true });
+    const disclosure = page.getByText("查看政策版本与原始记录", { exact: true });
     await disclosure.focus(); await page.keyboard.press("Enter");
     await expect(page.getByText("提案有效期", { exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
@@ -115,12 +115,25 @@ test("decision records filter the loaded page and the detail ledger fits mobile"
   await page.goto("/decisions");
 
   await expect(page.getByRole("list", { name: "决策记录" }).getByRole("listitem")).toHaveCount(1);
+  await expect(page.locator(".decision-row").first()).toBeInViewport();
+  await expect(page.getByLabel("决策类型")).toBeHidden();
+  await page.getByRole("button", { name: "筛选（0）" }).click();
   await page.getByLabel("决策类型").selectOption("buy");
+  await page.getByLabel("最终状态").selectOption(agentPaperCycle.status);
   await expect(page.getByText("当前筛选显示")).toContainText("1 / 1");
   await page.getByRole("link", { name: /查看决策/ }).click();
   await expect(page.getByRole("region", { name: "执行结果" }).getByText("部分成交", { exact: false }).first()).toBeVisible();
   await assertReleaseAccessibility(page);
   await page.screenshot({ path: "test-results/decision-detail-mobile.png", fullPage: true });
+  await page.getByRole("link", { name: "返回决策记录" }).click();
+  await expect(page.getByRole("link", { name: /查看决策/ })).toBeFocused();
+  await expect(page.getByLabel("决策日期")).toHaveValue(agentPaperCycle.decision_session);
+  await page.getByRole("button", { name: "筛选（2）" }).click();
+  await expect(page.getByLabel("决策类型")).toHaveValue("buy");
+  await expect(page.getByLabel("最终状态")).toHaveValue(agentPaperCycle.status);
+  await page.getByRole("button", { name: "清除筛选" }).click();
+  await expect(page.getByLabel("最终状态")).toHaveValue("");
+  await expect(page.getByLabel("决策类型")).toHaveValue("");
 });
 
 async function installFixtures(page: Page, methods: string[]): Promise<void> {

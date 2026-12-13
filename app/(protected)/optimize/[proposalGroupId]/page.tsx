@@ -8,6 +8,7 @@ import { DataState, dataStateLabels, type DataStateKind } from "../../../compone
 import { DecisionPath } from "../../../components/decision-path";
 import { ProposalComparison } from "../../../components/proposal-comparison";
 import { ShadowPerformance } from "../../../components/shadow-performance";
+import { sameUuid } from "../../../lib/optimization/uuid";
 import type { components } from "../../../lib/generated/schema";
 
 type Group = components["schemas"]["OptimizationProposalGroupResponse"];
@@ -25,6 +26,8 @@ type Props = {
   shadow: Shadow | null;
   shadowRequestId: string | null;
   onRefresh: () => void;
+  pending?: boolean;
+  uncertainVersion?: number | null;
   onStartShadow: (groupId: string, version: number) => Promise<void>;
   onReject: (groupId: string, version: number) => Promise<void>;
 };
@@ -32,12 +35,19 @@ type Props = {
 export default function ProposalGroupPage(): React.ReactElement {
   const params = useParams<{ proposalGroupId: string }>();
   const groupId = params?.proposalGroupId ?? "";
+  return <ProposalSession key={groupId} groupId={groupId} />;
+}
+
+function ProposalSession({ groupId }: { groupId: string }): React.ReactElement {
   const [groupState, setGroupState] = useState<DataStateKind>("loading");
   const [shadowState, setShadowState] = useState<ShadowLoadState>("loading");
   const [group, setGroup] = useState<Group | null>(null);
   const [shadow, setShadow] = useState<Shadow | null>(null);
   const [shadowRequestId, setShadowRequestId] = useState<string | null>(null);
-  const keys = useRef(new Map<string, string>());
+  const [pending, setPending] = useState(false);
+  const [uncertainVersion, setUncertainVersion] = useState<number | null>(null);
+  const storageKey = `nexus-proposal-pending:${groupId.toLowerCase()}`;
+  const submitting = useRef(false);
   const groupRef = useRef<Group | null>(null);
   const shadowRef = useRef<Shadow | null>(null);
 
@@ -58,12 +68,18 @@ export default function ProposalGroupPage(): React.ReactElement {
       }
       return;
     }
-    const envelope = await response.json() as ShadowEnvelope;
-    shadowRef.current = envelope.data;
-    setShadow(envelope.data);
-    setShadowRequestId(envelope.meta.request_id);
-    setShadowState(envelope.data.freshness.status === "current" ? "ready" : "stale");
-  }, []);
+    try {
+      const envelope = await response.json() as ShadowEnvelope;
+      if (!sameUuid(groupId, envelope.data.proposal_group_id)) throw new Error("MISMATCH");
+      const state = envelope.data.freshness.status === "current" ? "ready" : "stale";
+      shadowRef.current = envelope.data;
+      setShadow(envelope.data);
+      setShadowRequestId(envelope.meta.request_id);
+      setShadowState(state);
+    } catch {
+      setShadowState(shadowRef.current ? "stale" : "error");
+    }
+  }, [groupId]);
 
   const refreshShadow = useCallback(async (): Promise<void> => {
     if (!groupId) return;
@@ -71,7 +87,7 @@ export default function ProposalGroupPage(): React.ReactElement {
     try {
       const response = await fetch(
         `/api/v1/optimization-proposals/${encodeURIComponent(groupId)}/shadow`,
-        { headers: { accept: "application/json" } },
+        { cache: "no-store", headers: { accept: "application/json" } },
       );
       await applyShadowResponse(response);
     } catch {
@@ -86,12 +102,15 @@ export default function ProposalGroupPage(): React.ReactElement {
       return;
     }
     setGroupState("loading");
+    // A same-version read may race the original commit. Only a newer version retires the hold.
+    const pendingVersion = readPendingVersion(storageKey);
+    if (pendingVersion !== null) setUncertainVersion(pendingVersion);
     if (!shadowRef.current) setShadowState("loading");
     const groupUrl = `/api/v1/optimization-proposals/${encodeURIComponent(groupId)}`;
     const shadowUrl = `${groupUrl}/shadow`;
     const [groupResult, shadowResult] = await Promise.allSettled([
-      fetch(groupUrl, { headers: { accept: "application/json" } }),
-      fetch(shadowUrl, { headers: { accept: "application/json" } }),
+      fetch(groupUrl, { cache: "no-store", headers: { accept: "application/json" } }),
+      fetch(shadowUrl, { cache: "no-store", headers: { accept: "application/json" } }),
     ]);
 
     if (groupResult.status === "rejected") {
@@ -111,10 +130,18 @@ export default function ProposalGroupPage(): React.ReactElement {
           ? "partial"
           : groupRef.current ? "stale" : "error");
       } else {
-        const envelope = await response.json() as GroupEnvelope;
-        groupRef.current = envelope.data;
-        setGroup(envelope.data);
-        setGroupState("ready");
+        try {
+          const { data } = await response.json() as GroupEnvelope;
+          if (!sameUuid(groupId, data.proposal_group_id) || !Number.isSafeInteger(data.version)
+            || (groupRef.current && data.version < groupRef.current.version)) throw new Error("MISMATCH");
+          groupRef.current = data;
+          setGroup(data);
+          setGroupState("ready");
+          if (pendingVersion !== null && data.version > pendingVersion) clearPendingVersion(storageKey, pendingVersion);
+          setUncertainVersion((version) => version !== null && data.version > version ? null : version);
+        } catch {
+          setGroupState(groupRef.current ? "stale" : "error");
+        }
       }
     }
 
@@ -123,68 +150,59 @@ export default function ProposalGroupPage(): React.ReactElement {
     } else {
       await applyShadowResponse(shadowResult.value);
     }
-  }, [applyShadowResponse, groupId]);
+  }, [applyShadowResponse, groupId, storageKey]);
 
   useEffect(() => {
     const timer = globalThis.setTimeout(() => void refresh(), 0);
     return () => globalThis.clearTimeout(timer);
   }, [refresh]);
 
-  async function startShadow(id: string, version: number): Promise<void> {
-    const identity = `shadow:${id}:${version}`;
-    const key = keys.current.get(identity) ?? newIdempotencyKey("shadow");
-    keys.current.set(identity, key);
-    const response = await fetch(`/api/v1/optimization-proposals/${encodeURIComponent(id)}/shadow`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "idempotency-key": key,
-        "if-match": `"${version}"`,
-      },
-      body: JSON.stringify({ version }),
-    });
-    if (!response.ok) {
-      const code = await safeErrorCode(response);
-      if (response.status < 500) keys.current.delete(identity);
-      throw new Error(code);
+  async function submit(action: "shadow" | "reject", id: string, version: number): Promise<void> {
+    if (submitting.current || uncertainVersion !== null || groupRef.current?.version !== version || !sameUuid(id, groupId)) {
+      throw new Error("VERSION_CONFLICT");
     }
-    const envelope = await response.json() as ShadowStartEnvelope;
-    keys.current.delete(identity);
-    updateGroupLifecycle(envelope.data);
-    await refreshShadow();
-  }
-
-  async function reject(id: string, version: number): Promise<void> {
-    const identity = `reject:${id}:${version}`;
-    const key = keys.current.get(identity) ?? newIdempotencyKey("reject");
-    keys.current.set(identity, key);
-    const response = await fetch(`/api/v1/optimization-proposals/${encodeURIComponent(id)}/reject`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "idempotency-key": key,
-        "if-match": `"${version}"`,
-      },
-      body: JSON.stringify({ version }),
-    });
-    if (!response.ok) {
-      const code = await safeErrorCode(response);
-      if (response.status < 500) keys.current.delete(identity);
-      throw new Error(code);
+    submitting.current = true;
+    setPending(true);
+    // Persist only the version guard, never the request body or an account snapshot.
+    try { sessionStorage.setItem(storageKey, String(version)); } catch { /* In-memory guard remains active. */ }
+    try {
+      const response = await fetch(`/api/v1/optimization-proposals/${encodeURIComponent(id)}/${action}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "idempotency-key": newIdempotencyKey(action),
+          "if-match": `"${version}"`,
+        },
+        body: JSON.stringify({ version }),
+      });
+      if (!response.ok) {
+        const code = await safeErrorCode(response);
+        if ([400, 401, 403, 404, 409, 422, 429].includes(response.status)
+          && code !== "REQUEST_FAILED" && code !== "IDEMPOTENCY_CONFLICT") {
+          clearPendingVersion(storageKey, version);
+          throw new Error(code === "VERSION_CONFLICT" ? code : "LIFECYCLE_DECLINED");
+        }
+        throw new Error("UNCONFIRMED");
+      }
+      const { data } = await response.json() as LifecycleEnvelope | ShadowStartEnvelope;
+      const current = groupRef.current;
+      if (!sameUuid(id, data.proposal_group_id) || data.version !== version + 1
+        || data.status !== (action === "shadow" ? "shadowing" : "rejected")) throw new Error("UNCONFIRMED");
+      clearPendingVersion(storageKey, version);
+      groupRef.current = { ...current, status: data.status, version: data.version };
+      setGroup(groupRef.current);
+      if (action === "shadow" || current.status === "shadowing") await refreshShadow();
+    } catch (error) {
+      if (!(error instanceof Error && ["VERSION_CONFLICT", "LIFECYCLE_DECLINED"].includes(error.message))) {
+        setUncertainVersion(version);
+        await refresh();
+        throw new Error("LIFECYCLE_READBACK");
+      }
+      throw error;
+    } finally {
+      submitting.current = false;
+      setPending(false);
     }
-    const envelope = await response.json() as LifecycleEnvelope;
-    keys.current.delete(identity);
-    updateGroupLifecycle(envelope.data);
-  }
-
-  function updateGroupLifecycle(data: { proposal_group_id: string; status: Group["status"]; version: number }): void {
-    setGroup((current) => {
-      const next = current && current.proposal_group_id === data.proposal_group_id
-        ? { ...current, status: data.status, version: data.version }
-        : current;
-      groupRef.current = next;
-      return next;
-    });
   }
 
   return (
@@ -195,8 +213,10 @@ export default function ProposalGroupPage(): React.ReactElement {
       shadow={shadow}
       shadowRequestId={shadowRequestId}
       onRefresh={() => void refresh()}
-      onStartShadow={startShadow}
-      onReject={reject}
+      pending={pending}
+      uncertainVersion={uncertainVersion}
+      onStartShadow={(id, version) => submit("shadow", id, version)}
+      onReject={(id, version) => submit("reject", id, version)}
     />
   );
 }
@@ -208,13 +228,15 @@ export function ProposalGroupPanel({
   shadow,
   shadowRequestId,
   onRefresh,
+  pending,
+  uncertainVersion = null,
   onStartShadow,
   onReject,
 }: Props): React.ReactElement {
   const hasGroup = group !== null && ["ready", "partial", "stale"].includes(groupState);
   const healthyGroup = groupState === "ready";
-  const canStartShadow = healthyGroup && group?.status === "compared" && shadowState === "not-started";
-  const canReject = healthyGroup && group !== null && ["draft", "compared", "shadowing"].includes(group.status);
+  const canStartShadow = uncertainVersion === null && healthyGroup && group?.status === "compared" && shadowState === "not-started";
+  const canReject = uncertainVersion === null && healthyGroup && group !== null && ["draft", "compared", "shadowing"].includes(group.status);
   const minimumChange = group?.proposals.find((proposal) => proposal.variant === "minimum_change");
 
   return (
@@ -230,12 +252,17 @@ export function ProposalGroupPanel({
           <span className="state-chip" data-state={shadowState === "not-started" ? "empty" : shadowState}>
             Shadow：{shadowStateLabel(shadowState)}
           </span>
-          <button className="button button--quiet" type="button" onClick={onRefresh}>
+          <button className="button button--quiet" type="button" disabled={pending || groupState === "loading"} onClick={onRefresh}>
             <RefreshCw aria-hidden="true" size={17} />重新加载方案
           </button>
         </div>
       </header>
       <DecisionPath current="diagnose" />
+      {uncertainVersion !== null ? (
+        <p role="status" className="inline-notice">
+          方案组版本 {uncertainVersion} 的操作结果待核对。请通过“重新加载方案”查询原记录，避免重复提交。
+        </p>
+      ) : null}
 
       {!hasGroup ? (
         <DataState
@@ -304,6 +331,19 @@ function ShadowPanel({ state, shadow, requestId }: { state: ShadowLoadState; sha
 function shadowStateLabel(state: ShadowLoadState): string {
   if (state === "not-started") return "尚未启动";
   return dataStateLabels[state];
+}
+
+function readPendingVersion(key: string): number | null {
+  try {
+    const value = sessionStorage.getItem(key);
+    return value !== null && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+  } catch { return null; }
+}
+
+function clearPendingVersion(key: string, version: number): void {
+  try {
+    if (readPendingVersion(key) === version) sessionStorage.removeItem(key);
+  } catch { /* Readback still checks the persisted group version. */ }
 }
 
 function newIdempotencyKey(action: string): string {

@@ -233,6 +233,48 @@ describe("three-way proposal comparison", () => {
     },
   );
 
+  it("gives cancellation initial focus and closes without writing on Escape", async () => {
+    const onReject = vi.fn();
+    const group = eligibleProposalGroup();
+    render(<ProposalComparison group={group} onStartShadow={vi.fn()} onReject={onReject} />);
+    const trigger = screen.getByRole("button", { name: "拒绝方案组" });
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "确认拒绝方案组" });
+    expect(dialog).toHaveTextContent(group.proposal_group_id);
+    expect(dialog).toHaveTextContent("拒绝后无法撤销");
+    expect(within(dialog).getByRole("button", { name: "取消" })).toHaveFocus();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(onReject).not.toHaveBeenCalled();
+  });
+
+  it("invalidates confirmation when the reviewed group version changes", () => {
+    const onReject = vi.fn();
+    const group = eligibleProposalGroup();
+    const { rerender } = render(<ProposalComparison group={group} onStartShadow={vi.fn()} onReject={onReject} />);
+    fireEvent.click(screen.getByRole("button", { name: "拒绝方案组" }));
+    rerender(<ProposalComparison group={{ ...group, version: group.version + 1 }} onStartShadow={vi.fn()} onReject={onReject} />);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(onReject).not.toHaveBeenCalled();
+  });
+
+  it("blocks both lifecycle actions while submitting and on a lost receipt", async () => {
+    let fail!: () => void;
+    const onReject = vi.fn(() => new Promise<void>((_, reject) => { fail = () => reject(new Error("offline")); }));
+    render(<ProposalComparison group={eligibleProposalGroup()} onStartShadow={vi.fn()} onReject={onReject} />);
+    fireEvent.click(screen.getByRole("button", { name: "拒绝方案组" }));
+    const confirm = screen.getByRole("button", { name: "确认拒绝方案组" });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    expect(screen.getByRole("button", { name: "正在拒绝" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "启动影子验证" })).toBeDisabled();
+    fail();
+    expect(await screen.findByText(/操作结果待核对/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "拒绝方案组" })).toBeDisabled();
+    expect(onReject).toHaveBeenCalledTimes(1);
+  });
+
   it("does not re-offer shadow validation but still allows rejection while shadowing", async () => {
     const onReject = vi.fn().mockResolvedValue(undefined);
     const group = proposalGroup({ status: "shadowing", shadow_eligibility: { eligible: true, reasons: [] } });
@@ -240,6 +282,7 @@ describe("three-way proposal comparison", () => {
 
     expect(screen.queryByRole("button", { name: "启动影子验证" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "拒绝方案组" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认拒绝方案组" }));
     await waitFor(() => expect(onReject).toHaveBeenCalledWith(group.proposal_group_id, group.version));
     expect(screen.getByText(/当前状态 观察中/)).toBeVisible();
   });

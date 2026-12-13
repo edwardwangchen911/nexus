@@ -80,8 +80,17 @@ async def test_activity_preparing_without_cycle_and_cross_day_unknown(
             )
             request_id = row.id
         from nexus.workbench.activity_read import read_activity
+        from nexus.workbench.saved_requests import read_recent_requests
 
         async with sessions() as session:
+            assert not await read_recent_requests(session, uuid4(), AT + timedelta(seconds=2))
+            assert not await read_recent_requests(
+                session, row.account_id, AT - timedelta(seconds=1)
+            )
+            saved = await read_recent_requests(session, row.account_id, AT + timedelta(seconds=2))
+            assert saved[0].request_id == request_id
+            assert saved[0].status == "preparing" and saved[0].cycle_id is None
+            assert (await read_recent_requests(session, row.account_id, AT))[0].status == "queued"
             result = await read_activity(
                 session, read_at=AT + timedelta(seconds=2), decision_session=AT.date()
             )

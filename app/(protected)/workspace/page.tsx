@@ -7,11 +7,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ActivitySummary, validActivity } from "../../components/workbench/activity-summary";
 import { ManualPaperStart } from "../../components/workbench/manual-paper-start";
+import { RecentRequests } from "../../components/workbench/research-preview";
 import { CurrentCash } from "../../components/workbench/current-cash";
 import { AccountSummary } from "../../components/workbench/account-summary";
 import { ManagementSummaryCard } from "../../components/paper/management-summary";
 import { AttentionList } from "../../components/workbench/attention-list";
 import { LatestDecision } from "../../components/workbench/latest-decision";
+import { LatestSavedDecision } from "../../components/workbench/latest-saved-decision";
 import { ModeStrip } from "../../components/workbench/mode-strip";
 import { ReadinessSummary } from "../../components/workbench/readiness-summary";
 import { OrderSummary } from "../../components/workbench/order-summary";
@@ -156,13 +158,13 @@ function ActivityCheckBar({ stage, restriction, disabled, onVerify }: {
   stage: ActivityCheck; restriction: string | null; disabled: boolean; onVerify: () => void;
 }): React.ReactElement {
   const messages = {
-    unchecked: "活动与研究限制尚未核验。查看历史活动或开始研究前，请先核验。",
+    unchecked: "活动与研究限制尚未核验。仅在准备新研究或检查执行占用时需要核验。",
     checking: "正在核验本轮活动和研究限制。",
     failed: "本轮活动暂时无法核验，暂不能开始新研究。请稍后重新核验。",
     checked: restriction ?? "已核验本轮活动。开始研究时，服务端会再次检查准入条件。",
   };
-  return <div className="workbench-panel workbench-check">
-    <p role="status">{messages[stage]}</p>
+  return <div id="workbench-prepare" className="workbench-panel workbench-check">
+    <div><h2>准备研究</h2><p role="status">{messages[stage]}</p></div>
     <button type="button" className="button button--quiet" onClick={onVerify} disabled={disabled || stage === "checking"}>
       {stage === "checked" ? "重新核验活动与研究限制" : "核验活动与研究限制"}
     </button>
@@ -195,34 +197,48 @@ export function WorkbenchPanel({
   return (
     <section className="workbench-page" data-state={state} aria-label="交易工作台页面">
       <header className="workbench-page__heading">
-        <div><p className="eyebrow">AGENT PAPER WORKBENCH</p><h1>交易工作台</h1><p>查看 Agent 决策、确定性风控、内部模拟执行与账户结果。</p></div>
+        <div>
+          <h1>交易工作台</h1>
+          <p className="workbench-announcement" role="status" aria-label="工作台状态" aria-live="polite" aria-atomic="true">
+            <strong>{label}</strong>
+            {!refreshing && payload && (state === "stale" || state === "partial") ? <span>{copy.detail}</span> : null}
+          </p>
+        </div>
         <button className="button button--quiet" type="button" onClick={onRefresh} disabled={state === "loading" || refreshing} aria-label="刷新工作台">
           <RefreshCw aria-hidden="true" size={17} />{refreshing ? "正在刷新…" : "刷新"}
         </button>
       </header>
 
-      <p className="workbench-announcement" role="status" aria-label="工作台状态" aria-live="polite" aria-atomic="true">
-        <strong>{label}</strong>{(state !== "ready" || !activityCheck || checked) && <span>{refreshing ? "保留当前事实，等待只读刷新结果。" : copy.detail}</span>}
-      </p>
+      {payload ? <>
+        <ModeStrip workbench={payload.data} />
+        <div className="workbench-primary-grid">
+          {payload.data.latest_cycle
+            ? <LatestDecision cycle={payload.data.latest_cycle} orders={payload.data.active_orders} />
+            : <LatestSavedDecision readVersion={cardVersion ?? payload} currentSession={payload.data.session.decision_session} />}
+          <div className="workbench-primary-grid__side">
+            <AttentionList items={payload.data.attention} />
+            <ManagementSummaryCard compact readVersion={cardVersion ?? payload} />
+          </div>
+        </div>
+        <ReadinessSummary workbench={payload.data} />
+        <RecentRequests rows={payload.data.recent_requests} asOf={payload.meta.as_of} />
+      </> : <>
+        {state === "error" || state === "partial" ? <LatestSavedDecision readVersion={state} currentSession={null} /> : null}
+        <DataState state={state} title={copy.title} detail={copy.detail} announce={false} />
+      </>}
 
       {payload && activityCheck && onVerify && <ActivityCheckBar stage={activityCheck} restriction={restriction}
         disabled={refreshing} onVerify={onVerify} />}
       {state !== "forbidden" && state !== "loading" && <ManualPaperStart key={payload?.data.account?.portfolio_id}
+        preview={checked ? payload?.data.research_preview : null} asOf={payload?.meta.as_of}
         canStart={!!payload && checked && !restriction} onInvalidate={onInvalidate} onForbidden={onForbidden} />}
 
       {payload ? <>
-        <ModeStrip workbench={payload.data} />
-        {(!activityCheck || checked) && <ActivitySummary activity={"activity" in payload.data ? payload.data.activity : undefined} />}
-        <ManagementSummaryCard readVersion={cardVersion ?? payload} />
-        <ReadinessSummary workbench={payload.data} />
-        <div className="workbench-primary-grid">
-          <LatestDecision cycle={payload.data.latest_cycle} orders={payload.data.active_orders} />
-          <AttentionList items={payload.data.attention} />
-        </div>
         <OrderSummary orders={payload.data.active_orders} latestCycle={payload.data.latest_cycle} />
+        {(!activityCheck || checked) && <ActivitySummary activity={payload.data.activity} />}
         <CurrentCash readVersion={cardVersion ?? payload} />
         <AccountSummary account={payload.data.account} />
-      </> : <DataState state={state} title={copy.title} detail={copy.detail} announce={false} />}
+      </> : null}
     </section>
   );
 }

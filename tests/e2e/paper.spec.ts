@@ -267,3 +267,27 @@ async function installPaperFixtures(
   })));
   if (options.cancelHandler) await page.route("**/api/v1/paper/orders/*/cancel", options.cancelHandler);
 }
+
+
+for (const id of ["paper-comparison-title", "paper-orders-title"]) {
+  test(`focuses ${id} after the first read without stealing focus on refresh`, async ({ page }) => {
+    await installPaperFixtures(page);
+    await page.goto(`/paper#${id}`);
+    const heading = page.locator(`#${id}`);
+    await expect(heading).toBeFocused();
+    await expect(heading).toBeInViewport();
+    const refresh = page.getByRole("button", { name: "刷新事实", exact: true });
+    const response = page.waitForResponse("**/api/v1/paper/portfolio");
+    await refresh.click();
+    await response;
+    await expect(refresh).toBeFocused();
+  });
+}
+
+test("keeps the review target available without inventing comparison data", async ({ page }) => {
+  await installPaperFixtures(page, { portfolio: { ...paperPortfolio, comparison: null } });
+  await page.goto("/paper#paper-comparison-title");
+  await expect(page.locator("#paper-comparison-title")).toBeFocused();
+  await expect(page.getByText(/尚无可展示的同窗对照记录/)).toBeInViewport();
+  await expect(page.getByRole("table", { name: "连续模拟四方对照" })).toHaveCount(0);
+});

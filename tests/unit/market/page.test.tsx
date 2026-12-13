@@ -167,6 +167,15 @@ function jsonResponse(value: unknown): Response {
 }
 
 describe("market vertical slice", () => {
+  it("lets users leave a filtered watchlist with no matches", () => {
+    const clear = vi.fn();
+    render(<MarketPanel state="empty" items={[]} selectedSeries={null} selectedInstrumentId={null}
+      watchlistOnly nextCursor={null} refreshing={false} pendingInstrumentId={null} notice={null}
+      onRefresh={vi.fn()} onSelect={vi.fn()} onToggleWatchlist={vi.fn()} onToggleWatchlistOnly={clear} onNextPage={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "清除观察列表筛选" }));
+    expect(clear).toHaveBeenCalledTimes(1);
+  });
+
   it.each(stateLabels)("renders the visible %s data state", (state, label) => {
     render(
       <MarketPanel

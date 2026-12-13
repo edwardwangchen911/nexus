@@ -1,0 +1,64 @@
+import { formatDisplayTime } from "../../lib/display-format";
+import type { components } from "../../lib/generated/schema";
+import type { ManualMode } from "../../lib/paper/manual-receipt";
+
+export type Preview = components["schemas"]["ResearchBudgetPreview"];
+type SavedRequest = components["schemas"]["SavedRequestSummary"];
+export const modeLabels = {
+  research_only: "仅研究", research_and_monitor: "研究并持续监控", research_and_paper: "研究并内部模拟",
+} satisfies Record<ManualMode, string>;
+const effects = {
+  research_only: "仅生成研究记录，不启动持续监控，不生成目标或订单。",
+  research_and_monitor: "通过审计的条件可进入持续监控。命中时只复核受影响标的，后续增量另计，不生成目标或订单。",
+  research_and_paper: "包括组合汇总。通过时段、数据与风控检查后，可能生成内部模拟计划和订单。",
+};
+const statuses = {
+  queued: "已登记", preparing: "准备中", active: "处理中", completed: "处理完成",
+  unavailable: "条件未满足", unknown: "结果待核对",
+} satisfies Record<SavedRequest["status"], string>;
+
+export function RecentRequests({ rows, asOf }: { rows?: SavedRequest[] | null; asOf: string }) {
+  const records = Array.isArray(rows) && rows.length <= 6 && rows.every(r => r
+    && typeof r.request_id === "string" && typeof r.requested_at === "string"
+    && Object.hasOwn(modeLabels, r.mode) && Object.hasOwn(statuses, r.status)
+    && (r.cycle_id === null || typeof r.cycle_id === "string")) ? rows : null;
+  return <details className="workbench-panel workbench-history">
+    <summary>查看历史活动<span>最近手动请求 · {formatDisplayTime(asOf)}</span></summary>
+    <p>最多展示最近六条登记及其最后保存状态。处理完成不代表费用已结清，未知费用仍保留预留。执行占用以主动核验为准。</p>
+    {!records ? <p>暂时无法读取手动请求摘要。</p> : !records.length ? <p>尚无手动请求记录。</p> :
+      <ol>{records.map(row => <li key={row.request_id}>
+        <time dateTime={row.requested_at}>{formatDisplayTime(row.requested_at)}</time>
+        <strong>{modeLabels[row.mode]}</strong><span>{statuses[row.status]}</span>
+        {row.cycle_id && <a href={`/decisions/${encodeURIComponent(row.cycle_id)}`}>查看原周期</a>}
+      </li>)}</ol>}
+    {/* eslint-disable-next-line @next/next/no-html-link-for-pages */}
+    <a className="portfolio-report__link" href="/decisions">按交易日查看全部决策</a>
+  </details>;
+}
+
+function amount(value: unknown): value is string {
+  return typeof value === "string" && /^(0|[1-9]\d*)(\.\d+)?$/.test(value) && value.length <= 40;
+}
+
+export function ResearchPreview({ preview, mode, asOf }: {
+  preview?: Preview | null; mode: ManualMode; asOf?: string;
+}) {
+  const valid = preview && Array.isArray(preview.symbols) && preview.symbols.length > 0
+    && preview.symbols.every(s => typeof s === "string" && s.trim()) && typeof preview.model === "string"
+    && amount(preview.daily_limit_usd) && amount(preview.research_max_usd) && amount(preview.with_synthesis_max_usd)
+    && asOf?.slice(0, 10) === preview.budget_day;
+  const paper = mode === "research_and_paper";
+  return <>
+    <p>{effects[mode]}</p>
+    {preview && valid ? <dl className="research-estimate">
+      <div><dt>已批准标的</dt><dd>{preview.symbols.join(" · ")}</dd></div>
+      <div><dt>模型</dt><dd>{preview.model}</dd></div>
+      <div><dt>本轮最高预留</dt><dd>USD {paper ? preview.with_synthesis_max_usd : preview.research_max_usd}</dd></div>
+      <div><dt>每日上限</dt><dd>USD {preview.daily_limit_usd}</dd></div>
+      <div><dt>账面剩余</dt><dd>{amount(preview.ledger_remaining_usd) ? `USD ${preview.ledger_remaining_usd}` : "待核对"}</dd></div>
+      <div><dt>UTC 账日</dt><dd>{preview.budget_day}</dd></div>
+    </dl> : <p className="research-estimate__notice">沿用已批准候选池。当前无法核对标的明细、模型、费用上限和余额。</p>}
+    <p>可能产生模型费用。预留按上限计算，账面剩余未扣未来任务保护额度。服务端提交时重新核验，实盘保持锁定。</p>
+    {asOf ? <small>核验快照 · {formatDisplayTime(asOf)}</small> : null}
+  </>;
+}

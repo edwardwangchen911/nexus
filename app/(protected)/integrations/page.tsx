@@ -155,7 +155,7 @@ export function IntegrationsPanel({ state, integrations, pendingAction, notice, 
           <p>以下路由已存在，但当前阶段保持锁定。</p>
           <ul className="locked-links__actions">
             <li><a className="button button--quiet" href="/broker-simulation">复星模拟盘验证</a></li>
-            <li><a className="button button--quiet" href="/live-approvals">实盘逐笔批准</a></li>
+            <li><a className="button button--quiet" href="/live-approvals">查看实盘锁定条件</a></li>
           </ul>
         </div>
       </aside>

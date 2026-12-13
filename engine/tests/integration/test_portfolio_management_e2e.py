@@ -56,6 +56,7 @@ from nexus.persistence.models.paper import (
     PaperOrderBatchRecord,
     PaperOrderEventRecord,
     PaperOrderRecord,
+    PaperPerformanceSnapshotRecord,
     PaperReservationRecord,
     PaperTargetVersionRecord,
 )
@@ -128,8 +129,8 @@ async def _publish_portfolio_close(
     *,
     cycle: AgentPaperCycleRecord,
     orders: tuple[PaperOrderRecord, ...],
-) -> object:
-    """Freeze complete adjusted daily marks before reading the actual projection."""
+) -> tuple[datetime, datetime]:
+    """Return market close and the actual publication time of the frozen marks."""
     from nexus.persistence.models.paper import PAPER_DECISION_SOURCE_POLICY_ID
 
     async with sessions.begin() as session:
@@ -177,12 +178,18 @@ async def _publish_portfolio_close(
                 commit=False,
                 source_policy_id=PAPER_DECISION_SOURCE_POLICY_ID,
             )
-        await publish_paper_performance_snapshot(
+        publication = await publish_paper_performance_snapshot(
             session,
             account_id=cycle.account_id,
             as_of=market_close,
         )
-    return market_close
+        created_at = await session.scalar(
+            select(PaperPerformanceSnapshotRecord.created_at).where(
+                PaperPerformanceSnapshotRecord.id == publication.snapshot_id
+            )
+        )
+        assert created_at is not None
+    return market_close, created_at
 
 
 @pytest.mark.asyncio
@@ -522,7 +529,7 @@ async def test_normal_host_advances_second_schwab_order_after_first_partial_wind
             ).all()
             assert imbalances == []
 
-        market_close = await _publish_portfolio_close(
+        market_close, published_at = await _publish_portfolio_close(
             sessions,
             cycle=cycle,
             orders=orders,
@@ -545,8 +552,16 @@ async def test_normal_host_advances_second_schwab_order_after_first_partial_wind
                     )
         else:
             async with sessions() as session:
+                # A historical close can be published much later. Neither the close
+                # nor the frozen test default makes the snapshot visible retroactively.
+                if published_at > api_now:
+                    unpublished = await collect_portfolio_challenger_cycle_sample(
+                        session, cycle_id=cycle.id, as_of=api_now
+                    )
+                    assert unpublished.performance_state == "missing"
+                    assert unpublished.account_performance is None
                 sample = await collect_portfolio_challenger_cycle_sample(
-                    session, cycle_id=cycle.id, as_of=api_now
+                    session, cycle_id=cycle.id, as_of=max(api_now, published_at)
                 )
             assert sample.order_ids == tuple(sorted(order.id for order in orders))
             assert {item.instrument_id for item in sample.candidate_facts} == {

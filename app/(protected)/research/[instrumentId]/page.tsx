@@ -10,7 +10,7 @@ import { validate as validateUuid } from "uuid";
 import { DataState, dataStateLabels, type DataStateKind } from "../../../components/data-state";
 import { DecisionCard } from "../../../components/decision-card";
 import { ResearchDisclosureMonitoring } from "../../../components/research-disclosure-monitoring";
-import { ResearchMonitoring } from "../../../components/research-monitoring";
+import { ResearchMonitoring, stateLabels } from "../../../components/research-monitoring";
 import { DecisionPath } from "../../../components/decision-path";
 import { ResearchInputs } from "../../../components/research-inputs";
 import { formatDisplayTime } from "../../../lib/display-format";
@@ -234,6 +234,14 @@ export function ResearchPanel({ state, research, admission, refreshing = false, 
           {canRun ? <Button onClick={onRun} disabled={submitting || refreshing} aria-busy={submitting}><ScanSearch aria-hidden="true" size={16} />{submitting ? "正在登记研究" : state === "empty" ? "运行冻结研究" : "重新运行冻结研究"}</Button> : null}
         </div>
       </header>
+      {hasData && research ? <nav className="research-coverage" aria-label="本版本监控状态">
+        <strong>本研究版本</strong>
+        {([["price", "价格", research.monitoring, research.monitoring_applicability?.price],
+          ["sec", "SEC 公告", research.disclosure_monitoring, research.monitoring_applicability?.disclosure]] as const)
+          .map(([key, label, view, applicability]) => <a key={key} href={`#research-${key}-evidence`}>
+            {label} · {view ? stateLabels[view.state] : applicability === "not_applicable" ? "未启用" : "待核验"} ↓
+          </a>)}
+      </nav> : null}
       <DecisionPath current="research" />
       {replay ? <p className="research-page__gate" role="note">正在回放指定的历史研究；重新读取不改选其他运行，也不创建新研究。</p> : null}
       {notice ? <p className="inline-notice" data-kind={notice.kind} role="status" aria-live="polite">{notice.text}</p> : null}
@@ -281,16 +289,16 @@ export function ResearchPanel({ state, research, admission, refreshing = false, 
           dailyProposal={research.daily_sec_reviews === undefined ? research.intent?.durable_sec_pending_proposal : undefined} /> : null}
         {([["价格监控", research.monitoring, research.monitoring_applicability?.price],
           ["SEC 公告监控", research.disclosure_monitoring, research.monitoring_applicability?.disclosure]] as const).map(([label, view, applicability]) =>
-          view ? null : <p key={label} className="research-page__gate">{label} · {applicability === "not_applicable"
+          view ? null : <p key={label} tabIndex={-1} id={label === "价格监控" ? "research-price-evidence" : "research-sec-evidence"} className="research-page__gate">{label} · {applicability === "not_applicable"
             ? "此研究版本未启用这项监控。"
             : applicability === "applicable" ? "此版本支持监控，但计划记录暂不可核验。"
             : "缺少可核验的版本信息，监控适用性未知。"}</p>)}
-        {research.disclosure_monitoring ? <ResearchDisclosureMonitoring monitoring={research.disclosure_monitoring} instrumentId={research.instrument_id} /> : null}
-        {research.monitoring ? <ResearchMonitoring windows={research.price_check_windows}
+        {research.disclosure_monitoring ? <div id="research-sec-evidence" tabIndex={-1}><ResearchDisclosureMonitoring monitoring={research.disclosure_monitoring} instrumentId={research.instrument_id} /></div> : null}
+        {research.monitoring ? <div id="research-price-evidence" tabIndex={-1}><ResearchMonitoring windows={research.price_check_windows}
           monitoring={research.monitoring} instrumentId={research.instrument_id}
           marketReview={marketRoles.length === 1 && marketRoles[0].claims.length > 0 ? {
             open: showMarketState, auditVote: auditVotes.length === 1 ? auditVotes[0].vote : undefined,
-          } : undefined} /> : null}
+          } : undefined} /></div> : null}
       </>}
     </section>
   );

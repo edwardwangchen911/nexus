@@ -1,5 +1,6 @@
 "use client";
 
+import "./portfolio.css";
 import { EconomicContextBoundary } from "../../components/paper/economic-context";
 
 import { statusLabel } from "../../lib/display-labels";
@@ -27,6 +28,7 @@ type PortfolioPanelProps = {
   snapshot: PortfolioSnapshot | null;
   selectedPortfolioId: string | null;
   notice: Notice;
+  summaryVersion?: object;
   onSelect: (portfolioId: string) => void;
   onRefresh: () => void;
 };
@@ -46,6 +48,7 @@ function DefaultPortfolioPage(): React.ReactElement {
   const [snapshot, setSnapshot] = useState<PortfolioSnapshot | null>(null);
   const [selectedPortfolioId, setSelectedPortfolioId] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
+  const [summaryVersion, setSummaryVersion] = useState<object>();
   const [diagnosticVersion, setDiagnosticVersion] = useState(0);
   const [diagnosticReport, setDiagnosticReport] = useState<PortfolioDiagnosticReport | null>(null);
   const loadVersion = useRef(0);
@@ -146,7 +149,11 @@ function DefaultPortfolioPage(): React.ReactElement {
 
   return <><PortfolioPanel state={state} portfolios={portfolios} snapshot={snapshot}
     selectedPortfolioId={selectedPortfolioId} notice={notice}
-    onSelect={(id) => void selectPortfolio(id)} onRefresh={() => void refresh()} />
+    summaryVersion={summaryVersion} onSelect={(id) => void selectPortfolio(id)}
+    onRefresh={() => {
+      setSummaryVersion({});
+      void refresh();
+    }} />
     {snapshot && ["ready", "partial", "stale"].includes(state) ? <PortfolioDiagnostic
       key={`${snapshot.portfolio_id}:${snapshot.portfolio_snapshot_id}:${diagnosticVersion}`}
       portfolioId={snapshot.portfolio_id} snapshotId={snapshot.portfolio_snapshot_id}
@@ -158,7 +165,7 @@ function DefaultPortfolioPage(): React.ReactElement {
     /> : null}</>;
 }
 
-export function PortfolioPanel({ state, portfolios, snapshot, selectedPortfolioId, notice, onSelect, onRefresh }: PortfolioPanelProps): React.ReactElement {
+export function PortfolioPanel({ state, portfolios, snapshot, selectedPortfolioId, notice, summaryVersion, onSelect, onRefresh }: PortfolioPanelProps): React.ReactElement {
   const hasData = ["ready", "partial", "stale"].includes(state) && snapshot !== null;
   const selected = portfolios.find((item) => item.portfolio_id === selectedPortfolioId) ?? null;
   const currencies = selected && snapshot ? [...new Set([
@@ -172,14 +179,15 @@ export function PortfolioPanel({ state, portfolios, snapshot, selectedPortfolioI
       <IntelligenceHeader
         eyebrow="资产与持仓"
         title="组合事实"
-        description="复星真实持仓与内部模拟盘分账展示。缺少合格汇率证据时，各币种独立呈现，不虚构合并净值。"
+        description={hasData && snapshot
+          ? `真实账户 · ${snapshotTimeLabel(snapshot.time_basis)} ${formatTime(snapshot.as_of)}。刷新只重读已保存数据。`
+          : "真实账户与内部模拟分账展示。刷新只重读已保存数据。"}
         marker="ASSET LEDGER"
-        actions={<><span className="state-chip" data-state={state}>快照展示：{dataStateLabels[state]}</span><button className="button button--quiet" type="button" onClick={onRefresh}><RefreshCw aria-hidden="true" size={17} />刷新页面数据</button></>}
+        actions={<><span className="state-chip" data-state={state}>{state === "ready" ? "快照已读取" : `快照 · ${dataStateLabels[state]}`}</span><button className="button button--quiet" type="button" onClick={onRefresh}><RefreshCw aria-hidden="true" size={17} />刷新页面数据</button></>}
       />
       <div role="status" aria-label="组合操作状态" aria-live="polite" aria-atomic="true">
         {notice ? <p className={`inline-notice inline-notice--${notice.kind}`}>{notice.text}</p> : null}
       </div>
-      {state !== "forbidden" ? <ManagementSummaryCard hideUnavailable /> : null}
       {!selected ? <DataState state={state} title="组合快照" detail={stateDetail(state)} announce={false} /> : (
         <div className="portfolio-workspace" data-single={portfolios.length === 1}>
           <nav className="portfolio-rail" aria-label="组合选择"><p className="portfolio-rail__label">组合账户</p><ul>{portfolios.map((item) => <li key={item.portfolio_id}><button type="button" aria-pressed={item.portfolio_id === selectedPortfolioId} onClick={() => onSelect(item.portfolio_id)}><strong>{item.name}</strong><span>{kindLabel(item.kind)} · {coverageLabel(item.coverage_scope)}</span><span>{item.original_currencies.join(" / ") || "币种未知"}</span></button></li>)}</ul></nav>
@@ -204,6 +212,7 @@ export function PortfolioPanel({ state, portfolios, snapshot, selectedPortfolioI
           </div>
         </div>
       )}
+      {state !== "forbidden" ? <ManagementSummaryCard readVersion={summaryVersion} /> : null}
     </section>
   );
 }

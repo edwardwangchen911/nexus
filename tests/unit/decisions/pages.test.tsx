@@ -18,6 +18,7 @@ type CyclePage = components["schemas"]["AgentPaperCyclePageResponse"];
 type Detail = components["schemas"]["AgentPaperManagementCycleResponse"];
 
 afterEach(() => {
+  window.history.replaceState(null, "", "/");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -201,7 +202,7 @@ describe("decision records", () => {
     value.proposal!.targets = [value.proposal!.targets[1]];
     render(<DecisionDetailPanel state="ready" detail={value} onRefresh={vi.fn()} />);
     const table = within(screen.getByRole("table", { name: "确定性目标对照" }));
-    expect(within(table.getByRole("row", { name: /未提供/ })).getByText("—")).toBeVisible();
+    expect(within(table.getByRole("row", { name: /未列入提案/ })).getByText("未列入提案")).toBeVisible();
   });
   it("separates blocked proposal, Agent judgment and deterministic target authority", () => {
     render(<DecisionDetailPanel state="ready" detail={managementDetail} onRefresh={vi.fn()} />);
@@ -213,9 +214,10 @@ describe("decision records", () => {
     expect(screen.getByRole("table", { name: "确定性目标对照" })).toHaveTextContent("标的 …0009");
     expect(screen.getAllByTitle(managementId(9)).length).toBeGreaterThan(0);
     const headings = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
-    expect(headings.indexOf("本轮组合取舍")).toBeLessThan(headings.indexOf("当前目标与提案对照"));
+    expect(headings.indexOf("本轮投资判断")).toBeGreaterThanOrEqual(0);
+    expect(headings.indexOf("本轮投资判断")).toBeLessThan(headings.indexOf("配置权重对比"));
     expect(screen.getByRole("table", { name: "确定性目标对照" })).toHaveTextContent("不更新研究有效期");
-    expect(screen.getByRole("link", { name: "查看调整计划" })).toHaveAttribute("href", `/paper?plan=${managementId(10)}`);
+    expect(screen.getByRole("link", { name: "查看前序调整计划" })).toHaveAttribute("href", `/paper?plan=${managementId(10)}`);
     expect(screen.queryByRole("button", { name: /批准|立即生效/ })).not.toBeInTheDocument();
   });
   it("shows an unavailable portfolio cycle's saved research rejection in the visible conclusion", () => {
@@ -258,7 +260,7 @@ describe("decision records", () => {
     const rows = screen.getByRole("list", { name: "决策记录" });
     expect(within(rows).getAllByRole("listitem")).toHaveLength(1);
     expect(within(rows).getByRole("link", { name: /查看决策/ })).toHaveAttribute("href", "/decisions/0198f7a0-1111-7777-8111-111111111120");
-    expect(screen.getByText((_, node) => node?.classList.contains("decision-records__count") === true && node.textContent === "当前筛选显示 1 / 7 条已加载记录")).toBeVisible();
+    expect(screen.getByText("当前筛选显示", { exact: false })).toHaveTextContent("当前筛选显示 1 / 7 条已加载记录");
   });
 
   it.each<[DataStateKind, string]>([
@@ -366,13 +368,45 @@ describe("decision records", () => {
     expect(await screen.findByRole("list", { name: "决策记录" })).toHaveTextContent("NO_ORDER_REQUIRED");
     expect(screen.getByLabelText("决策日期")).toHaveValue("2026-08-26");
     fireEvent.change(screen.getByLabelText("决策日期"), { target: { value: "2026-08-25" } });
-    await waitFor(() => expect(screen.getByRole("link", { name: /查看决策/ })).toHaveAttribute("href", "/decisions/0198f7a0-1111-7777-8111-111111111129"));
+    await waitFor(() => expect(screen.getByRole("link", { name: /查看决策/ })).toHaveAttribute("href", "/decisions/0198f7a0-1111-7777-8111-111111111129?session=2026-08-25"));
     expect(within(screen.getByRole("list", { name: "决策记录" })).getAllByRole("listitem")).toHaveLength(1);
     expect(calls).toEqual([
       "/api/v1/paper/cycles/latest",
       "/api/v1/paper/cycles?decision_session=2026-08-26&limit=20",
       "/api/v1/paper/cycles?decision_session=2026-08-25&limit=20",
     ]);
+  });
+
+  it("keeps filters available through a failed session read and restores a bounded record by its original identity", async () => {
+    const item = cycle("21", { status: "completed" });
+    const date = item.decision_session;
+    const query = `?session=${date}&status=completed`;
+    window.history.replaceState(null, "", `/decisions${query}#decision-${item.cycle_id}`);
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockResolvedValueOnce(Response.json({ data: { items: [item], summary }, meta: meta() }));
+    vi.stubGlobal("fetch", fetcher);
+    render(<DecisionsPage />);
+    expect(await screen.findByRole("heading", { name: "决策记录加载失败" })).toBeVisible();
+    expect(screen.getByLabelText("决策日期")).toHaveValue(date);
+    expect(screen.getByLabelText("最终状态")).toHaveValue("completed");
+    fireEvent.click(screen.getByRole("button", { name: "刷新记录" }));
+    const row = await screen.findByRole("link", { name: /查看决策/ });
+    expect(row).toHaveFocus();
+    expect(row).toHaveAttribute("href", `/decisions/${item.cycle_id}${query}`);
+    fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+    expect(screen.getByLabelText("最终状态")).toHaveValue("");
+    expect(window.location.search).toEqual(`?session=${date}`);
+    expect(window.location.hash).toBe("");
+    expect(fetcher.mock.calls.map(([path]) => path)).toEqual(Array(2).fill(`/api/v1/paper/cycles?decision_session=${date}&limit=20`));
+  });
+
+  it("does not use arbitrary query fields, invalid filters or a redirect as a return address", async () => {
+    window.history.replaceState(null, "", "/decisions/id?session=2026-02-31&type=unknown&status=completed&return=https://example.invalid/");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 404 })));
+    render(<DecisionDetailPage />);
+    await screen.findByRole("heading", { name: "没有这条决策记录" });
+    expect(screen.getByRole("link", { name: "返回决策记录" })).toHaveAttribute("href", "/decisions?status=completed#decision-0198f7a0-1111-7777-8111-111111111120");
   });
 
   it("rejects malformed detail responses", async () => {

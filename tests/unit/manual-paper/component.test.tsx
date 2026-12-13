@@ -12,6 +12,7 @@ it("explains an existing daily single-study scope without retrying or claiming u
   render(<ManualPaperStart canStart />);
   await waitFor(() => expect(screen.getByRole("button", { name: "仅研究" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "仅研究" }));
+  fireEvent.click(screen.getByRole("button", { name: "确认提交研究" }));
   await screen.findByText("当日单股研究额度已登记，不能再次申请；原请求费用与预算按原记录保留。");
   expect(screen.queryByText(/提交结果尚未确认/)).not.toBeInTheDocument();
   expect(screen.queryByText("private")).not.toBeInTheDocument();
@@ -23,7 +24,11 @@ it("mounts without writes, starts only the explicit mode, and prevents duplicate
   await waitFor(() => expect(screen.getByRole("button", { name: "仅研究" })).toBeEnabled());
   expect(fetchMock).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "仅研究" }));
-  fireEvent.click(screen.getByRole("button", { name: "仅研究" }));
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(sessionStorage.length).toBe(0);
+  const confirm = screen.getByRole("button", { name: "确认提交研究" });
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
   await screen.findByText("已登记，等待宿主处理");
   expect(fetchMock).toHaveBeenCalledTimes(1);
   expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: "POST", body: '{"mode":"research_only"}' });
@@ -34,6 +39,7 @@ it("keeps an uncertain key across refresh and only queries it, without retrying 
   const view = render(<ManualPaperStart canStart />);
   await waitFor(() => expect(screen.getByRole("button", { name: "仅研究" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "仅研究" }));
+  fireEvent.click(screen.getByRole("button", { name: "确认提交研究" }));
   await screen.findByText(/提交结果尚未确认/);
   const key = fetchMock.mock.calls[0][1].headers["Idempotency-Key"];
   view.unmount();
@@ -48,6 +54,7 @@ it("does not unlock new starts when the original lookup is missing or malformed"
   render(<ManualPaperStart canStart />);
   await waitFor(() => expect(screen.getByRole("button", { name: "仅研究" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "仅研究" }));
+  fireEvent.click(screen.getByRole("button", { name: "确认提交研究" }));
   await screen.findByText(/提交结果尚未确认/);
   fetchMock.mockResolvedValue(Response.json({ data: null }));
   fireEvent.click(screen.getByRole("button", { name: "核对原请求" }));
@@ -60,6 +67,7 @@ it("rejects mismatched mode and ignores untrusted raw errors", async () => {
   render(<ManualPaperStart canStart />);
   await waitFor(() => expect(screen.getByRole("button", { name: "仅研究" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "仅研究" }));
+  fireEvent.click(screen.getByRole("button", { name: "确认提交研究" }));
   await waitFor(() => expect(screen.getByText(/提交结果尚未确认/)).toBeVisible());
   expect(screen.queryByText("已登记，等待宿主处理")).not.toBeInTheDocument();
 });
@@ -69,6 +77,7 @@ it("submits internal paper explicitly and allows a new request only after a conf
   render(<ManualPaperStart canStart />);
   await waitFor(() => expect(screen.getByRole("button", { name: "研究并内部模拟" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "研究并内部模拟" }));
+  fireEvent.click(screen.getByRole("button", { name: "确认提交研究" }));
   await screen.findByText("周期已完成");
   expect(fetchMock.mock.calls[0][1].body).toBe('{"mode":"research_and_paper"}');
   expect(screen.getByRole("link", { name: "查看周期决策" })).toHaveAttribute("href", `/decisions/${cycle}`);
@@ -81,6 +90,7 @@ it("allows an explicit new selection after a known refusal but hides raw error m
   render(<ManualPaperStart canStart />);
   await waitFor(() => expect(screen.getByRole("button", { name: "仅研究" })).toBeEnabled());
   fireEvent.click(screen.getByRole("button", { name: "仅研究" }));
+  fireEvent.click(screen.getByRole("button", { name: "确认提交研究" }));
   await screen.findByText("同版本宿主尚未就绪。");
   expect(screen.queryByText("private")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "开始新的请求" }));
@@ -211,6 +221,7 @@ it("starts independent research once and retains unknown identity across refresh
   await waitFor(() => expect(screen.getByRole("button", { name: "研究并持续监控" })).toBeEnabled());
   expect(fetchMock).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "研究并持续监控" }));
+  fireEvent.click(screen.getByRole("button", { name: "确认提交研究" }));
   await screen.findByText(/通过审计的条件可进入持续监控/);
   expect(fetchMock.mock.calls[0][1].body).toBe('{"mode":"research_and_monitor"}');
   expect(screen.queryByRole("button", { name: "开始新的请求" })).not.toBeInTheDocument();
@@ -238,4 +249,31 @@ it.each(["unknown_acknowledged", "recheck_required"])("shows independent disposi
   } else {
     expect(screen.queryByRole("button", { name: "开始新的请求" })).toBeNull();
   }
+});
+
+const preview = {
+  model: "example", symbols: ["AAA", "BBB", "CCC"], research_max_usd: "6.30", with_synthesis_max_usd: "8.40",
+  daily_limit_usd: "13", ledger_remaining_usd: null, budget_day: "2026-09-01",
+};
+it("reviews mode-specific ceilings and unknown balance without writing on cancel or UTC rollover", async () => {
+  render(<ManualPaperStart canStart preview={preview} asOf="2026-09-01T15:30:00Z" />);
+  const launch = screen.getByRole("button", { name: "研究并内部模拟" });
+  await waitFor(() => expect(launch).toBeEnabled());
+  expect(screen.getByRole("button", { name: "仅研究" })).toBeDisabled();
+  fireEvent.click(launch);
+  expect(screen.getByText("USD 8.40")).toBeVisible();
+  expect(screen.getByText("待核对")).toBeVisible();
+  expect(screen.getByText("AAA · BBB · CCC")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  expect(fetchMock).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "研究并持续监控" }));
+  expect(screen.getByText("USD 6.30")).toBeVisible();
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-09-02T00:00:01Z"));
+    fireEvent.click(screen.getByRole("button", { name: "确认提交研究" }));
+    expect(screen.getByText(/已跨 UTC 账日/)).toBeVisible();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(sessionStorage.length).toBe(0);
+  } finally { vi.useRealTimers(); }
 });

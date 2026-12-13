@@ -1,0 +1,68 @@
+.portfolio-table--holdings .holding-field { display: none; }
+
+@media (max-width: 48rem) {
+  .page-stack.portfolio-page,
+  .portfolio-page :is(.portfolio-detail, .portfolio-workspace, .portfolio-assets) { gap: var(--space-3); }
+  .portfolio-page :is(.portfolio-summary, .portfolio-valuation) {
+    padding: var(--space-3);
+    gap: var(--space-2);
+  }
+  .portfolio-page .portfolio-summary__cash {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+  }
+  .portfolio-page .portfolio-summary__cash > div:last-child { grid-column: 1 / -1; }
+  .portfolio-page .portfolio-summary__cash dd { overflow-wrap: anywhere; }
+  .portfolio-page .authority-ledger li { padding: var(--space-2); }
+  .portfolio-page .portfolio-evidence-note { margin-block: 0; }
+  .portfolio-page .pm-summary-pending { margin-block: 0; }
+  .portfolio-page .intelligence-header { gap: var(--space-2); padding: var(--space-2) 0; }
+  .portfolio-page .intelligence-header__actions { align-items: center; }
+  .portfolio-page .portfolio-table--holdings {
+    display: block;
+    min-inline-size: 0;
+  }
+
+  /* Keep the column headers available to assistive technology in the compact layout. */
+  .portfolio-table--holdings thead {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .portfolio-table--holdings caption, .portfolio-table--holdings tbody {
+    display: block;
+    overflow-wrap: anywhere;
+  }
+  .portfolio-table--holdings tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+    border-block-start: 1px solid var(--color-border);
+    padding-block: var(--space-3) var(--space-1);
+  }
+  .portfolio-table--holdings tbody :is(td, th[scope="row"]) {
+    min-inline-size: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: start;
+    padding: 0;
+    border: 0;
+  }
+  .portfolio-table--holdings th[scope="row"] {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-2);
+  }
+  .portfolio-table--holdings th[scope="row"],
+  .portfolio-table--holdings td:nth-last-child(-n+2) { grid-column: 1 / -1; }
+  .portfolio-table--holdings .holding-field {
+    display: block;
+    font: 0.75rem/1.5 var(--font-geist-sans), system-ui, sans-serif;
+    color: var(--color-text-muted);
+  }
+  .portfolio-table--holdings .portfolio-position-research { inline-size: auto; }
+  .portfolio-table--holdings .portfolio-market-link { display: inline-flex; align-items: center; min-block-size: 44px; }
+}

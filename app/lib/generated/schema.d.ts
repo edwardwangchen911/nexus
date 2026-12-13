@@ -6689,6 +6689,26 @@ export interface components {
             /** Reason */
             reason: ("instrument_not_found" | "decision_time_in_future" | "data_snapshot_unavailable" | "prompt_authority_unavailable" | "model_pricing_unavailable") | null;
         };
+        /** ResearchBudgetPreview */
+        ResearchBudgetPreview: {
+            /**
+             * Budget Day
+             * Format: date
+             */
+            budget_day: string;
+            /** Daily Limit Usd */
+            daily_limit_usd: string;
+            /** Ledger Remaining Usd */
+            ledger_remaining_usd: string | null;
+            /** Model */
+            model: string;
+            /** Research Max Usd */
+            research_max_usd: string;
+            /** Symbols */
+            symbols: string[];
+            /** With Synthesis Max Usd */
+            with_synthesis_max_usd: string;
+        };
         /** ResearchClaim */
         ResearchClaim: {
             /** Evidence Refs */
@@ -8255,6 +8275,34 @@ export interface components {
              */
             reason: "USER_REQUESTED" | "PERFORMANCE_REGRESSION" | "DATA_QUALITY_CONCERN" | "OPERATIONAL_RISK";
         };
+        /**
+         * SavedRequestSummary
+         * @description Last recorded event only. Not an execution or settlement verdict.
+         */
+        SavedRequestSummary: {
+            /** Cycle Id */
+            cycle_id: string | null;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "research_only" | "research_and_monitor" | "research_and_paper";
+            /**
+             * Request Id
+             * Format: uuid
+             */
+            request_id: string;
+            /**
+             * Requested At
+             * Format: date-time
+             */
+            requested_at: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "preparing" | "active" | "completed" | "unavailable" | "unknown";
+        };
         /** SavedSecBucketEnvelope */
         SavedSecBucketEnvelope: {
             data: components["schemas"]["SavedSecBucketView"];
@@ -9435,6 +9483,9 @@ export interface components {
              */
             mode: "internal_paper";
             readiness?: components["schemas"]["WorkbenchReadinessResponse"] | null;
+            /** Recent Requests */
+            recent_requests?: components["schemas"]["SavedRequestSummary"][] | null;
+            research_preview?: components["schemas"]["ResearchBudgetPreview"] | null;
             session: components["schemas"]["AgentPaperSessionSummaryResponse"];
         };
     };

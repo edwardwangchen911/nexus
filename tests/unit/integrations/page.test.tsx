@@ -189,7 +189,7 @@ describe("integrations vertical slice", () => {
     expect(screen.getByText("离线示例")).toBeVisible();
     expect(screen.queryByText(/ak_must|account-must|internal\.invalid/)).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "复星模拟盘验证" })).toHaveClass("button");
-    expect(screen.getByRole("link", { name: "实盘逐笔批准" })).toHaveClass("button");
+    expect(screen.getByRole("link", { name: "查看实盘锁定条件" })).toHaveClass("button");
   });
 
   it("locks the provider while reconciling an unknown timeout result", () => {
@@ -376,7 +376,7 @@ describe("integrations vertical slice", () => {
 
   it("keeps the live approval route visibly locked with no submit surface", () => {
     render(<LiveApprovalsPage />);
-    expect(screen.getByText("实盘能力 · 逐笔批准")).toBeVisible();
+    expect(screen.getByText("实盘锁定条件 · 只读")).toBeVisible();
     expect(screen.getByText("实盘交易未启用")).toBeVisible();
     expect(screen.queryByRole("form")).not.toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();

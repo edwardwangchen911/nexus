@@ -6,6 +6,7 @@ const routes = [
 ] as const;
 
 for (const viewport of [
+  { name: "mobile-320", width: 320, height: 720 },
   { name: "mobile-390", width: 390, height: 844 },
   { name: "desktop-1440", width: 1440, height: 1000 },
 ]) {
@@ -23,8 +24,11 @@ for (const viewport of [
       await page.goto(routeCase.path);
 
       await expect(page.getByRole("heading", { name: routeCase.heading })).toBeVisible();
-      await expect(page.getByText("实盘能力 · 逐笔批准", { exact: true })).toBeVisible();
+      await expect(page.getByText("实盘锁定条件 · 只读", { exact: true })).toBeVisible();
       await expect(page.getByText(routeCase.stage, { exact: true })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "尚未具备实盘评估条件" })).toBeVisible();
+      const bounds = await page.getByText(/这里只读取已持久化证据/).boundingBox();
+      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(viewport.width);
       await expect(page.locator("form, input, select, textarea")).toHaveCount(0);
       await expect(page.getByRole("button", { name: /下单|提交|批准|买入|卖出|订单|开启实盘/ })).toHaveCount(0);
 
@@ -46,6 +50,12 @@ for (const viewport of [
 }
 
 async function installShellFixture(page: Page): Promise<void> {
+  await page.route("**/api/v1/live-evaluation", (route) => route.fulfill({ json: { data: {
+    execution_locked: true, live_write: false, user_decision_required: true, status: "not_ready",
+    gates: ["internal_paper_execution", "oos_agent_version", "broker_simulation_lifecycle", "broker_fee_variance", "broker_recovery_drill"].map((key) => ({
+      key, status: "not_ready", reason_code: "AGENT_PAPER_EXECUTION_EVIDENCE_MISSING", evidence: [{ key: "reconciled_unknown_commands", count: 0 }],
+    })),
+  } } }));
   await page.route("**/api/v1/integrations", async (route) => route.fulfill({
     status: 200,
     contentType: "application/json",

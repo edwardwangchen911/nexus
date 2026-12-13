@@ -3,7 +3,7 @@
 import { formatMetric, formatPercent } from "../lib/display-format";
 import { statusLabel, reasonText, metricLabels } from "../lib/display-labels";
 import { Calculator, TriangleAlert } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import type { components } from "../lib/generated/schema";
 
 type ProposalGroup = components["schemas"]["OptimizationProposalGroupResponse"];
@@ -29,26 +29,28 @@ export function WhatIfEditor({ group, proposalId, actionsEnabled = true, onEvalu
     return <section className="what-if-editor"><p role="alert">方案仍可只读比较；情景试算最多支持 30 个标的。</p></section>;
   }
 
-  return <WhatIfProposalEditor key={proposal.proposal_id} group={group} proposal={proposal} actionsEnabled={actionsEnabled} onEvaluate={onEvaluate} />;
+  return <WhatIfProposalEditor key={`${group.proposal_group_id}:${group.version}:${proposal.proposal_id}:${actionsEnabled}`} group={group} proposal={proposal} actionsEnabled={actionsEnabled} onEvaluate={onEvaluate} />;
 }
 
 function WhatIfProposalEditor({ group, proposal, actionsEnabled, onEvaluate }: { group: ProposalGroup; proposal: ProposalGroup["proposals"][number]; actionsEnabled: boolean; onEvaluate: Props["onEvaluate"] }): React.ReactElement {
   const [weights, setWeights] = useState<Record<string, string>>(() => Object.fromEntries(proposal.positions.map((position) => [position.instrument_id, position.target_weight])));
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<WhatIfResponse | null>(null);
+  const [result, setResult] = useState<{ response: WhatIfResponse; positions: WhatIfRequest["positions"] } | null>(null);
+  const revision = useRef(0);
 
   async function evaluate(): Promise<void> {
     const positions = proposal.positions.map((position) => ({
       instrument_id: position.instrument_id,
       weight: weights[position.instrument_id] ?? "",
     }));
-    if (!actionsEnabled) return;
+    if (!actionsEnabled || pending) return;
     if (positions.some((position) => !isDecimalWeight(position.weight))) {
       setError("请输入 0 到 1 之间的十进制权重（最多 18 位小数）；不支持指数或 NaN。");
       setResult(null);
       return;
     }
+    const submitted = revision.current;
     setPending(true); setError(null); setResult(null);
     try {
       const response = await onEvaluate({
@@ -57,11 +59,17 @@ function WhatIfProposalEditor({ group, proposal, actionsEnabled, onEvaluate }: {
         policy_version: "optimizer_v1",
         positions,
       });
-      setResult(response);
+      if (submitted !== revision.current) return;
+      if (response.proposal_group_id !== group.proposal_group_id || response.proposal_id !== proposal.proposal_id
+        || response.policy_version !== "optimizer_v1" || response.instrument_count !== positions.length) {
+        setError("试算结果与当前方案不一致，已隐藏。请重新读取方案。");
+        return;
+      }
+      setResult({ response, positions });
     } catch {
-      setError("情景评估失败。输入尚未保存，请检查方案版本后重试。");
+      if (submitted === revision.current) setError("未取得试算结果。输入尚未保存，请核对方案版本。");
     } finally {
-      setPending(false);
+      if (submitted === revision.current) setPending(false);
     }
   }
 
@@ -93,7 +101,10 @@ function WhatIfProposalEditor({ group, proposal, actionsEnabled, onEvaluate }: {
                 value={weights[position.instrument_id] ?? ""}
                 aria-describedby={`${inputId}-help`}
                 onChange={(event) => {
-                  setWeights((current) => ({ ...current, [position.instrument_id]: event.target.value }));
+                  const weight = event.target.value;
+                  revision.current += 1;
+                  setWeights((current) => ({ ...current, [position.instrument_id]: weight }));
+                  setPending(false);
                   setError(null); setResult(null);
                 }}
               />
@@ -104,7 +115,7 @@ function WhatIfProposalEditor({ group, proposal, actionsEnabled, onEvaluate }: {
       </div>
       {!actionsEnabled ? <p className="inline-notice" role="status">当前数据状态不允许试算；已缓存权重仅供查看，请先重新读取方案。</p> : null}
       {error ? <p className="inline-notice inline-notice--error" role="alert"><TriangleAlert aria-hidden="true" size={17} />{error}</p> : null}
-      {result ? <WhatIfResult result={result} /> : null}
+      {result ? <WhatIfResult result={result.response} positions={result.positions} proposal={proposal} /> : null}
       <button className="button button--primary" type="button" disabled={pending || !actionsEnabled} onClick={() => void evaluate()}>
         <Calculator aria-hidden="true" size={17} />{pending ? "正在评估" : "评估情景"}
       </button>
@@ -112,7 +123,11 @@ function WhatIfProposalEditor({ group, proposal, actionsEnabled, onEvaluate }: {
   );
 }
 
-function WhatIfResult({ result }: { result: WhatIfResponse }): React.ReactElement {
+function WhatIfResult({ result, positions, proposal }: {
+  result: WhatIfResponse;
+  positions: WhatIfRequest["positions"];
+  proposal: ProposalGroup["proposals"][number];
+}): React.ReactElement {
   const violations = result.result.constraints.violation_count;
   const rows = [
     ...Object.entries(result.result.diagnostics).map(([name, metric]) => ({ group: "诊断", name, metric })),
@@ -121,6 +136,12 @@ function WhatIfResult({ result }: { result: WhatIfResponse }): React.ReactElemen
   return (
     <section className="what-if-result" aria-labelledby="what-if-result-title">
       <h3 id="what-if-result-title">情景试算结果</h3>
+      <details className="portfolio-disclosure">
+        <summary>本次试算权重（0–1）</summary>
+        <ul>{positions.map((position, index) => <li key={position.instrument_id}>
+          {proposal.positions[index].display_symbol || `标的 ${index + 1}`} · <span className="numeric-data">{position.weight}</span>
+        </li>)}</ul>
+      </details>
       <dl>
         <div><dt>标的数量</dt><dd className="numeric-data">{result.instrument_count}</dd></div>
         <div><dt>未满足约束数</dt><dd className="numeric-data">{violations.status === "known" ? formatMetric(violations.value, violations.unit) : reasonText(violations.reason)}</dd></div>

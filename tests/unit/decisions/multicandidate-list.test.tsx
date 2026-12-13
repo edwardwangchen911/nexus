@@ -20,7 +20,7 @@ describe("multi-candidate decision list", () => {
     for (const text of ["AAPL · 买入", "NVDA · 减仓", "AVGO · 观察"]) {
       expect(within(list).getByText(text)).toBeVisible();
     }
-    expect(screen.getByText("筛选匹配本周期任一候选的研究观点；组合取舍、目标与执行结果请查看详情。")).toBeVisible();
+    expect(screen.getByText("筛选匹配本周期任一候选的研究观点。组合取舍、目标与执行结果请查看详情。")).toBeVisible();
   });
   it.each(["buy", "sell", "watch"])("matches %s on any candidate, then composes with cycle status", (filter) => {
     render(<DecisionList cycles={[mixed()]} />);

@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
-import { gzipSync } from "node:zlib";
+import { readFile } from "node:fs/promises";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { expect, test, type Page, type Route } from "@playwright/test";
 
 const requestId = "0198f7a0-1111-7777-8111-111111111111";
@@ -149,10 +150,16 @@ test("drawdown acknowledgement and redacted export stay narrowly scoped", async 
   expect(acknowledgement).toEqual({ expected_event_seq: 12 });
   expect(version).toBe('"12"');
 
+  const downloadAction = page.getByRole("button", { name: "导出 31 天内 NDJSON.gz" });
+  await expect(downloadAction).toBeDisabled();
+  await page.getByRole("button", { name: "清除结果筛选" }).click();
+  await expect(downloadAction).toBeEnabled();
   const downloadPromise = page.waitForEvent("download");
   await page.getByRole("button", { name: "导出 31 天内 NDJSON.gz" }).click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toBe("nexus-risk-audit.ndjson.gz");
+  const bytes = await readFile(await download.path());
+  expect(gunzipSync(bytes).toString()).toBe(`${JSON.stringify(auditPage().items[0])}\n`);
 });
 
 test("unready dependencies retain facts but close recovery", async ({ page }) => {

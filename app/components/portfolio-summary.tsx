@@ -25,6 +25,8 @@ type CurrencyValuation = {
   asOfKind: string;
 };
 
+const holdingColumns = ["标的", "持仓市值", "资产占比（含现金）", "现价", "总量", "AI 研究", "账户明细"] as const;
+
 const DECIMAL_PLACES = 12;
 const DECIMAL_FACTOR = BigInt(10) ** BigInt(DECIMAL_PLACES);
 const BIGINT_ZERO = BigInt(0);
@@ -93,10 +95,10 @@ export function PortfolioSummary({ portfolio, snapshot, currency, showValuation 
           状态读取：{formatTime(positions.find((position) => position.research)?.research?.read_at ?? null)}。
         </p> : null}
         {positions.length === 0 ? <p className="portfolio-summary__empty">该原币种没有持仓事实。</p> : (
-          <div className="table-scroll" tabIndex={0} role="region" aria-label={`${currency} 持仓表，可横向滚动`}>
+          <div className="table-scroll" tabIndex={0} role="region" aria-label={`${currency} 持仓表`}>
             <table className="portfolio-table portfolio-table--holdings">
               <caption>{portfolio.name} · {currency} · 占比以同币种现金与证券总市值为分母；数值最多显示 3 位小数。</caption>
-              <thead><tr><th>标的</th><th>持仓市值</th><th>资产占比（含现金）</th><th>现价</th><th>总量</th><th>AI 研究</th><th>账户明细</th></tr></thead>
+              <thead><tr>{holdingColumns.map((label) => <th key={label} scope="col">{label}</th>)}</tr></thead>
               <tbody>{valuation.positionValues.map(({ position, value }) => (
                 <tr key={position.instrument_id}>
                   <th scope="row">
@@ -112,11 +114,11 @@ export function PortfolioSummary({ portfolio, snapshot, currency, showValuation 
                     <small>{position.exchange}</small>
                     {parseFixedDecimal(position.frozen_quantity) !== BIGINT_ZERO ? <small className="portfolio-frozen">冻结 {formatDecimal(position.frozen_quantity)}</small> : null}
                   </th>
-                  <td>{value === null ? "无法计算" : `${currency} ${formatMoney(value)}`}</td>
-                  <td>{value !== null && valuation.totalValue !== null ? formatPercent(value, valuation.totalValue) : "无法计算"}</td>
-                  <td>{formatNullableDecimal(position.current_price, currency)}</td>
-                  <td>{formatDecimal(position.quantity)}</td>
-                  <td><PositionResearch position={position} /></td>
+                  <td><span className="holding-field" aria-hidden="true">{holdingColumns[1]}</span>{value === null ? "无法计算" : `${currency} ${formatMoney(value)}`}</td>
+                  <td><span className="holding-field" aria-hidden="true">{holdingColumns[2]}</span>{value !== null && valuation.totalValue !== null ? formatPercent(value, valuation.totalValue) : "无法计算"}</td>
+                  <td><span className="holding-field" aria-hidden="true">{holdingColumns[3]}</span>{formatNullableDecimal(position.current_price, currency)}</td>
+                  <td><span className="holding-field" aria-hidden="true">{holdingColumns[4]}</span>{formatDecimal(position.quantity)}</td>
+                  <td><span className="holding-field" aria-hidden="true">{holdingColumns[5]}</span><PositionResearch position={position} /></td>
                   <td><details className="portfolio-disclosure portfolio-position-details">
                     <summary>成本与数量 · {position.read_only ? "只读" : "权限未知"}</summary>
                     <dl>

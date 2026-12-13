@@ -1,12 +1,14 @@
 "use client";
 
+import "./filters.css";
+import { useSearchParams } from "next/navigation";
 import { EconomicContextBoundary } from "../../components/paper/economic-context";
 
 import { RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { DataState, dataStateLabels, type DataStateKind } from "../../components/data-state";
-import { DecisionList, isDecisionCycle } from "../../components/decisions/decision-list";
+import { DecisionList, isDecisionCycle, readDecisionFilters } from "../../components/decisions/decision-list";
 import type { components } from "../../lib/generated/schema";
 
 type CyclePage = components["schemas"]["AgentPaperCyclePageResponse"];
@@ -18,7 +20,8 @@ export default function DecisionsPage(): React.ReactElement {
 function DefaultDecisionsPage(): React.ReactElement {
   const [state, setState] = useState<DataStateKind>("loading");
   const [page, setPage] = useState<CyclePage | null>(null);
-  const [selectedSession, setSelectedSession] = useState("");
+  const initialFilters = readDecisionFilters(useSearchParams());
+  const [selectedSession, setSelectedSession] = useState(initialFilters.session);
   const pageRef = useRef<CyclePage | null>(null);
   const requestRevision = useRef(0);
   const refresh = useCallback(async (): Promise<void> => {
@@ -39,7 +42,8 @@ function DefaultDecisionsPage(): React.ReactElement {
         setSelectedSession(envelope.data.decision_session);
         return;
       }
-      if (!isCyclePageEnvelope(envelope)) throw new Error("invalid cycle page");
+      if (!isCyclePageEnvelope(envelope) || envelope.data.summary.decision_session !== selectedSession
+        || envelope.data.items.some((cycle) => cycle.decision_session !== selectedSession)) throw new Error("invalid cycle page");
       pageRef.current = envelope.data;
       setPage(envelope.data);
       setState(envelope.data.items.length ? "ready" : "empty");
@@ -53,22 +57,25 @@ function DefaultDecisionsPage(): React.ReactElement {
     setState("loading");
     setSelectedSession(session);
   };
-  return <DecisionsPanel state={state} page={page} selectedSession={selectedSession} onSessionChange={onSessionChange} onRefresh={() => void refresh()} />;
+  return <DecisionsPanel initialFilters={initialFilters} state={state} page={page} selectedSession={selectedSession} onSessionChange={onSessionChange} onRefresh={() => void refresh()} />;
 }
 
-export function DecisionsPanel({ state, page, selectedSession = "", onSessionChange = () => {}, onRefresh }: {
+export function DecisionsPanel({ state, page, initialFilters, selectedSession = "", onSessionChange = () => {}, onRefresh }: {
   state: DataStateKind;
   page: CyclePage | null;
   selectedSession?: string;
+  initialFilters?: ReturnType<typeof readDecisionFilters>;
   onSessionChange?: (session: string) => void;
   onRefresh: () => void;
 }): React.ReactElement {
   const hasFacts = page !== null && ["ready", "empty", "partial", "stale"].includes(state);
   const title = ({ loading: "正在读取决策记录", empty: "暂无决策记录", ready: "决策记录已就绪", partial: "决策记录不完整", stale: "显示上次决策记录", error: "决策记录加载失败", forbidden: "无权读取决策记录" } as const)[state];
   return <section className="decisions-page" data-state={state} aria-label="决策记录页面">
-    <header className="page-heading decisions-page__heading"><div><p className="eyebrow">DECISION RECORDS</p><h1>决策记录</h1><p>按周期查看 Agent 判断、确定性风控与内部模拟结果；筛选不会重放周期。</p></div><div className="page-actions"><span className="state-chip" data-state={state}>{dataStateLabels[state]}</span><button className="button button--quiet" type="button" onClick={onRefresh}><RefreshCw aria-hidden="true" size={17} />刷新记录</button></div></header>
-    <p className="decisions-boundary" role="note">仅显示所选会话最近的最多 20 条已保存记录 · 实盘锁定 · 页面只读。组合提案、当前生效目标与计划归属请进入对应决策详情核对。</p>
-    {hasFacts ? <DecisionList cycles={page.items} session={selectedSession} onSessionChange={onSessionChange} /> : <DataState state={state} title={title} detail="页面只读取已保存周期，不会运行 Agent 或创建订单。" announce={false} />}
+    <header className="page-heading decisions-page__heading"><div><p className="eyebrow">DECISION RECORDS</p><h1>决策记录</h1><p>按周期查看研究判断、风控与内部模拟结果。筛选不会重放周期。</p></div><div className="page-actions"><span className="state-chip" data-state={state}>{dataStateLabels[state]}</span><button className="button button--quiet" type="button" onClick={onRefresh}><RefreshCw aria-hidden="true" size={17} />刷新记录</button></div></header>
+    <p className="decisions-boundary" role="note">所选交易日最近 20 条记录 · 只读 · 实盘锁定</p>
+    <DecisionList cycles={hasFacts ? page.items : []} session={selectedSession} onSessionChange={onSessionChange}
+      initialFilters={initialFilters}
+      fallback={hasFacts ? null : <DataState state={state} title={title} detail="页面只读取已保存周期，不会运行 Agent 或创建订单。" announce={false} />} />
   </section>;
 }
 

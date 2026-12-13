@@ -19,14 +19,21 @@ export type PriceChartSeries = {
 
 type ChartHandle = {
   fitContent: () => void;
+  update: (bars: PriceChartBar[]) => void;
 };
 
 export function PriceChart({ series }: { series: PriceChartSeries }): React.ReactElement {
   const containerRef = useRef<HTMLDivElement>(null);
   const tableScrollRef = useRef<HTMLDivElement>(null);
   const chartHandleRef = useRef<ChartHandle | null>(null);
+  const latestBars = useRef(series.bars);
   const activeDetailId = useId();
   const [activeSession, setActiveSession] = useState<string | null>(null);
+
+  useEffect(() => {
+    latestBars.current = series.bars;
+    chartHandleRef.current?.update(series.bars);
+  }, [series.bars]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -34,7 +41,6 @@ export function PriceChart({ series }: { series: PriceChartSeries }): React.Reac
 
     let disposed = false;
     let removeChart: () => void = () => undefined;
-    let disconnectObserver: () => void = () => undefined;
 
     void import("lightweight-charts").then(({ CandlestickSeries, ColorType, createChart }) => {
       if (disposed) return;
@@ -66,8 +72,8 @@ export function PriceChart({ series }: { series: PriceChartSeries }): React.Reac
         wickUpColor: token(styles, "--component-chart-up"),
         wickDownColor: token(styles, "--component-chart-down"),
       });
-      candles.setData(
-        series.bars.map((bar) => ({
+      const update = (bars: PriceChartBar[]) => candles.setData(
+        bars.map((bar) => ({
           time: bar.session,
           open: Number(bar.open),
           high: Number(bar.high),
@@ -75,22 +81,19 @@ export function PriceChart({ series }: { series: PriceChartSeries }): React.Reac
           close: Number(bar.close),
         })),
       );
+      update(latestBars.current);
       chart.timeScale().fitContent();
-      chartHandleRef.current = { fitContent: () => chart.timeScale().fitContent() };
-
-      const observer = new ResizeObserver(() => chart.timeScale().fitContent());
-      observer.observe(container);
-      disconnectObserver = () => observer.disconnect();
+      // autoSize observes the container. Re-fitting on every refresh/resize loses the user's zoom.
+      chartHandleRef.current = { update, fitContent: () => chart.timeScale().fitContent() };
       removeChart = () => chart.remove();
     });
 
     return () => {
       disposed = true;
-      disconnectObserver();
       removeChart();
       chartHandleRef.current = null;
     };
-  }, [series.bars]);
+  }, [series.symbol, series.source, series.feed, series.interval, series.adjustment]);
 
   const selectedIndex = activeSession === null
     ? -1

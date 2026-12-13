@@ -22,17 +22,20 @@ test("reads the frozen Sol portfolio evidence", async ({ page, request }) => {
   const detailResponse = await detailRead;
   expect(detailResponse.status()).toBe(200);
   expect((await detailResponse.json()).data).toEqual(detail);
-  const usage = page.getByRole("note", { name: "组合模型用量" });
+  const toggle = page.getByText("查看模型用量与费用", { exact: true });
+  await toggle.click();
+  const usage = page.locator("details").filter({ has: toggle });
+  await expect(usage.getByText("请求模型", { exact: true })).toBeVisible();
   await expect(usage).toContainText("Responses API · gpt-6.1-sol");
   if (detail.synthesis.responses_usage.settled_cost_usd === null) {
-    await expect(usage).toContainText("费用未知，预算保留");
-    await expect(usage).toContainText("响应回执模型 · 未知");
-    await expect(usage).toContainText("失败阶段 · 发送请求 · 超时");
+    await expect(usage).toContainText("金额未知，预算保留");
+    await expect(usage).toContainText("回执模型未知");
+    await expect(usage).toContainText("请求故障发送请求 · 超时");
     await expect(page.getByRole("note", { name: "组合用量历史处置" })).toContainText("尚未接受");
   } else {
     await expect(usage).toContainText(`已结算 USD ${detail.synthesis.responses_usage.settled_cost_usd}`);
-    await expect(usage).toContainText("响应回执模型 · gpt-6.1-sol");
-    await expect(page.locator(".pm-agent strong").filter({hasText: "暂缓"})).toHaveCount(3);
+    await expect(usage).toContainText("回执模型gpt-6.1-sol");
+    await expect(page.getByRole("region", { name: "本轮投资判断" }).getByText("暂缓判断", { exact: true })).toHaveCount(3);
   }
   await page.screenshot({ path: path.join(directory!, "portfolio.png"), fullPage: true });
   expect(writes).toEqual([]);

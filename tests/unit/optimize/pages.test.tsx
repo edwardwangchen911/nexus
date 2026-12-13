@@ -19,7 +19,7 @@ const states: Array<[DataStateKind, string]> = [
   ["forbidden", "无权访问"],
 ];
 
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { sessionStorage.removeItem(`nexus-proposal-pending:${groupId}`); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("optimization pages", () => {
   it.each(states)("renders overview %s as an explicit visible state", (state) => {
@@ -220,6 +220,7 @@ describe("optimization pages", () => {
 
     expect(screen.getByText(/保留最近一次已验证曲线/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "拒绝方案组" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认拒绝方案组" }));
     await waitFor(() => expect(onReject).toHaveBeenCalledWith(group.proposal_group_id, 5));
     expect(screen.queryByRole("button", { name: "启动影子验证" })).not.toBeInTheDocument();
   });
@@ -309,6 +310,39 @@ describe("optimization pages", () => {
     expect(shadowGets).toBe(2);
   });
 
+  it.each(["disconnect", "bad-receipt", "gateway-error"])("only reads the original group after %s and keeps the hold on reload", async (failure) => {
+    const group = eligibleProposalGroup();
+    let committed = false;
+    const url = `/api/v1/optimization-proposals/${groupId}`;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        if (failure === "disconnect") throw new Error("connection lost");
+        if (failure === "gateway-error") return errorEnvelope(503, "INTERNAL_ERROR", groupId);
+        return successEnvelope({ proposal_group_id: proposalIds.minimum_change, status: "rejected", version: 5 });
+      }
+      if (String(input).endsWith("/shadow")) return errorEnvelope(404, "NOT_FOUND", groupId);
+      return successEnvelope(committed ? { ...group, status: "rejected", version: group.version + 1 } : group);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const first = render(<ProposalGroupPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "拒绝方案组" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认拒绝方案组" }));
+    expect(await screen.findByText(/操作结果待核对/)).toBeVisible();
+    expect(await screen.findByText("方案：数据已就绪")).toBeVisible();
+    expect(fetchMock.mock.calls.filter(([input]) => input === url)).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: /启动影子验证|拒绝方案组/ })).not.toBeInTheDocument();
+    first.unmount();
+    render(<ProposalGroupPage />);
+    expect(await screen.findByText("方案：数据已就绪")).toBeVisible();
+    expect(screen.getByText(/操作结果待核对/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /启动影子验证|拒绝方案组/ })).not.toBeInTheDocument();
+    committed = true;
+    fireEvent.click(screen.getByRole("button", { name: "重新加载方案" }));
+    expect(await screen.findByText("已拒绝")).toBeVisible();
+    expect(screen.queryByText(/操作结果待核对/)).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
   it("keeps rejection on its distinct lifecycle envelope and endpoint", async () => {
     setProposalLocation();
     const group = proposalGroup({ status: "shadowing", version: 5 });
@@ -323,6 +357,7 @@ describe("optimization pages", () => {
 
     render(<ProposalGroupPage />);
     fireEvent.click(await screen.findByRole("button", { name: "拒绝方案组" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认拒绝方案组" }));
 
     expect(await screen.findByText(/方案组已拒绝/)).toBeVisible();
     expect(screen.getByText("已拒绝")).toBeVisible();

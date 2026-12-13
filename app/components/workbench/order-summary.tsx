@@ -15,7 +15,7 @@ export function OrderSummary({ orders, latestCycle }: { orders: Order[]; latestC
     <section className="workbench-panel workbench-orders" aria-label="活动订单">
       <header className="workbench-panel__heading">
         <div><p className="eyebrow">ACTIVE ORDERS</p><h2>活动订单</h2></div>
-        <a href="/paper">查看全部订单<ArrowRight aria-hidden="true" size={15} /></a>
+        <a href="/paper#paper-orders-title">查看全部订单<ArrowRight aria-hidden="true" size={15} /></a>
       </header>
       {orders.length === 0 ? <div className="workbench-orders__empty">
         <ClipboardList aria-hidden="true" size={22} />
