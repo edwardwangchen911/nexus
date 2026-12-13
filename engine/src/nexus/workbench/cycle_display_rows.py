@@ -117,7 +117,7 @@ def display_members(
     if scan is None or display_rows(session, cycle.account_id, cycle.id, read_at) is None:
         return None
     runs = []
-    jobs = []
+    jobs: list[Job] = []
     for rid in run_ids:
         member = scan.members.get(rid)
         if member is None:
