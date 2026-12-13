@@ -59,7 +59,7 @@ for (const lane of ["incumbent", "challenger"] as const) {
     await page.screenshot({ path: `.secrets/economic-pair-lifecycle/live-${nativeCase}-${lane}-detail.png`, fullPage: true });
     expect(apiCalls.every((call) => call.method === "GET")).toBe(true);
     expect(apiCalls.filter((call) => !call.path.includes("/economic-pairs/")).map((call) => call.path)).toEqual(expect.arrayContaining(["/api/v1/integrations"]));
-    expect(apiCalls.some((call) => ["/api/v1/workbench", "/api/v1/paper/actual", "/api/v1/portfolios", "/api/v1/paper/cycles/latest"].includes(call.path))).toBe(false);
+    expect(apiCalls.some((call) => ["/api/v1/workbench", "/api/v1/workbench/overview", "/api/v1/paper/actual", "/api/v1/portfolios", "/api/v1/paper/cycles/latest"].includes(call.path))).toBe(false);
     expect(errors).toEqual([]);
     const readsBeforeRefresh = apiCalls.length;
     const refreshReply = page.waitForRequest((request) => new URL(request.url()).pathname === `/api/v1/paper/economic-pairs/${fact.pair.pair_slot_id}/lanes/${lane}`, { timeout: 12_000 });

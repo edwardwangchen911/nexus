@@ -93,17 +93,31 @@ test("normal BFF and page retain independent saved price and SEC monitoring", as
     await expect(page.getByRole("region", { name: "价格监控记录" })).toHaveCount(0);
   }
   if (ready.independent) {
-    const summaryResponse = page.waitForResponse(response => response.url().includes("/api/v1/workbench"));
+    const overview = page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/workbench/overview");
     await page.goto("/workspace");
-    const summary = await (await summaryResponse).json();
+    expect((await (await overview).json()).data.activity).toBeNull();
+    const summaryResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/workbench");
+    await page.getByRole("button", { name: "核验活动与研究限制", exact: true }).click();
+    const response = await summaryResponse;
+    expect(response.status()).toBe(200);
+    const summary = await response.json();
     const independent = summary.data.activity.scopes.find((scope: { mode: string }) => scope.mode === "research_and_monitor");
     expect(independent.status).toBe("completed");
     expect(independent.portfolio_status).toBe("not_applicable");
     expect(independent.candidates).toHaveLength(3);
     expect(independent.candidates.map((candidate: { symbol: string }) => candidate.symbol).sort()).toEqual(["AAPL", "AVGO", "NVDA"]);
     expect(independent.candidates.every((candidate: { read_status: string }) => candidate.read_status === "verified")).toBe(true);
-    await expect(page.getByRole("button", { name: "研究并持续监控", exact: true })).toBeVisible();
-    await expect(page.getByText("实盘执行保持锁定。浏览和刷新不会开始新请求。", { exact: true })).toBeVisible();
+    const scope = page.getByRole("region", { name: "独立研究与持续监控" });
+    await expect(scope).toContainText("本轮运行已完成");
+    await expect(scope.getByRole("article")).toHaveCount(3);
+    await expect(page.getByText("实盘锁定", { exact: true })).toBeVisible();
+    const entry = page.getByRole("button", { name: "研究并持续监控", exact: true });
+    if (summary.data.loop.status === "online" && summary.data.activity.read_status === "complete") {
+      await expect(entry).toBeVisible();
+      await expect(page.getByText("实盘执行保持锁定。浏览和刷新不会开始新请求。", { exact: true })).toBeVisible();
+    } else {
+      await expect(entry).toHaveCount(0);
+    }
     await page.screenshot({ path: path.join(directory!, "workspace-entry.png"), fullPage: true });
   }
   expect(writes).toEqual([]);
