@@ -10,23 +10,38 @@ export type NexusBffOptions = {
   requireIdempotencyKey?: boolean;
   requireVersion?: boolean;
   responseKind?: "json" | "audit-export";
+  diagnosePortfolioRead?: true;
 };
 type NexusBffHandler = (request: Request, actor: NexusActor) => Promise<Response>;
 type MarkedRoute = ((request: Request) => Promise<Response>) & { [BFF_ROUTE]?: true };
 
 export function withNexusBff(handler: NexusBffHandler, options: NexusBffOptions = {}): MarkedRoute {
   const wrapped: MarkedRoute = async (request) => {
+    const started = options.diagnosePortfolioRead && request.method === "GET" ? performance.now() : null;
+    let phase: "prepare" | "bff_response" | null = "prepare";
+    let result: Response;
     try {
       const actor = await requireNexusApiActor(request);
       const safeRequest = await boundedRequest(request, options);
       const response = await handler(safeRequest, actor);
-      return options.responseKind === "audit-export"
+      // Engine failures already carry a single transport or response diagnostic.
+      phase = response.status >= 500 ? null : "bff_response";
+      result = options.responseKind === "audit-export"
         ? await sanitizeAuditExportResponse(response, safeRequest.url, undefined, safeRequest.method)
         : await sanitizeEngineResponse(response, safeRequest.url, undefined, safeRequest.method);
     } catch (error) {
       if (error instanceof NexusApiAuthError) return safeBffErrorResponse(new NexusBffError(error.status, error.status === 401 ? "UNAUTHENTICATED" : "FORBIDDEN", error.message));
-      return safeBffErrorResponse(error);
+      result = safeBffErrorResponse(error);
     }
+    if (started !== null && phase !== null && result.status >= 500) {
+      console.warn(JSON.stringify({
+        event: "nexus_portfolio_read_failed",
+        phase,
+        elapsed_ms: Math.round(performance.now() - started),
+        upstream_status: null,
+      }));
+    }
+    return result;
   };
   Object.defineProperty(wrapped, BFF_ROUTE, { value: true });
   return wrapped;
