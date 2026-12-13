@@ -14,13 +14,14 @@ GitHub 合并遵守分支保护。本机交付按[项目规则](../../AGENTS.md)
 - 已接受漏洞的源码或锁文件指纹，仅在接受仍有效、公告及风险范围未扩大、依赖与输入路径已核实、无新增未接受风险且原截止时间不变时，完成同样审计后自主更新。
 - 首次接受、新增豁免、扩大范围或延期均须用户明确确认。下文历史记录只适用于当时批准的范围和期限。
 
-## 六个独立 job
+## 按工作流定位失败
 
 | Job | 门禁 |
 | --- | --- |
 | `web` | npm clean install、lint、typecheck、unit、generated client、production build |
 | `gateway-offline` | guard 自测、guard 下全部 gateway 测试、Ruff、Mypy |
-| `engine-postgres` | 固定 digest PostgreSQL、空库迁移到 head、Ruff、Mypy；普通推送/PR 运行合并门禁测试，手动运行时执行全部 Engine 测试及隔离 PostgreSQL＋MinIO fixture 恢复演练 |
+| `engine-tests` | 静态检查、空库迁移与测试。普通主线推送和 PR 按 [矩阵](../../.github/workflows/ci.yml) 分组，先看实际失败的分组日志。 |
+| `engine-postgres` | 汇总各分组结果。与分组同时失败时按同一根因排查。 |
 | `e2e` | Playwright Chromium、3 workers 的 synthetic browser E2E；可使用浏览器层的合成 API 响应来验证页面契约 |
 | `real-e2e` | 固定 digest PostgreSQL 17 的专用 `nexus_e2e_ci` 空库、锁定 Node/uv/npm/Python 依赖与 Chromium，只运行 `npm run test:e2e:real`，验证本地 Engine、同源 BFF、PostgreSQL 的 fixture 链路 |
 | `policy` | 全部策略测试、密钥/精确只读面/TLS 修复/SDK lock/容器/CI 策略、依赖许可证清单、npm/Python 漏洞审计、四个 Compose profile |
@@ -36,7 +37,7 @@ GitHub 合并遵守分支保护。本机交付按[项目规则](../../AGENTS.md)
 
 ## 本地复现
 
-本地结果只覆盖实际执行的命令和环境。CI 失败时先确认
+本地结果只覆盖实际执行的命令和环境。区分 PR 提交与合并后的主线提交。运行被替代时先找对应提交和取消原因。CI 失败时先确认
 run 的 head SHA 与待验收提交一致，并一次性检查所有失败或取消的 job；收齐日志、完成归因后
 再修改和推送，避免逐个错误反复触发新 run。时间相关测试优先使用受控时钟或条件等待，复杂
 E2E 可以设置有界的单测试超时，但不得删除断言或降低安全、策略门禁。完成判定以同一 head
@@ -73,7 +74,7 @@ lint 输入驱动，未发现业务 HTTP/Provider 输入进入 pattern 的路径
 仍会进入配置 runner，不能声称该依赖不可达。上游争议和本机未复现不作为安全证明。
 
 `npm_audit_gate.py` 仍运行完整 `npm audit --audit-level=high --json`，显式包含 dev、
-optional 和 peer 依赖，不重试；完整 JSON 保存在 `--report` 指定的源码树外路径，CI 不上传。
+optional 和 peer 依赖，不重试；完整 JSON 保存在 `--report` 指定的源码树外路径。现行 CI 留存方式见下文。
 报告中的各类依赖数量必须与锁文件一致，缺项或漏扫拒绝；截止时间在审计及身份核对完成后检查。
 仅当前七个报告节点、两处 fast-glob 节点、单一 advisory、精确依赖锁文件和已审查前端源码/
 配置指纹全部匹配时输出 `risk_accepted_until_2026-10-22T00:00:00Z`。所有其他漏洞、报告
@@ -106,7 +107,7 @@ Vite 内嵌的 braces/chokidar 模块与旧版本逐字一致，属于既存暴�
 
 ## Artifact 与日志
 
-只有 `e2e` 或 `real-e2e` 失败时上传各自独立命名的 `test-results/**` artifact，保留 3 天并排除隐藏文件。测试环境只使用 synthetic 用户、账户、金额和响应；不得扩大 artifact 路径到 `.wrangler`、环境文件、完整日志、数据库 dump 或任意工作区目录。其他 job 不上传 artifact。
+只有 `e2e` 或 `real-e2e` 失败时上传各自独立命名的 `test-results/**` artifact，保留 3 天并排除隐藏文件。测试环境只使用 synthetic 用户、账户、金额和响应；不得扩大 artifact 路径到 `.wrangler`、环境文件、完整日志、数据库 dump 或任意工作区目录。`engine-tests` 和 `policy` 在成功或失败后均尝试分别保存合成测试计时文件和 npm 审计报告。上传路径、排除项和保存期限以[工作流](../../.github/workflows/ci.yml)为准。
 
 策略脚本只报告规则名、路径和通用原因，不打印匹配到的密钥内容。依赖 inventory 写入 runner 临时目录且不上传。
 

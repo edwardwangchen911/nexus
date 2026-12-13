@@ -6,10 +6,12 @@ API/Worker 健康、源码一致和一次纯研究成功不代表已启用的正
 正常 `nexus-local-stack up` 已包含：先启动依赖，然后在配置启用时启动宿主并核对新鲜心跳。
 采用已构建镜像独立切换 API/Worker 时，切换前须证明旧任务已收尾，并保留业务审计、用户文件、备份和兼容回滚版本；不得在调用在途时切换。
 
-既有配置启用 `NEXUS_AGENT_PAPER_CYCLE_ENABLED` 时，按正常服务入口恢复：
+先从切换前的受保护激活回执和服务状态确认原模式。配置开关不能说明运行模式。原服务停用时保持停用。仅在旧进程已正常退出、原请求状态确定且允许恢复时启动一次。
+
+原模式为 `research_only` 时显式保留该模式。原模式为 `monitor_only` 时使用原监控恢复入口，不使用下方研究启动命令。不能确认时只暂停切换。
 
 ```bash
-.venv/bin/python scripts/macos/agent-paper-loop-service.py start \
+.venv/bin/python scripts/macos/agent-paper-loop-service.py start --resume-research-only \
   --repo-root "$PWD" --env-file infra/.env.local --project-name nexus-fosun-live
 .venv/bin/nexus-local-stack verify-deployment \
   --repo-root "$PWD" --env-file infra/.env.local --project-name nexus-fosun-live
@@ -37,6 +39,17 @@ API/Worker 健康、源码一致和一次纯研究成功不代表已启用的正
 - 逐项核实构建缓存的项目归属、ID、可回收状态和最近使用时间，优先清理超过 48 小时未用且无依赖的旧层。禁止强删或全局清空。升级失败、仍在回滚窗口或归属不明时保留相关对象。
 - 旧工作区只考虑可再生成的 `.venv` 和 `node_modules`。须确认改动已被主线包含、工作区干净、无活跃任务或进程、容器占用、跨工作区链接，且目录内没有独有源码、配置或证据。保留其他文件及主工作区、在研和待验收环境。
 - 不删除数据卷、数据库、MinIO 对象、`.secrets`、`outputs`、私有归档、备份或验收材料。记录删除清单及前后镜像、缓存和磁盘用量，分报 Docker 回收量和 macOS 可用空间变化，复查运行容器和在研环境。
+
+## 跨工作区接续
+
+Git 主工作区是 `git worktree list --porcelain` 的第一个工作区，即使它当前分离检出。复用已有工作区时，先从目标目录运行以下只读检查。旧分支无须引入脚本或切换版本。
+
+```bash
+primary="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
+test -n "$primary" && "$primary/.venv/bin/python" -B "$primary/scripts/worktree_context.py"
+```
+
+有差异时用同一命令加 `--show` 读取主工作区现行约定与交接。也可直接读主工作区的 `AGENTS.md` 和 `docs/HANDOFF.md`。未找到主工作区时先核对登记路径。脚本只比较文件，不变更分支、暂存区或历史副本。旧交接仅供定位证据，保留适用的子目录约束。主工作区与 GitHub 主线、运行版本分别核对。
 
 ## 历史风险接受记录
 
