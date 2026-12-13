@@ -21,6 +21,13 @@ API/Worker 健康、源码一致和一次纯研究成功不代表已启用的正
 
 启动返回 `AGENT_PAPER_RECOVERY_START_UNCONFIRMED` 时，先用同一宿主的 `status` 和原尝试回执确认结果。监督器按原启动身份核验回执及心跳，确认 READY 后再执行部署检查。若原回执已记录拒绝或退出，核对该终态的原因。此状态不授权第二次启动。
 
+按[宿主恢复流程](agent-paper-cycle.md)核对原实例、激活回执、最后心跳和退出诊断。确认原进程已退出、没有待确认启动和业务占用后，再按退出原因处理。
+
+- 正常短停依赖原实例的干净停机证明，无需补异常退出证明。
+- 本机已激活的 `research_only` 实例异常退出，按原尝试编号执行 `reconcile-exit --check-only --monitor-research-exit-attempt-id "$attempt_id"`。沿用原服务参数，不能混用价格续期或其他专项证明。检查通过后按原编号正式结案，核验回执再退役原注册。若先恢复到 `monitor_only`，先确认新鲜心跳与接单范围。恢复原研究模式还要单独核验正常停机证明、研究准入和原启动限额。任一步结果不明，回读原记录。
+
+## 部署检查结果
+
 - 配置启用：托管宿主必须 running，数据库心跳 fresh 且 release 与当前 checkout 一致，零外呼预检通过。
 - 配置停用：宿主必须 inactive/stopped，不要求保留的历史心跳继续新鲜。
 - 两种模式均核对 API、Worker 的精确 release；任何缺失、不一致或宿主状态不符均返回非零。
@@ -45,8 +52,10 @@ API/Worker 健康、源码一致和一次纯研究成功不代表已启用的正
 Git 主工作区是 `git worktree list --porcelain` 的第一个工作区，即使它当前分离检出。复用已有工作区时，先从目标目录运行以下只读检查。旧分支无须引入脚本或切换版本。
 
 ```bash
-primary="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
-test -n "$primary" && "$primary/.venv/bin/python" -B "$primary/scripts/worktree_context.py"
+IFS= read -r -d '' first < <(git worktree list --porcelain -z) &&
+  [[ "$first" == "worktree /"* ]] &&
+  primary="${first#worktree }" &&
+  "$primary/.venv/bin/python" -B "$primary/scripts/worktree_context.py"
 ```
 
 有差异时用同一命令加 `--show` 读取主工作区现行约定与交接。也可直接读主工作区的 `AGENTS.md` 和 `docs/HANDOFF.md`。未找到主工作区时先核对登记路径。脚本只比较文件，不变更分支、暂存区或历史副本。旧交接仅供定位证据，保留适用的子目录约束。主工作区与 GitHub 主线、运行版本分别核对。
