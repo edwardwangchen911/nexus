@@ -12,6 +12,7 @@ from nexus.monitoring.host import (
     INCREMENT_ACTION_HEADROOM_SECONDS,
 )
 from nexus.paper import preparation_unknown_ack, scheduled_unknown_acceptance
+from nexus.paper.native_budget import native_budget_settings_match
 from nexus.paper.routine_budget import ensure_scope, remaining, require_capacity, scope
 from nexus.paper.single_sol_budget import has_guard
 from nexus.paper.single_sol_owner import (
@@ -85,7 +86,7 @@ async def offer(
             or guard["model_id"] != settings.agent_paper_formal_model_config_id
             or guard["account_id"] != settings.agent_paper_account_id
             or guard["batch_id"] != settings.agent_paper_candidate_batch_id
-            or guard["daily_limit"] != Decimal(13)
+            or guard["daily_limit"] != selection.daily_limit_usd
             or guard["maximum"] != selection.single_maximum_usd
         )
     ):
@@ -97,7 +98,11 @@ async def offer(
         unclaimed, _ = await remaining(session, guard, now=checked)
         outstanding = len(unclaimed)
     projected = selection.used_usd + (outstanding + int(not funded)) * selection.single_maximum_usd
-    if selection.daily_limit_usd != Decimal(13) or projected > selection.daily_limit_usd:
+    if (
+        not native_budget_settings_match(settings)
+        or selection.daily_limit_usd != settings.agent_daily_budget_usd
+        or projected > selection.daily_limit_usd
+    ):
         raise ValueError("SINGLE_SOL_NATURAL_BUDGET_PROTECTED")
     fresh = await database_now(session)
     if fresh.date() != day or fresh + timedelta(seconds=required) >= deadline:

@@ -13,7 +13,6 @@ from nexus.agents.budget import ResearchAccountingBusy
 from nexus.agents.codex_formal_stage import require_formal_stage_model_profile
 from nexus.agents.persistence import _lock_budget_day, _shared_daily_budget_used
 from nexus.agents.platform_native import native_runtime_matches
-from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.agents.research_usage import require_research_accounting_clear
 from nexus.jobs.models import job_input_hash
 from nexus.paper import preparation_unknown_ack, scheduled_unknown_acceptance
@@ -21,6 +20,13 @@ from nexus.paper.candidate_batch import validate_agent_paper_candidate_batch
 from nexus.paper.formal_budget_protection import latest_binding
 from nexus.paper.manual_entry import manual_host_scope
 from nexus.paper.manual_request import ManualRequestView
+from nexus.paper.native_budget import (
+    ASTRA_MODEL,
+    credentialless_read_only,
+    native_budget_matches,
+    native_selection_matches,
+    require_compatible_budget_day,
+)
 from nexus.paper.research_request import database_now
 from nexus.paper.single_sol_owner import (
     OFF_SESSION_VERSION,
@@ -66,7 +72,8 @@ async def inspect_single_sol(
         raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
     if not settings.agent_paper_manual_enabled or not settings.agent_paper_cycle_enabled:
         raise ValueError("MANUAL_ENTRY_DISABLED")
-    if not native_runtime_matches(settings):
+    preview = await credentialless_read_only(session, settings)
+    if not preview and not native_runtime_matches(settings):
         raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
     await lock_portfolio_account(session, account)
     day = (await database_now(session)).date()
@@ -89,8 +96,17 @@ async def inspect_single_sol(
     model = await require_formal_stage_model_profile(
         session, model_config_id=settings.agent_paper_formal_model_config_id, now=now
     )
-    if not sol_business_model_matches(model) or model.max_tool_calls != 0:
+    valid = (
+        native_budget_matches(settings, model, read_only=True)
+        if preview
+        else native_selection_matches(settings, model)
+    )
+    if not valid or model.max_tool_calls != 0:
         raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
+    if model.model_id == ASTRA_MODEL:
+        await require_compatible_budget_day(
+            session, day=day, daily_limit_usd=settings.agent_daily_budget_usd
+        )
     proofs = {}
     for action, audits, validate in (
         (
@@ -181,6 +197,8 @@ async def single_sol_authority(
     from nexus.paper.economic_budget_hold import held_pair_budget
     from nexus.paper.target_service import try_lock_portfolio_account
 
+    if not native_runtime_matches(settings):
+        raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
     now = await database_now(session)
     account = settings.agent_paper_account_id
     if account is None or not await try_lock_portfolio_account(session, account):

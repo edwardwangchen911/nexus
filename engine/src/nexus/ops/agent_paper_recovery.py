@@ -15,7 +15,6 @@ from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import DBAPIError
 
 from nexus.agents.platform_native import native_runtime_matches
-from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.agents.research_usage import require_research_accounting_clear
 from nexus.agents.sol_price_authority import PRICE_ERRORS, require_sol_paid_price
 from nexus.jobs.models import job_input_hash
@@ -39,6 +38,12 @@ from nexus.paper.manual_request import (
     account_history_evidence_scope,
     inspect_recovery_terminal_holds,
 )
+from nexus.paper.native_budget import (
+    ASTRA_MODEL,
+    native_budget_settings_match,
+    native_selection_matches,
+    require_compatible_budget_day,
+)
 from nexus.paper.read_service import PaperReadService
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 from nexus.persistence.models.agents import AgentModelConfigRecord
@@ -59,6 +64,7 @@ _KNOWN_CODES = frozenset(
         "INITIAL_PROJECTION_OCCUPIED_OR_UNKNOWN",
         "INITIAL_PROJECTION_OCCUPANCY_AUTHORITY_CONFLICT",
         "SINGLE_SOL_SERVICE_SCOPE_MISMATCH",
+        "ROUTINE_BUDGET_SCOPE_INVALID",
         "SINGLE_SOL_FROZEN_MODEL_CONFLICT",
         "SINGLE_SOL_BUDGET_SCOPE_INVALID",
         *PRICE_ERRORS,
@@ -451,12 +457,12 @@ async def inspect_published_monitor_replacement(
 
 
 def _recovery_model_identity_matches(
-    model: AgentModelConfigRecord, now: datetime, *, sol: bool
+    settings: EngineSettings, model: AgentModelConfigRecord, now: datetime, *, sol: bool
 ) -> bool:
     if model.created_at > now:
         return False
     if sol:
-        return sol_business_model_matches(model)
+        return native_selection_matches(settings, model)
     return model.platform_profile is None
 
 
@@ -496,7 +502,7 @@ async def inspect_recovery_readiness(
                 or sealed_monitor.clean_stop is None
                 or not settings.agent_paper_manual_enabled
                 or settings.formal_budget_protection_enabled
-                or settings.agent_daily_budget_usd != 13
+                or not native_budget_settings_match(settings)
             )
         ):
             raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
@@ -546,7 +552,7 @@ async def inspect_recovery_readiness(
                     or batch.account_id != account.id
                     or batch.created_at > now
                     or model is None
-                    or not _recovery_model_identity_matches(model, now, sol=sol)
+                    or not _recovery_model_identity_matches(settings, model, now, sol=sol)
                 ):
                     raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
                 stage, started = "sec_observation_closeout", monotonic_ns()
@@ -557,7 +563,19 @@ async def inspect_recovery_readiness(
                 stage, started = "daily_budget_scope", monotonic_ns()
                 from nexus.paper.single_sol_compat import inspect_service_budget_scope
 
-                budget_scope = await inspect_service_budget_scope(session, settings, now=now)
+                if sol and native_budget_settings_match(settings):
+                    await require_compatible_budget_day(
+                        session,
+                        day=checked_at.date(),
+                        daily_limit_usd=settings.agent_daily_budget_usd,
+                    )
+                budget_scope = await inspect_service_budget_scope(session, settings, now=checked_at)
+                if (
+                    sol
+                    and model.model_id == ASTRA_MODEL
+                    and budget_scope["status"] not in ("routine", "pending_initialization")
+                ):
+                    raise ValueError("ROUTINE_BUDGET_SCOPE_INVALID")
                 # Existing acceptance/seal and consumed-lease proofs remain authoritative.
                 # Never replace them with a blanket historical cost/lease predicate.
                 stage, started = "account_occupancy", monotonic_ns()

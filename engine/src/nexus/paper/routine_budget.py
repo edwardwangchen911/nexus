@@ -11,6 +11,13 @@ from nexus.agents.budget import BudgetExhausted
 from nexus.agents.persistence import _lock_budget_day, _shared_daily_budget_used
 from nexus.audit.service import append_audit_event
 from nexus.domain.ids import new_uuid7
+from nexus.paper.native_budget import (
+    ASTRA_LIMIT,
+    SOL_LIMIT,
+    credentialless_read_only,
+    native_budget_matches,
+    require_compatible_budget_day,
+)
 from nexus.paper.research_request import database_now
 from nexus.paper.single_sol_obligations import closed_settlements, original_slot
 from nexus.persistence.models.agents import AgentModelConfigRecord
@@ -113,6 +120,8 @@ async def _ensure_scope(
     policies = await _policies(session)
     guard = await scope(session, now.date())
     if not policies and guard is None:
+        if daily_limit_usd == ASTRA_LIMIT:
+            raise BudgetExhausted("ROUTINE_BUDGET_AUTHORITY_UNAVAILABLE")
         return None
     if not await _schema_present(session):
         raise BudgetExhausted("ROUTINE_BUDGET_AUTHORITY_UNAVAILABLE")
@@ -124,7 +133,7 @@ async def _ensure_scope(
         settings.agent_paper_account_id is None
         or settings.agent_paper_candidate_batch_id is None
         or daily_limit_usd != settings.agent_daily_budget_usd
-        or daily_limit_usd != Decimal(13)
+        or daily_limit_usd not in (SOL_LIMIT, ASTRA_LIMIT)
         or policy.provider_object_id != str(settings.agent_paper_account_id)
         or policy.payload.get("candidate_batch_id") != str(settings.agent_paper_candidate_batch_id)
     ):
@@ -135,7 +144,6 @@ async def _ensure_scope(
     if fresh.date() != now.date():
         raise BudgetExhausted("ROUTINE_BUDGET_WINDOW_CLOSED")
     from nexus.agents.codex_formal_stage import require_formal_stage_model_profile
-    from nexus.agents.platform_profile import sol_business_model_matches
     from nexus.paper.agent_cycle_authority import select_agent_paper_service_calendar_authority
     from nexus.paper.candidate_batch import validate_agent_paper_candidate_batch
 
@@ -148,8 +156,17 @@ async def _ensure_scope(
     model = await require_formal_stage_model_profile(
         session, model_config_id=settings.agent_paper_formal_model_config_id, now=fresh
     )
-    if not sol_business_model_matches(model) or len(batch.instrument_ids) != 3:
+    if (
+        not native_budget_matches(
+            settings,
+            model,
+            allow_unconfigured_sol=True,
+            read_only=read_only and await credentialless_read_only(session, settings),
+        )
+        or len(batch.instrument_ids) != 3
+    ):
         raise BudgetExhausted("ROUTINE_BUDGET_AUTHORITY_UNAVAILABLE")
+    await require_compatible_budget_day(session, day=fresh.date(), daily_limit_usd=daily_limit_usd)
     if guard is not None:
         if (guard["account_id"], guard["batch_id"], guard["policy_id"], guard["daily_limit"]) != (
             settings.agent_paper_account_id,
@@ -397,6 +414,11 @@ async def require_new_send(
             return
         policies = await _policies(session)
         if not policies:
+            if daily_limit_usd == ASTRA_LIMIT or (
+                isinstance(settings, EngineSettings)
+                and settings.agent_daily_budget_usd == ASTRA_LIMIT
+            ):
+                raise BudgetExhausted("ROUTINE_BUDGET_AUTHORITY_UNAVAILABLE")
             return
         if now.date() != business_date:
             raise BudgetExhausted("ROUTINE_BUDGET_ORIGINAL_SCOPE_UNAVAILABLE")
