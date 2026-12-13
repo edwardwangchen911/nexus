@@ -73,6 +73,24 @@ async def _state(factory, job_id):
         )
 
 
+def _diagnostics_registry(handler):
+    return JobRegistry(
+        (
+            JobHandlerSpec(
+                job_type=JobType.DIAGNOSTICS_RUN,
+                schema_version="job_scope_test_v1",
+                payload_model=_Payload,
+                queue=QueueName.GENERAL,
+                timeout_seconds=1,
+                retry_policy=RetryPolicy.AUTOMATIC_SAFE,
+                max_attempts=3,
+                idempotency_namespace="scope-test",
+                handler=handler,
+            ),
+        )
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("empty_scope", [False, True])
 async def test_scoped_worker_ignores_higher_priority_and_expired_other_jobs(
@@ -98,21 +116,7 @@ async def test_scoped_worker_ignores_higher_priority_and_expired_other_jobs(
         executed.append(context.claim.job_id)
         return JobHandlerResult(outcome="succeeded", result_code="SCOPE_TEST_OK")
 
-    registry = JobRegistry(
-        (
-            JobHandlerSpec(
-                job_type=JobType.DIAGNOSTICS_RUN,
-                schema_version="job_scope_test_v1",
-                payload_model=_Payload,
-                queue=QueueName.GENERAL,
-                timeout_seconds=1,
-                retry_policy=RetryPolicy.AUTOMATIC_SAFE,
-                max_attempts=3,
-                idempotency_namespace="scope-test",
-                handler=handler,
-            ),
-        )
-    )
+    registry = _diagnostics_registry(handler)
     processed = await run_job_worker_once(
         factory,
         registry=registry,
@@ -236,3 +240,88 @@ async def test_scope_does_not_claim_queued_dependency_outside_scope(migrated_dat
         )
     assert (await _state(factory, parent_id))[:2] == ("queued", 0)
     assert (await _state(factory, child_id))[:2] == ("queued", 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [False, True])
+async def test_registered_general_worker_only_recovers_its_own_job_types(
+    migrated_database_url, empty
+):
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    other = await _enqueue(factory, "other-expired-type", JobType.QUALITY_FREEZE)
+    target = await _enqueue(factory, "registered-expired")
+    active = await _enqueue(factory, "registered-active")
+    for job_id, offset in ((other, 0), (target, 1), (active, 48)):
+        async with factory.begin() as session:
+            claim = await claim_next_job(
+                session,
+                queue=QueueName.GENERAL,
+                worker_id="prior-owner",
+                now=_NOW + timedelta(seconds=offset),
+                job_ids=(job_id,),
+            )
+            assert claim is not None and claim.job_id == job_id
+    now = _NOW + timedelta(seconds=61)
+    before = {k: await _state(factory, k) for k in (other, target, active)}
+    executed = []
+
+    async def handler(context):
+        executed.append(context.claim.job_id)
+        return JobHandlerResult(outcome="succeeded", result_code="SCOPE_TEST_OK")
+
+    registry = JobRegistry() if empty else _diagnostics_registry(handler)
+    processed = await run_job_worker_once(
+        factory,
+        registry=registry,
+        queue=QueueName.GENERAL,
+        worker_id="registered-worker",
+        worker_started_at=now,
+        process_version="test-v1",
+        migration_head="0036",
+        clock=lambda: now,
+        claim_registered_only=True,
+    )
+    assert await _state(factory, other) == before[other]
+    assert await _state(factory, active) == before[active]
+    assert processed is not empty
+    assert executed == ([] if empty else [target])
+    if empty:
+        assert await _state(factory, target) == before[target]
+    else:
+        state = await _state(factory, target)
+        assert state[:2] == ("succeeded", 2)
+        assert [a.outcome for a in state[-1]] == ["lost", "succeeded"]
+
+
+@pytest.mark.asyncio
+async def test_reclaim_intersects_registered_types_with_ids_before_limit(migrated_database_url):
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    other = await _enqueue(factory, "not-registered", JobType.QUALITY_FREEZE)
+    excluded = await _enqueue(factory, "not-selected")
+    target = await _enqueue(factory, "selected")
+    for offset, job_id in enumerate((other, excluded, target)):
+        async with factory.begin() as session:
+            claim = await claim_next_job(
+                session,
+                queue=QueueName.GENERAL,
+                worker_id="old-owner",
+                now=_NOW + timedelta(seconds=offset),
+                job_ids=(job_id,),
+            )
+            assert claim is not None and claim.job_id == job_id
+    before = {k: await _state(factory, k) for k in (other, excluded)}
+    async with factory.begin() as session:
+        assert (
+            await reclaim_expired_jobs(
+                session,
+                queue=QueueName.GENERAL,
+                now=_NOW + timedelta(seconds=61),
+                job_ids=(other, target),
+                job_types=(JobType.DIAGNOSTICS_RUN.value,),
+                limit=1,
+            )
+            == 1
+        )
+    for k in before:
+        assert await _state(factory, k) == before[k]
+    assert (await _state(factory, target))[:2] == ("queued", 1)

@@ -161,8 +161,17 @@ async def run_job_worker_once(
             started_at=worker_started_at,
             seen_at=claim_time,
         )
+        job_types = tuple(sorted(registry.job_types)) if claim_registered_only else None
         if locked_job_guard is None:
-            await reclaim_expired_jobs(session, queue=queue, now=claim_time, job_ids=job_ids)
+            # GENERAL is shared with dedicated executors. A registered-only
+            # consumer must not expire attempts it cannot claim.
+            await reclaim_expired_jobs(
+                session,
+                queue=queue,
+                now=claim_time,
+                job_ids=job_ids,
+                job_types=job_types if queue is QueueName.GENERAL else None,
+            )
         # Qualification is a first-claim path, not a recovery operation. Do not
         # mutate an existing expired attempt before its authority is qualified.
         # Established recovery callers retain the original unguarded behavior.
@@ -172,7 +181,7 @@ async def run_job_worker_once(
             worker_id=worker_id,
             now=claim_time,
             lease_seconds=lease_seconds,
-            job_types=(tuple(sorted(registry.job_types)) if claim_registered_only else None),
+            job_types=job_types,
             job_ids=job_ids,
             locked_job_guard=locked_job_guard,
             research_budget_profile=research_budget_profile,
