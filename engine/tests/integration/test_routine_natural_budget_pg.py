@@ -211,16 +211,7 @@ async def test_normal_scheduled_cycle_initializes_protection_and_funds_three_tas
             async with factory() as session:
                 run = await session.get(AgentResearchRunRecord, rid)
                 assert run.model_config_id == settings.agent_paper_formal_model_config_id
-                if run.status != "completed":
-                    diagnostic = list(
-                        await session.scalars(
-                            text(
-                                "SELECT payload->'diagnostic' FROM agent_research_outputs WHERE run_id=:id"
-                            ),
-                            {"id": rid},
-                        )
-                    )
-                    raise AssertionError((run.status, requests, diagnostic, run.settled_cost_usd))
+                assert run.status == "completed"
                 assert run.settled_cost_usd == Decimal("0.3588")
         assert len(requests) == 9
 
