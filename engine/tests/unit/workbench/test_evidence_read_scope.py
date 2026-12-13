@@ -88,3 +88,28 @@ def test_no_store_configuration_preserves_existing_empty_state_reads():
     with evidence_read_scope(session):
         assert session.info == {"engine_settings": settings}
     assert session.info == {"engine_settings": settings}
+
+
+@pytest.mark.asyncio
+async def test_nested_reuse_preserves_source_identity_and_outer_lifetime():
+    source = Store()
+    session = SimpleNamespace(info={"sec_exhibit_store": source})
+    uri = "s3://bucket/raw/a?versionId=v1"
+    with evidence_read_scope(session):
+        outer = session.info["sec_exhibit_store"]
+        with evidence_read_scope(session, reuse_active=True):
+            assert session.info["sec_exhibit_store"] is outer
+            await outer.read_raw("raw/a", uri=uri)
+        await outer.read_raw("raw/a", uri=uri)
+        assert outer.active and source.calls == 1
+        # An explicit stricter bound still gets its own scope.
+        with evidence_read_scope(session, reuse_active=True, max_entries=1):
+            assert session.info["sec_exhibit_store"] is not outer
+        assert session.info["sec_exhibit_store"] is outer
+        other = Store()
+        session.info["sec_exhibit_store"] = other
+        with evidence_read_scope(session, reuse_active=True):
+            assert session.info["sec_exhibit_store"] is not outer
+            await session.info["sec_exhibit_store"].read_raw("raw/a", uri=uri)
+        assert other.calls == 1
+    assert not outer.active and session.info["sec_exhibit_store"] is source
