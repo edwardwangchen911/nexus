@@ -2,8 +2,35 @@ import { decimalDifference } from "../../lib/display-decimal";
 import { formatPercent } from "../../lib/display-format";
 import type { components } from "../../lib/generated/schema";
 type Detail = components["schemas"]["AgentPaperManagementCycleResponse"];
+type ProposedTarget = NonNullable<Detail["proposal"]>["targets"][number];
+
+const allocationReasons: Readonly<Record<string, string>> = {
+  INCLUDE: "提案新增配置",
+  INCREASE: "提案提高权重",
+  REDUCE: "提案降低权重",
+  MAINTAIN: "提案维持原权重",
+  DEFER: "暂缓调整",
+  DEPENDENCY_NOT_APPLIED: "依赖的调整未纳入提案",
+  ATOMIC_STEP_REQUIRED: "未达到最小调整幅度",
+  SINGLE_NAME_CAP: "将超过单只标的权重上限",
+  MAX_INCREASES: "增加配置的标的数已达上限",
+  CASH_FLOOR: "调整后现金比例将低于下限",
+  TURNOVER_LIMIT: "将超过本轮换手上限",
+};
+
 export function instrumentLabel(detail: Detail, id: string): string {
   return detail.cycle.candidates.find((item) => item.instrument_id === id)?.symbol ?? `标的 …${id.slice(-4)}`;
+}
+
+function allocationReason(target: ProposedTarget | undefined): string {
+  if (!target) return "保留原目标事实";
+  if (target.reason_code === "INHERITED_TARGET") return "本轮沿用现有目标，未重新研究，不更新研究有效期";
+  if (target.reason_code === "EXIT" && target.exit && /^0(?:\.0+)?$/.test(target.target_weight)) {
+    return "提案拟退出，实际持仓待核对";
+  }
+  return Object.hasOwn(allocationReasons, target.reason_code)
+    ? allocationReasons[target.reason_code]
+    : "配置原因见原始记录";
 }
 
 function validRatio(value: string | undefined): value is string {
@@ -34,7 +61,6 @@ export function TargetComparison({ detail }: { detail: Detail }): React.ReactEle
       {ids.map((id) => {
         const current = active?.targets.find((row) => row.instrument_id === id);
         const next = proposal?.targets.find((row) => row.instrument_id === id);
-        const inherited = next?.reason_code === "INHERITED_TARGET";
         return <tr key={id}>
           <th scope="row" className="numeric-data" title={id}>{instrumentLabel(detail, id)}</th>
           <td data-label={active ? `目标 V${active.version_seq} · 生效` : "尚未建立目标"} className="numeric-data">{current ? formatPercent(current.target_weight) : "未列入目标"}</td>
@@ -42,7 +68,7 @@ export function TargetComparison({ detail }: { detail: Detail }): React.ReactEle
           {compare ? <td data-label="提案变动" className="numeric-data">
             {!current && next?.reason_code === "INCLUDE" ? "新增" : weightChange(current?.target_weight, next?.target_weight)}
           </td> : null}
-          <td data-label="配置依据">{inherited ? "本轮沿用现有目标，未重新研究，不更新研究有效期" : next?.exit ? "提案要求退出，实际持仓待核对" : next ? `确定性配置 · ${next.reason_code}` : "保留原目标事实"}</td>
+          <td data-label="配置依据">{allocationReason(next)}</td>
         </tr>;
       })}
       <tr>

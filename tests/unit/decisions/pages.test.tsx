@@ -131,6 +131,34 @@ describe("decision records", () => {
     render(<DecisionsPanel state="ready" page={{ items: [managementDetail.cycle], summary, version_observation: null, version_history: [], version_evaluation: null }} onRefresh={vi.fn()} />);
     expect(screen.getByRole("list", { name: "决策记录" })).toHaveTextContent("提案未生效");
   });
+  it.each([
+    ["DEFER", "暂缓调整"],
+    ["CASH_FLOOR", "现金比例将低于下限"],
+    ["REDUCE", "提案降低权重"],
+    ["DEPENDENCY_NOT_APPLIED", "依赖的调整未纳入提案"],
+    ["INHERITED_TARGET", "不更新研究有效期"],
+    ["UNRECOGNIZED", "配置原因见原始记录"],
+    ["EXIT", "提案拟退出，实际持仓待核对"],
+  ])("uses the recorded reason for a zero proposal weight (%s)", (reason, expected) => {
+    const value = structuredClone(managementDetail);
+    const proposal = value.proposal!;
+    const unheld = ["DEFER", "CASH_FLOOR", "DEPENDENCY_NOT_APPLIED"].includes(reason);
+    const row = proposal.targets[unheld ? 1 : 0];
+    proposal.targets = [{ ...row, target_weight: "0", exit: true, reason_code: reason }];
+    proposal.cash_weight = "1";
+    render(<DecisionDetailPanel state="ready" detail={value} onRefresh={vi.fn()} />);
+    const table = screen.getByRole("table", { name: "确定性目标对照" });
+    expect(table).toHaveTextContent(expected);
+    if (reason !== "EXIT") expect(table).not.toHaveTextContent("退出");
+  });
+  it.each([["0.20", true], ["0", false]] as const)("does not assert an exit from contradictory fields (%s, %s)", (target_weight, exit) => {
+    const value = structuredClone(managementDetail);
+    Object.assign(value.proposal!.targets[0], { reason_code: "EXIT", target_weight, exit });
+    render(<DecisionDetailPanel state="ready" detail={value} onRefresh={vi.fn()} />);
+    const table = screen.getByRole("table", { name: "确定性目标对照" });
+    expect(table).toHaveTextContent("配置原因见原始记录");
+    expect(table).not.toHaveTextContent("退出");
+  });
   it("labels the producer's inherited-target reason without renewing research", () => {
     const value = structuredClone(managementDetail);
     value.proposal!.targets[0].reason_code = "INHERITED_TARGET";
