@@ -5,7 +5,7 @@ import { rejectQuery } from "../../../lib/paper/bff";
 export const GET = withNexusBff(async (request, actor) => {
   rejectQuery(request, "The workbench query is invalid.");
   const started = performance.now();
-  const response = await engineFetch("/internal/v1/workbench", { method: "GET", actor });
+  const response = await engineFetch("/internal/v1/workbench", { method: "GET", actor, signal: request.signal });
   response.headers.append("Server-Timing", `bff;dur=${(performance.now() - started).toFixed(1)}`);
   return response;
 });

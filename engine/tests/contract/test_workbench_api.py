@@ -101,6 +101,12 @@ def test_openapi_exposes_only_read_only_workbench_and_owned_cycle_detail() -> No
         "application/json"
     ]["schema"] == {"$ref": "#/components/schemas/WorkbenchEnvelope"}
 
+    overview = paths["/internal/v1/workbench/overview"]
+    assert set(overview) == {"get"}
+    assert overview["get"]["operationId"] == "getInternalPaperWorkbenchOverview"
+    assert "requestBody" not in overview["get"]
+    assert overview["get"]["responses"] == paths["/internal/v1/workbench"]["get"]["responses"]
+
     detail = paths["/internal/v1/paper/cycles/{cycle_id}"]
     assert set(detail) == {"get"}
     assert detail["get"]["operationId"] == "getInternalAgentPaperCycleDetail"

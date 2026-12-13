@@ -53,7 +53,8 @@ class WorkbenchReadService:
         self._request_time = request_time.astimezone(UTC)
         self._expected_release_revision = expected_release_revision
 
-    async def read(self) -> WorkbenchResponse:
+    async def read(self, *, include_activity: bool = True) -> WorkbenchResponse:
+        """Project one snapshot. Only the dedicated overview omits historical activity."""
         paper = PaperReadService(self._session, self._request_time)
         cycles = await paper.agent_cycles(decision_session=None, limit=20)
         portfolio = await paper.portfolio()
@@ -66,7 +67,9 @@ class WorkbenchReadService:
                 self._session,
                 read_at=self._request_time,
                 decision_session=cycles.summary.decision_session,
-            ),
+            )
+            if include_activity
+            else None,
             mode="internal_paper",
             execution_locked=True,
             loop=loop,

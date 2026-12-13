@@ -116,6 +116,8 @@ async function installFixtures(page: Page, payload: WorkbenchPayload, methods: s
       meta: meta(),
     }),
   }));
+  await page.route("**/api/v1/workbench/overview", route =>
+    route.fulfill({ json: { ...payload, data: { ...payload.data, activity: null } } }));
   await page.route("**/api/v1/workbench", async (route) => {
     methods.push(route.request().method());
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(payload) });
@@ -454,3 +456,32 @@ for (const [reason, message] of [
     await expect(panel.getByRole("button", { name: "研究并持续监控", exact: true })).toBeDisabled();
   });
 }
+
+test("overview renders before the complete snapshot and stays read-only until it resolves", async ({ page }) => {
+  await installFixtures(page, readyWorkbench(), []);
+  const release = Promise.withResolvers<void>();
+  let reads = 0;
+  const after = readyWorkbench();
+  after.data.loop = { ...after.data.loop, status: "offline", reason_code: "HEARTBEAT_STALE" };
+  await page.route("**/api/v1/workbench", async route => {
+    reads++;
+    await release.promise;
+    await route.fulfill({ json: after });
+  });
+  await page.route("**/api/v1/paper/management/portfolio", route => route.fulfill({ json: { data: managementSummary, meta: meta() } }));
+  await page.goto("/workspace");
+  const refresh = page.getByRole("button", { name: "刷新工作台" });
+  try {
+    await expect(page.getByText("概览已就绪")).toBeVisible();
+    await expect(page.getByRole("region", { name: "最新决策" })).toBeVisible();
+    await expect(page.getByRole("region", { name: "内部模拟目标与计划摘要" })).toContainText("目标 V7");
+    await expect(page.getByRole("region", { name: "开始研究与内部模拟" })).toHaveCount(0);
+    await expect(refresh).toBeDisabled();
+  } finally {
+    release.resolve();
+  }
+  await expect(refresh).toBeEnabled();
+  await expect(page.getByText("循环离线").first()).toBeVisible();
+  await expect(page.getByText("概览已就绪")).toHaveCount(0);
+  expect(reads).toBe(1);
+});

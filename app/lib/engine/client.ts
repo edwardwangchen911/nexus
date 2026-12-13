@@ -106,7 +106,9 @@ export async function sanitizeEngineResponse<Path extends InternalPath>(
   try {
     const safe = rebuildAllowedEngineResponse(response.status, JSON.parse(new TextDecoder().decode(bytes)), response.headers, requestUrl, schemaPath, requestMethod) ?? internalFailure<Path>();
     const timing = response.headers.get("server-timing");
-    const isWorkbench = schemaPath === "/internal/v1/workbench" || schemaPath === undefined && requestUrl !== undefined && new URL(requestUrl).pathname === "/api/v1/workbench";
+    const isWorkbench = schemaPath === "/internal/v1/workbench" || schemaPath === "/internal/v1/workbench/overview"
+      || schemaPath === undefined && requestUrl !== undefined
+        && ["/api/v1/workbench", "/api/v1/workbench/overview"].includes(new URL(requestUrl).pathname);
     if (isWorkbench && safe.status === 200 && timing && /^(?:workbench;dur=\d{1,6}(?:\.\d{1,3})?(?:, bff;dur=\d{1,6}(?:\.\d{1,3})?)?|bff;dur=\d{1,6}(?:\.\d{1,3})?)$/.test(timing)) {
       safe.headers.set("Server-Timing", timing);
     }
@@ -196,7 +198,7 @@ function responseLimit(requestUrl?: string, schemaPath?: string): number {
     return MAX_PORTFOLIO_RESPONSE_BYTES;
   }
   if (schemaPath && isAnalysisPath(schemaPath)) return MAX_ANALYSIS_RESPONSE_BYTES;
-  if (schemaPath === "/internal/v1/workbench") return MAX_PAPER_RESPONSE_BYTES;
+  if (schemaPath === "/internal/v1/workbench" || schemaPath === "/internal/v1/workbench/overview") return MAX_PAPER_RESPONSE_BYTES;
   if (schemaPath?.startsWith("/internal/v1/paper/")) return MAX_PAPER_RESPONSE_BYTES;
   if (schemaPath === "/internal/v1/risk-audit") return MAX_RISK_AUDIT_RESPONSE_BYTES;
   if (requestUrl) {
@@ -209,7 +211,7 @@ function responseLimit(requestUrl?: string, schemaPath?: string): number {
         return MAX_PORTFOLIO_RESPONSE_BYTES;
       }
       if (isAnalysisPath(pathname)) return MAX_ANALYSIS_RESPONSE_BYTES;
-      if (pathname === "/api/v1/workbench" || pathname === "/internal/v1/workbench") return MAX_PAPER_RESPONSE_BYTES;
+      if (["/api/v1/workbench", "/internal/v1/workbench", "/api/v1/workbench/overview", "/internal/v1/workbench/overview"].includes(pathname)) return MAX_PAPER_RESPONSE_BYTES;
       if (pathname.startsWith("/api/v1/paper/") || pathname.startsWith("/internal/v1/paper/")) return MAX_PAPER_RESPONSE_BYTES;
       if (pathname === "/api/v1/risk-audit" || pathname === "/internal/v1/risk-audit") return MAX_RISK_AUDIT_RESPONSE_BYTES;
     } catch {
@@ -289,7 +291,7 @@ function matchesTemplate(template: InternalPath, path: string): boolean {
   const news = /^\/internal\/v1\/instruments\/([^/]+)\/news$/.exec(path);
   if (news && validateUuid(news[1])) return template === "/internal/v1/instruments/{instrument_id}/news";
   if (template === "/internal/v1/optimization-proposal-drafts") return path === template;
-  if (["/health/ready", "/internal/v1/system-status", "/internal/v1/integrations", "/internal/v1/live-evaluation", "/internal/v1/market", "/internal/v1/overview", "/internal/v1/workbench", "/internal/v1/paper/actual", "/internal/v1/paper/manual-requests", "/internal/v1/paper/economic-evidence", "/internal/v1/paper/cycles", "/internal/v1/paper/cycles/latest", "/internal/v1/paper/management/portfolio", "/internal/v1/paper/orders", "/internal/v1/paper/portfolio", "/internal/v1/portfolios", "/internal/v1/broker-sync-runs", "/internal/v1/broker-simulation", "/internal/v1/broker-simulation/intents", "/internal/v1/optimization-proposals", "/internal/v1/portfolio-scenarios/evaluate", "/internal/v1/portfolio-decision-runs", "/internal/v1/portfolio-decision-runs/latest", "/internal/v1/what-if/evaluate", "/internal/v1/research-runs", "/internal/v1/strategies", "/internal/v1/risk-audit", "/internal/v1/risk-audit/export", "/internal/v1/strategy-evolution", "/internal/v1/strategy-experiments", "/internal/v1/strategy-registry/control", "/internal/v1/strategy-registry/rollback"].includes(template)) {
+  if (["/health/ready", "/internal/v1/system-status", "/internal/v1/integrations", "/internal/v1/live-evaluation", "/internal/v1/market", "/internal/v1/overview", "/internal/v1/workbench", "/internal/v1/workbench/overview", "/internal/v1/paper/actual", "/internal/v1/paper/manual-requests", "/internal/v1/paper/economic-evidence", "/internal/v1/paper/cycles", "/internal/v1/paper/cycles/latest", "/internal/v1/paper/management/portfolio", "/internal/v1/paper/orders", "/internal/v1/paper/portfolio", "/internal/v1/portfolios", "/internal/v1/broker-sync-runs", "/internal/v1/broker-simulation", "/internal/v1/broker-simulation/intents", "/internal/v1/optimization-proposals", "/internal/v1/portfolio-scenarios/evaluate", "/internal/v1/portfolio-decision-runs", "/internal/v1/portfolio-decision-runs/latest", "/internal/v1/what-if/evaluate", "/internal/v1/research-runs", "/internal/v1/strategies", "/internal/v1/risk-audit", "/internal/v1/risk-audit/export", "/internal/v1/strategy-evolution", "/internal/v1/strategy-experiments", "/internal/v1/strategy-registry/control", "/internal/v1/strategy-registry/rollback"].includes(template)) {
     return path === template;
   }
   const integration = /^\/internal\/v1\/integrations\/([^/]+)\/(test|mode)$/.exec(path);

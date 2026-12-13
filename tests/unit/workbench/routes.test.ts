@@ -22,21 +22,27 @@ describe("workbench BFF route", () => {
     }));
   });
 
-  it("forwards the workbench as a query-free GET", async () => {
-    const { GET } = await import("../../../app/api/v1/workbench/route");
-    const response = await GET(new Request("https://nexus.test/api/v1/workbench"));
+  it.each(["", "/overview"])("forwards the workbench%s as a query-free GET", async suffix => {
+    const { GET } = suffix ? await import("../../../app/api/v1/workbench/overview/route") : await import("../../../app/api/v1/workbench/route");
+    const controller = new AbortController();
+    const request = new Request("https://nexus.test/api/v1/workbench" + suffix, { signal: controller.signal });
+    const response = await GET(request);
 
     expect(response.status).toBe(200);
     expect(response.headers.get("server-timing")).toMatch(/^bff;dur=\d+\.\d$/);
     expect(engineFetch).toHaveBeenCalledWith(
-      "/internal/v1/workbench",
-      { method: "GET", actor },
+      "/internal/v1/workbench" + suffix,
+      { method: "GET", actor, signal: expect.anything() },
     );
+    const upstream = engineFetch.mock.calls[0][1].signal;
+    expect(upstream.aborted).toBe(false);
+    controller.abort();
+    expect(upstream.aborted).toBe(true);
   });
 
-  it("rejects arbitrary workbench filters before Engine", async () => {
-    const { GET } = await import("../../../app/api/v1/workbench/route");
-    const response = await GET(new Request("https://nexus.test/api/v1/workbench?account_id=secret"));
+  it.each(["", "/overview"])("rejects arbitrary workbench%s filters before Engine", async suffix => {
+    const { GET } = suffix ? await import("../../../app/api/v1/workbench/overview/route") : await import("../../../app/api/v1/workbench/route");
+    const response = await GET(new Request("https://nexus.test/api/v1/workbench" + suffix + "?account_id=secret"));
 
     expect(response.status).toBe(400);
     expect(engineFetch).not.toHaveBeenCalled();

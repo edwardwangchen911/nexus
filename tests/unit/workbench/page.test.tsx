@@ -503,3 +503,78 @@ it("explains the saved precycle risk-input rejection without assuming a provider
   expect(readiness).not.toHaveTextContent("Nasdaq");
   expect(within(readiness).queryByRole("button")).not.toBeInTheDocument();
 });
+
+describe("workbench overview and complete read", () => {
+  function stage(preview: Response, full: Promise<Response>) {
+    const summary = vi.fn(async () => Response.json({ data: managementSummary, meta: meta() }));
+    const reads = vi.fn(() => full);
+    const first = vi.fn(async () => preview);
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method && init.method !== "GET") throw new Error("Unexpected write");
+      switch (String(input)) {
+        case "/api/v1/workbench/overview": return first();
+        case "/api/v1/workbench": return reads();
+        case "/api/v1/paper/management/portfolio": return summary();
+        default: return Promise.resolve(new Response(null, { status: 404 }));
+      }
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const view = render(<WorkspacePage />);
+    return { ...view, first, reads, summary, fetchMock };
+  }
+
+  it("shows an overview while verification is pending, then replaces it without another card read", async () => {
+    const pending = Promise.withResolvers<Response>();
+    const { first, reads, summary } = stage(Response.json(readyPayload()), pending.promise);
+    expect(await screen.findByText("概览已就绪")).toBeVisible();
+    expect(screen.getByText("正在核验本轮活动和研究限制。")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "开始研究与内部模拟" })).not.toBeInTheDocument();
+    const refresh = screen.getByRole("button", { name: "刷新工作台" });
+    expect(refresh).toBeDisabled();
+    await waitFor(() => expect(summary).toHaveBeenCalledTimes(1));
+    const later = readyPayload();
+    later.data.loop.status = "offline";
+    later.data.loop.reason_code = "HEARTBEAT_STALE";
+    pending.resolve(Response.json(later));
+    await waitFor(() => expect(refresh).toBeEnabled());
+    expect(screen.getAllByText("循环离线").length).toBeGreaterThan(0);
+    expect(screen.queryByText("概览已就绪")).toBeNull();
+    expect(summary).toHaveBeenCalledTimes(1);
+    reads.mockResolvedValueOnce(Response.json(readyPayload()));
+    fireEvent.click(refresh);
+    await waitFor(() => expect(summary).toHaveBeenCalledTimes(2));
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(reads).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([401, 403])("stops at an unauthorized overview (%s)", async status => {
+    const { reads } = stage(new Response(null, { status }), Promise.resolve(Response.json(readyPayload())));
+    await waitFor(() => expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", "forbidden"));
+    expect(reads).not.toHaveBeenCalled();
+  });
+
+  it.each([401, 403, 404])("clears the overview when full access disappears (%s)", async status => {
+    const pending = Promise.withResolvers<Response>();
+    stage(Response.json(readyPayload()), pending.promise);
+    await screen.findByText("概览已就绪");
+    pending.resolve(new Response(null, { status }));
+    await waitFor(() => expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", status === 404 ? "empty" : "forbidden"));
+    expect(screen.queryByText("实盘锁定")).toBeNull();
+  });
+
+  it("keeps a verified overview on activity failure without claiming an idle or actionable state", async () => {
+    const { reads } = stage(Response.json(readyPayload()), Promise.resolve(new Response(null, { status: 503 })));
+    expect(await screen.findByText("本轮活动暂时无法核验，请稍后刷新。")).toBeVisible();
+    expect(screen.getByText("实盘锁定")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "开始研究与内部模拟" })).not.toBeInTheDocument();
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels the pending complete read when leaving the workspace", async () => {
+    const { unmount, fetchMock } = stage(Response.json(readyPayload()), new Promise<Response>(() => {}));
+    await screen.findByText("概览已就绪");
+    const signal = fetchMock.mock.calls.find(([url]) => url === "/api/v1/workbench")?.[1]?.signal;
+    unmount();
+    expect(signal?.aborted).toBe(true);
+  });
+});
