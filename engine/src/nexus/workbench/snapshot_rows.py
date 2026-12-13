@@ -142,6 +142,9 @@ async def snapshot_rows(
     transaction = owner.get_transaction()
     nested = owner.get_nested_transaction()
     cache: dict[Any, _Rows] = {}
+    # A refresh invalidates every dependent result, including both sides of
+    # joins. Index dependencies so it need not scan unrelated cached evidence.
+    dependents: dict[Mapper[Any], set[Any]] = {}
     rows = size = 0
     active = True
 
@@ -149,6 +152,11 @@ async def snapshot_rows(
         nonlocal rows, size
         for key in keys:
             entry = cache.pop(key)
+            for model in entry.models:
+                keys_for_model = dependents[model]
+                keys_for_model.remove(key)
+                if not keys_for_model:
+                    del dependents[model]
             rows -= entry.count
             size -= entry.size
 
@@ -162,9 +170,11 @@ async def snapshot_rows(
         ):
             active = False
             cache.clear()
+            dependents.clear()
             return None
         if session.new or session.dirty or session.deleted:
             cache.clear()
+            dependents.clear()
             rows = size = 0
             return None
         statement = state.statement
@@ -225,9 +235,12 @@ async def snapshot_rows(
                     or any(not _simple(mapper) for mapper in refreshed)
                 ):
                     cache.clear()
+                    dependents.clear()
                     rows = size = 0
                 else:
-                    discard([key for key, entry in cache.items() if entry.models & refreshed])
+                    for mapper in refreshed:
+                        if mapper in dependents:
+                            discard(list(dependents[mapper]))
             return None
         # Only this exact, fixed query joins two entities with two existence
         # flags and two JSON aggregates. Its day and issuer are bound parameters.
@@ -276,12 +289,14 @@ async def snapshot_rows(
         cached = cache.get(key)
         if cached is not None:
             if all(
-                inspect(item).persistent
-                and not inspect(item).expired
-                and not inspect(item).expired_attributes
-                and not inspect(item).unloaded
+                entity.session is owner
+                and entity.persistent
+                and not entity.expired
+                and not entity.expired_attributes
+                and not entity.unloaded
                 for row in cached.result.data
                 for item in _objects(row, cached.width)
+                for entity in (inspect(item),)
             ):
                 return _read_rows(cached.result, listing)
             discard([key])
@@ -307,6 +322,8 @@ async def snapshot_rows(
         count = sum(max(1, len(_objects(value, width))) for value in result.data)
         if len(cache) < max_entries and rows + count <= max_rows and size + retained <= max_bytes:
             cache[key] = _Rows(result, models, width, count, retained)
+            for model in models:
+                dependents.setdefault(model, set()).add(key)
             rows += count
             size += retained
         return _read_rows(result, listing)
@@ -318,3 +335,4 @@ async def snapshot_rows(
         active = False
         event.remove(owner, "do_orm_execute", execute)
         cache.clear()
+        dependents.clear()

@@ -556,3 +556,24 @@ async def test_candidate_aliases_keep_duplicate_symbols_and_exact_cutoffs(tempor
                             is accepted
                         )
                 assert len(reads) == 4
+
+
+@pytest.mark.asyncio
+async def test_detached_entity_attached_to_another_session_is_never_reused(temporary_database_url):
+    async with database(temporary_database_url) as (factory, reads):
+        async with factory.begin() as session, factory() as other:
+            await readonly(session)
+            query = select(Row).where(Row.id == 1)
+            async with snapshot_rows(session):
+                first = await session.scalar(query)
+                assert first is await session.scalar(query)
+                session.expunge(first)
+                other.add(first)
+                first.payload["v"] = "different owner"
+                assert inspect(first).persistent
+                fresh = await session.scalar(query)
+                assert fresh is not first and fresh.payload == {"v": "original"}
+                assert len(reads) == 2
+                await session.get(Row, 1, populate_existing=True)
+                await session.scalar(query)
+                assert len(reads) == 4

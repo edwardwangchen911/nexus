@@ -7,7 +7,7 @@ from sqlalchemy import ColumnElement, column, select, table, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from nexus.agents.research_stages.catalog import uses_current_stage_schema
-from nexus.agents.research_stages.proof import read_terminal_proof
+from nexus.agents.research_stages.proof import TerminalProof, read_terminal_proof
 from nexus.agents.research_stages.proof_rows import member_rows
 from nexus.agents.research_stages.protocol import ProtocolRejected
 from nexus.agents.research_stages.routes import owner, selected_route
@@ -301,6 +301,7 @@ async def _selected_member_settled(
     now: Any,
     allow_unknown_usage: Any,
     close_empty_unknown: bool = False,
+    require_stopped_platform: bool = False,
 ) -> bool:
     """Return false for an unselected member, otherwise require its native closeout."""
     from nexus.agents.research_stages.routes import VERSION, _selected_route_row
@@ -327,6 +328,14 @@ async def _selected_member_settled(
             text("SELECT 1 FROM research_stage_member WHERE run_id=:run"), {"run": member.run_id}
         )
     )
+    if require_stopped_platform:
+        # The stopped-platform consumer needs a real terminal. Uncalled and
+        # unused dispositions cannot establish this stricter condition.
+        if staged is None or kind != "independent" or close_empty_unknown:
+            raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+        route = await _selected_route_row(session, member.job_id)
+        if route is None or not route.get("platform_binding"):
+            raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
     if staged is None:
         # No terminal proof follows this path: keep the full legacy route
         # qualification before any unused/uncalled disposition.
@@ -378,7 +387,28 @@ async def _selected_member_settled(
         or (not allow_unknown_usage and (not proof.known))
     ):
         raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+    if require_stopped_platform:
+        await _require_stopped_terminal(session, owner_id, member.usage_known, proof)
     return True
+
+
+async def _require_stopped_terminal(
+    session: Any, owner_id: UUID, usage_known: bool, proof: TerminalProof | None
+) -> None:
+    if (
+        proof is None
+        or proof.known != usage_known
+        or proof.budget_settled != usage_known
+        or not proof.cleanup_confirmed
+        or proof.empty_authorizations
+        or proof.orphan
+        or await session.scalar(
+            text("SELECT stopped FROM research_stage_scope WHERE id=:scope"),
+            {"scope": owner_id},
+        )
+        is not True
+    ):
+        raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
 
 
 async def _cycle_settled(session: Any, **kwargs: Any) -> Any:

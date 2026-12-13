@@ -161,6 +161,7 @@ from nexus.persistence.models.paper import (
 )
 from nexus.persistence.models.portfolio import Account, Portfolio
 from nexus.persistence.models.runtime import Job
+from nexus.workbench.cycle_display_rows import display_members, display_rows
 
 _MAX_POSITIONS = 500
 _MAX_ATTRIBUTIONS = 500
@@ -375,12 +376,17 @@ class PaperReadService:
 
     async def agent_cycle_detail(self, cycle_id: UUID) -> AgentPaperCycleDetailResponse | None:
         account, _ = await self.account()
-        cycle = await self._session.scalar(
-            select(AgentPaperCycleRecord).where(
-                AgentPaperCycleRecord.id == cycle_id,
-                AgentPaperCycleRecord.account_id == account.id,
-                AgentPaperCycleRecord.decision_time <= self._request_time,
-                AgentPaperCycleRecord.created_at <= self._request_time,
+        rows = display_rows(self._session, account.id, cycle_id, self._request_time)
+        cycle = (
+            rows.cycle
+            if rows is not None
+            else await self._session.scalar(
+                select(AgentPaperCycleRecord).where(
+                    AgentPaperCycleRecord.id == cycle_id,
+                    AgentPaperCycleRecord.account_id == account.id,
+                    AgentPaperCycleRecord.decision_time <= self._request_time,
+                    AgentPaperCycleRecord.created_at <= self._request_time,
+                )
             )
         )
         if cycle is None:
@@ -2117,15 +2123,20 @@ class PaperReadService:
         *,
         deferred_research: tuple[AgentPaperSecurityResearchResponse, ...] | None = None,
     ) -> AgentPaperCycleResponse:
-        event = await self._session.scalar(
-            select(AgentPaperCycleEventRecord)
-            .where(
-                AgentPaperCycleEventRecord.cycle_id == cycle.id,
-                AgentPaperCycleEventRecord.occurred_at <= self._request_time,
-                AgentPaperCycleEventRecord.created_at <= self._request_time,
+        detail = display_rows(self._session, cycle.account_id, cycle.id, self._request_time)
+        event = (
+            detail.event
+            if detail is not None
+            else await self._session.scalar(
+                select(AgentPaperCycleEventRecord)
+                .where(
+                    AgentPaperCycleEventRecord.cycle_id == cycle.id,
+                    AgentPaperCycleEventRecord.occurred_at <= self._request_time,
+                    AgentPaperCycleEventRecord.created_at <= self._request_time,
+                )
+                .order_by(AgentPaperCycleEventRecord.sequence.desc())
+                .limit(1)
             )
-            .order_by(AgentPaperCycleEventRecord.sequence.desc())
-            .limit(1)
         )
         if event is None:
             raise NexusError(
@@ -2142,11 +2153,15 @@ class PaperReadService:
                 "The Agent paper cycle manifest is incomplete.",
                 status_code=409,
             ) from None
-        decision = await self._session.scalar(
-            select(StrategyDecisionRecord).where(
-                StrategyDecisionRecord.agent_paper_cycle_id == cycle.id,
-                StrategyDecisionRecord.decision_origin == "agent_research",
-                StrategyDecisionRecord.created_at <= self._request_time,
+        decision = (
+            detail.decision
+            if detail is not None
+            else await self._session.scalar(
+                select(StrategyDecisionRecord).where(
+                    StrategyDecisionRecord.agent_paper_cycle_id == cycle.id,
+                    StrategyDecisionRecord.decision_origin == "agent_research",
+                    StrategyDecisionRecord.created_at <= self._request_time,
+                )
             )
         )
         outputs: dict[
@@ -2183,16 +2198,21 @@ class PaperReadService:
                     ErrorCode.DATA_PARTIAL, "The Agent paper cycle is unbounded.", status_code=409
                 )
             outputs = {instrument_id: (output, binding) for instrument_id, output, binding in rows}
-        prepared_event = await self._session.scalar(
-            select(AgentPaperCycleEventRecord)
-            .where(
-                AgentPaperCycleEventRecord.cycle_id == cycle.id,
-                AgentPaperCycleEventRecord.result_code == "RESEARCH_JOBS_PREPARED",
-                AgentPaperCycleEventRecord.occurred_at <= self._request_time,
-                AgentPaperCycleEventRecord.created_at <= self._request_time,
+        prepared_rows = display_rows(self._session, cycle.account_id, cycle.id, self._request_time)
+        prepared_event = (
+            prepared_rows.prepared
+            if prepared_rows is not None
+            else await self._session.scalar(
+                select(AgentPaperCycleEventRecord)
+                .where(
+                    AgentPaperCycleEventRecord.cycle_id == cycle.id,
+                    AgentPaperCycleEventRecord.result_code == "RESEARCH_JOBS_PREPARED",
+                    AgentPaperCycleEventRecord.occurred_at <= self._request_time,
+                    AgentPaperCycleEventRecord.created_at <= self._request_time,
+                )
+                .order_by(AgentPaperCycleEventRecord.sequence.desc())
+                .limit(1)
             )
-            .order_by(AgentPaperCycleEventRecord.sequence.desc())
-            .limit(1)
         )
         job_status_by_instrument: dict[UUID, str | None] = {}
         if prepared_event is not None:
@@ -2221,27 +2241,31 @@ class PaperReadService:
                     "The Agent research jobs are incomplete.",
                     status_code=409,
                 )
-            runs = tuple(
-                await self._session.scalars(
-                    select(AgentResearchRunRecord).where(
-                        AgentResearchRunRecord.id.in_(run_ids),
-                        AgentResearchRunRecord.created_at <= self._request_time,
+            members = display_members(self._session, cycle, self._request_time, run_ids)
+            if members is not None:
+                runs, jobs = members
+            else:
+                runs = tuple(
+                    await self._session.scalars(
+                        select(AgentResearchRunRecord).where(
+                            AgentResearchRunRecord.id.in_(run_ids),
+                            AgentResearchRunRecord.created_at <= self._request_time,
+                        )
                     )
                 )
-            )
-            jobs = tuple(
-                await self._session.scalars(
-                    select(Job).where(
-                        Job.job_type.in_(
-                            (JobType.AGENT_RESEARCH.value, JobType.AGENT_PAPER_RESEARCH.value)
-                        ),
-                        Job.payload["run_id"]
-                        .as_string()
-                        .in_(tuple(str(value) for value in run_ids)),
-                        Job.created_at <= self._request_time,
+                jobs = tuple(
+                    await self._session.scalars(
+                        select(Job).where(
+                            Job.job_type.in_(
+                                (JobType.AGENT_RESEARCH.value, JobType.AGENT_PAPER_RESEARCH.value)
+                            ),
+                            Job.payload["run_id"]
+                            .as_string()
+                            .in_(tuple(str(value) for value in run_ids)),
+                            Job.created_at <= self._request_time,
+                        )
                     )
                 )
-            )
             jobs_by_run: dict[UUID, list[Job]] = {}
             for job in jobs:
                 try:
@@ -2436,16 +2460,21 @@ class PaperReadService:
             ):
                 projected_status = "completed"
                 projected_result_code = "PAPER_CYCLE_COMPLETED"
-        windows = tuple(
-            await self._session.scalars(
-                select(AgentPaperMarketWindowRecord)
-                .where(
-                    AgentPaperMarketWindowRecord.cycle_id == cycle.id,
-                    AgentPaperMarketWindowRecord.evaluated_at <= self._request_time,
-                    AgentPaperMarketWindowRecord.created_at <= self._request_time,
+        window_rows = display_rows(self._session, cycle.account_id, cycle.id, self._request_time)
+        windows = (
+            ()
+            if window_rows is not None and not window_rows.has_windows
+            else tuple(
+                await self._session.scalars(
+                    select(AgentPaperMarketWindowRecord)
+                    .where(
+                        AgentPaperMarketWindowRecord.cycle_id == cycle.id,
+                        AgentPaperMarketWindowRecord.evaluated_at <= self._request_time,
+                        AgentPaperMarketWindowRecord.created_at <= self._request_time,
+                    )
+                    .order_by(AgentPaperMarketWindowRecord.created_at.desc())
+                    .limit(51)
                 )
-                .order_by(AgentPaperMarketWindowRecord.created_at.desc())
-                .limit(51)
             )
         )
         if len(windows) > 50:
@@ -3125,6 +3154,11 @@ class PaperReadService:
 
     async def _orders_for_cycle(self, cycle_id: UUID) -> tuple[PaperOrderResponse, ...]:
         account, _ = await self.account()
+        # The order scan below inner-joins the very same visible agent decision.
+        # With a decision present, verify all orders and their latest events as usual.
+        detail = display_rows(self._session, account.id, cycle_id, self._request_time)
+        if detail is not None and detail.decision is None:
+            return ()
         latest_events = (
             select(
                 PaperOrderEventRecord.order_id,

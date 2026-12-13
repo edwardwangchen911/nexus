@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import Row, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.codex_formal_stage import _formal_stage_job_hash
@@ -21,7 +21,11 @@ from nexus.agents.research_stages.protocol import (
     known_usage_lower_bound,
     stage_evidence,
 )
-from nexus.agents.research_stages.routes import _selected_route_for_owner, owner
+from nexus.agents.research_stages.routes import (
+    _current_route_guard,
+    _selected_route_for_owner,
+    owner,
+)
 from nexus.jobs.models import JOB_PRIORITIES, JobKeyV1, JobType, canonical_job_key, job_input_hash
 from nexus.jobs.repository import job_attempt_consumed_lease
 from nexus.ops.pending_probe import probe_terminal_proof_step
@@ -70,6 +74,46 @@ class TerminalProof:
         return not self.known and self.evidence_hash == evidence_digest([])
 
 
+async def _read_model_attempts(
+    session: AsyncSession,
+    *,
+    run: AgentResearchRunRecord,
+    job: Job,
+    scope: UUID,
+    kind: str,
+    current: bool,
+) -> tuple[Row[tuple[AgentModelConfigRecord, JobAttempt]], ...]:
+    from nexus.agents.paper_context import current_daily_sec_parses
+
+    reader = current_daily_sec_parses(session)
+    if reader is not None:
+        refresh = (
+            select(AgentModelConfigRecord, JobAttempt)
+            .join(JobAttempt, JobAttempt.job_id == job.id)
+            .where(AgentModelConfigRecord.id == run.model_config_id)
+            .execution_options(populate_existing=True)
+        )
+        if current and kind != "increment":
+            guard = _current_route_guard(run, job, scope, kind)
+            if guard is not None:
+                pairs = tuple(await session.execute(refresh.where(guard)))
+                if pairs and current_daily_sec_parses(session) is reader:
+                    probe_terminal_proof_step("job_reservation")
+                    return pairs
+    # An empty join does not distinguish a rejected route from a missing
+    # model or attempt. Keep the original errors and independent reloads.
+    # owner() already verifies the frozen evidence binding for increments.
+    if (
+        kind != "increment"
+        and await _selected_route_for_owner(session, run, job, scope, kind) is None
+    ):
+        raise ProtocolRejected("STAGED_TERMINAL_PROOF_INVALID")
+    probe_terminal_proof_step("job_reservation")
+    if reader is not None and current_daily_sec_parses(session) is reader:
+        return tuple(await session.execute(refresh))
+    return ()
+
+
 async def read_terminal_proof(
     session: AsyncSession,
     *,
@@ -86,6 +130,9 @@ async def read_terminal_proof(
     A result is neither host-exit evidence nor permission to accept unknown effects.
     Late diagnostic rows cannot retroactively enlarge the terminal's proof.
     """
+    from nexus.agents.paper_context import current_daily_sec_parses
+
+    reader = current_daily_sec_parses(session)
     probe_terminal_proof_step("terminal_record")
     invalid = "STAGED_TERMINAL_PROOF_INVALID"
     current = await uses_current_stage_schema(session)
@@ -132,29 +179,16 @@ async def read_terminal_proof(
         raise ProtocolRejected(invalid)
     if scope != terminal["scope_id"]:
         raise ProtocolRejected(invalid)
-    # owner() already verifies the frozen evidence binding for increments.
-    if (
-        kind != "increment"
-        and await _selected_route_for_owner(session, run, job, scope, kind) is None
-    ):
-        raise ProtocolRejected(invalid)
-    from nexus.agents.paper_context import can_reuse_batch_registrations
     from nexus.agents.platform_stage_accounting import read_stage_accounting_model
 
-    probe_terminal_proof_step("job_reservation")
-    # Only these two reads explicitly reload the identity map. Keep the
-    # budget and lease reads on their original non-refresh policy.
-    paired = (
-        tuple(
-            await session.execute(
-                select(AgentModelConfigRecord, JobAttempt)
-                .join(JobAttempt, JobAttempt.job_id == job.id)
-                .where(AgentModelConfigRecord.id == run.model_config_id)
-                .execution_options(populate_existing=True)
-            )
-        )
-        if can_reuse_batch_registrations(session)
-        else ()
+    # Only the model and attempts refresh. Keep budget and lease non-refreshing.
+    paired = await _read_model_attempts(
+        session,
+        run=run,
+        job=job,
+        scope=scope,
+        kind=kind,
+        current=current and reader is not None and current_daily_sec_parses(session) is reader,
     )
     # If either side is missing, preserve the original independent reloads.
     model = (

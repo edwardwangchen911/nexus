@@ -514,8 +514,10 @@ async def manual_work_pending(settings: EngineSettings, *, account_id: UUID) -> 
                 phase = "read_setup"
                 await session.execute(text("SET TRANSACTION READ ONLY"))
                 from nexus.paper.formal_intraday_intent import due_intent
+                from nexus.paper.research_request import pending_manifest_reads
 
                 with (
+                    pending_manifest_reads(session),
                     stage_catalog_scope(session),
                     identity_parse_scope(reuse_cover_parses=True),
                     identity_source_parse_scope(),

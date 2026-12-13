@@ -8,6 +8,7 @@ from sqlalchemy import and_, case, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Select
+from sqlalchemy.sql.elements import ColumnElement
 
 from nexus.market.price_bar_authority import (
     HASH_VERSION,
@@ -267,6 +268,19 @@ class FrozenPriceAuthorityStatus(StrEnum):
     INVALID = "invalid"
 
 
+def _price_binding(
+    run: AgentResearchRunRecord, evidence: ResearchEvidenceRef
+) -> ColumnElement[bool]:
+    return and_(
+        AgentDataSnapshotEvidenceRecord.data_snapshot_id == run.data_snapshot_id,
+        AgentDataSnapshotEvidenceRecord.instrument_id == run.instrument_id,
+        AgentDataSnapshotEvidenceRecord.evidence_ref_id == evidence.id,
+        AgentDataSnapshotEvidenceRecord.authority_kind == "price",
+        AgentDataSnapshotEvidenceRecord.selected_at.is_not(None),
+        AgentDataSnapshotEvidenceRecord.selected_at <= run.decision_time,
+    )
+
+
 async def revalidate_frozen_price_authority(
     session: AsyncSession,
     *,
@@ -275,6 +289,9 @@ async def revalidate_frozen_price_authority(
     allow_fixture: bool,
 ) -> FrozenPriceAuthorityStatus:
     """Revalidate one frozen BarSet owner and its current canonical database rows."""
+    from nexus.agents.paper_context import current_daily_sec_parses
+
+    owner = current_daily_sec_parses(session)
     persisted_run_identity = (
         await session.execute(
             select(
@@ -313,23 +330,32 @@ async def revalidate_frozen_price_authority(
         and evidence.location.startswith("db://price-bar-set/")
     ):
         return FrozenPriceAuthorityStatus.INVALID
-    snapshot = await session.get(
-        DataSnapshot,
-        run.data_snapshot_id,
-        populate_existing=True,
-    )
-    binding = await session.scalar(
-        select(AgentDataSnapshotEvidenceRecord)
-        .where(
-            AgentDataSnapshotEvidenceRecord.data_snapshot_id == run.data_snapshot_id,
-            AgentDataSnapshotEvidenceRecord.instrument_id == run.instrument_id,
-            AgentDataSnapshotEvidenceRecord.evidence_ref_id == evidence.id,
-            AgentDataSnapshotEvidenceRecord.authority_kind == "price",
-            AgentDataSnapshotEvidenceRecord.selected_at.is_not(None),
-            AgentDataSnapshotEvidenceRecord.selected_at <= run.decision_time,
+    # Both original reads refresh their entities before either is checked.
+    # Keep the independent reloads on a missing side or a changed read scope.
+    pair = None
+    if owner is not None and current_daily_sec_parses(session) is owner:
+        pair = (
+            await session.execute(
+                select(DataSnapshot, AgentDataSnapshotEvidenceRecord)
+                .join(
+                    AgentDataSnapshotEvidenceRecord,
+                    AgentDataSnapshotEvidenceRecord.data_snapshot_id == DataSnapshot.id,
+                )
+                .where(_price_binding(run, evidence))
+                .execution_options(populate_existing=True)
+            )
+        ).one_or_none()
+    snapshot: DataSnapshot | None
+    binding: AgentDataSnapshotEvidenceRecord | None
+    if pair is not None and current_daily_sec_parses(session) is owner:
+        snapshot, binding = pair
+    else:
+        snapshot = await session.get(DataSnapshot, run.data_snapshot_id, populate_existing=True)
+        binding = await session.scalar(
+            select(AgentDataSnapshotEvidenceRecord)
+            .where(_price_binding(run, evidence))
+            .execution_options(populate_existing=True)
         )
-        .execution_options(populate_existing=True)
-    )
     if (
         snapshot is None
         or snapshot.available_at > current_decision_time

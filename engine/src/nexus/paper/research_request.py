@@ -1,6 +1,9 @@
 """Versioned pure research ownership; never creates a cycle or execution authority."""
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -95,6 +98,56 @@ def manifest_hash(row: ManualPaperRequest, at: datetime, hashes: list[str]) -> s
     )
 
 
+_pending_reader: ContextVar[AsyncSession | None] = ContextVar("pending_reader", default=None)
+
+
+@contextmanager
+def pending_manifest_reads(session: AsyncSession) -> Iterator[None]:
+    """Use a fresh joined statement per manifest only inside the read-only wake probe."""
+    token = _pending_reader.set(session)
+    try:
+        yield
+    finally:
+        _pending_reader.reset(token)
+
+
+async def _observed_members(
+    session: AsyncSession, manifest_id: UUID, *, refresh: bool
+) -> list[tuple[ResearchRequestMember, AgentResearchRunRecord | None, Job | None, object, object]]:
+    # Keep missing bindings visible to the same validation below. Only purpose
+    # and latest quality are needed from the potentially large JSON documents.
+    latest_quality = (
+        select(AgentResearchOutputRecord.payload["quality_status"])
+        .where(AgentResearchOutputRecord.run_id == ResearchRequestMember.run_id)
+        .order_by(AgentResearchOutputRecord.sequence.desc())
+        .limit(1)
+        .correlate(ResearchRequestMember)
+        .scalar_subquery()
+    )
+    statement = (
+        select(
+            ResearchRequestMember,
+            AgentResearchRunRecord,
+            Job,
+            DataSnapshot.payload["purpose"],
+            latest_quality,
+        )
+        .select_from(ResearchRequestMember)
+        .outerjoin(
+            AgentResearchRunRecord, AgentResearchRunRecord.id == ResearchRequestMember.run_id
+        )
+        .outerjoin(Job, Job.id == ResearchRequestMember.job_id)
+        .outerjoin(DataSnapshot, DataSnapshot.id == ResearchRequestMember.data_snapshot_id)
+        .where(ResearchRequestMember.manifest_id == manifest_id)
+        .order_by(ResearchRequestMember.ordinal)
+        .execution_options(populate_existing=refresh)
+    )
+    return [
+        (member, run, job, purpose, quality)
+        for member, run, job, purpose, quality in await session.execute(statement)
+    ]
+
+
 async def read_research_manifest(
     session: AsyncSession, row: ManualPaperRequest
 ) -> ResearchManifestView | None:
@@ -103,13 +156,25 @@ async def read_research_manifest(
     )
     if manifest is None:
         return None
-    members = list(
-        await session.scalars(
-            select(ResearchRequestMember)
-            .where(ResearchRequestMember.manifest_id == manifest.id)
-            .order_by(ResearchRequestMember.ordinal)
+    from nexus.agents.paper_context import can_reuse_batch_registrations
+
+    joined = None
+    wake = _pending_reader.get() is session
+    # The workbench has one verified snapshot. A READ COMMITTED wake must
+    # refresh bindings at every use, even for an already loaded member.
+    if (wake or can_reuse_batch_registrations(session)) and not (
+        session.new or session.dirty or session.deleted
+    ):
+        joined = await _observed_members(session, manifest.id, refresh=wake)
+        members = [item[0] for item in joined]
+    else:
+        members = list(
+            await session.scalars(
+                select(ResearchRequestMember)
+                .where(ResearchRequestMember.manifest_id == manifest.id)
+                .order_by(ResearchRequestMember.ordinal)
+            )
         )
-    )
     batch = await load_agent_paper_candidate_batch(session, batch_id=row.candidate_batch_id)
     if (
         row.contract_version not in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}
@@ -140,14 +205,18 @@ async def read_research_manifest(
     ):
         raise ValueError("MANUAL_RESULT_UNKNOWN")
     views = []
-    for member in members:
-        run = await session.get(AgentResearchRunRecord, member.run_id)
-        job = await session.get(Job, member.job_id)
-        snapshot = await session.get(DataSnapshot, member.data_snapshot_id)
+    for index, member in enumerate(members):
+        raw_quality: object = None
+        if joined is not None:
+            _, run, job, purpose, raw_quality = joined[index]
+        else:
+            run = await session.get(AgentResearchRunRecord, member.run_id)
+            job = await session.get(Job, member.job_id)
+            snapshot = await session.get(DataSnapshot, member.data_snapshot_id)
+            purpose = snapshot.payload.get("purpose") if snapshot is not None else None
         if (
             run is None
             or job is None
-            or snapshot is None
             or run.instrument_id != member.instrument_id
             or run.data_snapshot_id != member.data_snapshot_id
             or run.decision_time != manifest.research_as_of
@@ -156,7 +225,7 @@ async def read_research_manifest(
             or run.actor_id != research_identity(row.contract_version)[0]
             or run.idempotency_key
             != f"{research_identity(row.contract_version)[1]}:{row.id}:{member.instrument_id}"
-            or snapshot.payload.get("purpose")
+            or purpose
             != (
                 "independent_monitor_research_v1"
                 if row.contract_version in {3, 6}
@@ -169,18 +238,19 @@ async def read_research_manifest(
             or member.member_hash != member_hash(run, job)
         ):
             raise ValueError("MANUAL_RESULT_UNKNOWN")
-        output = await session.scalar(
-            select(AgentResearchOutputRecord)
-            .where(AgentResearchOutputRecord.run_id == run.id)
-            .order_by(AgentResearchOutputRecord.sequence.desc())
-            .limit(1)
-        )
+        if joined is None:
+            output = await session.scalar(
+                select(AgentResearchOutputRecord)
+                .where(AgentResearchOutputRecord.run_id == run.id)
+                .order_by(AgentResearchOutputRecord.sequence.desc())
+                .limit(1)
+            )
+            if output is not None:
+                raw_quality = output.payload.get("quality_status")
         # Output lifecycle and content sufficiency are separate facts.
         quality: str | None = None
-        if output is not None:
-            raw_quality = output.payload.get("quality_status")
-            if isinstance(raw_quality, str) and raw_quality in {"complete", "partial"}:
-                quality = raw_quality
+        if isinstance(raw_quality, str) and raw_quality in {"complete", "partial"}:
+            quality = raw_quality
         views.append(
             ResearchMemberView(
                 instrument_id=run.instrument_id,

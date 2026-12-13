@@ -87,6 +87,9 @@ def projection(monkeypatch):
     async def execute(query):
         from nexus.persistence.models.runtime import AuditEvent
 
+        if query.column_descriptions[0]["expr"] is read.AgentPaperCycleRecord:
+            # The mock renders its own detail. Exercise the ordinary display fallback.
+            return SimpleNamespace(all=lambda: [])
         if query.column_descriptions[1]["expr"] is AuditEvent:
             state.seal_batches.append(query)
             return SimpleNamespace(all=lambda: [])
