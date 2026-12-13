@@ -50,6 +50,31 @@ async def require_configured_model_price(
         raise ValueError(error)
 
 
+_FROZEN_PRICE = "public.nexus_sol_frozen_price_valid(:model,:decision,:owner)"
+
+
+async def read_frozen_sol_price_with_clock(
+    session: AsyncSession,
+    model_id: UUID,
+    *,
+    decision_at: datetime,
+    owner_created_at: datetime,
+    cutoff: datetime,
+) -> tuple[datetime, bool]:
+    """Sample one fresh database clock before checking the historical price."""
+    checked_at, valid = (
+        await session.execute(
+            text(
+                "SELECT checked_at, CASE WHEN checked_at >= :cutoff "
+                f"THEN {_FROZEN_PRICE} ELSE false END "
+                "FROM (SELECT clock_timestamp() AS checked_at) stamp"
+            ),
+            dict(model=model_id, decision=decision_at, owner=owner_created_at, cutoff=cutoff),
+        )
+    ).one()
+    return checked_at, valid is True
+
+
 async def frozen_sol_price_valid(
     session: AsyncSession,
     model_id: UUID,
@@ -59,7 +84,7 @@ async def frozen_sol_price_valid(
 ) -> bool:
     return (
         await session.scalar(
-            text("SELECT public.nexus_sol_frozen_price_valid(:model,:decision,:owner)"),
+            text(f"SELECT {_FROZEN_PRICE}"),
             dict(model=model_id, decision=decision_at, owner=owner_created_at),
         )
         is True

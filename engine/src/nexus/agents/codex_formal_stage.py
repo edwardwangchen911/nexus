@@ -231,10 +231,11 @@ async def formal_stage_output_qualified(
     """
     if not isinstance(decision_time, datetime) or decision_time.tzinfo != UTC:
         return False
-    from nexus.agents.paper_context import can_reuse_batch_registrations
+    from nexus.agents.paper_context import current_daily_sec_parses
 
+    owner = current_daily_sec_parses(session)
     pair = None
-    if can_reuse_batch_registrations(session):
+    if owner is not None:
         # Same verified workbench snapshot. Keep both original reloads and
         # avoid touching a model belonging to an ineligible run.
         pair = (
@@ -271,7 +272,34 @@ async def formal_stage_output_qualified(
         FLEXIBLE_STAGE_BUDGET_CONFIG_VERSION,
     }:
         return False
-    checked_at = await session.scalar(select(func.clock_timestamp()))
+    # Never retain a clock or a price decision. Fuse the two reads only
+    # after the original refresh and for an eligible, unchanged workbench scan.
+    price_valid: bool | None = None
+    checked_at: object
+    if (
+        owner is not None
+        and pair is not None
+        and current_daily_sec_parses(session) is owner
+        and platform
+        and model is not None
+        and model.created_at <= decision_time
+        and model.pricing_available_at <= decision_time
+        and run.model_hash == model.config_hash
+        and run.pricing_version == model.version
+    ):
+        from nexus.agents.sol_price_authority import read_frozen_sol_price_with_clock
+
+        checked_at, price_valid = await read_frozen_sol_price_with_clock(
+            session,
+            model.id,
+            decision_at=run.decision_time,
+            owner_created_at=run.created_at,
+            cutoff=decision_time,
+        )
+        if current_daily_sec_parses(session) is not owner:
+            price_valid = None
+    if price_valid is None:
+        checked_at = await session.scalar(select(func.clock_timestamp()))
     if (
         model is None
         or not isinstance(checked_at, datetime)
@@ -288,9 +316,11 @@ async def formal_stage_output_qualified(
     if platform:
         from nexus.agents.sol_price_authority import frozen_sol_price_valid
 
-        if not await frozen_sol_price_valid(
-            session, model.id, decision_at=run.decision_time, owner_created_at=run.created_at
-        ):
+        if price_valid is None:
+            price_valid = await frozen_sol_price_valid(
+                session, model.id, decision_at=run.decision_time, owner_created_at=run.created_at
+            )
+        if not price_valid:
             return False
     if platform or run.pricing_version in {
         FULL_INPUT_CAPACITY_CONFIG_VERSION,
