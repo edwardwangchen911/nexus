@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, Header, Request, Response
+from nexus.agents.platform_pricing import ASTRA_MODEL
 from nexus.api.auth import VerifiedServiceActor
 from nexus.api.dependencies import (
     get_session_factory,
@@ -25,6 +26,7 @@ from nexus.api.schemas.integrations import (
 )
 from nexus.domain.time import require_utc
 from nexus.integrations.service import IntegrationStatusService
+from nexus.ops.astra_pricing_status import AstraPricingStatus, read_astra_pricing_status
 from nexus.ops.sol_pricing_refresh import SolPricingStatus, read_sol_pricing_status
 from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.settings import EngineSettings
@@ -64,28 +66,42 @@ async def list_integration_statuses(
     service = IntegrationStatusService(session, now)
     persisted = await service.all_statuses()
     capabilities = await service.capabilities()
-    sol_pricing = None
+    pricing: dict[str, object] = {}
     if settings.sol_pricing_refresh_enabled:
+        astra = False
         try:
             async with asyncio.timeout(1), price_sessions.begin() as price_session:
-                await price_session.execute(text("SET TRANSACTION READ ONLY"))
-                sol_pricing = await read_sol_pricing_status(price_session, now=now)
-                if settings.agent_paper_formal_model_config_id is not None:
-                    model = await price_session.get(
-                        AgentModelConfigRecord, settings.agent_paper_formal_model_config_id
+                await price_session.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                )
+                selected = settings.agent_paper_formal_model_config_id
+                model = (
+                    await price_session.get(AgentModelConfigRecord, selected) if selected else None
+                )
+                astra = model is not None and model.model_id == ASTRA_MODEL
+                if astra and model is not None:
+                    pricing["astra_pricing"] = await read_astra_pricing_status(
+                        price_session, model, now=now
                     )
+                else:
                     from nexus.agents.platform_profile import sol_business_model_matches
 
+                    sol_pricing = await read_sol_pricing_status(price_session, now=now)
                     if model is not None and sol_business_model_matches(model):
                         sol_pricing = sol_pricing.model_copy(
                             update={"configured_price_age_warning": model.pricing_expires_at <= now}
                         )
+                    pricing["sol_pricing"] = sol_pricing
         except (SQLAlchemyError, TimeoutError, ValueError):
-            sol_pricing = SolPricingStatus(status="unavailable")
+            pricing = (
+                {"astra_pricing": AstraPricingStatus(status="unavailable")}
+                if astra
+                else {"sol_pricing": SolPricingStatus(status="unavailable")}
+            )
     return IntegrationStatusListEnvelope(
         data=[
             service.response(provider, persisted.get(provider), capabilities[provider]).model_copy(
-                update={"sol_pricing": sol_pricing} if provider == "openai" else {}
+                update=pricing if provider == "openai" else {}
             )
             for provider in service.providers
         ],

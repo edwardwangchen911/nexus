@@ -35,6 +35,64 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("Astra pricing", () => {
+  const rates = { input: "8", output: "40", cached_input: "0.4", cache_write_30m: "10", cache_write_12h: "20" };
+  const sol = { ...rates, input: "2", cache_write_30m: "2.5" };
+  const quote: NonNullable<IntegrationStatus["astra_pricing"]> = {
+    status: "verified",
+    verified_at: "2026-12-13T00:01:29Z",
+    prices: { short_context: rates, long_context: { ...rates, input: "16" } },
+    last_check_failed: false,
+    configured_price_expires_at: "2026-12-20T00:01:29Z",
+    configured_price_status: "valid",
+  };
+
+  function renderQuote(astra: typeof quote) {
+    const status: IntegrationStatus = {
+      ...fosunFixture,
+      provider: "openai",
+      mode: "disabled",
+      sol_pricing: { status: "verified", prices: { short_context: sol, long_context: sol } },
+      astra_pricing: astra,
+    };
+    render(<IntegrationsPanel state="ready" integrations={[status]} pendingAction={null} notice={null} onTest={vi.fn()} onModeChange={vi.fn()} />);
+    expect(screen.queryByText("Sol 官方费率")).not.toBeInTheDocument();
+    expect(screen.queryByText("$2.5")).not.toBeInTheDocument();
+    return within(screen.getByRole("region", { name: "GPT-6.3 Astra 官方费率" }));
+  }
+
+  it("shows only the selected model's short-context prices and separate quote and expiry times", () => {
+    const card = renderQuote(quote);
+    expect(card.getByText("Standard 短上下文 · 美元／百万 token")).toBeVisible();
+    for (const price of ["$8", "$40", "$0.4", "$10"]) expect(card.getByText(price)).toBeVisible();
+    expect(card.queryByText("$16")).not.toBeInTheDocument();
+    expect(card.getByText("最近核验 2026-12-13 08:01:29 北京时间")).toBeVisible();
+    expect(card.getByText("已选价档到期时间 2026-12-20 08:01:29 北京时间")).toBeVisible();
+    expect(card.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["expired", "已选价档已到期。"],
+    ["changed", "官方费率与已选价档不符，需重新核对。"],
+    ["unconfirmed", "暂时无法确认已选价档。"],
+  ] as const)("distinguishes %s from the last observed Astra rates", (configured_price_status, message) => {
+    const card = renderQuote({ ...quote, configured_price_status, last_check_failed: true });
+    expect(card.getByText(message)).toBeVisible();
+    expect(card.getByText("本次核验失败，显示最近成功核验的费率。")).toBeVisible();
+    expect(card.getByText("$8")).toBeVisible();
+  });
+
+  it("does not substitute Sol prices when Astra has no usable quote", () => {
+    const card = renderQuote({
+      ...quote, status: "unavailable", prices: null, verified_at: null, last_check_failed: true,
+      configured_price_status: "unconfirmed", configured_price_expires_at: null,
+    });
+    expect(card.getByText("暂时无法核验官方费率。")).toBeVisible();
+    expect(card.queryByText(/美元／百万 token/)).not.toBeInTheDocument();
+    expect(card.queryByText(/最近核验/)).not.toBeInTheDocument();
+  });
+});
+
 describe("integrations vertical slice", () => {
   it("keeps the last official Sol quote visible when a new observation fails", () => {
     const rates = { input: "2", output: "10", cached_input: "0.1", cache_write_30m: "2.5", cache_write_12h: "5" };

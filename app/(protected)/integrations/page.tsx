@@ -213,9 +213,7 @@ function IntegrationCard({ status, pendingAction, onTest, onModeChange }: Omit<I
         <Fact term="资源版本" value={String(status.version)} />
       </dl>
       <p className="integration-card__next">{integrationNextActionLabel(status.next_action)}</p>
-      {status.provider === "openai" && status.sol_pricing ? (
-        <SolPricing status={status.sol_pricing} />
-      ) : null}
+      {status.provider === "openai" ? <ModelPricing integration={status} /> : null}
       <div className="integration-card__actions">
         {status.provider === "fosun" && status.mode === "fixture" ? (
           <button className={`button ${reconciling ? "button--quiet" : "button--primary"}`} type="button" onClick={() => onTest(status)} disabled={testing}>
@@ -234,21 +232,30 @@ function IntegrationCard({ status, pendingAction, onTest, onModeChange }: Omit<I
   );
 }
 
-function SolPricing({ status }: { status: NonNullable<IntegrationStatus["sol_pricing"]> }): React.ReactElement {
+function ModelPricing({ integration }: { integration: IntegrationStatus }): React.ReactElement | null {
+  const astra = integration.astra_pricing;
+  const sol = astra ? null : integration.sol_pricing;
+  const status = astra ?? sol;
+  if (!status) return null;
+  const title = astra ? "GPT-6.3 Astra 官方费率" : "Sol 官方费率";
   const short = status.prices?.short_context;
   return (
-    <section aria-label="Sol 官方费率">
-      <h3>Sol 官方费率</h3>
+    <section aria-label={title}>
+      <h3>{title}</h3>
       {status.verified_at ? <p>最近核验 {formatDate(status.verified_at)}</p> : null}
-      {status.failure_code || status.status === "unavailable" ? (
+      {astra?.last_check_failed || sol?.failure_code || status.status === "unavailable" ? (
         <p>{short ? "本次核验失败，显示最近成功核验的费率。" : "暂时无法核验官方费率。"}</p>
       ) : status.status === "stale" ? (
         <p>官方费率已超过 24 小时未核验。</p>
       ) : status.status === "not_checked" ? (
         <p>等待首次官方费率核验。</p>
       ) : null}
-      {status.rate_change === "changed" ? <p>官网费率与上次不同，付费配置需单独核对。</p> : null}
-      {status.configured_price_age_warning ? <p>已选价档已超过原核验期限。付费准入仍会检查适用费率和剩余预算。</p> : null}
+      {astra?.configured_price_expires_at ? <p>已选价档到期时间 {formatDate(astra.configured_price_expires_at)}</p> : null}
+      {astra?.configured_price_status === "expired" ? <p>已选价档已到期。</p> : null}
+      {astra?.configured_price_status === "changed" ? <p>官方费率与已选价档不符，需重新核对。</p> : null}
+      {astra?.configured_price_status === "unconfirmed" ? <p>暂时无法确认已选价档。</p> : null}
+      {sol?.rate_change === "changed" ? <p>官网费率与上次不同，付费配置需单独核对。</p> : null}
+      {sol?.configured_price_age_warning ? <p>已选价档已超过原核验期限。付费准入仍会检查适用费率和剩余预算。</p> : null}
       {short ? (
         <>
           <p>Standard 短上下文 · 美元／百万 token</p>
