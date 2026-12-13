@@ -48,6 +48,7 @@ from nexus.workbench.activity_schema import (
     WorkbenchActivityScopeResponse,
 )
 from nexus.workbench.cycle_display_rows import cycle_display_rows
+from nexus.workbench.history_delta import HistoryRead
 from nexus.workbench.research_summary import cycle_candidates, research_candidates
 
 _LIMIT = 20
@@ -166,8 +167,7 @@ async def _cycle_settled(
 async def read_activity(
     session: AsyncSession, *, read_at: datetime, decision_session: date | None
 ) -> WorkbenchActivityResponse:
-    # Only pure cover syntax spans refreshes. Context proof reuse stays
-    # inside the same database snapshot and exact frozen identity.
+    # Contexts and ORM rows never outlive the current snapshot.
     with (
         identity_parse_scope(reuse_cover_parses=True),
         account_history_evidence_scope(session),
@@ -188,11 +188,18 @@ async def _read_activity(
     paper = PaperReadService(session, read_at)
     account, _ = await paper.account()
     scopes = []
+    history = HistoryRead()
     for mode in ("research_and_paper", "research_only", "research_and_monitor"):
         try:
             scopes.append(
                 await _scope(
-                    session, paper, account.id, cast(ManualMode, mode), read_at, decision_session
+                    session,
+                    paper,
+                    account.id,
+                    cast(ManualMode, mode),
+                    read_at,
+                    decision_session,
+                    history,
                 )
             )
         except (ValueError, TypeError, NexusError):
@@ -209,6 +216,7 @@ async def _read_activity(
                     else "not_applicable",
                 )
             )
+    await history.finish(session)
     return WorkbenchActivityResponse(
         read_at=read_at,
         read_status="partial"
@@ -229,6 +237,7 @@ async def _scope(
     mode: ManualMode,
     now: datetime,
     decision_session: date | None,
+    history: HistoryRead,
 ) -> WorkbenchActivityScopeResponse:
     day = now.astimezone(_NY).date()
     start = datetime.combine(day, time.min, _NY)
@@ -350,6 +359,20 @@ async def _scope(
             )
         if event_future:
             raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
+        # Read the manifest and the full event horizon on every request.
+        # Only an exact prior positive proof may skip its terminal expansion.
+        historical = (
+            row.requested_at < start
+            and row.requested_at.date() < now.date()
+            and view.status in {"unknown", "completed", "failed", "unavailable"}
+            and (view.cycle_id is not None or view.research is not None)
+        )
+        manual = await history.open(session, account_id, now) if historical else None
+        if manual is not None and row.id in manual.manual:
+            objects.append(ActivityObject(row.id, row.requested_at, False, False))
+            views[row.id] = view
+            released[row.id] = view.status == "unknown"
+            continue
         disposition = (
             await read_independent_disposition(session, row, now=now)
             if row.contract_version in {3, 4, 5}
@@ -379,6 +402,12 @@ async def _scope(
                 if str(error) != "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN":
                     raise
                 unresolved = True
+        if (
+            manual is not None
+            and not unresolved
+            and (view.status != "unknown" or disposition == "unknown_acknowledged")
+        ):
+            manual.manual.add(row.id)
         objects.append(
             ActivityObject(row.id, row.requested_at, start <= row.requested_at < end, unresolved)
         )
@@ -521,16 +550,36 @@ async def _scope(
         from nexus.agents.research_stages.proof_rows import terminal_proof_rows
         from nexus.paper.history_seal import history_seal_rows
 
+        # Unknown cost keeps the run in the candidate set. A previously
+        # released historical cycle can reuse only its display disposition,
+        # after rechecking its dependencies in this exact snapshot.
+        eligible = {
+            key
+            for key, group in groups.items()
+            if isinstance(group, _TerminalCycleRuns)
+            and cycle_rows[key].decision_time.date() < now.date()
+            and cycle_rows[key].decision_session < day
+            and not group.live_leases
+            and (
+                any(run.settled_cost_usd is None for run in group.research)
+                or any(run.settled_cost_usd is None for run in group.synthesis)
+            )
+        }
+        delta = await history.open(session, account_id, now) if eligible else None
+        reused = delta.released.intersection(eligible) if delta is not None else set()
         unknown = {
             run.id
-            for group in groups.values()
+            for key, group in groups.items()
+            if key not in reused
             for run in group.research
             if run.settled_cost_usd is None
         }
         staged = {
             run.id
-            for group in groups.values()
-            if isinstance(group, _TerminalCycleRuns) and group.stage_jobs is not None
+            for key, group in groups.items()
+            if key not in reused
+            and isinstance(group, _TerminalCycleRuns)
+            and group.stage_jobs is not None
             for run in group.research
         }
         async with history_seal_rows(session, unknown), terminal_proof_rows(session, staged):
@@ -541,9 +590,16 @@ async def _scope(
                     displays.clear()
                     groups.clear()
                 display = displays.get(cycle_row.id) or await _cycle_display(paper, cycle_row.id)
-                unresolved = display.status not in _CLOSED or not await _cycle_settled(
-                    session, cycle_row.id, now, groups.get(cycle_row.id)
+                if reused and (delta is None or not delta.active(session)):
+                    raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
+                unresolved = display.status not in _CLOSED or (
+                    cycle_row.id not in reused
+                    and not await _cycle_settled(
+                        session, cycle_row.id, now, groups.get(cycle_row.id)
+                    )
                 )
+                if not unresolved and delta is not None and cycle_row.id in eligible:
+                    delta.released.add(cycle_row.id)
                 if overflow is not None and (
                     current_daily_sec_parses(session) is not scan_owner
                     or (unresolved and cycle_row.id in must_close)
@@ -558,6 +614,8 @@ async def _scope(
                         unresolved,
                     )
                 )
+        if reused and (delta is None or not delta.active(session)):
+            raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
     selected, selection = choose_activity(objects)
     result.selection = selection
     if selected is None:
