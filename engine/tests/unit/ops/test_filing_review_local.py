@@ -61,5 +61,7 @@ def test_local_review_schema_support_is_checked_for_each_release():
     assert "0146_sec_handset_receipt" in REVIEW_MATERIAL_SCHEMA_REVISIONS
     assert "0152_sec_saved_bucket_index" in REVIEW_MATERIAL_SCHEMA_REVISIONS
     assert "0153_routine_shared_sol_owner" in REVIEW_MATERIAL_SCHEMA_REVISIONS
+    assert "0154_sec_daily_filing_transport" in REVIEW_MATERIAL_SCHEMA_REVISIONS
+    assert "0155_sec_manual_unknown_hold" in REVIEW_MATERIAL_SCHEMA_REVISIONS
     assert "9999_future_schema" not in REVIEW_MATERIAL_SCHEMA_REVISIONS
     assert CURRENT_MIGRATION_HEAD + "_unverified" not in REVIEW_MATERIAL_SCHEMA_REVISIONS

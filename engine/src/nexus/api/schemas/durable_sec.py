@@ -59,9 +59,9 @@ class DurableSecNoticeView(MonitoringViewModel):
     attempted_at: datetime | None = None
     finished_at: datetime | None = None
     failure_reason: FailureReason | None = None
-    closeout_reason: NoticeCloseoutReason | Literal["permit_expired", "permit_revoked"] | None = (
-        Field(default=None, exclude_if=lambda value: value is None)
-    )
+    closeout_reason: (
+        NoticeCloseoutReason | Literal["permit_expired", "permit_revoked", "notice_expired"] | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
     server_result: Literal["accepted", "http_error", "unconfirmed"] = "unconfirmed"
     device_result: Literal["unknown"] = "unknown"
     handset_receipt: DurableSecHandsetReceiptView | None = Field(
@@ -126,7 +126,8 @@ class SavedSecBucketEnvelope(MonitoringViewModel):
 
 
 class DurableSecNoticePermitView(MonitoringViewModel):
-    # A verified read with no effective permit has no expiry.
+    # Active with no expiry means an explicitly issued standing permit.
+    active: bool = False
     expires_at: datetime | None
 
 

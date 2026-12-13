@@ -4867,6 +4867,11 @@
       "DurableSecNoticePermitView": {
         "additionalProperties": false,
         "properties": {
+          "active": {
+            "default": false,
+            "title": "Active",
+            "type": "boolean"
+          },
           "expires_at": {
             "anyOf": [
               {
@@ -4881,6 +4886,7 @@
           }
         },
         "required": [
+          "active",
           "expires_at"
         ],
         "title": "DurableSecNoticePermitView",
@@ -4917,7 +4923,8 @@
               {
                 "enum": [
                   "permit_expired",
-                  "permit_revoked"
+                  "permit_revoked",
+                  "notice_expired"
                 ],
                 "type": "string"
               },

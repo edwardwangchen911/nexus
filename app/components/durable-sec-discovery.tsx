@@ -63,19 +63,24 @@ export const noticeFailureLabels = {
   PROVIDER_REJECTED: "Bark 的响应未能确认接受",
 } satisfies Record<components["schemas"]["FailureReason"], string>;
 export const noticeLeaseExpiryLabel = "发送尝试已过期，结果尚未确认。";
+const unsentNoticeLabels = {
+  permit_revoked: "发送许可已撤销",
+  permit_expired: "发送许可已到期",
+  notice_expired: "本条通知已到期",
+} satisfies Record<Exclude<NonNullable<Notice["closeout_reason"]>, "lease_expired">, string>;
 
 function NoticeReceipt({ notice }: { notice: Notice }): React.ReactElement {
   const handset = notice.handset_receipt;
   const closeout = notice.closeout_reason;
-  const permitCloseout = notice.status === "queued" && notice.attempt_count === 0
-    && (closeout === "permit_revoked" || closeout === "permit_expired")
-    ? closeout === "permit_revoked" ? "发送许可已撤销" : "发送许可已到期"
+  const unsent = notice.status === "queued" && notice.attempt_count === 0
+    && closeout && closeout !== "lease_expired"
+    ? unsentNoticeLabels[closeout]
     : null;
   return <>
     <dl className="decision-card__versions">
-      <div><dt>通知记录</dt><dd>{permitCloseout ?? noticeStatuses[notice.status]} · {notice.attempt_count} 次尝试</dd></div>
-      <div><dt>通知服务结果</dt><dd>{permitCloseout ? "未发送" : serverResults[notice.server_result]}</dd></div>
-      <div><dt>手机实收</dt><dd>{permitCloseout ? "无本次投递" : handset?.status === "confirmed" ? "用户确认收到"
+      <div><dt>通知记录</dt><dd>{unsent ?? noticeStatuses[notice.status]} · {notice.attempt_count} 次尝试</dd></div>
+      <div><dt>通知服务结果</dt><dd>{unsent ? "未发送" : serverResults[notice.server_result]}</dd></div>
+      <div><dt>手机实收</dt><dd>{unsent ? "无本次投递" : handset?.status === "confirmed" ? "用户确认收到"
         : handset?.status === "unverified" ? "确认记录无法核验" : "待核验"}</dd></div>
       {handset?.confirmed_at ? <div><dt>用户确认时间</dt>
         <dd>{formatDisplayTime(handset.confirmed_at)}</dd></div> : null}
@@ -239,8 +244,9 @@ export function DurableSecDiscovery({ discovery, dailyProposal, runId }: {
       <div><dt>公告和通知读取时点</dt><dd>{formatDisplayTime(discovery.observed_at)}</dd></div>
       <div><dt>公告类型</dt><dd>{discovery.forms.length ? discovery.forms.join(" · ") : "待核验"}</dd></div>
       {permit !== undefined ? <div><dt>SEC 公告推送许可</dt><dd>{permit === null ? "许可状态待核验"
+        : !permit.active ? "当前无有效许可"
         : permit.expires_at ? <>许可有效至 <time dateTime={permit.expires_at}>{formatDisplayTime(permit.expires_at)}</time></>
-        : "当前无有效许可"}</dd></div> : null}
+        : "持续有效，直到撤销"}</dd></div> : null}
     </dl>
     {collection ? <CollectionCard collection={collection} /> : null}
     {differentSlots ? <p role="note">最近采集回执与最近检查属于不同五分钟时段。</p> : null}

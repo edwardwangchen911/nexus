@@ -16,6 +16,7 @@ def test_bark_sec_config_requires_role_and_private_file(tmp_path):
         "NEXUS_BARK_SEC_CONSUMER_KEY": "c" * 64,
     }
     path.write_text(json.dumps(payload))
+    path.chmod(0o644)  # Exercise the non-private fixture even under umask 077.
     with pytest.raises(ValueError, match="BARK_SEC_CONFIG_INVALID"):
         load_config(path, "worker")
     path.chmod(0o600)

@@ -67,10 +67,18 @@ def test_compact_profile_normal_paths_and_migration_are_merge_required() -> None
         assert path in selectors_for("pg-c")
 
 
-def test_prospective_bark_permit_integration_is_merge_required() -> None:
-    path = "engine/tests/integration/test_bark_sec_permits_pg.py"
+@pytest.mark.parametrize(
+    ("name", "group"),
+    [
+        ("bark_sec_permits", "pg-d"),
+        ("bark_standing_permits", "pg-d"),
+        ("manual_unknown_hold", "pg-f"),
+    ],
+)
+def test_sec_permission_and_hold_integration_is_merge_required(name: str, group: str) -> None:
+    path = f"engine/tests/integration/test_{name}_pg.py"
     assert MERGE_SELECTORS.count(path) == 1
-    assert path in selectors_for("pg-d")
+    assert path in selectors_for(group)
 
 
 def test_handset_receipt_integration_is_merge_required() -> None:

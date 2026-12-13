@@ -199,7 +199,10 @@ async def test_sec_permit_visibility_identity_revocation_and_new_hold(
 
         async with factory() as observer:
             assert "notice_permit" not in await view_permission(observer, None)
-            assert (await view_permission(observer, "1"))["notice_permit"] == {"expires_at": None}
+            assert (await view_permission(observer, "1"))["notice_permit"] == {
+                "active": False,
+                "expires_at": None,
+            }
         permit_id = uuid4()
         async with factory.begin() as writer:
             issued = await issue_permit(writer, operation_id=permit_id, **scope)
@@ -217,7 +220,8 @@ async def test_sec_permit_visibility_identity_revocation_and_new_hold(
                 )
             assert (await read_active_permit(writer, rule_id=rule.id)).id == permit_id
             permit_view = (await view_permission(writer, "1"))["notice_permit"]
-            assert set(permit_view) == {"expires_at"}
+            assert set(permit_view) == {"active", "expires_at"}
+            assert permit_view["active"] is True
             assert permit_view["expires_at"] == issued.expires_at.isoformat().replace("+00:00", "Z")
 
         revocation_id = uuid4()
@@ -226,7 +230,10 @@ async def test_sec_permit_visibility_identity_revocation_and_new_hold(
         async with factory.begin() as writer:
             assert await read_active_permit(writer, rule_id=rule.id) is None
             await revoke_permit(writer, permit_id=permit_id, operation_id=revocation_id)
-            assert (await view_permission(writer, "1"))["notice_permit"] == {"expires_at": None}
+            assert (await view_permission(writer, "1"))["notice_permit"] == {
+                "active": False,
+                "expires_at": None,
+            }
 
         class LoseIssueCommitAcknowledgment:
             kw = factory.kw
@@ -282,6 +289,47 @@ async def test_sec_permit_visibility_identity_revocation_and_new_hold(
     finally:
         await client.aclose()
         await factory.kw["bind"].dispose()
+
+
+async def _install_open_session(session, now):
+    """The fixed historical research calendar does not cover this test's database clock."""
+    from zoneinfo import ZoneInfo
+
+    from nexus.persistence.models.backtest import (
+        ExchangeCalendarAuthorityRecord,
+        ExchangeCalendarSessionRecord,
+    )
+
+    day = now.astimezone(ZoneInfo("America/New_York")).date()
+    calendar_id = uuid4()
+    published = now - timedelta(minutes=10)
+    session.add(
+        ExchangeCalendarAuthorityRecord(
+            id=calendar_id,
+            exchange="XNYS",
+            source="isolated synthetic calendar",
+            version="finite-permit-v1",
+            range_start=day,
+            range_end=day,
+            query_parameters={},
+            completeness_status="complete",
+            content_hash="a" * 64,
+            published_at=published,
+            created_at=published,
+        )
+    )
+    await session.flush()
+    session.add(
+        ExchangeCalendarSessionRecord(
+            calendar_authority_id=calendar_id,
+            session=day,
+            market_open_at=now - timedelta(minutes=5),
+            market_close_at=now + timedelta(hours=2),
+            decision_at=now + timedelta(hours=3),
+            created_at=published,
+        )
+    )
+    return calendar_id
 
 
 @pytest.mark.asyncio
@@ -360,6 +408,7 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
             rule = await enable_rule(session, account_id=pointer.account_id, plan_id=plan.id)
             hold_id = await _append_hold(session, pointer.account_id)
             accepted_early = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+            calendar_id = await _install_open_session(session, accepted_early)
         permit_id = uuid4()
         permit_request = dict(
             operation_id=permit_id,
@@ -470,6 +519,8 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
                 assert binding is None
             else:
                 assert (binding.permit_id, binding.discovery_id) == (permit_id, event.id)
+                assert binding.calendar_authority_id == calendar_id
+                assert binding.delivery_expires_at == permit.expires_at
 
         # The account stays eligible for research. A genuine current heartbeat
         # must let only the scoped notification sender pass the old Bark hold.

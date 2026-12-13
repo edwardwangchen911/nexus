@@ -383,7 +383,7 @@ async def test_durable_sec_api_projection_outlives_anchor_without_research_autho
             permit_wire = json.loads(
                 _research_wire(envelope, "1", include_sec_notice_permit=True).body
             )["data"]["durable_disclosure"]
-            assert permit_wire["notice_permit"] == {"expires_at": None}
+            assert permit_wire["notice_permit"] == {"active": False, "expires_at": None}
             assert "notice" not in permit_wire["events"][0]
             assert "research_status" not in opted_in_wire["data"]["durable_disclosure"]["events"][0]
             assert research_wire["research_status"] == "no_receipt"

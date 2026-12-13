@@ -132,6 +132,7 @@ async def claim_notice(
     legacy_trigger_id: UUID | None,
     now: datetime,
     observation: tuple[SecDiscoveryCheck, BarkSecObservationEnable] | None = None,
+    delivery_deadline: tuple[UUID, datetime] | None = None,
 ) -> bool:
     now = require_utc(now)
     rule, active = await _rule_state(session, account_id, instrument_id, now)
@@ -185,7 +186,12 @@ async def claim_notice(
     if observation is not None:
         check, enable = observation
         if legacy_trigger_id is not None or not await stage_observation_notice(
-            session, discovery=event, check=check, enable=enable, outbox_id=outbox_id
+            session,
+            discovery=event,
+            check=check,
+            enable=enable,
+            outbox_id=outbox_id,
+            delivery_deadline=delivery_deadline,
         ):
             return False
     row = SecNotificationClaim(

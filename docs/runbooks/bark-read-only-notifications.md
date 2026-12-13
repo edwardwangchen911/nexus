@@ -223,8 +223,9 @@ claim 提交但外发前退出可能零次发送，这是保守终态；不为�
   用 `nexus-engine-bark-sec --config <worker.json> identity` 只读取得接收端与消费者摘要。
 - 操作员配置使用 `role` 为 `operator`，保存其数据库连接、`account_id`、已授权的 `rule_ids`、
   `recipient_digest` 和 `consumer_digest`。操作员文件不挂入消费者容器。
-- `nexus-engine-bark-sec --config <operator.json> issue` 接收 `--operation-id`、`--rule-id`、
-  `--expires-at`（带时区）和逐项登记的 `--cover-hold`。`status --permit-id` 只读核对原许可；
+- `nexus-engine-bark-sec --config <operator.json> issue` 接收 `--operation-id`、`--rule-id` 和逐项登记的 `--cover-hold`。
+  0156 起，限时许可用带时区的 `--expires-at`，已授权的持续许可用 `--until-revoked`，必须二选一。
+  持续许可无需每日续签。原有限时许可保留原到期时间。`status --permit-id` 只读核对原许可。
   `revoke --permit-id --operation-id` 登记撤销。提交结果未知时按原编号只读核对。
   如果正在传输，撤销会返回 `BARK_SEC_SEND_FENCE_BUSY`，表示尚未撤销。
 - 使用 `infra/compose.bark-sec.yaml` 的 `bark-sec-notifications` 专用消费者。用
@@ -235,12 +236,18 @@ claim 提交但外发前退出可能零次发送，这是保守终态；不为�
 原投递回执和每公告最多一次的保护照旧。状态不明、过期许可及真正暂停状态继续拒发。
 先撤销并读回确认，再停专用消费者。0145 有许可记录时保留数据库及原审计，使用已验证的兼容版本回退。
 
+### 单条公告的发送截止
+
+0156 将订阅期限和单条通知截止分开保存。首次发现时冻结当时已发布的 XNYS 日历及该场次收盘时间。限时许可取到期与收盘的较早者。缺少合格场次时保留检查记录，不能发送该条通知。领取和最终发送都要求数据库时间严格早于截止。续订、跨日和发送租约均不能延长截止时间。原撤销、禁发与宿主保护仍然有效。
+
+先在隔离数据库验证宿主、API、专用发送器和管理入口，再同步切换兼容版本。旧绑定按原期限读回，不回填。未写入持续许可和新截止绑定时可退至 0155。任一事实存在时数据库拒绝降级，保留兼容版本及原审计记录。
+
 ### 只读宿主的新公告
 
 对同一规则、设备和专用消费者的原许可，经明确授权可以在 0149 增加只读宿主的通知资格。
 先完成宿主、消费者和页面兼容切换，再使用原操作员配置及原许可编号执行
 `enable-observations --permit-id <ID> --effective-at <UTC>`。生效时间至少在数据库当前时间
-30 秒之后且严格早于原许可到期。用 `observation-status --permit-id <ID>` 在生效前读回；
+30 秒之后，限时许可还须严格早于到期时刻。用 `observation-status --permit-id <ID>` 在生效前读回；
 提交未知时沿原编号查询。原许可撤销或到期同时终止这项资格。
 
 只有合法只读宿主在生效后首次发现、且 SEC 受理也晚于生效的新公告，才能沿原公告标识入队一次。
