@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import RiskAuditPage, { RiskAuditPanel } from "../../../app/(protected)/risk-audit/page";
@@ -103,6 +103,61 @@ describe("risk-audit page", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "结果状态" }), { target: { value: "recovered" } });
     expect(screen.queryByText(/任务失败（job\.failed）/)).not.toBeInTheDocument();
     expect(window.location.search).toContain("status=recovered");
+  });
+
+  it("keeps paging available for an empty local result and blocks broader export until cleared", async () => {
+    const reads: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/api/v1/readiness") return Response.json({ data: readiness("ready"), meta });
+      reads.push(path);
+      const base = auditPage();
+      return Response.json({ data: path.includes("cursor=more")
+        ? { ...base, items: [{ ...base.items[0], event_seq: 8, action: "job.manual_retry.queued", outcome: { status: "queued" } }] }
+        : { ...base, next_cursor: "more" }, meta });
+    }));
+
+    render(<RiskAuditPage />);
+    await screen.findByRole("table");
+    fireEvent.change(screen.getByRole("combobox", { name: "结果状态" }), { target: { value: "recovered" } });
+    expect(screen.getByText(/已加载 1 条，匹配 0 条/)).toHaveTextContent("仍有未加载事件");
+    const download = screen.getByRole("button", { name: /导出 31/ });
+    expect(download).toBeDisabled();
+    expect(download).toHaveAccessibleDescription(/请先清除结果筛选/);
+    fireEvent.click(download);
+    expect(reads).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "加载更多事件" }));
+    expect(await screen.findByRole("table")).toHaveTextContent("job.manual_retry.queued");
+    expect(screen.getByText(/已加载 2 条，匹配 1 条/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "加载更多事件" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "清除结果筛选" }));
+    expect(screen.getByRole("table")).toHaveTextContent("job.failed");
+    expect(download).toBeEnabled();
+    expect(window.location.search).not.toContain("status=");
+    expect(reads).toHaveLength(2);
+  });
+
+  it("discards delayed page bodies and old recovery controls after the query scope changes", async () => {
+    let resolveMore: ((value: unknown) => void) | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/api/v1/readiness") return Response.json({ data: readiness("ready"), meta });
+      if (path.includes("kind=risk")) return new Response(null, { status: 502 });
+      if (path.includes("cursor=more")) return {
+        ok: true, status: 200, json: () => new Promise((resolve) => { resolveMore = resolve; }),
+      };
+      return Response.json({ data: { ...auditPage(), next_cursor: "more" }, meta });
+    }));
+    render(<RiskAuditPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "加载更多事件" }));
+    await waitFor(() => expect(resolveMore).toBeTypeOf("function"));
+    fireEvent.change(screen.getByRole("combobox", { name: "事件类型" }), { target: { value: "risk" } });
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(await screen.findByText(/无法读取脱敏审计事实/)).toBeVisible();
+    await act(async () => { resolveMore?.({ data: { ...auditPage(), items: [] } }); });
+    expect(screen.queryByRole("button", { name: "重试 每日数据与研究流程" })).not.toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "事件类型" })).toHaveValue("risk");
+    expect(screen.getByRole("button", { name: /导出 31/ })).toBeDisabled();
   });
 
   it("confirms one manual-safe retry with the authoritative version and rereads facts", async () => {

@@ -36,6 +36,8 @@ type RiskAuditPanelProps = {
   fromDate: string;
   toDate: string;
   loadingMore: boolean;
+  exporting?: boolean;
+  retainFilters?: boolean;
   notice: Notice;
   onRefresh: () => void;
   onFilters: (filters: Filters) => void;
@@ -64,6 +66,7 @@ export default function RiskAuditPage(): React.ReactElement {
   const [state, setState] = useState<DataStateKind>("loading");
   const [readiness, setReadiness] = useState<Readiness | null>(null);
   const [data, setData] = useState<RiskAuditData | null>(null);
+  const [exporting, setExporting] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
@@ -83,6 +86,7 @@ export default function RiskAuditPage(): React.ReactElement {
   const refresh = useCallback(async (): Promise<boolean> => {
     const version = loadVersion.current + 1;
     loadVersion.current = version;
+    setLoadingMore(false);
     setNotice(null);
     if (!dataRef.current) setState("loading");
     try {
@@ -112,6 +116,7 @@ export default function RiskAuditPage(): React.ReactElement {
         return false;
       }
       const auditPayload = await auditResponse.json() as { data?: unknown };
+      if (version !== loadVersion.current) return false;
       const nextData = validAuditPage(auditPayload.data);
       if (!nextData) throw new Error("risk-audit page invalid");
       dataRef.current = nextData;
@@ -121,6 +126,7 @@ export default function RiskAuditPage(): React.ReactElement {
       let nextReadiness: Readiness | null = null;
       if (readinessResponse.status === 200 || readinessResponse.status === 503) {
         const readinessPayload = await readinessResponse.json() as { data?: unknown };
+        if (version !== loadVersion.current) return false;
         nextReadiness = validReadiness(readinessPayload.data);
       }
       if (!nextReadiness) {
@@ -157,6 +163,14 @@ export default function RiskAuditPage(): React.ReactElement {
 
   function changeFilters(next: Filters): void {
     const sanitized = sanitizeFilters(next);
+    if (filters.kind !== sanitized.kind || filters.from !== sanitized.from || filters.to !== sanitized.to) {
+      // Never attach an old cursor or recovery action to the newly selected scope.
+      loadVersion.current += 1;
+      clearFacts();
+      setState("loading");
+      setLoadingMore(false);
+      setNotice(null);
+    }
     setFilters(sanitized);
     replaceLocationFilters(sanitized);
   }
@@ -174,6 +188,7 @@ export default function RiskAuditPage(): React.ReactElement {
       if ([401, 403].includes(response.status)) { clearFacts(); setState("forbidden"); return; }
       if (!response.ok) throw new Error("risk-audit page failed");
       const payload = await response.json() as { data?: unknown };
+      if (version !== loadVersion.current || current !== dataRef.current) return;
       const page = validAuditPage(payload.data);
       if (!page || current.items.length + page.items.length > MAX_EVENTS) throw new Error("risk-audit page invalid");
       const sequences = new Set(current.items.map((event) => event.event_seq));
@@ -184,9 +199,10 @@ export default function RiskAuditPage(): React.ReactElement {
       setData(next);
       if (page.next_cursor) cursorHistory.current.add(page.next_cursor);
     } catch {
+      if (version !== loadVersion.current) return;
       setNotice({ kind: "error", text: "无法加载更多审计事件；已保留当前有界列表。" });
     } finally {
-      setLoadingMore(false);
+      if (version === loadVersion.current) setLoadingMore(false);
     }
   }
 
@@ -277,6 +293,9 @@ export default function RiskAuditPage(): React.ReactElement {
   }
 
   async function exportAudit(): Promise<void> {
+    if (exporting || filters.status || !dataRef.current || !validDateRange(filters.from, filters.to)) return;
+    const version = loadVersion.current;
+    setExporting(true);
     setNotice(null);
     try {
       const response = await fetch(exportPath(filters), { signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
@@ -284,7 +303,13 @@ export default function RiskAuditPage(): React.ReactElement {
         || response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/x-ndjson") {
         throw new Error("audit export invalid");
       }
-      const blob = await response.blob();
+      const body = await response.blob();
+      // Fetch normally decodes Content-Encoding, but a test proxy can return gzip bytes intact.
+      const signature = new Uint8Array(await body.slice(0, 2).arrayBuffer());
+      const blob = signature[0] === 0x1f && signature[1] === 0x8b
+        ? body
+        : await new Response(body.stream().pipeThrough(new CompressionStream("gzip"))).blob();
+      if (version !== loadVersion.current || !dataRef.current) return;
       const href = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = href;
@@ -293,7 +318,9 @@ export default function RiskAuditPage(): React.ReactElement {
       URL.revokeObjectURL(href);
       setNotice({ kind: "success", text: "脱敏审计导出已生成。" });
     } catch {
-      setNotice({ kind: "error", text: "无法生成脱敏审计导出；未下载任何文件。" });
+      if (version === loadVersion.current) setNotice({ kind: "error", text: "无法生成脱敏审计导出，未下载任何文件。" });
+    } finally {
+      setExporting(false);
     }
   }
 
@@ -307,6 +334,8 @@ export default function RiskAuditPage(): React.ReactElement {
       fromDate={filters.from}
       toDate={filters.to}
       loadingMore={loadingMore}
+      exporting={exporting}
+      retainFilters={filters !== initialFilters}
       notice={notice}
       onRefresh={() => void refresh()}
       onFilters={changeFilters}
@@ -324,9 +353,11 @@ export default function RiskAuditPage(): React.ReactElement {
   </>;
 }
 
-export function RiskAuditPanel({ state, readiness, data, kindFilter, statusFilter, fromDate, toDate, loadingMore, notice, onRefresh, onFilters, onLoadMore, onRetry, onAcknowledge, onExport }: RiskAuditPanelProps): React.ReactElement {
+export function RiskAuditPanel({ state, readiness, data, kindFilter, statusFilter, fromDate, toDate, loadingMore, exporting = false, retainFilters = false, notice, onRefresh, onFilters, onLoadMore, onRetry, onAcknowledge, onExport }: RiskAuditPanelProps): React.ReactElement {
   const hasFacts = data !== null && ["ready", "partial", "stale"].includes(state);
   const filteredEvents = data ? data.items.filter((event) => matchesOutcome(event, statusFilter)) : [];
+  const rangeValid = validDateRange(fromDate, toDate);
+  const atLimit = Boolean(data?.next_cursor && data.items.length >= MAX_EVENTS);
   const recoveryEnabled = state === "ready" && readiness?.status === "ready";
   const filters: Filters = { kind: kindFilter, status: statusFilter, from: fromDate, to: toDate };
   return <section className="page-stack risk-audit-page" aria-label="风险与审计控制台" data-state={state}>
@@ -350,24 +381,41 @@ export function RiskAuditPanel({ state, readiness, data, kindFilter, statusFilte
       {state !== "ready" ? <p className="risk-audit-warning"><AlertTriangle aria-hidden="true" size={18} />{stateDetail(state)} 恢复写动作已关闭。</p> : null}
       <ReadinessBand readiness={readiness} />
       <AuditSummary data={data} recoveryEnabled={recoveryEnabled} onRetry={onRetry} onAcknowledge={onAcknowledge} />
+    </>}
+    {state !== "forbidden" && (state !== "loading" || retainFilters) ? (
       <section className="risk-audit-ledger" aria-labelledby="risk-audit-ledger-title">
         <header>
           <div><p className="eyebrow">仅追加 · 已脱敏</p><h2 id="risk-audit-ledger-title">脱敏审计事件</h2><p>仅展示允许公开的审计摘要；原始记录保存在本机。</p></div>
-          <button className="button button--quiet" type="button" onClick={onExport} disabled={!validDateRange(fromDate, toDate)}>
-            <Download aria-hidden="true" size={17} />导出 31 天内 NDJSON.gz
+          <button className="button button--quiet" type="button" onClick={onExport}
+            aria-describedby="audit-export-scope" disabled={!hasFacts || exporting || !rangeValid || Boolean(statusFilter)}>
+            <Download aria-hidden="true" size={17} />{exporting ? "正在生成导出" : "导出 31 天内 NDJSON.gz"}
           </button>
         </header>
-        <p>日期筛选按 UTC 自然日；下方事件时间显示为北京时间。</p>
+        <p id="audit-export-scope">
+          导出包括所选 UTC 日期与事件类型下的全部结果，包含未加载事件。列表时间为北京时间。
+          {!rangeValid ? "导出日期范围不能超过 31 天。" : null}
+          {statusFilter ? "如需导出，请先清除结果筛选。" : null}
+        </p>
         <div className="risk-audit-filters" aria-label="审计事件筛选">
-          <label>事件类型<select aria-label="事件类型" value={kindFilter} onChange={(event) => onFilters({ ...filters, kind: event.target.value as AuditKind })}>{auditKinds.map(([value, label]) => <option key={value || "all"} value={value}>{label}</option>)}</select></label>
-          <label>结果状态<select aria-label="结果状态" value={statusFilter} onChange={(event) => onFilters({ ...filters, status: event.target.value as OutcomeFilter })}>{outcomeFilters.map(([value, label]) => <option key={value || "all"} value={value}>{label}</option>)}</select></label>
-          <label>开始日期<input aria-label="开始日期" type="date" value={fromDate} max={toDate} onChange={(event) => onFilters({ ...filters, from: event.target.value })} /></label>
-          <label>结束日期<input aria-label="结束日期" type="date" value={toDate} min={fromDate} onChange={(event) => onFilters({ ...filters, to: event.target.value })} /></label>
+          <label>事件类型<select aria-label="事件类型" disabled={exporting} value={kindFilter} onChange={(event) => onFilters({ ...filters, kind: event.target.value as AuditKind })}>{auditKinds.map(([value, label]) => <option key={value || "all"} value={value}>{label}</option>)}</select></label>
+          <label>结果状态（仅已加载）<select aria-label="结果状态" aria-describedby={hasFacts ? "audit-matches" : undefined} disabled={exporting} value={statusFilter} onChange={(event) => onFilters({ ...filters, status: event.target.value as OutcomeFilter })}>{outcomeFilters.map(([value, label]) => <option key={value || "all"} value={value}>{label}</option>)}</select></label>
+          <label>开始日期<input aria-label="开始日期" type="date" disabled={exporting} value={fromDate} max={toDate} onChange={(event) => onFilters({ ...filters, from: event.target.value })} /></label>
+          <label>结束日期<input aria-label="结束日期" type="date" disabled={exporting} value={toDate} min={fromDate} onChange={(event) => onFilters({ ...filters, to: event.target.value })} /></label>
         </div>
-        {filteredEvents.length === 0 ? <p className="risk-audit-empty">当前筛选下没有脱敏事件。</p> : <AuditTable events={filteredEvents} />}
-        {data.next_cursor ? <button className="button button--quiet risk-audit-more" type="button" onClick={onLoadMore} disabled={loadingMore}>{loadingMore ? "正在加载" : "加载更多事件"}</button> : null}
+        {statusFilter ? <button className="button button--quiet risk-audit-more" type="button" disabled={exporting}
+          onClick={() => onFilters({ ...filters, status: "" })}>清除结果筛选</button> : null}
+        {hasFacts ? <>
+          <p id="audit-matches" aria-live="polite">
+            已加载 {data.items.length} 条，匹配 {filteredEvents.length} 条。
+            {atLimit ? `已达 ${MAX_EVENTS} 条上限，请缩小日期范围或选择事件类型。`
+              : data.next_cursor ? "仍有未加载事件，可继续加载后筛选。" : null}
+          </p>
+          {filteredEvents.length > 0 ? <AuditTable events={filteredEvents} />
+            : <p className="risk-audit-empty">已加载的事件中没有匹配项。</p>}
+          {data.next_cursor && !atLimit ? <button className="button button--quiet risk-audit-more" type="button" onClick={onLoadMore} disabled={loadingMore}>{loadingMore ? "正在加载" : "加载更多事件"}</button> : null}
+        </> : null}
       </section>
-    </>}
+    ) : null}
   </section>;
 }
 
