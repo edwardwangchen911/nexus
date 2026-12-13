@@ -493,7 +493,9 @@ async def require_manual_request_history(
         if request.id == excluding_request_id:
             continue
         view = await read_manual_request(session, request)
-        if request.contract_version in {3, 4} and view.status == "unknown":
+        if request.contract_version == 5 or (
+            request.contract_version in {3, 4} and view.status == "unknown"
+        ):
             from nexus.paper.independent_unknown_acceptance import independent_unknown_accepted
 
             if await independent_unknown_accepted(session, request, now=now):
@@ -523,7 +525,7 @@ async def require_manual_request_history(
 async def _require_stopped_manual_monitor_execution(
     session: AsyncSession, row: ManualPaperRequest, view: ManualRequestView, *, now: datetime
 ) -> None:
-    """Execution proof only for verified SEC-only recovery; never paid acceptance."""
+    """Verify original execution facts. A receipt and authorization are checked separately."""
     from nexus.agents.research_stages.proof import read_terminal_proof
     from nexus.agents.research_stages.routes import _selected_route_row
     from nexus.paper.research_request import require_research_jobs_settled
@@ -1222,9 +1224,12 @@ async def _legacy_require_cycle_jobs_settled(
         raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
     for candidate_run in runs:
         if isinstance(candidate_run, AgentPortfolioSynthesisRunRecord):
+            from nexus.paper.synthesis_prepared_disposition import prepared_synthesis_disposed
             from nexus.paper.synthesis_usage_acceptance import synthesis_usage_accepted
 
-            if await synthesis_usage_accepted(
+            if await prepared_synthesis_disposed(
+                session, cycle_id=cycle_id, run_id=candidate_run.id, now=now
+            ) or await synthesis_usage_accepted(
                 session, cycle_id=cycle_id, run_id=candidate_run.id, now=now
             ):
                 if not allow_accepted_synthesis:
@@ -1587,14 +1592,14 @@ async def require_no_running_manual_request(
             if recovery is None or recovery.disposition != "cancelled_before_call":
                 raise ValueError("MANUAL_PREPARATION_RECOVERY_BLOCKED")
         # A pending click yields to the scheduled entry; started/unknown work never does.
-        if view.status == "unknown":
-            if row.contract_version in {3, 4}:
-                from nexus.paper.independent_unknown_acceptance import independent_unknown_accepted
+        if row.contract_version == 5 or (
+            view.status == "unknown" and row.contract_version in {3, 4}
+        ):
+            from nexus.paper.independent_unknown_acceptance import independent_unknown_accepted
 
-                if await independent_unknown_accepted(
-                    session, row, now=await _database_now(session)
-                ):
-                    continue
+            if await independent_unknown_accepted(session, row, now=await _database_now(session)):
+                continue
+        if view.status == "unknown":
             from nexus.paper.manual_preparation_close import preparation_closed
 
             if await preparation_closed(session, row, now=await _database_now(session)):

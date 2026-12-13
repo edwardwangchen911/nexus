@@ -7,7 +7,8 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import or_, select, text
+from sqlalchemy import String, cast, or_, select, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,6 +31,7 @@ from nexus.settings import EngineSettings
 ACTION = "paper.independent_unknown.accepted"
 SCHEMA = "independent_unknown_accept_v1"
 SINGLE_SOL_SCHEMA = "single_sol_unknown_accept_v1"
+SHARED_SINGLE_SOL_SCHEMA = "budgeted_sol_unknown_accept_v1"
 ACTOR = "local-user:independent-unknown-acceptance"
 
 
@@ -62,7 +64,9 @@ async def _audits(session: AsyncSession, request_id: UUID) -> list[AuditEvent]:
         .where(
             or_(
                 AuditEvent.action == ACTION,
-                AuditEvent.schema_version.in_((SCHEMA, SINGLE_SOL_SCHEMA, ZERO_STAGE_SCHEMA)),
+                AuditEvent.schema_version.in_(
+                    (SCHEMA, SINGLE_SOL_SCHEMA, SHARED_SINGLE_SOL_SCHEMA, ZERO_STAGE_SCHEMA)
+                ),
                 AuditEvent.actor_id == ACTOR,
             )
         )
@@ -110,12 +114,15 @@ async def _validate(
             raise ValueError(BLOCKED) from None
         raise
     schema = audit.schema_version
-    if schema not in {SCHEMA, SINGLE_SOL_SCHEMA, ZERO_STAGE_SCHEMA} or (
-        (schema == SINGLE_SOL_SCHEMA) != (row.contract_version == 4)
+    shared = schema == SHARED_SINGLE_SOL_SCHEMA
+    if (
+        schema not in {SCHEMA, SINGLE_SOL_SCHEMA, SHARED_SINGLE_SOL_SCHEMA, ZERO_STAGE_SCHEMA}
+        or ((schema == SINGLE_SOL_SCHEMA) != (row.contract_version == 4))
+        or shared != (row.contract_version == 5)
     ):
         raise ValueError(BLOCKED)
     proof = await independent_unknown_proof(
-        session, row=row, now=now, zero_stage=schema == ZERO_STAGE_SCHEMA
+        session, row=row, now=now, zero_stage=schema == ZERO_STAGE_SCHEMA, shared_receipt=shared
     )
     probe_independent_proof_step("audit_chain")
     digest = job_input_hash(proof)
@@ -201,6 +208,53 @@ async def require_single_sol_successor_history(
         await require_current_capacity(session, row, now)
 
 
+async def require_shared_single_sol_send_history(
+    session: AsyncSession, *, account_id: UUID, now: datetime
+) -> None:
+    """Revalidate v5 dispositions at transport, retaining original scope locks."""
+    canonical = cast(AuditEvent.canonical_event, JSONB)
+    rows = (
+        await session.execute(
+            select(AuditEvent, ManualPaperRequest)
+            .outerjoin(
+                ManualPaperRequest,
+                or_(
+                    AuditEvent.payload["request_id"].astext == ManualPaperRequest.id.cast(String),
+                    canonical["payload"]["request_id"].astext == ManualPaperRequest.id.cast(String),
+                ),
+            )
+            .where(
+                or_(
+                    AuditEvent.schema_version == SHARED_SINGLE_SOL_SCHEMA,
+                    canonical["schema_version"].astext == SHARED_SINGLE_SOL_SCHEMA,
+                    ManualPaperRequest.contract_version == 5,
+                ),
+                or_(
+                    AuditEvent.action == ACTION,
+                    AuditEvent.actor_id == ACTOR,
+                    AuditEvent.schema_version == SHARED_SINGLE_SOL_SCHEMA,
+                    canonical["schema_version"].astext == SHARED_SINGLE_SOL_SCHEMA,
+                ),
+                or_(
+                    AuditEvent.payload["account_id"].astext == str(account_id),
+                    canonical["payload"]["account_id"].astext == str(account_id),
+                    ManualPaperRequest.account_id == account_id,
+                ),
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    for event, row in rows:
+        if (
+            row is None
+            or row.contract_version != 5
+            or row.account_id != account_id
+            or event.payload.get("account_id") != str(account_id)
+            or not await independent_unknown_accepted(session, row, now=now)
+        ):
+            raise ValueError(BLOCKED)
+
+
 async def require_independent_execution_open(session: AsyncSession, *, request_id: UUID) -> None:
     """Any original acceptance tombstone forbids replay, even after proof invalidation."""
     if await session.scalar(text("SHOW transaction_isolation")) != "read committed":
@@ -255,6 +309,9 @@ async def inspect_or_accept_independent_unknown(
         return IndependentAcceptanceCheck(
             request_id=request_id, checked_at=now, proof_hash=digest, status="already_acknowledged"
         )
+    if row.contract_version == 5:
+        # Only original approved receipts can be revalidated. Never mint a v5 exception.
+        raise ValueError(BLOCKED)
     if row.contract_version == 4 and accept:
         # The compatibility image may read an existing disposition but cannot
         # create a new one, even when the source proof and consent match.

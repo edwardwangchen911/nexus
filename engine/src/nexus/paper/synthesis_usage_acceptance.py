@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -141,7 +141,9 @@ async def _audits(session: AsyncSession, run_id: UUID) -> list[AuditEvent]:
 
 async def require_synthesis_not_accepted(session: AsyncSession, run_id: UUID) -> None:
     # A damaged disposition still cannot resurrect the original execution identity.
-    if await _audits(session, run_id):
+    from nexus.paper.synthesis_prepared_disposition import _records
+
+    if await _audits(session, run_id) or await _records(session, run_id):
         raise ValueError(BLOCKED)
 
 
@@ -152,6 +154,7 @@ async def _collect_proof(
     run_id: UUID,
     now: datetime,
     monitor_exit_at: datetime | None = None,
+    monitor_source_started: datetime | None = None,
 ) -> dict[str, object]:
     from nexus.agents.persistence import load_actionable_research_output
     from nexus.paper.historical_assessment import source_for_cycle
@@ -351,6 +354,7 @@ async def _collect_proof(
         raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
     if observed_research != research_ids:
         raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
+    monitor_execution_proof = None
     # Query the entire associated sets, not just IDs recorded by the original audit.
     for identity in sorted(research_ids | {run_id}, key=str):
         jobs = list(
@@ -403,8 +407,36 @@ async def _collect_proof(
         if synthesis and model.platform_profile is not None:
             from nexus.agents.platform_portfolio import native_unknown_receipts
 
-            receipts = await native_unknown_receipts(session, job, attempt, now)
             if monitor_exit_at is not None:
+                from nexus.paper.synthesis_prepared_hold import (
+                    native_actor_events,
+                    require_closed_prepared_orphan,
+                )
+
+                observed = await native_actor_events(session, job)
+            else:
+                observed = []
+            if len(observed) == 1 and observed[0].action == "portfolio.responses.prepared":
+                assert monitor_exit_at is not None
+                if monitor_source_started is None:
+                    raise ValueError(BLOCKED)
+                monitor_execution_proof = await require_closed_prepared_orphan(
+                    session,
+                    job=job,
+                    attempt=attempt,
+                    lease=lease,
+                    run=run,
+                    model=model,
+                    prompt=prompt,
+                    receipts=observed,
+                    source_started=monitor_source_started,
+                    exited_at=monitor_exit_at,
+                    now=now,
+                )
+                receipts = observed
+            else:
+                receipts = await native_unknown_receipts(session, job, attempt, now)
+            if monitor_exit_at is not None and monitor_execution_proof is None:
                 await _require_closed_native_timeout(
                     session, job, receipts, exited_at=monitor_exit_at
                 )
@@ -420,8 +452,21 @@ async def _collect_proof(
         "run_id": str(run_id),
         "usage": "unknown",
         "budget_preserved": True,
-        "disposition": "scheduling_hold_accepted_without_usage_settlement",
-        "fact_hash": job_input_hash({"rows": [_row_hash(row) for row in rows]}),
+        "disposition": (
+            "monitor_only_without_usage_settlement"
+            if monitor_execution_proof is not None
+            else "scheduling_hold_accepted_without_usage_settlement"
+        ),
+        "fact_hash": job_input_hash(
+            {
+                "rows": [_row_hash(row) for row in rows],
+                **(
+                    {"monitor_execution": monitor_execution_proof}
+                    if monitor_execution_proof
+                    else {}
+                ),
+            }
+        ),
     }
 
 
@@ -514,10 +559,22 @@ async def _require_canonical_audit_event(session: AsyncSession, event: AuditEven
 
 
 @dataclass(frozen=True)
+class MonitorSynthesisEvidence:
+    """Ephemeral result of this invocation, never a persisted or reusable permit."""
+
+    account_id: UUID
+    proof_at: datetime
+    fact_hash: str
+    once_hash: str
+    prepared_only: bool
+
+
+@dataclass(frozen=True)
 class MonitorSynthesisHold:
     cycle_id: UUID
     run_id: UUID
     fact_hash: str
+    evidence: MonitorSynthesisEvidence | None = field(default=None, compare=False, repr=False)
 
     def payload(self) -> dict[str, str]:
         return {
@@ -534,6 +591,7 @@ async def inspect_monitor_synthesis_hold(
     source_started: datetime,
     exited_at: datetime,
     now: datetime,
+    historical_prepared: bool = False,
 ) -> MonitorSynthesisHold | None:
     """Prove a stopped scheduled attempt for monitoring; grant no scheduling disposition."""
     rows = (
@@ -563,14 +621,42 @@ async def inspect_monitor_synthesis_hold(
         raise ValueError(BLOCKED)
     cycle, run = unaccepted[0]
     claim = await _require_original_scheduled_claim(session, cycle, until=exited_at)
+    from nexus.agents.paper_context import verified_paper_context_scope
+    from nexus.market.current_identity import identity_parse_scope
+    from nexus.paper.manual_request import account_history_evidence_scope
+
     try:
-        proof = await _collect_proof(
-            session, cycle_id=cycle.id, run_id=run.id, now=now, monitor_exit_at=exited_at
-        )
+        with (
+            identity_parse_scope(reuse_active=True, reuse_cover_parses=True),
+            account_history_evidence_scope(session),
+        ):
+            async with verified_paper_context_scope(
+                session, reuse_native_semantics=True, reuse_active=True
+            ):
+                proof = await _collect_proof(
+                    session,
+                    cycle_id=cycle.id,
+                    run_id=run.id,
+                    now=now,
+                    monitor_exit_at=exited_at,
+                    # Only the archived disposition reader can inspect a prepared orphan.
+                    # Live recovery and paid acceptance retain their original requirements.
+                    monitor_source_started=source_started if historical_prepared else None,
+                )
     except ValueError:
         raise ValueError(BLOCKED) from None
+    once_hash = _row_hash(claim)
     return MonitorSynthesisHold(
-        cycle.id, run.id, job_input_hash({"facts": proof["fact_hash"], "once": _row_hash(claim)})
+        cycle.id,
+        run.id,
+        job_input_hash({"facts": proof["fact_hash"], "once": once_hash}),
+        MonitorSynthesisEvidence(
+            UUID(cast(str, proof["account_id"])),
+            now,
+            cast(str, proof["fact_hash"]),
+            once_hash,
+            proof["disposition"] == "monitor_only_without_usage_settlement",
+        ),
     )
 
 
@@ -1447,6 +1533,10 @@ async def accept_failed_synthesis_usage(
     await lock_portfolio_account(session, account_id)
     cycle = await session.get(AgentPaperCycleRecord, cycle_id)
     if cycle is None or cycle.account_id != account_id:
+        raise ValueError(BLOCKED)
+    from nexus.paper.synthesis_prepared_disposition import _records
+
+    if await _records(session, run_id):
         raise ValueError(BLOCKED)
     if await synthesis_usage_accepted(session, cycle_id=cycle_id, run_id=run_id, now=now):
         return SynthesisUsageReceipt(

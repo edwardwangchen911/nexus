@@ -161,3 +161,38 @@ async def test_native_request_checks_research_permission_again_at_headers(monkey
         await request.extensions["trace"]("http11.send_request_headers.started", {})
     headers.assert_awaited_once_with(session, account, native_research=True)
     await fence.release()
+
+
+@pytest.mark.asyncio
+async def test_native_headers_reject_invalidated_v5_acceptance(monkeypatch, session):
+    from datetime import UTC, datetime
+
+    from nexus.monitoring import original_occupancy
+    from nexus.paper import (
+        host_probe_state,
+        independent_unknown_acceptance,
+        synthesis_prepared_disposition,
+    )
+
+    session.scalar.return_value = datetime.now(UTC)
+    monkeypatch.setattr(host_probe_state, "_host_send_fence", AsyncMock())
+    monkeypatch.setattr(host_probe_state, "latest_probe_state", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        synthesis_prepared_disposition, "require_prepared_dispositions_for_send", AsyncMock()
+    )
+    history = AsyncMock(side_effect=[None, ValueError("INDEPENDENT_UNKNOWN_ACCEPTANCE_BLOCKED")])
+    monkeypatch.setattr(
+        independent_unknown_acceptance, "require_shared_single_sol_send_history", history
+    )
+    monkeypatch.setattr(
+        original_occupancy, "require_for_account_send", AsyncMock(return_value=True)
+    )
+    fence = permission.SecRequestFence(
+        lambda: session, None, account_id=UUID(int=2), native_research=True
+    )
+    request = SimpleNamespace(extensions={})
+    await fence.acquire(request)
+    with pytest.raises(host_probe_state.HostSendBlocked):
+        await request.extensions["trace"]("http2.send_request_headers.started", {})
+    assert history.await_count == 2
+    await fence.release()

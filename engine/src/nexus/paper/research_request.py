@@ -682,9 +682,9 @@ async def require_research_jobs_settled(
     # It never changes financial facts or authorizes unrelated/substituted members.
     # The proof builder uses allow_unknown_usage=True to validate native closure
     # without recursively consulting the historical disposition.
-    if (
-        not allow_unknown_usage
-        and row.contract_version in {3, 4}
+    if not allow_unknown_usage and (
+        row.contract_version == 5
+        or row.contract_version in {3, 4}
         and any(not member.usage_known for member in view.members)
     ):
         from nexus.paper.independent_unknown_acceptance import independent_unknown_accepted
