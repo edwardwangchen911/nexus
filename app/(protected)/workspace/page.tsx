@@ -37,11 +37,12 @@ export default function WorkspacePage(): React.ReactElement {
   return <EconomicContextBoundary view="workspace"><DefaultWorkspacePage /></EconomicContextBoundary>;
 }
 
+type ReadState = WorkbenchPageState | "snapshot_stale";
 type ActivityCheck = "unchecked" | "checking" | "failed" | "checked";
 type ReadKind = "overview" | "verify";
 
 function DefaultWorkspacePage(): React.ReactElement {
-  const [state, setState] = useState<WorkbenchPageState>("loading");
+  const [state, setState] = useState<ReadState>("loading");
   const [payload, setPayload] = useState<WorkbenchPayload | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [activityCheck, setActivityCheck] = useState<ActivityCheck>("unchecked");
@@ -169,9 +170,9 @@ function ActivityCheckBar({ stage, restriction, disabled, onVerify }: {
 }
 
 export function WorkbenchPanel({
-  state, payload, refreshing, onRefresh, activityCheck, cardVersion, onVerify, onInvalidate, onForbidden,
+  state: readState, payload, refreshing, onRefresh, activityCheck, cardVersion, onVerify, onInvalidate, onForbidden,
 }: {
-  state: WorkbenchPageState;
+  state: ReadState;
   payload: WorkbenchPayload | null;
   refreshing: boolean;
   activityCheck?: ActivityCheck;
@@ -181,7 +182,12 @@ export function WorkbenchPanel({
   cardVersion?: object;
   onRefresh: () => void;
 }): React.ReactElement {
-  const copy = stateCopy[state];
+  // An old account snapshot can arrive in a successful, current response.
+  // A failed refresh of that same payload must still show the request failure.
+  const state = readState === "snapshot_stale" ? "stale" : readState;
+  const copy = readState === "snapshot_stale"
+    ? { label: "账户快照已过期", title: "账户快照已过期", detail: "本次读取成功，账户估值仍来自上次快照。" }
+    : stateCopy[state];
   const checked = activityCheck === "checked" && !refreshing;
   const restriction = checked && payload ? startRestriction(payload.data) : null;
   const label = refreshing ? "正在刷新" : activityCheck === "failed" ? "概览可用，活动核验失败"
@@ -221,12 +227,12 @@ export function WorkbenchPanel({
   );
 }
 
-function deriveState(workbench: WorkbenchPayload["data"]): WorkbenchPageState {
+function deriveState(workbench: WorkbenchPayload["data"]): ReadState {
   const activity = "activity" in workbench ? workbench.activity : undefined;
   if (activity != null && (!validActivity(activity) || activity.read_status === "partial")) return "partial";
   const hasActivity = validActivity(activity) && activity.scopes.some((scope) => scope.selection !== "none" || (scope.today_registered ?? 0) > 0 || (scope.today_started ?? 0) > 0);
   if (!hasActivity && !workbench.latest_cycle && !workbench.account && workbench.active_orders.length === 0 && workbench.attention.length === 0) return "empty";
-  if (workbench.account?.data_state === "STALE") return "stale";
+  if (workbench.account?.data_state === "STALE") return "snapshot_stale";
   if (workbench.account?.data_state === "PARTIAL") return "partial";
   return "ready";
 }

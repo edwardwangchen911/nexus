@@ -281,6 +281,28 @@ describe("decision-first trading workbench", () => {
     expect(screen.getByRole("status", { name: "工作台状态" })).toHaveTextContent("显示上次数据");
   });
 
+  it("distinguishes a stale saved account from a failed refresh and clears both on recovery", async () => {
+    const { workbenchRead } = stubWorkbenchAndSummary();
+    const snapshot = readyPayload();
+    snapshot.data.account!.data_state = "STALE";
+    workbenchRead.mockResolvedValueOnce(Response.json(snapshot))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    render(<WorkspacePage />);
+    const announcement = () => screen.getByRole("status", { name: "工作台状态" });
+    const refresh = () => fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
+    expect(await screen.findByText("账户快照已过期")).toBeVisible();
+    expect(announcement()).toHaveTextContent("本次读取成功，账户估值仍来自上次快照。");
+    expect(announcement()).not.toHaveTextContent("请核对服务状态");
+    expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", "stale");
+    refresh();
+    await waitFor(() => expect(announcement()).toHaveTextContent("显示上次数据"));
+    expect(announcement()).not.toHaveTextContent("本次读取成功");
+    refresh();
+    await waitFor(() => expect(announcement()).toHaveTextContent("概览已就绪"));
+    expect(announcement()).not.toHaveTextContent("已过期");
+    expect(workbenchRead).toHaveBeenCalledTimes(3);
+  });
+
   it("replaces the target and plan only after the workbench refresh succeeds", async () => {
     const { workbenchRead, summaryRead } = stubWorkbenchAndSummary();
     const main = Promise.withResolvers<Response>();
