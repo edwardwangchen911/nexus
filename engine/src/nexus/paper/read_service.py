@@ -161,7 +161,7 @@ from nexus.persistence.models.paper import (
 )
 from nexus.persistence.models.portfolio import Account, Portfolio
 from nexus.persistence.models.runtime import Job
-from nexus.workbench.cycle_display_rows import display_rows
+from nexus.workbench.cycle_display_rows import display_members, display_rows
 
 _MAX_POSITIONS = 500
 _MAX_ATTRIBUTIONS = 500
@@ -2241,27 +2241,31 @@ class PaperReadService:
                     "The Agent research jobs are incomplete.",
                     status_code=409,
                 )
-            runs = tuple(
-                await self._session.scalars(
-                    select(AgentResearchRunRecord).where(
-                        AgentResearchRunRecord.id.in_(run_ids),
-                        AgentResearchRunRecord.created_at <= self._request_time,
+            members = display_members(self._session, cycle, self._request_time, run_ids)
+            if members is not None:
+                runs, jobs = members
+            else:
+                runs = tuple(
+                    await self._session.scalars(
+                        select(AgentResearchRunRecord).where(
+                            AgentResearchRunRecord.id.in_(run_ids),
+                            AgentResearchRunRecord.created_at <= self._request_time,
+                        )
                     )
                 )
-            )
-            jobs = tuple(
-                await self._session.scalars(
-                    select(Job).where(
-                        Job.job_type.in_(
-                            (JobType.AGENT_RESEARCH.value, JobType.AGENT_PAPER_RESEARCH.value)
-                        ),
-                        Job.payload["run_id"]
-                        .as_string()
-                        .in_(tuple(str(value) for value in run_ids)),
-                        Job.created_at <= self._request_time,
+                jobs = tuple(
+                    await self._session.scalars(
+                        select(Job).where(
+                            Job.job_type.in_(
+                                (JobType.AGENT_RESEARCH.value, JobType.AGENT_PAPER_RESEARCH.value)
+                            ),
+                            Job.payload["run_id"]
+                            .as_string()
+                            .in_(tuple(str(value) for value in run_ids)),
+                            Job.created_at <= self._request_time,
+                        )
                     )
                 )
-            )
             jobs_by_run: dict[UUID, list[Job]] = {}
             for job in jobs:
                 try:

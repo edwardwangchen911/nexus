@@ -17,10 +17,13 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.orm.util import object_state
 
 from nexus.agents.paper_context import current_daily_sec_parses
+from nexus.jobs.models import JobType
+from nexus.persistence.models.agents import AgentResearchRunRecord as Run
 from nexus.persistence.models.paper import AgentPaperCycleEventRecord as Event
 from nexus.persistence.models.paper import AgentPaperCycleRecord as Cycle
 from nexus.persistence.models.paper import AgentPaperMarketWindowRecord as Window
 from nexus.persistence.models.paper import StrategyDecisionRecord as Decision
+from nexus.persistence.models.runtime import Job
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +41,7 @@ class _Scan:
     account_id: UUID
     read_at: datetime
     rows: dict[UUID, _Detail]
+    members: dict[UUID, tuple[Run, tuple[Job, ...]]]
 
 
 _scan: ContextVar[_Scan | None] = ContextVar("workbench_cycle_displays", default=None)
@@ -63,6 +67,70 @@ def display_rows(
             scan.rows.pop(cycle_id, None)
             return None
     return rows
+
+
+async def _visible_members(
+    session: AsyncSession, rows: dict[UUID, _Detail], read_at: datetime
+) -> dict[UUID, tuple[Run, tuple[Job, ...]]]:
+    ids: set[UUID] = set()
+    for detail in rows.values():
+        if detail.prepared is None:
+            continue
+        raw = detail.prepared.fact_ids.get("research_run_ids")
+        if isinstance(raw, list) and 1 <= len(raw) <= 5:
+            try:
+                ids.update(UUID(value) for value in raw if isinstance(value, str))
+            except ValueError:
+                # The detail reader still rejects malformed manifests.
+                continue
+    if len(ids) < 2:
+        return {}
+    runs = await session.scalars(select(Run).where(Run.id.in_(ids), Run.created_at <= read_at))
+    by_id = {run.id: run for run in runs}
+    jobs: dict[UUID, list[Job]] = {rid: [] for rid in ids}
+    # Preserve duplicate jobs for the reader. Overflow takes the unbounded
+    # per-detail path, never a truncated batch.
+    found = tuple(
+        await session.scalars(
+            select(Job)
+            .where(
+                Job.job_type.in_(
+                    (JobType.AGENT_RESEARCH.value, JobType.AGENT_PAPER_RESEARCH.value)
+                ),
+                Job.payload["run_id"].as_string().in_(tuple(str(rid) for rid in ids)),
+                Job.created_at <= read_at,
+            )
+            .limit(len(ids) + 1)
+        )
+    )
+    if len(found) > len(ids):
+        return {}
+    for job in found:
+        jobs[UUID(str(job.payload["run_id"]))].append(job)
+    return {key: (run, tuple(jobs[key])) for key, run in by_id.items()}
+
+
+def display_members(
+    session: AsyncSession, cycle: Cycle, read_at: datetime, run_ids: tuple[UUID, ...]
+) -> tuple[tuple[Run, ...], tuple[Job, ...]] | None:
+    scan = _scan.get()
+    if scan is None or display_rows(session, cycle.account_id, cycle.id, read_at) is None:
+        return None
+    runs = []
+    jobs = []
+    for rid in run_ids:
+        member = scan.members.get(rid)
+        if member is None:
+            return None
+        run, matches = member
+        for obj in (run, *matches):
+            state = object_state(obj)
+            if not state.persistent or state.session is not session.sync_session or state.unloaded:
+                scan.members.pop(rid, None)
+                return None
+        runs.append(run)
+        jobs.extend(matches)
+    return tuple(runs), tuple(jobs)
 
 
 @asynccontextmanager
@@ -132,9 +200,11 @@ async def cycle_display_rows(
         cycle.id: _Detail(cycle, event, job, decision, windows)
         for cycle, event, job, decision, windows in result
     }
-    token = _scan.set(_Scan(owner, account_id, read_at, rows))
+    members = await _visible_members(session, rows, read_at)
+    token = _scan.set(_Scan(owner, account_id, read_at, rows, members))
     try:
         yield
     finally:
         _scan.reset(token)
         rows.clear()
+        members.clear()

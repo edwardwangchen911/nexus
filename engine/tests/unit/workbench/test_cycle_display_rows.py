@@ -168,3 +168,28 @@ async def test_prepared_members_and_visible_market_windows_are_still_checked(mon
             with pytest.raises(NexusError):
                 await paper.agent_cycle_detail(second.id)
             session.scalars.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_display_batches_visible_job_inputs_and_invalidates_expired_rows(monkeypatch):
+    from nexus.persistence.models.agents import AgentResearchRunRecord as Run
+    from nexus.persistence.models.runtime import Job
+    from nexus.workbench.cycle_display_rows import display_members
+
+    async with _scan(monkeypatch) as (session, paper, account, ids, rows):
+        runs = [_persist(session, Run, id=uuid4()) for _ in rows]
+        job = _persist(session, Job, id=uuid4(), payload={"run_id": str(runs[0].id)})
+        for n, (cycle, event, *_) in enumerate(rows):
+            event.fact_ids["research_run_ids"] = [str(runs[n].id)]
+            rows[n] = cycle, event, event, None, False
+        session.scalars = AsyncMock(side_effect=[runs, [job]])
+        async with cycle_display_rows(session, account, ids, NOW):
+            assert session.scalars.await_count == 2
+            for call in session.scalars.await_args_list:
+                assert "created_at <=" in str(call.args[0])
+            rid = (runs[0].id,)
+            assert display_members(session, rows[0][0], NOW, rid) == ((runs[0],), (job,))
+            assert display_members(session, rows[1][0], NOW, (runs[1].id,)) == ((runs[1],), ())
+            assert display_members(session, rows[0][0], NOW, (uuid4(),)) is None
+            session.expire(job)
+            assert display_members(session, rows[0][0], NOW, rid) is None
