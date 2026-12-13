@@ -562,7 +562,7 @@ async def verified_paper_context_scope(
     reuse_native_semantics: bool = False,
     reuse_active: bool = False,
     batch_cycle_members: bool = False,
-    reuse_daily_sec_parses: bool = False,
+    reuse_daily_sec_parses: bool | None = None,
 ) -> AsyncIterator[None]:
     """Keep proofs in one read-only snapshot. Reusing a scope inherits its batching mode."""
     transaction = session.sync_session.get_transaction()
@@ -575,6 +575,15 @@ async def verified_paper_context_scope(
         yield
         return
     current = _verified_context_read.get()
+    # An explicitly nested historical proof can inherit the enclosing
+    # workbench's syntax scope. A copied task or a different store cannot.
+    if reuse_daily_sec_parses is None:
+        reuse_daily_sec_parses = (
+            reuse_active
+            and current is not None
+            and current.reuse_native_semantics is reuse_native_semantics
+            and can_reuse_batch_registrations(session)
+        )
     if (
         reuse_active
         and current is not None
@@ -673,13 +682,15 @@ def can_batch_cycle_members(session: AsyncSession) -> bool:
     return scope is not None and scope.batch_cycle_members
 
 
-def can_reuse_batch_registrations(session: AsyncSession) -> bool:
-    # Daily syntax and immutable archive registrations have the same task,
-    # session, store and read-only transaction lifetime in the workbench.
+def current_daily_sec_parses(session: AsyncSession) -> DailySecParses | None:
+    """Identify the exact owner, including the task and evidence store."""
     scope = _active_context_read(session)
-    return (
-        scope is not None and scope.daily_sec_parses is not None and scope.daily_sec_parses.usable()
-    )
+    parses = scope.daily_sec_parses if scope is not None else None
+    return parses if parses is not None and parses.usable() else None
+
+
+def can_reuse_batch_registrations(session: AsyncSession) -> bool:
+    return current_daily_sec_parses(session) is not None
 
 
 def _native_semantics_read_slot(

@@ -295,5 +295,63 @@ async def test_formal_failure_seal_keeps_unknown_usage_and_unlocks_only_settled_
                     now=seal_now + timedelta(days=2),
                     read_only=True,
                 )
+
+                from uuid import uuid4
+
+                from nexus.agents.paper_context import verified_paper_context_scope
+                from nexus.paper.history_seal import _prefetched, history_seal_rows
+                from sqlalchemy import event
+
+                async def valid():
+                    return await legacy_research_sealed(
+                        read_session,
+                        cycle_id=result.cycle_id,
+                        run_id=run_id,
+                        now=seal_now + timedelta(days=2),
+                        read_only=True,
+                    )
+
+                ids = {run_id, uuid4()}
+                async with verified_paper_context_scope(read_session, reuse_daily_sec_parses=True):
+                    async with history_seal_rows(read_session, ids):
+                        batch = _prefetched(read_session, run_id, True)
+                        assert batch is not None and await valid()
+                        assert _prefetched(read_session, run_id, False) is None
+                        async with verified_paper_context_scope(
+                            read_session, reuse_daily_sec_parses=True
+                        ):
+                            assert _prefetched(read_session, run_id, True) is None
+                        assert _prefetched(read_session, run_id, True) is batch
+                        read_session.expunge(batch.job)
+                        assert _prefetched(read_session, run_id, True) is None
+                        assert await valid()
+                    assert _prefetched(read_session, run_id, True) is None
+
+                    async with history_seal_rows(read_session, ids):
+                        batch = _prefetched(read_session, run_id, True)
+                        assert batch is not None
+                        read_session.expire(batch.job, ["status"])
+                        assert _prefetched(read_session, run_id, True) is None
+                        assert await valid()
+
+                    # Duplicate joined rows, including an overflow, must force the
+                    # independent lookups even if another requested run is absent.
+                    def duplicate(state):
+                        columns = getattr(state.statement, "column_descriptions", ())
+                        if len(columns) == 7 and columns[1]["entity"] is AuditEvent:
+                            frozen = state.invoke_statement().freeze()
+                            assert len(frozen.data) == 1
+                            return frozen.with_new_rows([tuple(frozen.data[0])] * copies)()
+
+                    event.listen(
+                        read_session.sync_session, "do_orm_execute", duplicate, retval=True
+                    )
+                    try:
+                        for copies in (2, 3):
+                            async with history_seal_rows(read_session, ids):
+                                assert _prefetched(read_session, run_id, True) is None
+                                assert await valid()
+                    finally:
+                        event.remove(read_session.sync_session, "do_orm_execute", duplicate)
     finally:
         await engine.dispose()

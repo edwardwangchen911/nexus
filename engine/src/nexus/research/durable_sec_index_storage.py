@@ -168,6 +168,44 @@ async def persist_durable_index_archive(
     return row, True
 
 
+def _capture_syntax(session: AsyncSession, row: DataSnapshot) -> DurableIndexCapture:
+    """Reuse only a frozen parse of the exact canonical JSON in this reader."""
+    from nexus.agents.paper_context import current_daily_sec_parses
+
+    scope = current_daily_sec_parses(session)
+    body = None
+    if scope is not None and type(row.payload) is dict:
+        try:
+            body = json.dumps(
+                row.payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode()
+        except (RecursionError, TypeError, ValueError):
+            # The original validation decides how to handle non-JSON input.
+            pass
+        if body is not None and (parsed := scope.captures.get(body)) is not None:
+            # The index has an after-validator comparing received_at with
+            # the wall clock. Re-run it even when the original bytes match.
+            type(parsed.index).model_validate(parsed.index)
+            if sha256(body).hexdigest() != row.revision:
+                raise ValueError("SEC_INDEX_CAPTURE_INVALID")
+            return parsed
+    capture = DurableIndexCapture.model_validate(row.payload)
+    canonical = capture.canonical()
+    if sha256(canonical).hexdigest() != row.revision:
+        raise ValueError("SEC_INDEX_CAPTURE_INVALID")
+    # Frozen models, tuples and scalar values throughout. Never retain any
+    # registrations, evidence receipts, original comparisons or eligibility.
+    if (
+        scope is not None
+        and body == canonical
+        and len(canonical) <= 512 * 1024
+        and len(scope.captures) < 24
+        and scope.usable()
+    ):
+        scope.captures[canonical] = capture
+    return capture
+
+
 async def read_durable_index_capture(
     session: AsyncSession,
     store: ExhibitStore,
@@ -186,9 +224,7 @@ async def read_durable_index_capture(
         or max(row.created_at, row.observed_at, row.available_at, row.received_at) > as_of
     ):
         raise ValueError("SEC_INDEX_CAPTURE_UNAVAILABLE")
-    capture = DurableIndexCapture.model_validate(row.payload)
-    if sha256(capture.canonical()).hexdigest() != row.revision:
-        raise ValueError("SEC_INDEX_CAPTURE_INVALID")
+    capture = _capture_syntax(session, row)
     originals = []
     baseline_observed_too_late = False
     artifact_values = await read_archive_registrations(
