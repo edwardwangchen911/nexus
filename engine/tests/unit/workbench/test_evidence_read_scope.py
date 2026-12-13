@@ -253,7 +253,19 @@ async def test_read_error_is_closed_sanitized_and_never_retried(configured):
         assert failure.value.__cause__ is None and failure.value.__suppress_context__
         assert evidence_manifest(session) is None
         assert not await verify_evidence_manifest(session, manifest)
-    assert len(source.calls) == 2
+        # A later mode can fall back to ordinary evidence reads. The failed
+        # version stays unavailable for this whole request, even if recovered.
+        source.fail = None
+        with evidence_read_scope(session):
+            store = session.info["sec_exhibit_store"]
+            with pytest.raises(ValueError, match="^WORKBENCH_ACTIVITY_UNVERIFIED$"):
+                await store.read_raw("raw/a", uri=_uri("raw/a"))
+            assert len(source.calls) == 2
+            assert await store.read_raw("raw/a", uri=_uri("raw/a", "v2")) == b"original"
+    with evidence_read_scope(session):
+        store = session.info["sec_exhibit_store"]
+        assert await store.read_raw("raw/a", uri=_uri("raw/a")) == b"original"
+    assert len(source.calls) == 4
 
 
 @pytest.mark.asyncio

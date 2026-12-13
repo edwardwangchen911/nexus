@@ -46,6 +46,7 @@ async def verify_readview(database_url, factory, monkeypatch, pointer, child_id,
     before = await facts()
     from nexus.paper.read_service import PaperReadService
     from nexus.workbench.activity_read import _scope
+    from nexus.workbench.history_delta import HistoryRead
 
     async with factory() as session:
         scope = await _scope(
@@ -55,6 +56,7 @@ async def verify_readview(database_url, factory, monkeypatch, pointer, child_id,
             "research_and_monitor",
             now,
             now.date(),
+            HistoryRead(),
         )
         assert scope.status == "completed" and scope.portfolio_status == "not_applicable"
         assert len(scope.candidates) == 3
