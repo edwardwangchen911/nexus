@@ -89,21 +89,31 @@ def _stamp(table: str) -> str:
         raise ValueError("WORKBENCH_HISTORY_TABLE")
     where = _EXIT_CUTOFF if table == "worker_heartbeats" else ""
     fields = _BOUNDARIES.get(table, ())
-    extra = "".join(f", {field}" for field in fields)
 
     def boundary(param: str) -> str:
         if not fields:
             return "NULL::timestamptz"
-        parts = ", ".join(f"min({f}) FILTER (WHERE {f} > :{param})" for f in fields)
+        parts = ", ".join(f"CASE WHEN {f} > :{param} THEN {f} END" for f in fields)
         return f"least({parts})"
 
     return f"""
-        SELECT '{table}' AS name, count(*) AS total,
+        SELECT tableoid AS relation, ctid AS pos, xmin AS tx,
+               {boundary("at")} AS next_read, {boundary("clock")} AS next_clock
+        FROM ONLY public."{table}"{where}
+    """
+
+
+def _versions_query(tables: list[str]) -> str:
+    # Apply one global limit before aggregation. Never grant each branch an
+    # independent full scan budget, and never compare a truncated witness.
+    return f"""
+        SELECT relation, count(*) AS total,
                sha256(convert_to(string_agg(pos::text||'/'||tx::text,',' ORDER BY pos),
                                  'UTF8')) AS digest,
-               {boundary("at")} AS next_read, {boundary("clock")} AS next_clock
-        FROM (SELECT ctid AS pos, xmin AS tx{extra} FROM ONLY public."{table}"{where}
+               min(next_read) AS next_read, min(next_clock) AS next_clock
+        FROM ({" UNION ALL ".join(map(_stamp, tables))}
               LIMIT {_MAX_ROWS + 1}) AS visible
+        GROUP BY relation ORDER BY relation
     """
 
 
@@ -127,13 +137,13 @@ async def read_versions(session: AsyncSession, now: datetime) -> Versions | None
         or clock < now
     ):
         return None
-    query = text(" UNION ALL ".join(map(_stamp, tables)))
+    query = text(_versions_query(tables))
     rows = (await session.execute(query, {"at": now, "clock": clock})).all()
-    if len(rows) != len(tables) or sum(row.total for row in rows) > _MAX_ROWS:
+    if sum(row.total for row in rows) > _MAX_ROWS:
         return None
     digest = sha256(repr((identity, heads, functions, catalog)).encode())
-    for row in sorted(rows, key=lambda row: row.name):
-        digest.update(repr((row.name, row.total, row.digest)).encode())
+    for row in rows:
+        digest.update(repr((row.relation, row.total, row.digest)).encode())
     return Versions(
         digest.digest(),
         clock,

@@ -21,3 +21,52 @@ def test_read_and_database_time_boundaries_and_wrap():
 def test_relation_names_are_not_sql():
     with pytest.raises(ValueError):
         _stamp('jobs" --')
+
+
+@pytest.mark.asyncio
+async def test_expiry_during_a_warm_projection_discards_only_reused_modes(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from nexus.workbench import activity_read as read
+
+    now = datetime(2026, 1, 2, tzinfo=UTC)
+    delta = SimpleNamespace(
+        released={uuid4()},
+        manual=set(),
+        within_window=AsyncMock(return_value=False),
+        remember=AsyncMock(),
+    )
+    account = SimpleNamespace(id=uuid4())
+    paper = SimpleNamespace(account=AsyncMock(return_value=(account, None)))
+    monkeypatch.setattr(read, "PaperReadService", lambda *_: paper)
+
+    async def scope(session, paper, account_id, mode, at, decision, history):
+        if mode == "research_and_paper":
+            history.delta = delta
+            history.initial = 1
+            history.used.add(mode)
+        return read.WorkbenchActivityScopeResponse(
+            mode=mode,
+            registration_date=at.date(),
+            decision_session=None,
+            today_registered=0,
+            selection="none",
+        )
+
+    monkeypatch.setattr(read, "_scope", scope)
+    value = await read._read_activity(object(), read_at=now, decision_session=None)
+    assert value.read_status == "partial"
+    assert [s.selection for s in value.scopes] == ["unavailable", "none", "none"]
+    assert value.scopes[0].occupancy == "unverified"
+    delta.within_window.assert_awaited_once()
+    delta.remember.assert_not_awaited()
+
+
+def test_row_budget_is_shared_before_aggregation():
+    from nexus.workbench.history_versions import _versions_query
+
+    query = _versions_query(["jobs", "job_leases", "audit_events"])
+    assert query.count("LIMIT") == 1
+    assert query.rindex("UNION ALL") < query.index("LIMIT") < query.index("GROUP BY")

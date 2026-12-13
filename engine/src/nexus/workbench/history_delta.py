@@ -66,6 +66,7 @@ class HistoryDelta:
         clock = await session.scalar(select(func.clock_timestamp()))
         return (
             isinstance(clock, datetime)
+            and self.versions.clock.date() == clock.date()
             and self.versions.clock <= clock
             and (self.versions.next_clock is None or clock < self.versions.next_clock)
             and self.active(session)
@@ -151,6 +152,7 @@ class HistoryRead:
     delta: HistoryDelta | None = None
     started: bool = False
     initial: int = 0
+    used: set[str] = field(default_factory=set)
 
     async def open(
         self, session: AsyncSession, account: UUID, now: datetime
@@ -164,9 +166,13 @@ class HistoryRead:
             return None
         return self.delta
 
-    async def finish(self, session: AsyncSession) -> None:
-        if (
-            self.delta is not None
-            and len(self.delta.released) + len(self.delta.manual) > self.initial
-        ):
+    async def finish(self, session: AsyncSession) -> bool:
+        # A price or cleanup boundary can fall between two modes even when the
+        # snapshot is unchanged. Check after the last use, including warm reads.
+        if self.delta is None:
+            return not self.used
+        if self.used and not await self.delta.within_window(session):
+            return False
+        if len(self.delta.released) + len(self.delta.manual) > self.initial:
             await self.delta.remember(session)
+        return True

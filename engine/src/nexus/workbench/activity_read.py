@@ -187,6 +187,18 @@ async def _read_activity(
 ) -> WorkbenchActivityResponse:
     paper = PaperReadService(session, read_at)
     account, _ = await paper.account()
+
+    def unverified(mode: ManualMode) -> WorkbenchActivityScopeResponse:
+        return WorkbenchActivityScopeResponse(
+            mode=mode,
+            registration_date=read_at.astimezone(_NY).date(),
+            decision_session=decision_session if mode == "research_and_paper" else None,
+            selection="unavailable",
+            occupancy="unverified",
+            reason_code="WORKBENCH_ACTIVITY_UNVERIFIED",
+            portfolio_status="unavailable" if mode == "research_and_paper" else "not_applicable",
+        )
+
     scopes = []
     history = HistoryRead()
     for mode in ("research_and_paper", "research_only", "research_and_monitor"):
@@ -203,20 +215,9 @@ async def _read_activity(
                 )
             )
         except (ValueError, TypeError, NexusError):
-            scopes.append(
-                WorkbenchActivityScopeResponse(
-                    mode=cast(ManualMode, mode),
-                    registration_date=read_at.astimezone(_NY).date(),
-                    decision_session=decision_session if mode == "research_and_paper" else None,
-                    selection="unavailable",
-                    occupancy="unverified",
-                    reason_code="WORKBENCH_ACTIVITY_UNVERIFIED",
-                    portfolio_status="unavailable"
-                    if mode == "research_and_paper"
-                    else "not_applicable",
-                )
-            )
-    await history.finish(session)
+            scopes.append(unverified(cast(ManualMode, mode)))
+    if not await history.finish(session):
+        scopes = [unverified(item.mode) if item.mode in history.used else item for item in scopes]
     return WorkbenchActivityResponse(
         read_at=read_at,
         read_status="partial"
@@ -369,6 +370,7 @@ async def _scope(
         )
         manual = await history.open(session, account_id, now) if historical else None
         if manual is not None and row.id in manual.manual:
+            history.used.add(mode)
             objects.append(ActivityObject(row.id, row.requested_at, False, False))
             views[row.id] = view
             released[row.id] = view.status == "unknown"
@@ -567,6 +569,8 @@ async def _scope(
         }
         delta = await history.open(session, account_id, now) if eligible else None
         reused = delta.released.intersection(eligible) if delta is not None else set()
+        if reused:
+            history.used.add(mode)
         unknown = {
             run.id
             for key, group in groups.items()
