@@ -135,6 +135,33 @@ for (const viewport of [
   });
 }
 
+test("proposal confirmations trap keyboard focus and cancel without writes on a narrow screen", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 480 });
+  await installFixtures(page);
+  await page.route(`**/api/v1/optimization-proposals/${groupId}/shadow`, (route) => route.fulfill({ status: 404 }));
+  await page.route(`**/api/v1/optimization-proposals/${groupId}`, (route) => route.fulfill({ json: { data: eligibleProposalGroup(), meta } }));
+  const writes: string[] = [];
+  page.on("request", (request) => { if (request.method() === "POST") writes.push(request.url()); });
+  await page.goto(`/optimize/${groupId}`);
+  for (const label of ["拒绝方案组", "启动影子验证"]) {
+    const trigger = page.getByRole("button", { name: label, exact: true });
+    await trigger.click();
+    const dialog = page.getByRole("dialog", { name: `确认${label}` });
+    const cancel = dialog.getByRole("button", { name: "取消" });
+    const confirm = dialog.getByRole("button", { name: `确认${label}` });
+    await expect(cancel).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await expect(confirm).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(cancel).toBeFocused();
+    expect(await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+  }
+  expect(writes).toEqual([]);
+});
+
 test("current price purpose blocks a new shadow before any start request", async ({ page }) => {
   const writes: string[] = [];
   page.on("request", (request) => {

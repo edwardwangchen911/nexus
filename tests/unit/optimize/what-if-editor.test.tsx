@@ -1,10 +1,63 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { WhatIfEditor } from "../../../app/components/what-if-editor";
 import { proposalGroup, proposalIds } from "./fixtures";
 
+const evaluation = {
+  proposal_group_id: proposalGroup().proposal_group_id,
+  proposal_id: proposalIds.minimum_change,
+  policy_version: "optimizer_v1",
+  instrument_count: 2,
+  result: {
+    diagnostics: {
+      volatility: { status: "unknown", value: null, unit: "basis_points", reason: "VOLATILITY_REQUIRES_PRICE_HISTORY" },
+    },
+    constraints: { violation_count: { status: "known", value: 0, unit: "count", reason: null } },
+  },
+};
+
 describe("what-if analysis", () => {
+  it.each(["success", "error"])("ignores a late %s after an edit, including an edit back to the original input", async (outcome) => {
+    let finish!: () => void;
+    const first = new Promise((resolve, reject) => {
+      finish = () => outcome === "success" ? resolve(evaluation) : reject(new Error("offline"));
+    });
+    const onEvaluate = vi.fn().mockReturnValueOnce(first).mockResolvedValue(evaluation);
+    render(<WhatIfEditor group={proposalGroup()} proposalId={proposalIds.minimum_change} onEvaluate={onEvaluate} />);
+    const button = screen.getByRole("button", { name: "评估情景" });
+    const input = screen.getAllByRole("textbox")[0] as HTMLInputElement;
+    const original = input.value;
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    fireEvent.change(input, { target: { value: "0.12" } });
+    fireEvent.change(input, { target: { value: original } });
+    await act(async () => { finish(); });
+    expect(screen.queryByText("情景试算结果")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(onEvaluate).toHaveBeenCalledTimes(1);
+    fireEvent.click(button);
+    expect(await screen.findByText("情景试算结果")).toBeVisible();
+  });
+
+  it("keeps a new evaluation pending while an earlier response arrives and rejects a mismatched receipt", async () => {
+    let finishOld!: () => void;
+    let finishNew!: () => void;
+    const onEvaluate = vi.fn()
+      .mockReturnValueOnce(new Promise((resolve) => { finishOld = () => resolve(evaluation); }))
+      .mockReturnValueOnce(new Promise((resolve) => { finishNew = () => resolve({ ...evaluation, proposal_id: proposalIds.hold_current }); }));
+    render(<WhatIfEditor group={proposalGroup()} proposalId={proposalIds.minimum_change} onEvaluate={onEvaluate} />);
+    const button = screen.getByRole("button", { name: "评估情景" });
+    fireEvent.click(button);
+    fireEvent.change(screen.getAllByRole("textbox")[0], { target: { value: "0.12" } });
+    fireEvent.click(button);
+    await act(async () => { finishOld(); });
+    expect(button).toBeDisabled();
+    expect(screen.queryByText("情景试算结果")).not.toBeInTheDocument();
+    await act(async () => { finishNew(); });
+    expect(screen.getByRole("alert")).toHaveTextContent("试算结果与当前方案不一致");
+    expect(screen.queryByText("情景试算结果")).not.toBeInTheDocument();
+  });
   it("uses the trusted display symbol and retains a missing-name fallback", () => {
     const group = proposalGroup();
     Object.assign(group.proposals[1].positions[0], { display_symbol: "AAPL" });
@@ -16,16 +69,7 @@ describe("what-if analysis", () => {
   });
   it("submits Decimal strings for only the selected proposal universe", async () => {
     const group = proposalGroup();
-    const onEvaluate = vi.fn().mockResolvedValue({
-      policy_version: "optimizer_v1",
-      instrument_count: 2,
-      result: {
-        diagnostics: {
-          volatility: { status: "unknown", value: null, unit: "basis_points", reason: "VOLATILITY_REQUIRES_PRICE_HISTORY" },
-        },
-        constraints: { violation_count: { status: "known", value: 0, unit: "count", reason: null } },
-      },
-    });
+    const onEvaluate = vi.fn().mockResolvedValue(evaluation);
     render(<WhatIfEditor group={group} proposalId={proposalIds.minimum_change} onEvaluate={onEvaluate} />);
 
     const weightInputs = screen.getAllByRole("textbox", { name: /目标权重/ });
@@ -45,6 +89,8 @@ describe("what-if analysis", () => {
     });
     expect(screen.getByText(/试算不会保存修改或生成订单/)).toBeVisible();
     expect(screen.getByText(/VOLATILITY_REQUIRES_PRICE_HISTORY/)).toBeVisible();
+    fireEvent.click(screen.getByText("本次试算权重（0–1）"));
+    expect(screen.getByText("0.1400")).toBeVisible();
     expect(screen.queryByText(/下单|交易/)).not.toBeInTheDocument();
   });
 
