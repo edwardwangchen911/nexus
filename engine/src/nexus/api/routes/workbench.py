@@ -54,6 +54,37 @@ async def get_internal_paper_workbench(
     now: datetime = Depends(_utc_now),
     settings: EngineSettings = Depends(get_settings),
 ) -> WorkbenchEnvelope:
+    return await _project(request, response, actor, session, now, settings, include_activity=True)
+
+
+@router.get(
+    "/internal/v1/workbench/overview",
+    operation_id="getInternalPaperWorkbenchOverview",
+    response_model=WorkbenchEnvelope,
+    responses=_ERROR_RESPONSES,
+)
+async def get_internal_paper_workbench_overview(
+    request: Request,
+    response: Response,
+    actor: VerifiedServiceActor = Depends(require_service_actor),
+    session: AsyncSession = Depends(workbench_read_session),
+    now: datetime = Depends(_utc_now),
+    settings: EngineSettings = Depends(get_settings),
+) -> WorkbenchEnvelope:
+    """Current facts only. An absent activity here does not establish an idle account."""
+    return await _project(request, response, actor, session, now, settings, include_activity=False)
+
+
+async def _project(
+    request: Request,
+    response: Response,
+    actor: VerifiedServiceActor,
+    session: AsyncSession,
+    now: datetime,
+    settings: EngineSettings,
+    *,
+    include_activity: bool,
+) -> WorkbenchEnvelope:
     if request.url.query:
         raise NexusError(
             ErrorCode.VALIDATION_ERROR,
@@ -65,7 +96,7 @@ async def get_internal_paper_workbench(
         session,
         now,
         expected_release_revision=settings.release_revision,
-    ).read()
+    ).read(include_activity=include_activity)
     response.headers["Server-Timing"] = f"workbench;dur={(perf_counter() - started) * 1000:.1f}"
     return WorkbenchEnvelope(
         data=data,

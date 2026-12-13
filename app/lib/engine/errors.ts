@@ -369,10 +369,11 @@ function allowedSuccessData(data: unknown, requestUrl?: string, schemaPath?: str
       ? data
       : INVALID_DATA;
   }
-  if (pathname === "/internal/v1/workbench") {
+  if (pathname === "/internal/v1/workbench" || pathname === "/internal/v1/workbench/overview") {
     if (requestMethod?.toUpperCase() !== "GET"
       || !matchesRuntimeSchema(data, workbenchRuntimeSchema)
       || !isPlain(data)
+      || (pathname.endsWith("/overview") && data.activity != null)
       || data.mode !== "internal_paper"
       || data.execution_locked !== true
       || !Array.isArray(data.active_orders)

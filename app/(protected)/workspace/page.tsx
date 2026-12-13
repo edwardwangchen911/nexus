@@ -37,99 +37,152 @@ export default function WorkspacePage(): React.ReactElement {
   return <EconomicContextBoundary view="workspace"><DefaultWorkspacePage /></EconomicContextBoundary>;
 }
 
+type ActivityCheck = "checking" | "failed";
+
 function DefaultWorkspacePage(): React.ReactElement {
   const [state, setState] = useState<WorkbenchPageState>("loading");
   const [payload, setPayload] = useState<WorkbenchPayload | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const payloadRef = useRef<WorkbenchPayload | null>(null);
-  const readVersion = useRef(0);
-
-  const clearFacts = useCallback(() => {
-    payloadRef.current = null;
-    setPayload(null);
-  }, []);
+  const [activityCheck, setActivityCheck] = useState<ActivityCheck | null>(null);
+  const [cardVersion, setCardVersion] = useState<object>();
+  const activeRead = useRef<AbortController | null>(null);
 
   const refresh = useCallback(async (): Promise<void> => {
-    const version = readVersion.current + 1;
-    readVersion.current = version;
-    if (payloadRef.current) setRefreshing(true);
+    if (activeRead.current) return;
+    const controller = new AbortController();
+    activeRead.current = controller;
+    const signal = controller.signal;
+    const clear = (nextState: "forbidden" | "empty") => {
+      setPayload(null);
+      setCardVersion(undefined);
+      setActivityCheck(null);
+      setState(nextState);
+    };
+    if (payload) setRefreshing(true);
     else setState("loading");
+    let overview: WorkbenchPayload | null = null;
     try {
+      // The overview is optional during rolling upgrades. Never retry the full read.
+      if (!payload) {
+        try {
+          const response = await fetch("/api/v1/workbench/overview", {
+            cache: "no-store",
+            signal: AbortSignal.any([signal, AbortSignal.timeout(3_000)]),
+          });
+          if (signal.aborted) return;
+          if (response.status === 401 || response.status === 403) return clear("forbidden");
+          if (response.ok) {
+            const value: unknown = await response.json();
+            if (signal.aborted) return;
+            if (isWorkbenchPayload(value) && value.data.activity == null) {
+              overview = value;
+              setPayload(value);
+              setCardVersion(value);
+              setActivityCheck("checking");
+              setState("partial");
+            }
+          }
+        } catch {
+          if (signal.aborted) return;
+        }
+      }
       const response = await fetch("/api/v1/workbench", {
         cache: "no-store",
-        signal: AbortSignal.timeout(LOAD_TIMEOUT_MS),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(LOAD_TIMEOUT_MS)]),
       });
-      if (version !== readVersion.current) return;
-      if (response.status === 401 || response.status === 403) {
-        clearFacts();
-        setState("forbidden");
-        return;
-      }
-      if (response.status === 404) {
-        clearFacts();
-        setState("empty");
-        return;
-      }
+      if (signal.aborted) return;
+      if (response.status === 401 || response.status === 403) return clear("forbidden");
+      if (response.status === 404) return clear("empty");
       if (!response.ok) {
-        setState(payloadRef.current ? "stale" : response.status === 409 || response.status === 422 ? "partial" : "error");
+        if (overview) setActivityCheck("failed");
+        else if (!activityCheck) setState(payload ? "stale" : response.status === 409 || response.status === 422 ? "partial" : "error");
         return;
       }
       const value: unknown = await response.json();
+      if (signal.aborted) return;
       if (!isWorkbenchPayload(value)) throw new Error("invalid workbench response");
-      payloadRef.current = value;
+      // Replace the entire snapshot. Independent panels read once per user refresh,
+      // unless the account or decision changed between the two reads.
+      if (!overview || overview.data.account?.portfolio_id !== value.data.account?.portfolio_id
+        || overview.data.session.decision_session !== value.data.session.decision_session
+        || overview.data.latest_cycle?.cycle_id !== value.data.latest_cycle?.cycle_id) {
+        setCardVersion(value);
+      }
       setPayload(value);
+      setActivityCheck(null);
       setState(deriveState(value.data));
     } catch {
-      if (version !== readVersion.current) return;
-      setState(payloadRef.current ? "stale" : "error");
+      if (signal.aborted) return;
+      if (overview) setActivityCheck("failed");
+      else if (!activityCheck) setState(payload ? "stale" : "error");
     } finally {
-      if (version === readVersion.current) setRefreshing(false);
+      if (activeRead.current === controller) {
+        activeRead.current = null;
+        setRefreshing(false);
+      }
     }
-  }, [clearFacts]);
+  }, [payload, activityCheck]);
 
+  const initialRead = useRef(refresh);
   useEffect(() => {
-    const timer = globalThis.setTimeout(() => void refresh(), 0);
-    return () => globalThis.clearTimeout(timer);
-  }, [refresh]);
+    const timer = globalThis.setTimeout(() => void initialRead.current(), 0);
+    return () => {
+      globalThis.clearTimeout(timer);
+      activeRead.current?.abort();
+      activeRead.current = null;
+    };
+  }, []);
 
-  return <WorkbenchPanel state={state} payload={payload} refreshing={refreshing} onRefresh={() => void refresh()} />;
+  return <WorkbenchPanel state={state} payload={payload} refreshing={refreshing} activityCheck={activityCheck}
+    cardVersion={cardVersion} onRefresh={() => void refresh()} />;
 }
 
+function ActivityNotice({ stage }: { stage: ActivityCheck }): React.ReactElement {
+  return <section className="workbench-panel workbench-activity" aria-label="本轮运行与研究限制" aria-busy={stage === "checking"}>
+    <header className="workbench-panel__heading"><h2>本轮运行与研究限制</h2></header>
+    <p role="status">{stage === "checking" ? "正在核验本轮活动和研究限制。" : "本轮活动暂时无法核验，请稍后刷新。"}</p>
+  </section>;
+}
+
+
 export function WorkbenchPanel({
-  state, payload, refreshing, onRefresh,
+  state, payload, refreshing, onRefresh, activityCheck, cardVersion,
 }: {
   state: WorkbenchPageState;
   payload: WorkbenchPayload | null;
   refreshing: boolean;
+  activityCheck?: ActivityCheck | null;
+  cardVersion?: object;
   onRefresh: () => void;
 }): React.ReactElement {
   const copy = stateCopy[state];
+  const label = refreshing ? "正在刷新" : activityCheck === "checking" ? "概览已就绪" : activityCheck === "failed" ? "概览可用，活动核验失败" : copy.label;
   return (
     <section className="workbench-page" data-state={state} aria-label="交易工作台页面">
       <header className="workbench-page__heading">
         <div><p className="eyebrow">AGENT PAPER WORKBENCH</p><h1>交易工作台</h1><p>查看 Agent 决策、确定性风控、内部模拟执行与账户结果。</p></div>
-        <button className="button button--quiet" type="button" onClick={onRefresh} disabled={state === "loading" || refreshing} aria-label="刷新工作台">
+        <button className="button button--quiet" type="button" onClick={onRefresh} disabled={state === "loading" || refreshing || activityCheck === "checking"} aria-label="刷新工作台">
           <RefreshCw aria-hidden="true" size={17} />{refreshing ? "正在刷新…" : "刷新"}
         </button>
       </header>
 
       <p className="workbench-announcement" role="status" aria-label="工作台状态" aria-live="polite" aria-atomic="true">
-        <strong>{refreshing ? "正在刷新" : copy.label}</strong><span>{refreshing ? "保留当前事实，等待只读刷新结果。" : copy.detail}</span>
+        <strong>{label}</strong>{!activityCheck && <span>{refreshing ? "保留当前事实，等待只读刷新结果。" : copy.detail}</span>}
       </p>
 
-      {state !== "forbidden" && state !== "loading" && <ManualPaperStart />}
+      {!activityCheck && state !== "forbidden" && state !== "loading" && <ManualPaperStart />}
 
       {payload ? <>
         <ModeStrip workbench={payload.data} />
-        <ActivitySummary activity={"activity" in payload.data ? payload.data.activity : undefined} />
-        <ManagementSummaryCard readVersion={payload} />
+        {activityCheck ? <ActivityNotice stage={activityCheck} /> : <ActivitySummary activity={"activity" in payload.data ? payload.data.activity : undefined} />}
+        <ManagementSummaryCard readVersion={cardVersion ?? payload} />
         <ReadinessSummary workbench={payload.data} />
         <div className="workbench-primary-grid">
           <LatestDecision cycle={payload.data.latest_cycle} orders={payload.data.active_orders} />
           <AttentionList items={payload.data.attention} />
         </div>
         <OrderSummary orders={payload.data.active_orders} latestCycle={payload.data.latest_cycle} />
-        <CurrentCash readVersion={payload} />
+        <CurrentCash readVersion={cardVersion ?? payload} />
         <AccountSummary account={payload.data.account} />
       </> : <DataState state={state} title={copy.title} detail={copy.detail} announce={false} />}
     </section>

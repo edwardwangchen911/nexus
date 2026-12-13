@@ -44,7 +44,9 @@ async function boundedRequest(request: Request, options: NexusBffOptions): Promi
   if (length !== null && (!/^\d+$/.test(length) || Number(length) > MAX_REQUEST_BYTES)) throw new NexusBffError(400, "VALIDATION_ERROR", "Request body is too large.");
   const bytes = await readBounded(request, MAX_REQUEST_BYTES);
   const headers = new Headers(request.headers); headers.delete("content-length");
-  return new Request(request.url, { method: request.method, headers, body: bytes.byteLength && !["GET", "HEAD"].includes(method) ? bytes as unknown as BodyInit : undefined });
+  // Keep the cancellation chain for read-only requests. An accepted write
+  // must not be cancelled just because its browser stopped waiting.
+  return new Request(request.url, { method: request.method, headers, signal: method === "GET" ? request.signal : undefined, body: bytes.byteLength && !["GET", "HEAD"].includes(method) ? bytes as unknown as BodyInit : undefined });
 }
 async function readBounded(request: Request, limit: number): Promise<Uint8Array> {
   if (!request.body) return new Uint8Array(); const reader = request.body.getReader(); const chunks: Uint8Array[] = []; let total = 0;

@@ -358,6 +358,7 @@ async def test_workbench_never_calls_invalid_heartbeat_online(
 @pytest.mark.asyncio
 async def test_readiness_round_trips_persisted_adjacent_cycles_through_read_only_api(
     migrated_database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import httpx
     from helpers.paper_api import app, headers
@@ -395,6 +396,21 @@ async def test_readiness_round_trips_persisted_adjacent_cycles_through_read_only
         base_url="http://testserver",
     ) as client:
         response = await client.get(path, headers=headers("GET", path))
+        summary = path + "/overview"
+        assert (await client.get(summary)).status_code == 401
+        with monkeypatch.context() as patch:
+
+            async def reject_activity(*args, **kwargs):
+                pytest.fail("overview must not load any activity history")
+
+            patch.setattr("nexus.workbench.read_service.read_activity", reject_activity)
+            overview = await client.get(summary, headers=headers("GET", summary))
+        assert overview.status_code == 200
+        assert overview.json()["data"] == {**result.model_dump(mode="json"), "activity": None}
+        assert overview.headers["server-timing"].startswith("workbench;dur=")
+        filtered = summary + "?scope=all"
+        invalid = await client.get(filtered, headers=headers("GET", filtered))
+        assert invalid.status_code == 422
     assert response.status_code == 200
     assert response.headers["server-timing"].startswith("workbench;dur=")
     assert float(response.headers["server-timing"].split("=", 1)[1]) >= 0
