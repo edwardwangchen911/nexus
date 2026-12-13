@@ -1156,7 +1156,7 @@ def _archived_monitor_proof(root, state, attempt, current_boot):
     evidence, observed_digest = _read(_proof_path(root, pointer["attempt_id"]))
     if observed_digest != digest or pointer.get("evidence_sha256") != digest:
         _reject("BINDING_CHANGED")
-    _target(evidence)
+    target = _target(evidence)
     if evidence["version"] not in {6, 7, 8, 9}:
         return None
     capture = evidence["capture"]
@@ -1187,6 +1187,14 @@ def _archived_monitor_proof(root, state, attempt, current_boot):
     # Validate the immutable producer receipt against the original instance.
     # The live management state and archived consumer remain unchanged.
     original_state = {**state, "active_attempt": original, "instance": original_instance}
+    # Only these consumed archives retain their producer schema across upgrades.
+    # Current readiness and all activation checks still use the current schema.
+    if target is None and (producer.get("schema"), state.get("schema")) in (
+        ("0154_sec_daily_filing_transport", "0155_sec_manual_unknown_hold"),
+        ("0154_sec_daily_filing_transport", "0156_bark_standing_permits"),
+        ("0155_sec_manual_unknown_hold", "0156_bark_standing_permits"),
+    ):
+        original_state["schema"] = producer["schema"]
     _validate_original(root, original_state, pointer)
     return evidence, observed_digest
 

@@ -3035,6 +3035,11 @@ export interface components {
         };
         /** DurableSecNoticePermitView */
         DurableSecNoticePermitView: {
+            /**
+             * Active
+             * @default false
+             */
+            active: boolean;
             /** Expires At */
             expires_at: string | null;
         };
@@ -3048,7 +3053,7 @@ export interface components {
             /** Attempted At */
             attempted_at: string | null;
             /** Closeout Reason */
-            closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | ("permit_expired" | "permit_revoked") | null;
+            closeout_reason?: components["schemas"]["NoticeCloseoutReason"] | ("permit_expired" | "permit_revoked" | "notice_expired") | null;
             /**
              * Device Result
              * @default unknown

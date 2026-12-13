@@ -4530,6 +4530,11 @@ export const runtimeContractSchemas = {
   "DurableSecNoticePermitView": {
     "additionalProperties": false,
     "properties": {
+      "active": {
+        "default": false,
+        "title": "Active",
+        "type": "boolean"
+      },
       "expires_at": {
         "anyOf": [
           {
@@ -4544,6 +4549,7 @@ export const runtimeContractSchemas = {
       }
     },
     "required": [
+      "active",
       "expires_at"
     ],
     "title": "DurableSecNoticePermitView",
@@ -4580,7 +4586,8 @@ export const runtimeContractSchemas = {
           {
             "enum": [
               "permit_expired",
-              "permit_revoked"
+              "permit_revoked",
+              "notice_expired"
             ],
             "type": "string"
           },

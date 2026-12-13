@@ -379,6 +379,7 @@ async def _read_notice(
             await session.execute(
                 select(
                     BarkSecNoticePermit.expires_at,
+                    BarkSecNoticeBinding.delivery_expires_at,
                     BarkSecNoticeRevocation.created_at.label("revoked_at"),
                 )
                 .join(
@@ -402,15 +403,33 @@ async def _read_notice(
         permit_revoked = (
             original_permit is not None
             and original_permit.revoked_at is not None
-            and original_permit.revoked_at < original_permit.expires_at
+            and (
+                original_permit.expires_at is None
+                or original_permit.revoked_at < original_permit.expires_at
+            )
         )
-        permit_expired = original_permit is not None and original_permit.expires_at <= now
+        permit_expired = (
+            original_permit is not None
+            and original_permit.expires_at is not None
+            and original_permit.expires_at <= now
+        )
+        notice_expired = (
+            original_permit is not None
+            and original_permit.delivery_expires_at is not None
+            and original_permit.delivery_expires_at <= now
+        )
         return DurableSecNoticeView(
             outbox_id=outbox.id,
             status="queued",
             attempt_count=0,
             closeout_reason=(
-                "permit_revoked" if permit_revoked else "permit_expired" if permit_expired else None
+                "permit_revoked"
+                if permit_revoked
+                else "permit_expired"
+                if permit_expired
+                else "notice_expired"
+                if notice_expired
+                else None
             ),
         )
     if (
@@ -1049,9 +1068,13 @@ async def read_durable_sec_view(
         if include_notice_permit:
             permit = await read_active_permit(session, rule_id=rule.id)
             if permit is None:
-                notice_permit = DurableSecNoticePermitView(expires_at=None)
-            elif permit.created_at <= now < permit.expires_at:
-                notice_permit = DurableSecNoticePermitView(expires_at=permit.expires_at)
+                notice_permit = DurableSecNoticePermitView(active=False, expires_at=None)
+            elif permit.created_at <= now and (
+                permit.expires_at is None or now < permit.expires_at
+            ):
+                notice_permit = DurableSecNoticePermitView(
+                    active=True, expires_at=permit.expires_at
+                )
         return DurableSecView.model_validate(
             {
                 "observed_at": now,

@@ -19,6 +19,49 @@ async function sanitize(disclosure: unknown) {
 }
 
 describe("SEC monitoring closed BFF contract", () => {
+  const discovery = {
+    observed_at: "2026-11-17T03:00:00Z", rule_id: runId, state: "active",
+    effective_at: "2026-11-17T00:00:00Z", forms: ["8-K"], execution_locked: true,
+    latest_check: null, event_count: 0, events: [],
+  };
+  const notice = {
+    outbox_id: requestId, status: "queued", attempt_count: 0, attempted_at: null, finished_at: null,
+    server_result: "unconfirmed", device_result: "unknown", failure_reason: null, closeout_reason: "notice_expired",
+  };
+  const event = {
+    event_key: "sec:0000123456:0000123456-26-000099", form: "8-K", metadata_status: "recorded",
+    accepted_at: "2026-11-17T02:58:00Z", first_seen_at: discovery.observed_at, notice,
+  };
+  it.each([
+    `/internal/v1/research-runs/${runId}`,
+    `/internal/v1/instruments/${instrumentId}/research`,
+  ])("preserves optional, unknown, limited and standing permits on %s", async (path) => {
+    for (const durable_disclosure of [
+      discovery,
+      { ...discovery, notice_permit: null },
+      { ...discovery, notice_permit: { active: false, expires_at: null } },
+      { ...discovery, notice_permit: { active: true, expires_at: "2026-11-19T18:00:00Z" } },
+      { ...discovery, notice_permit: { active: true, expires_at: null }, event_count: 1, events: [event] },
+    ]) {
+      const response = await sanitizeEngineResponse(Response.json(researchEnvelope(researchData({ durable_disclosure }))), undefined, path);
+      expect(response.status).toBe(200);
+      expect((await response.json()).data.durable_disclosure).toEqual(durable_disclosure);
+    }
+  });
+  it.each([
+    { notice_permit: { expires_at: null } },
+    { notice_permit: { active: "true", expires_at: null } },
+    { notice_permit: { active: true } },
+    { notice_permit: { active: true, expires_at: "not-a-date" } },
+    { notice_permit: { active: true, expires_at: null, raw: "must-not-escape" } },
+    { event_count: 1, events: [{ ...event, notice: { ...notice, closeout_reason: "must-not-escape" } }] },
+  ])("rejects malformed SEC permit or notice data %j", async (invalid) => {
+    const data = researchData({ durable_disclosure: { ...discovery, ...invalid } });
+    const response = await sanitizeEngineResponse(Response.json(researchEnvelope(data)), undefined, `/internal/v1/research-runs/${runId}`);
+    expect(response.status).toBe(500);
+    expect(await response.text()).not.toContain("must-not-escape");
+  });
+
   it.each(["events_unresolved", "review_unverified", "replacement_rejected"])("preserves %s through the real sanitizer", async (coverage_reason) => {
     const monitoring = disclosureMonitoring({ coverage_reason, state: "withdrawn", condition: null });
     const response = await sanitize(monitoring);

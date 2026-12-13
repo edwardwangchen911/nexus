@@ -520,6 +520,56 @@ async def require_manual_request_history(
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
 
 
+async def _require_stopped_manual_monitor_execution(
+    session: AsyncSession, row: ManualPaperRequest, view: ManualRequestView, *, now: datetime
+) -> None:
+    """Execution proof only for verified SEC-only recovery; never paid acceptance."""
+    from nexus.agents.research_stages.proof import read_terminal_proof
+    from nexus.agents.research_stages.routes import _selected_route_row
+    from nexus.paper.research_request import require_research_jobs_settled
+
+    invalid = "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"
+    if (
+        row.contract_version not in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}
+        or not isinstance(row.research_profile, dict)
+        or row.research_profile.get("runtime_mode") != "responses"
+        or view.status != "unknown"
+        or view.research is None
+        or not view.research.members
+        or not any(not member.usage_known for member in view.research.members)
+    ):
+        raise ValueError(invalid)
+    # Preserve every known member's ordinary settlement check and the full manifest.
+    await require_research_jobs_settled(
+        session, row=row, view=view.research, now=now, allow_unknown_usage=True
+    )
+    for member in view.research.members:
+        route = await _selected_route_row(session, member.job_id)
+        if route is None or not route.get("platform_binding"):
+            raise ValueError(invalid)
+        proof = await read_terminal_proof(
+            session,
+            run_id=member.run_id,
+            now=now,
+            expected_owner=(row.id, "independent"),
+            expected_job_id=member.job_id,
+        )
+        if (
+            proof is None
+            or proof.known != member.usage_known
+            or proof.budget_settled != member.usage_known
+            or not proof.cleanup_confirmed
+            or proof.empty_authorizations
+            or proof.orphan
+            or await session.scalar(
+                text("SELECT stopped FROM research_stage_scope WHERE id=:scope"),
+                {"scope": row.id},
+            )
+            is not True
+        ):
+            raise ValueError(invalid)
+
+
 def _cycle_research_ids(facts: list[dict[str, object]]) -> set[UUID]:
     run_ids: set[UUID] = set()
     try:

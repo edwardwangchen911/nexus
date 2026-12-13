@@ -19,12 +19,16 @@ describe("durable SEC discovery facts", () => {
     const { rerender } = render(<DurableSecDiscovery discovery={view} />);
     expect(screen.queryByText("SEC 公告推送许可")).toBeNull();
 
-    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { expires_at: null } }} />);
+    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { active: false, expires_at: null } }} />);
     expect(screen.getByText("规则已启用")).toBeVisible();
     expect(screen.getByText("当前无有效许可")).toBeVisible();
 
+    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { active: true, expires_at: null } }} />);
+    expect(screen.getByText("持续有效，直到撤销")).toBeVisible();
+    expect(screen.queryByText("当前无有效许可")).toBeNull();
+
     const expiresAt = "2026-11-17T03:15:00Z";
-    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { expires_at: expiresAt } }} />);
+    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { active: true, expires_at: expiresAt } }} />);
     expect(screen.getByText(/许可有效至/).querySelector("time")).toHaveAttribute("datetime", expiresAt);
 
     rerender(<DurableSecDiscovery discovery={{ ...view, state: "unknown", notice_permit: null }} />);
@@ -126,10 +130,10 @@ describe("durable SEC discovery facts", () => {
     expect(screen.queryByText("SEC 公告推送许可")).not.toBeInTheDocument();
     rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: null }} />);
     expect(screen.getByText("许可状态待核验")).toBeVisible();
-    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { expires_at: null } }} />);
+    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { active: false, expires_at: null } }} />);
     expect(screen.getByText("当前无有效许可")).toBeVisible();
     const expiresAt = "2026-11-17T05:00:00Z";
-    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { expires_at: expiresAt } }} />);
+    rerender(<DurableSecDiscovery discovery={{ ...view, notice_permit: { active: true, expires_at: expiresAt } }} />);
     expect(screen.getByText(/许可有效至/).querySelector("time")).toHaveAttribute("datetime", expiresAt);
   });
 
@@ -340,15 +344,17 @@ describe("durable SEC discovery facts", () => {
   });
 
   it.each([
+    ["notice_expired", "本条通知已到期"],
     ["permit_expired", "发送许可已到期"],
     ["permit_revoked", "发送许可已撤销"],
   ] as const)("shows an unclaimed notice as unsent for %s", (closeout, label) => {
-    render(<DurableSecDiscovery discovery={{ ...view, events: [{ ...view.events[0], notice: {
+    render(<DurableSecDiscovery discovery={{ ...view, notice_permit: { active: closeout === "notice_expired", expires_at: null }, events: [{ ...view.events[0], notice: {
       outbox_id: "00000000-0000-4000-8000-000000000099", status: "queued", attempt_count: 0,
       attempted_at: null, finished_at: null, failure_reason: null,
       server_result: "unconfirmed", device_result: "unknown", closeout_reason: closeout,
     } }] }} />);
     expect(screen.getByText(`${label} · 0 次尝试`)).toBeVisible();
+    if (closeout === "notice_expired") expect(screen.getByText("持续有效，直到撤销")).toBeVisible();
     expect(screen.getByText("未发送")).toBeVisible();
     expect(screen.getByText("无本次投递")).toBeVisible();
     expect(screen.queryByText(/等待领取/)).not.toBeInTheDocument();
