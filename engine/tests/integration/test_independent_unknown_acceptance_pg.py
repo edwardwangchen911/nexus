@@ -592,6 +592,14 @@ async def test_independent_acceptance_preserves_native_facts_and_history_gates(
                 with pending_manifest_reads(reader):
                     assert await read_research_manifest(reader, row) == manifest
                     assert await read_research_manifest(reader, row) == manifest
+            from nexus.agents.paper_context import verified_paper_context_scope
+
+            async with factory.begin() as reader:
+                await reader.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                )
+                async with verified_paper_context_scope(reader, reuse_daily_sec_parses=True):
+                    assert await read_research_manifest(reader, row) == manifest
             assert not await manual_work_pending(host_settings, account_id=row.account_id)
             idle = AgentPaperLoopSnapshot(now=captured["clock"][0], enabled=True)
             inspected = await inspect_manual_queue(

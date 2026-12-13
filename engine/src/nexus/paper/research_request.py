@@ -111,8 +111,8 @@ def pending_manifest_reads(session: AsyncSession) -> Iterator[None]:
         _pending_reader.reset(token)
 
 
-async def _pending_members(
-    session: AsyncSession, manifest_id: UUID
+async def _observed_members(
+    session: AsyncSession, manifest_id: UUID, *, refresh: bool
 ) -> list[tuple[ResearchRequestMember, AgentResearchRunRecord | None, Job | None, object, object]]:
     # Keep missing bindings visible to the same validation below. Only purpose
     # and latest quality are needed from the potentially large JSON documents.
@@ -140,7 +140,7 @@ async def _pending_members(
         .outerjoin(DataSnapshot, DataSnapshot.id == ResearchRequestMember.data_snapshot_id)
         .where(ResearchRequestMember.manifest_id == manifest_id)
         .order_by(ResearchRequestMember.ordinal)
-        .execution_options(populate_existing=True)
+        .execution_options(populate_existing=refresh)
     )
     return [
         (member, run, job, purpose, quality)
@@ -156,9 +156,16 @@ async def read_research_manifest(
     )
     if manifest is None:
         return None
+    from nexus.agents.paper_context import can_reuse_batch_registrations
+
     joined = None
-    if _pending_reader.get() is session and not (session.new or session.dirty or session.deleted):
-        joined = await _pending_members(session, manifest.id)
+    wake = _pending_reader.get() is session
+    # The workbench has one verified snapshot. A READ COMMITTED wake must
+    # refresh bindings at every use, even for an already loaded member.
+    if (wake or can_reuse_batch_registrations(session)) and not (
+        session.new or session.dirty or session.deleted
+    ):
+        joined = await _observed_members(session, manifest.id, refresh=wake)
         members = [item[0] for item in joined]
     else:
         members = list(
