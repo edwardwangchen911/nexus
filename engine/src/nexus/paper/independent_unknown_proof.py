@@ -109,7 +109,9 @@ async def independent_unknown_proof(
 
         if zero_stage:
             raise ValueError(BLOCKED)
-        await _require_stopped_manual_monitor_execution(session, row, view, now=now)
+        await _require_stopped_manual_monitor_execution(
+            session, row, view, now=now, shared_receipt=True
+        )
         disposition["shared_single_sol"] = await _shared_single_sol_history(session, row, view)
     elif zero_stage:
         from nexus.paper.zero_stage_disposition import proof

@@ -523,10 +523,19 @@ async def require_manual_request_history(
 
 
 async def _require_stopped_manual_monitor_execution(
-    session: AsyncSession, row: ManualPaperRequest, view: ManualRequestView, *, now: datetime
+    session: AsyncSession,
+    row: ManualPaperRequest,
+    view: ManualRequestView,
+    *,
+    now: datetime,
+    shared_receipt: bool = False,
 ) -> None:
     """Verify original execution facts. A receipt and authorization are checked separately."""
     from nexus.agents.research_stages.proof import read_terminal_proof
+    from nexus.agents.research_stages.public import (
+        _require_stopped_terminal,
+        _selected_member_settled,
+    )
     from nexus.agents.research_stages.routes import _selected_route_row
     from nexus.paper.research_request import require_research_jobs_settled
 
@@ -541,6 +550,32 @@ async def _require_stopped_manual_monitor_execution(
         or not any(not member.usage_known for member in view.research.members)
     ):
         raise ValueError(invalid)
+    # Only the v5 single-member READ ONLY observation can combine both
+    # predicates on one fresh terminal. Never carry it into another read,
+    # a writable admission, or a mixed/legacy manifest.
+    if (
+        shared_receipt
+        and row.contract_version == 5
+        and len(view.research.members) == 1
+        and await session.scalar(
+            text(
+                "SELECT current_setting('transaction_read_only') = 'on' "
+                "AND current_setting('transaction_isolation') = 'read committed'"
+            )
+        )
+        is True
+    ):
+        if not await _selected_member_settled(
+            session,
+            owner_id=row.id,
+            kind="independent",
+            member=view.research.members[0],
+            now=now,
+            allow_unknown_usage=True,
+            require_stopped_platform=True,
+        ):
+            raise ValueError(invalid)
+        return
     # Preserve every known member's ordinary settlement check and the full manifest.
     await require_research_jobs_settled(
         session, row=row, view=view.research, now=now, allow_unknown_usage=True
@@ -556,20 +591,7 @@ async def _require_stopped_manual_monitor_execution(
             expected_owner=(row.id, "independent"),
             expected_job_id=member.job_id,
         )
-        if (
-            proof is None
-            or proof.known != member.usage_known
-            or proof.budget_settled != member.usage_known
-            or not proof.cleanup_confirmed
-            or proof.empty_authorizations
-            or proof.orphan
-            or await session.scalar(
-                text("SELECT stopped FROM research_stage_scope WHERE id=:scope"),
-                {"scope": row.id},
-            )
-            is not True
-        ):
-            raise ValueError(invalid)
+        await _require_stopped_terminal(session, row.id, member.usage_known, proof)
 
 
 def _cycle_research_ids(facts: list[dict[str, object]]) -> set[UUID]:
