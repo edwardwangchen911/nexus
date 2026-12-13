@@ -293,6 +293,9 @@ async def read_listing_revision(
             != (proof.checked_at,) * 3
         ):
             raise ValueError
+        from nexus.research.artifact_read_scope import prefetch_registrations
+
+        await prefetch_registrations(session, (item.sha256 for item in proof.artifacts))
         contents = []
         for binding in proof.artifacts:
             artifact = await read_artifact(session, binding.sha256)

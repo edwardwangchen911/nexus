@@ -165,20 +165,35 @@ async def _qualify_source(
             )
         ):
             raise ValueError(invalid)
-    jobs = tuple(
-        await session.scalars(
-            select(Job).where(Job.payload["run_id"].astext == str(run.id)).limit(2)
+    from nexus.agents.research_stages.proof_rows import execution_rows
+
+    execution = await execution_rows(session, run.id)
+    jobs = (
+        (execution.job,)
+        if execution is not None
+        else tuple(
+            await session.scalars(
+                select(Job).where(Job.payload["run_id"].astext == str(run.id)).limit(2)
+            )
         )
     )
     if len(jobs) != 1:
         raise ValueError(invalid)
     job = jobs[0]
-    leases = tuple(
-        await session.scalars(select(JobLease).where(JobLease.job_id == job.id).limit(2))
+    leases = (
+        (execution.lease,)
+        if execution is not None
+        else tuple(
+            await session.scalars(select(JobLease).where(JobLease.job_id == job.id).limit(2))
+        )
     )
-    reservation = await session.scalar(
-        select(AgentDailyBudgetReservationRecord).where(
-            AgentDailyBudgetReservationRecord.run_id == run.id
+    reservation = (
+        execution.budget
+        if execution is not None
+        else await session.scalar(
+            select(AgentDailyBudgetReservationRecord).where(
+                AgentDailyBudgetReservationRecord.run_id == run.id
+            )
         )
     )
     if (

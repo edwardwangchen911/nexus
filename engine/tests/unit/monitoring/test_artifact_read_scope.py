@@ -218,3 +218,30 @@ async def test_inactive_state_discards_cached_rows_and_never_fills(inactive):
         target.is_active = True
         await read_artifact(session, "a" * 64)
         assert session.calls == 3
+
+
+@pytest.mark.asyncio
+async def test_prefetched_registration_is_private_to_the_verified_task(monkeypatch):
+    import asyncio
+
+    from nexus.agents import paper_context
+    from nexus.research.artifact_read_scope import prefetch_registrations
+
+    session = Session()
+    batches = []
+
+    async def scalars(query):
+        batches.append(query)
+        return [session.row]
+
+    session.scalars = scalars
+    monkeypatch.setattr(paper_context, "can_reuse_batch_registrations", lambda _: True)
+    with artifact_read_scope(session):
+        await prefetch_registrations(session, ("a" * 64, "b" * 64))
+        assert len(batches) == 1
+        assert (await read_artifact(session, "a" * 64)).sha256 == "a" * 64
+        assert session.calls == 0
+        await asyncio.create_task(read_artifact(session, "a" * 64))
+        assert session.calls == 1
+        await read_artifact(session, "b" * 64)
+        assert session.calls == 2
