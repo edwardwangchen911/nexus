@@ -58,9 +58,18 @@ _KEY = "nexus_immutable_artifact_read_scope"
 
 
 @contextmanager
-def artifact_read_scope(session: AsyncSession, *, max_entries: int = 256) -> Iterator[None]:
+def artifact_read_scope(
+    session: AsyncSession, *, max_entries: int = 256, reuse_active: bool = False
+) -> Iterator[None]:
     if type(max_entries) is not int or not 1 <= max_entries <= 512:
         raise ValueError("ARTIFACT_READ_SCOPE_LIMIT_INVALID")
+    if (
+        reuse_active
+        and (current := _scope_for_read(session)) is not None
+        and current.limit <= max_entries
+    ):
+        yield
+        return
     present, previous = _KEY in session.info, session.info.get(_KEY)
     scope = _Scope(session, max_entries)
     session.info[_KEY] = scope

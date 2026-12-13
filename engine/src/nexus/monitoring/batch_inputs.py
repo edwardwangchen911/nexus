@@ -356,11 +356,15 @@ async def _inputs_with_original_reuse(
     current_eligibility: bool = True,
     classify_expired_capture: bool = False,
 ) -> BatchInputs:
-    # Keep reuse inside one assembly. Each binding, receipt and cutoff is still verified.
+    from nexus.agents.paper_context import can_reuse_batch_registrations
+
+    # Only frozen reads may inherit immutable registrations. Always rebuild
+    # the batch, including source eligibility, original bytes and cutoffs.
+    reuse = not current_eligibility and can_reuse_batch_registrations(session)
     with (
         identity_parse_scope(reuse_active=True),
         evidence_read_scope(session),
-        artifact_read_scope(session),
+        artifact_read_scope(session, reuse_active=reuse),
     ):
         return await _inputs(
             session,
