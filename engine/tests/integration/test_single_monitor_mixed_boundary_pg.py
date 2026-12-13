@@ -35,6 +35,31 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 
+async def _baseline_stages(factory, request_id):
+    # Only query on failure. The fixture shares its database with earlier setup.
+    # Do not include request identifiers, free-form errors or provider payloads.
+    async with factory() as db:
+        rows = await db.execute(
+            text("""
+                SELECT m.ordinal, j.status, e.payload->>'stage',
+                       e.payload->>'failure_phase', e.payload->>'failure_code',
+                       e.payload->>'exception_kind'
+                FROM research_request_manifests AS r
+                JOIN research_request_members AS m ON m.manifest_id = r.id
+                LEFT JOIN jobs AS j ON j.id = m.job_id
+                LEFT JOIN audit_events AS e ON e.action = 'research.stage_failure'
+                    AND e.actor_id = 'research-stage-worker'
+                    AND e.schema_version = 'research_stage_failure_v1'
+                    AND e.payload->>'run_id' = m.run_id::text
+                    AND e.payload->>'job_id' = m.job_id::text
+                WHERE r.request_id = :request
+                ORDER BY m.ordinal, e.event_seq
+            """),
+            {"request": request_id},
+        )
+        return [tuple(row) for row in rows]
+
+
 @pytest.mark.asyncio
 async def test_secondary_only_v6_root_rejects_another_increment(
     migrated_database_url, tmp_path, monkeypatch
@@ -163,7 +188,7 @@ async def test_secondary_only_v6_root_rejects_another_increment(
             assert await dispatch_pure_research_request(
                 settings, request_id=old.request_id, calendar_authority_id=calendar
             )
-            assert len(sent) == 9
+            assert len(sent) == 9, await _baseline_stages(factory, old.request_id)
         # Preserve only the normal isolated original store after restoring the
         # baseline's synthetic usage composition; no further model send here.
         legacy.install_sol_http(monkeypatch, store, model_response=_approved_monitor_response)
