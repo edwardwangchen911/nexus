@@ -3,11 +3,20 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 from nexus.monitoring import host
 
 NOW = datetime(2026, 10, 26, 14, 31, 27, tzinfo=UTC)
+BUCKET = NOW.replace(minute=30, second=0)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(host, "get_running_loop", lambda: SimpleNamespace(time=lambda: now[0]))
+    return now
 
 
 @pytest.mark.asyncio
@@ -119,7 +128,7 @@ async def test_scan_failure_is_safe_and_never_retried_in_same_bucket():
 
 
 @pytest.mark.asyncio
-async def test_total_timeout_cancels_and_collects_only_the_scan(monkeypatch):
+async def test_total_timeout_cancels_and_collects_only_the_scan(monkeypatch, clock):
     started, collected = asyncio.Event(), asyncio.Event()
     deadline = asyncio.timeout(None)
     requested = []
@@ -128,7 +137,7 @@ async def test_total_timeout_cancels_and_collects_only_the_scan(monkeypatch):
         requested.append(seconds)
         return deadline
 
-    monkeypatch.setattr(host, "timeout", controlled_timeout)
+    monkeypatch.setattr(host, "timeout_at", controlled_timeout)
 
     async def scan():
         started.set()
@@ -144,7 +153,7 @@ async def test_total_timeout_cancels_and_collects_only_the_scan(monkeypatch):
     deadline.reschedule(asyncio.get_running_loop().time())
     await collected.wait()
     await monitor.close()
-    assert requested == [8.0]
+    assert requested == [90.0]
     assert monitor.last_diagnostic == "MONITOR_SCAN_TIMEOUT"
     assert not monitor.busy
 
@@ -216,6 +225,8 @@ def test_invalid_timeout_is_rejected(seconds):
 
     with pytest.raises(ValueError, match="^MONITOR_SCAN_TIMEOUT_INVALID$"):
         host.PriceMonitorCoordinator(scan, timeout_seconds=seconds)
+    with pytest.raises(ValueError, match="^MONITOR_OBSERVATION_TIMEOUT_INVALID$"):
+        host.PriceMonitorCoordinator(scan, preparation_timeout_seconds=seconds)
 
 
 @pytest.mark.asyncio
@@ -238,8 +249,9 @@ async def test_delayed_failure_keeps_started_bucket_not_a_skipped_busy_bucket():
 
 
 @pytest.mark.asyncio
-async def test_observation_preparation_has_separate_deadline_and_never_steals_scan_budget(
+async def test_late_preparation_and_scan_have_distinct_deadlines(
     monkeypatch,
+    clock,
 ):
     prepared, release, scanned = asyncio.Event(), asyncio.Event(), asyncio.Event()
     deadlines = []
@@ -249,7 +261,7 @@ async def test_observation_preparation_has_separate_deadline_and_never_steals_sc
         deadlines.append(seconds)
         return asyncio.timeout(None)
 
-    monkeypatch.setattr(host, "timeout", deadline)
+    monkeypatch.setattr(host, "timeout_at", deadline)
 
     async def prepare(bucket):
         buckets.append(bucket)
@@ -266,13 +278,13 @@ async def test_observation_preparation_has_separate_deadline_and_never_steals_sc
     monitor = host.PriceMonitorCoordinator(scan, prepare=prepare)
     assert monitor.kick(NOW)
     await prepared.wait()
-    assert deadlines == [240.0] and not scanned.is_set()
+    assert deadlines == [213.0] and not scanned.is_set()
     assert not monitor.kick(NOW + timedelta(minutes=1))
     assert not monitor.kick(NOW + timedelta(minutes=5))
     release.set()
     await scanned.wait()
     await monitor.close()
-    assert deadlines == [240.0, 8.0]
+    assert deadlines == [213.0, 90.0]
     assert buckets == [NOW.replace(minute=NOW.minute // 5 * 5, second=0, microsecond=0)]
     assert monitor.last_diagnostic == "MONITOR_OBSERVATIONS_INCOMPLETE"
     assert monitor.diagnostic_sources == ("research_bridge",)
@@ -281,6 +293,7 @@ async def test_observation_preparation_has_separate_deadline_and_never_steals_sc
 @pytest.mark.asyncio
 async def test_preparation_timeout_still_checks_persisted_unknown_without_same_bucket_retry(
     monkeypatch,
+    clock,
 ):
     started, collected, scanned = asyncio.Event(), asyncio.Event(), asyncio.Event()
     preparation_deadline = asyncio.timeout(None)
@@ -290,7 +303,7 @@ async def test_preparation_timeout_still_checks_persisted_unknown_without_same_b
         deadlines.append(seconds)
         return preparation_deadline if len(deadlines) == 1 else asyncio.timeout(None)
 
-    monkeypatch.setattr(host, "timeout", deadline)
+    monkeypatch.setattr(host, "timeout_at", deadline)
 
     async def prepare(_bucket):
         started.set()
@@ -308,7 +321,7 @@ async def test_preparation_timeout_still_checks_persisted_unknown_without_same_b
     preparation_deadline.reschedule(asyncio.get_running_loop().time())
     await scanned.wait()
     await monitor.close()
-    assert collected.is_set() and deadlines == [240.0, 8.0]
+    assert collected.is_set() and deadlines == [213.0, 90.0]
     assert not monitor.kick(NOW + timedelta(minutes=1))
     assert monitor.last_diagnostic == "MONITOR_OBSERVATIONS_TIMEOUT"
 
@@ -317,7 +330,6 @@ async def test_preparation_timeout_still_checks_persisted_unknown_without_same_b
 @pytest.mark.parametrize("occupied", [False, True])
 async def test_exhausted_preparation_gets_only_immediate_account_turn(monkeypatch, occupied):
     from contextlib import nullcontext
-    from types import SimpleNamespace
     from uuid import UUID
 
     from nexus.paper.account_transaction_turn import account_transaction_turn
@@ -325,6 +337,7 @@ async def test_exhausted_preparation_gets_only_immediate_account_turn(monkeypatc
 
     now = [0.0]
     monkeypatch.setattr(host, "get_running_loop", lambda: SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(host, "timeout_at", lambda when: asyncio.timeout(max(0.0, when - now[0])))
     settings = EngineSettings.for_test().model_copy(
         update={
             "database_url": "postgresql+asyncpg://localhost/fixture",
@@ -344,7 +357,155 @@ async def test_exhausted_preparation_gets_only_immediate_account_turn(monkeypatc
         monitor = host.PriceMonitorCoordinator(
             scan, prepare=prepare, scan_turn=lambda: account_transaction_turn(settings)
         )
-        assert monitor.kick(NOW)
+        assert monitor.kick(BUCKET)
         await monitor.close()
     assert scans == ([] if occupied else ["persisted-unknown-check"])
     assert monitor.last_diagnostic == "MONITOR_OBSERVATIONS_TIMEOUT"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "late,queued,preparing,locking,prep_limit,scan_limit,prep_end,scan_end",
+    [
+        (0, 0, 0, 0, 240, 90, 240, 90),
+        (0, 0, 200, 0, 240, 90, 240, 285),
+        (0, 0, 240, 0, 240, 90, 240, 285),
+        (15, 10, 150, 40, 240, 90, 240, 285),
+        (30, 10, 150, 40, 240, 90, 240, 270),
+        (87, 20, 100, 50, 240, 90, 213, 213),
+        (299.5, 0.1, 0.1, 0.1, 240, 90, 0.5, 0.5),
+        (0, 2, 5, 3, 20, 7, 20, 17),
+        (0, 2, 5, 3, 500, 500, 240, 100),
+    ],
+)
+async def test_queue_preparation_and_account_turn_share_fixed_deadlines(
+    monkeypatch, clock, late, queued, preparing, locking, prep_limit, scan_limit, prep_end, scan_end
+):
+    deadlines, calls = [], []
+
+    def controlled_timeout(when):
+        deadlines.append(when)
+        return asyncio.timeout(None)
+
+    monkeypatch.setattr(host, "timeout_at", controlled_timeout)
+
+    async def prepare(bucket):
+        calls.append(("prepare", host.preparation_deadline.get()))
+        clock[0] += preparing
+
+    @asynccontextmanager
+    async def turn():
+        clock[0] += locking
+        yield
+
+    async def scan():
+        calls.append(("scan", host.preparation_deadline.get()))
+
+    monitor = host.PriceMonitorCoordinator(
+        scan,
+        prepare=prepare,
+        scan_turn=turn,
+        preparation_timeout_seconds=prep_limit,
+        timeout_seconds=scan_limit,
+    )
+    clock[0] = 1000.0
+    now = BUCKET + timedelta(seconds=late)
+    assert monitor.kick(now)
+    clock[0] += queued
+    await monitor.close()
+    assert calls == [("prepare", 1000 + prep_end), ("scan", None)]
+    assert deadlines == [1000 + prep_end, 1000 + prep_end, 1000 + scan_end]
+    assert scan_end <= min(300 - late, host.MONITOR_WORK_BUDGET_SECONDS)
+    assert monitor.last_diagnostic is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "elapsed,expected",
+    [
+        ("queue", []),
+        ("prepare", ["prepare"]),
+        ("turn", ["prepare", "acquire", "release"]),
+    ],
+)
+async def test_exhausted_bucket_never_enters_scan_or_replays(monkeypatch, clock, elapsed, expected):
+    calls = []
+    monkeypatch.setattr(host, "timeout_at", lambda when: asyncio.timeout(None))
+
+    async def prepare(bucket):
+        calls.append("prepare")
+        if elapsed == "prepare":
+            clock[0] = 10
+
+    @asynccontextmanager
+    async def turn():
+        calls.append("acquire")
+        clock[0] = 10
+        try:
+            yield
+        finally:
+            calls.append("release")
+
+    async def scan():
+        calls.append("scan")
+
+    monitor = host.PriceMonitorCoordinator(scan, prepare=prepare, scan_turn=turn)
+    assert monitor.kick(BUCKET + timedelta(seconds=290))
+    if elapsed == "queue":
+        clock[0] = 10
+    await asyncio.sleep(0)
+    assert not monitor.busy
+    assert not monitor.kick(BUCKET + timedelta(seconds=299))
+    assert not monitor.kick(BUCKET - timedelta(minutes=5))
+    await monitor.close()
+    assert calls == expected
+    assert monitor.last_diagnostic == "MONITOR_SCAN_MISSED_BUCKET"
+    assert monitor.diagnostic_bucket == BUCKET
+
+
+@pytest.mark.asyncio
+async def test_queue_can_exhaust_preparation_without_extending_scan(monkeypatch, clock):
+    deadlines, calls = [], []
+
+    def controlled_timeout(when):
+        deadlines.append(when)
+        return asyncio.timeout(None)
+
+    monkeypatch.setattr(host, "timeout_at", controlled_timeout)
+
+    async def prepare(bucket):
+        calls.append("prepare")
+
+    async def scan():
+        calls.append("scan")
+        return {"status": "scanned"}
+
+    async def after(bucket, data):
+        calls.append("after")
+
+    monitor = host.PriceMonitorCoordinator(scan, prepare=prepare, after_scan=after)
+    assert monitor.kick(BUCKET)
+    clock[0] = 240
+    await monitor.close()
+    assert deadlines == [285]
+    assert calls == ["scan"]
+    assert monitor.last_diagnostic == "MONITOR_OBSERVATIONS_TIMEOUT"
+
+
+@pytest.mark.asyncio
+async def test_slow_heartbeat_cannot_refresh_or_move_the_observed_bucket(clock):
+    calls = []
+
+    async def scan():
+        calls.append("scan")
+
+    async def prepare(bucket):
+        calls.append("prepare")
+
+    monitor = host.PriceMonitorCoordinator(scan, prepare=prepare)
+    next_bucket = BUCKET + timedelta(minutes=5)
+    assert monitor.kick(next_bucket - timedelta(seconds=3), dispatched_at=next_bucket)
+    await monitor.close()
+    assert calls == []
+    assert monitor.last_diagnostic == "MONITOR_SCAN_MISSED_BUCKET"
+    assert monitor.diagnostic_bucket == monitor.last_bucket == BUCKET

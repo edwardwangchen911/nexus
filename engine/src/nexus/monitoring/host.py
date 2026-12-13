@@ -1,6 +1,6 @@
 """One bounded background price scan per observed UTC five-minute bucket."""
 
-from asyncio import CancelledError, Task, create_task, get_running_loop, shield, timeout
+from asyncio import CancelledError, Task, create_task, get_running_loop, shield, timeout_at
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from contextvars import ContextVar
@@ -22,6 +22,10 @@ INCREMENT_ACTION_HEADROOM_SECONDS = (
 # One exact filing (60s), one bounded market preparation (300s), short
 # transactions and durable closeout (60s). Worker/model deadlines stay unchanged.
 BATCH_PREPARATION_HEADROOM_SECONDS = 420
+# A reused SEC capture may already be 15s old in its 300s freshness window.
+MONITOR_WORK_BUDGET_SECONDS = 285.0
+_MAX_PREPARATION_SECONDS = 240.0
+_MAX_SCAN_SECONDS = 90.0
 _OBSERVATION_SOURCES = ("disclosure", "research_bridge", "price")
 
 
@@ -42,10 +46,10 @@ class PriceMonitorCoordinator:
         self,
         scan: Callable[[], Awaitable[object]],
         *,
-        timeout_seconds: float = 8.0,
+        timeout_seconds: float = _MAX_SCAN_SECONDS,
         prepare: Callable[[datetime], Awaitable[object]] | None = None,
         after_scan: Callable[[datetime, object], Awaitable[None]] | None = None,
-        preparation_timeout_seconds: float = 240.0,
+        preparation_timeout_seconds: float = _MAX_PREPARATION_SECONDS,
         scan_turn: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     ) -> None:
         if (
@@ -65,9 +69,11 @@ class PriceMonitorCoordinator:
         self._scan_turn = scan_turn
         self._prepare = prepare
         self._after_scan = after_scan
-        self._preparation_timeout_seconds = float(preparation_timeout_seconds)
+        self._preparation_timeout_seconds = min(
+            float(preparation_timeout_seconds), _MAX_PREPARATION_SECONDS
+        )
         self._scan = scan
-        self._timeout_seconds = float(timeout_seconds)
+        self._timeout_seconds = min(float(timeout_seconds), _MAX_SCAN_SECONDS)
         self._task: Task[None] | None = None
         self._closed = False
         self._last_bucket: datetime | None = None
@@ -97,7 +103,7 @@ class PriceMonitorCoordinator:
             return ()
         return self._incomplete_sources
 
-    def kick(self, now: datetime) -> bool:
+    def kick(self, now: datetime, *, dispatched_at: datetime | None = None) -> bool:
         """Synchronously start at most one scan, returning whether one started."""
         if self._closed:
             return False
@@ -111,17 +117,33 @@ class PriceMonitorCoordinator:
         self._last_diagnostic = None
         self._diagnostic_bucket = None
         self._incomplete_sources = ()
-        self._task = create_task(self._run_scan(bucket), name="nexus-price-monitor")
+        # Anchor both limits before scheduling. Neither queueing nor waiting for
+        # the account turn can move the end of the observed UTC bucket.
+        started = get_running_loop().time()
+        # A heartbeat is timestamped before its database write. Charge that
+        # delay to the original bucket, without dispatching the following one.
+        sent = utc if dispatched_at is None else max(utc, require_utc(dispatched_at))
+        bucket_left = 300.0 - (sent - bucket).total_seconds()
+        work_deadline = started + min(MONITOR_WORK_BUDGET_SECONDS, bucket_left)
+        deadline_at = min(started + self._preparation_timeout_seconds, work_deadline)
+        self._task = create_task(
+            self._run_scan(bucket, deadline_at, work_deadline), name="nexus-price-monitor"
+        )
         return True
 
-    async def _run_scan(self, bucket: datetime) -> None:
-        deadline_at = get_running_loop().time() + self._preparation_timeout_seconds
+    async def _run_scan(self, bucket: datetime, deadline_at: float, work_deadline: float) -> None:
+        clock = get_running_loop().time
         phase = "observations" if self._prepare is not None else "scan"
         prepared: object = None
         try:
+            if clock() >= work_deadline:
+                self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
+                return
             if self._prepare is not None:
                 try:
-                    async with timeout(self._preparation_timeout_seconds):
+                    if clock() >= deadline_at:
+                        raise TimeoutError
+                    async with timeout_at(deadline_at):
                         token = preparation_deadline.set(deadline_at)
                         try:
                             prepared = await self._prepare(bucket)
@@ -145,18 +167,27 @@ class PriceMonitorCoordinator:
                     self._last_diagnostic = "MONITOR_OBSERVATIONS_FAILED"
             # Keep the account turn through scan transaction cleanup. Optional
             # preparation after a committed scan reacquires its own short turns.
+            if clock() >= work_deadline:
+                self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
+                return
             async with AsyncExitStack() as stack:
                 if self._scan_turn is not None:
                     phase = "observations"
-                    remaining = deadline_at - get_running_loop().time()
                     try:
-                        async with timeout(max(0.0, remaining)):
+                        # Exhausted preparation permits only an immediately free turn.
+                        async with timeout_at(deadline_at):
                             await stack.enter_async_context(self._scan_turn())
                     except TimeoutError:
                         self._last_diagnostic = "MONITOR_OBSERVATIONS_TIMEOUT"
                         return
                 phase = "scan"
-                async with timeout(self._timeout_seconds):
+                scan_start = clock()
+                # An expired asyncio timeout cancels only at the next suspension.
+                # Do not even enter a callback when the budget is exhausted.
+                if scan_start >= work_deadline:
+                    self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
+                    return
+                async with timeout_at(min(scan_start + self._timeout_seconds, work_deadline)):
                     result = await self._scan()
             if isinstance(result, dict) and result.get("status") == "missed_bucket":
                 self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
@@ -165,12 +196,12 @@ class PriceMonitorCoordinator:
                 and isinstance(result, dict)
                 and result.get("status") == "scanned"
                 and self._last_diagnostic is None
-                and get_running_loop().time() < deadline_at
+                and clock() < deadline_at
             ):
                 phase = "observations"
                 token = preparation_deadline.set(deadline_at)
                 try:
-                    async with timeout(deadline_at - get_running_loop().time()):
+                    async with timeout_at(deadline_at):
                         await self._after_scan(bucket, prepared)
                 except TimeoutError:
                     self._last_diagnostic = "MONITOR_OBSERVATIONS_TIMEOUT"
