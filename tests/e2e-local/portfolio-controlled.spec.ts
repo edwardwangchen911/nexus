@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator } from "@playwright/test";
 import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { formatDisplayDecimal } from "../../app/lib/display-decimal";
@@ -93,10 +93,11 @@ test("controlled multi-candidate two-fill cycle is readable through BFF and four
   const firstPartial = process.env.NEXUS_CONTROLLED_FIRST_PARTIAL === "1";
   const candidateCount = Number(process.env.NEXUS_CONTROLLED_CANDIDATE_COUNT);
   const deferCount = Number(process.env.NEXUS_CONTROLLED_DEFER_COUNT ?? String(candidateCount - 2));
-  const capture = async (name: string) => {
+  const capture = async (name: string, evidence: Locator) => {
     const directory = process.env.NEXUS_CONTROLLED_SCREENSHOT_DIR;
     if (!directory) return;
-    await page.waitForLoadState("networkidle");
+    // Background requests are unrelated to the evidence rendered on this page.
+    await expect(evidence, `Visible evidence for ${name}.png`).toBeVisible();
     const path = join(directory, `${name}.png`);
     await page.screenshot({ path, fullPage: true });
     await chmod(path, 0o600);
@@ -186,18 +187,19 @@ test("controlled multi-candidate two-fill cycle is readable through BFF and four
   await expect(cash.getByText(`USD ${formatDisplayDecimal(actual.reserved_cash!, { group: true })}`, { exact: true })).toBeVisible();
   await expect(cash).toContainText("读取时点");
   await expect(cash.getByRole("link", { name: "查看当前账本与持仓" })).toHaveAttribute("href", "/paper#paper-current-actual");
-  await capture("workspace");
+  await capture("workspace", page.getByRole("region", { name: "最新决策" }).locator(`a[href="/decisions/${cycleId}"]`));
 
   await page.goto("/decisions");
   await expect(page.getByRole("heading", { name: "决策记录", exact: true })).toBeVisible();
-  await expect(page.locator(`a[href="/decisions/${cycleId}"]`)).toBeVisible();
-  await capture("decisions");
+  const cycleLink = page.locator(`a[href="/decisions/${cycleId}"]`);
+  await expect(cycleLink).toBeVisible();
+  await capture("decisions", cycleLink);
   await page.goto(`/decisions/${cycleId}`);
   await expect(page.getByRole("heading", { name: "组合决策详情" })).toBeVisible();
   await expect(page.locator("body")).toContainText(targetId!);
   await expect(page.locator(".pm-agent strong")).toHaveCount(candidateCount);
   await expect(page.locator(".pm-agent strong").filter({ hasText: "暂缓" })).toHaveCount(deferCount);
-  await capture("decision-detail");
+  await capture("decision-detail", page.getByRole("heading", { name: "本轮组合取舍", exact: true }));
 
   await page.goto("/paper");
   await expect(page.getByRole("heading", { name: "内部模拟盘" })).toBeVisible();
@@ -209,9 +211,12 @@ test("controlled multi-candidate two-fill cycle is readable through BFF and four
     await expect(page.locator("article.paper-order").filter({ hasText: orderId })).toBeVisible();
   }
   await expect(page.getByRole("table", { name: "当前实际模拟持仓" }).getByRole("row")).toHaveCount(3);
-  await capture("paper");
-
   if (firstPartial) await expect(page.locator("article.paper-order").filter({ hasText: "部分成交" })).toHaveCount(1);
+  // The plan/target panel loads independently of orders, positions and economic evidence.
+  const paperEvidence = summary.occupying_plan
+    ? page.getByRole("region", { name: "当前调整计划" }).getByTitle(summary.occupying_plan.batch_id, { exact: true })
+    : page.getByRole("region", { name: "当前目标详情" }).getByText(`目标完整标识：${targetId}`, { exact: true });
+  await capture("paper", paperEvidence);
 
   await page.goto("/portfolio");
   await expect(page.getByRole("heading", { name: "组合事实" })).toBeVisible();
@@ -224,7 +229,7 @@ test("controlled multi-candidate two-fill cycle is readable through BFF and four
   } else {
     await expect(management.getByRole("link", { name: "查看目标/实际详情" })).toHaveAttribute("href", "/paper");
   }
-  await capture("portfolio");
+  await capture("portfolio", management);
   expect(writes).toEqual([]);
 });
 

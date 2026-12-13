@@ -32,31 +32,36 @@ class WorkbenchReadbackProbe:
         self.source_root = (root / "engine/src").resolve()
         self.reads: list[dict[str, object]] = []
         self.truncated = False
+        self.integration_reads: list[dict[str, object]] = []
+        self.integration_truncated = False
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope.get("path")
         if (
             scope["type"] != "http"
             or scope.get("method") != "GET"
-            or scope.get("path") != "/internal/v1/workbench"
+            or path not in ("/internal/v1/workbench", "/internal/v1/integrations")
         ):
             await self.application(scope, receive, send)
             return
-        request_id = None
-        for name, value in scope.get("headers", []):
-            if name.lower() == b"x-request-id":
-                try:
-                    parsed = UUID(value.decode("ascii"))
-                    if parsed.version == 7:
-                        request_id = str(parsed)
-                except (ValueError, UnicodeError):
-                    pass
+        integrations = path == "/internal/v1/integrations"
         fact: dict[str, object] = {
             "status": None,
             "response_bytes": 0,
-            "request_id": request_id,
             "exception_type": None,
             "source_frames": [],
         }
+        if not integrations:
+            request_id = None
+            for name, value in scope.get("headers", []):
+                if name.lower() == b"x-request-id":
+                    try:
+                        parsed = UUID(value.decode("ascii"))
+                        if parsed.version == 7:
+                            request_id = str(parsed)
+                    except (ValueError, UnicodeError):
+                        pass
+            fact["request_id"] = request_id
 
         async def observed(message: Message) -> None:
             if message["type"] == "http.response.start":
@@ -88,8 +93,11 @@ class WorkbenchReadbackProbe:
             fact["source_frames"] = frames[-8:]
             raise
         finally:
-            if len(self.reads) < 32:
-                self.reads.append(fact)
+            reads = self.integration_reads if integrations else self.reads
+            if len(reads) < 32:
+                reads.append(fact)
+            elif integrations:
+                self.integration_truncated = True
             else:
                 self.truncated = True
 
@@ -419,6 +427,9 @@ async def verify_controlled_browser(
             "api_started": server.started,
             "workbench_reads": readback.reads,
             "workbench_reads_truncated": readback.truncated,
+            # Compare the original Engine responses with the Web log's BFF status.
+            "integration_api_reads": readback.integration_reads,
+            "integration_api_reads_truncated": readback.integration_truncated,
             "error_type": (
                 "TimeoutError"
                 if isinstance(error, TimeoutError)
