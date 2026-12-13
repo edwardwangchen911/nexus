@@ -1,5 +1,6 @@
 """Unbound SEC events in normal daily input; no synthetic trigger or permanent plan."""
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal, cast
@@ -285,8 +286,28 @@ async def freeze_durable_sec_pending(
     return context, None
 
 
+class DailySecParses:
+    """Private syntax for the daily historical reader. Other consumers get fresh scopes."""
+
+    def __init__(self, session: AsyncSession, usable: Callable[[], bool]) -> None:
+        from nexus.research.durable_sec_index import DurableSecRowParses
+        from nexus.research.identity_sources import IdentitySourceParses
+
+        self.session = session
+        self.usable = usable
+        self.mappings = IdentitySourceParses(usable)
+        self.index = DurableSecRowParses(usable)
+
+    def clear(self) -> None:
+        self.mappings.clear()
+        self.index.rows.clear()
+
+
 async def validate_durable_sec_pending(
-    session: AsyncSession, context: DurableSecPendingContext
+    session: AsyncSession,
+    context: DurableSecPendingContext,
+    *,
+    parses: DailySecParses | None = None,
 ) -> bool:
     """Historical raw custody, without rewriting today's state into the old input."""
     from nexus.market.current_identity import identity_parse_scope
@@ -319,8 +340,14 @@ async def validate_durable_sec_pending(
             # Share syntax for exact originals only. Keep separate custody,
             # receipt and filing checks for each event.
             parsing.enter_context(identity_parse_scope(reuse_active=True))
-            parsing.enter_context(identity_source_parse_scope())
-            parsing.enter_context(durable_sec_row_parse_scope())
+            if parses is not None and (parses.session is not session or not parses.usable()):
+                parses = None
+            parsing.enter_context(
+                identity_source_parse_scope(reuse=parses.mappings if parses else None)
+            )
+            parsing.enter_context(
+                durable_sec_row_parse_scope(reuse=parses.index if parses else None)
+            )
         for item in context.events:
             event = await session.get(SecDiscoveryEvent, item.event_id)
             if (

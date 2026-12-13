@@ -1,5 +1,6 @@
 """Frozen, redacted market and portfolio context for one Agent paper decision."""
 
+import asyncio
 import hashlib
 import json
 import math
@@ -40,7 +41,11 @@ from nexus.monitoring.disclosure_context import (
     freeze_disclosure_baseline,
     validate_disclosure_baseline,
 )
-from nexus.monitoring.durable_sec_daily import DurableSecPendingContext, DurableSecPendingGap
+from nexus.monitoring.durable_sec_daily import (
+    DailySecParses,
+    DurableSecPendingContext,
+    DurableSecPendingGap,
+)
 from nexus.monitoring.evaluation import frozen_quote_midpoint
 from nexus.monitoring.observations import read_latest_price
 from nexus.paper.agent_cycle_models import CandidateManifestEntry
@@ -539,6 +544,7 @@ class _VerifiedContextRead:
     reuse_native_semantics: bool = False
     batch_cycle_members: bool = False
     active: bool = True
+    daily_sec_parses: DailySecParses | None = None
     native_semantics: dict[tuple[AgentResearchRunRecord, AgentModelConfigRecord], str] = field(
         default_factory=dict
     )
@@ -556,6 +562,7 @@ async def verified_paper_context_scope(
     reuse_native_semantics: bool = False,
     reuse_active: bool = False,
     batch_cycle_members: bool = False,
+    reuse_daily_sec_parses: bool = False,
 ) -> AsyncIterator[None]:
     """Keep proofs in one read-only snapshot. Reusing a scope inherits its batching mode."""
     transaction = session.sync_session.get_transaction()
@@ -578,6 +585,7 @@ async def verified_paper_context_scope(
         and session.is_active
         and current.store is session.info.get("sec_exhibit_store")
         and current.reuse_native_semantics is reuse_native_semantics
+        and (current.daily_sec_parses is not None) is reuse_daily_sec_parses
         and not (session.new or session.dirty or session.deleted)
     ):
         yield
@@ -590,6 +598,15 @@ async def verified_paper_context_scope(
         reuse_native_semantics,
         batch_cycle_members,
     )
+    if reuse_daily_sec_parses and (task := asyncio.current_task()) is not None:
+        # A copied ContextVar alone must never grant another task this read's syntax.
+        def usable() -> bool:
+            try:
+                return asyncio.current_task() is task and _active_context_read(session) is scope
+            except RuntimeError:  # No loop in a thread with a copied context.
+                return False
+
+        scope.daily_sec_parses = DailySecParses(session, usable)
     token = _verified_context_read.set(scope)
     try:
         yield
@@ -597,6 +614,9 @@ async def verified_paper_context_scope(
         scope.active = False
         _verified_context_read.reset(token)
         scope.contexts.clear()
+        if scope.daily_sec_parses is not None:
+            scope.daily_sec_parses.clear()
+            scope.daily_sec_parses = None
         scope.reuse_native_semantics = False
         scope.native_semantics.clear()
 
@@ -841,11 +861,14 @@ async def _read_agent_paper_research_context(
         from nexus.monitoring.durable_sec_daily import validate_durable_sec_pending
 
         pending_sec = context.pending_durable_sec
+        read = _active_context_read(session)
         if (
             pending_sec.cycle_id != context.cycle_id
             or pending_sec.instrument_id != instrument_id
             or pending_sec.decision_time != as_of
-            or not await validate_durable_sec_pending(session, pending_sec)
+            or not await validate_durable_sec_pending(
+                session, pending_sec, parses=read.daily_sec_parses if read else None
+            )
         ):
             return None
     if context.disclosure_monitoring is not None:

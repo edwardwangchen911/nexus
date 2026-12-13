@@ -1,7 +1,7 @@
 """Strict public SEC identity mappings shared by collection and frozen readback."""
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
@@ -10,37 +10,49 @@ from typing import Any, NoReturn
 _EXCHANGES = {"Nasdaq": "XNAS", "NYSE": "XNYS", "NYSE American": "XASE"}
 
 
-class _ParseScope:
-    def __init__(self) -> None:
-        self.active = True
+class IdentitySourceParses:
+    """Bound only pure mappings to a caller's read, never receipts or eligibility."""
+
+    def __init__(self, usable: Callable[[], bool]) -> None:
+        self.usable = usable
         self.directory: dict[tuple[str, str], tuple[str, str]] = {}
         self.submissions: set[tuple[str, str, str, str]] = set()
 
+    def clear(self) -> None:
+        self.directory.clear()
+        self.submissions.clear()
 
-_PARSE_SCOPE: ContextVar[_ParseScope | None] = ContextVar("identity_source_parse", default=None)
+
+_PARSE_SCOPE: ContextVar[IdentitySourceParses | None] = ContextVar(
+    "identity_source_parse", default=None
+)
 
 
 @contextmanager
-def identity_source_parse_scope() -> Iterator[None]:
+def identity_source_parse_scope(*, reuse: IdentitySourceParses | None = None) -> Iterator[None]:
     """Bound pure mapping parsing to one read; retain no database or receipt authority."""
-    scope = _ParseScope()
+    active = True
+    scope = IdentitySourceParses(lambda: active and (reuse is None or reuse.usable()))
+    if reuse is not None:
+        scope.directory = reuse.directory
+        scope.submissions = reuse.submissions
     token = _PARSE_SCOPE.set(scope)
     try:
         yield
     finally:
-        scope.active = False
-        scope.directory.clear()
-        scope.submissions.clear()
+        active = False
+        if reuse is None:
+            scope.clear()
         _PARSE_SCOPE.reset(token)
 
 
 def directory_binding_from_raw(raw: bytes, symbol: str) -> tuple[str, str]:
     scope = _PARSE_SCOPE.get()
     key = (sha256(raw).hexdigest(), symbol)
-    if scope is not None and scope.active and key in scope.directory:
+    if scope is not None and scope.usable() and key in scope.directory:
         return scope.directory[key]
     result = directory_binding(parse_identity_source(raw), symbol)
-    if scope is not None and scope.active and len(scope.directory) < 128:
+    if scope is not None and scope.usable() and len(scope.directory) < 128:
         scope.directory[key] = result
     return result
 
@@ -48,10 +60,10 @@ def directory_binding_from_raw(raw: bytes, symbol: str) -> tuple[str, str]:
 def require_submissions_from_raw(raw: bytes, symbol: str, cik: str, exchange: str) -> None:
     scope = _PARSE_SCOPE.get()
     key = (sha256(raw).hexdigest(), symbol, cik, exchange)
-    if scope is not None and scope.active and key in scope.submissions:
+    if scope is not None and scope.usable() and key in scope.submissions:
         return
     require_submissions_binding(parse_identity_source(raw), symbol, cik, exchange)
-    if scope is not None and scope.active and len(scope.submissions) < 128:
+    if scope is not None and scope.usable() and len(scope.submissions) < 128:
         scope.submissions.add(key)
 
 

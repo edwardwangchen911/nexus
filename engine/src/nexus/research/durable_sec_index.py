@@ -9,7 +9,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from hashlib import sha256
 from typing import Literal
@@ -87,14 +87,25 @@ _ROW_PARSER: ContextVar[Callable[[bytes, str, datetime], _ParsedRows] | None] = 
 )
 
 
+@dataclass
+class DurableSecRowParses:
+    usable: Callable[[], bool]
+    rows: OrderedDict[tuple[bytes, str], _ParsedRows] = field(default_factory=OrderedDict)
+
+
 @contextmanager
-def durable_sec_row_parse_scope() -> Iterator[None]:
+def durable_sec_row_parse_scope(*, reuse: DurableSecRowParses | None = None) -> Iterator[None]:
     """Reuse parsed rows only while every row has the same receipt-time eligibility."""
-    memo: OrderedDict[tuple[bytes, str], _ParsedRows] = OrderedDict()
+    memo = reuse.rows if reuse is not None else OrderedDict()
     active = True
 
     def parse(raw: bytes, issuer_cik: str, received: datetime) -> _ParsedRows:
-        if not active or type(raw) is not bytes or len(raw) > 512 * 1024:
+        if (
+            not active
+            or type(raw) is not bytes
+            or len(raw) > 512 * 1024
+            or (reuse is not None and not reuse.usable())
+        ):
             return _parse_durable_rows(raw, issuer_cik, received)
         key = (raw, issuer_cik)
         rows = memo.get(key)
@@ -115,7 +126,8 @@ def durable_sec_row_parse_scope() -> Iterator[None]:
         yield
     finally:
         active = False
-        memo.clear()
+        if reuse is None:
+            memo.clear()
         _ROW_PARSER.reset(token)
 
 

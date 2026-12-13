@@ -110,7 +110,10 @@ async def read_activity(
         filing_text_parse_scope(),
     ):
         async with verified_paper_context_scope(
-            session, reuse_native_semantics=True, batch_cycle_members=True
+            session,
+            reuse_native_semantics=True,
+            batch_cycle_members=True,
+            reuse_daily_sec_parses=True,
         ):
             return await _read_activity(session, read_at=read_at, decision_session=decision_session)
 
