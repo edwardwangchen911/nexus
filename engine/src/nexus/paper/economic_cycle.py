@@ -151,10 +151,12 @@ async def read_economic_cycle(
     cycle = await session.get(AgentPaperCycleRecord, cycle_id)
     if link is None:
         if cycle is not None and await session.scalar(
-            select(EconomicEvaluationRecord.id).where(
+            select(EconomicEvaluationRecord.id)
+            .where(
                 (EconomicEvaluationRecord.incumbent_account_id == cycle.account_id)
                 | (EconomicEvaluationRecord.challenger_account_id == cycle.account_id)
             )
+            .limit(1)
         ):
             raise ValueError("ECONOMIC_PAIR_CYCLE_NOT_BOUND")
         return None

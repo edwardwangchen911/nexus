@@ -502,7 +502,16 @@ async def insert_cycle_job(s, cycle_id):
 
 @pytest.mark.asyncio
 async def test_economic_job_requires_prior_lane_binding(migrated_database_url):
+    from nexus.paper.economic_cycle import read_economic_cycle
+    from nexus.workbench.snapshot_rows import snapshot_rows
+
     factory, identity, slot, cycle_id = await seed_economic_cycle(migrated_database_url)
+    async with factory.begin() as db:
+        await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        async with snapshot_rows(db):
+            for _ in range(2):
+                with pytest.raises(ValueError, match="ECONOMIC_PAIR_CYCLE_NOT_BOUND"):
+                    await read_economic_cycle(db, cycle_id=cycle_id)
     async with factory.begin() as s:
         with pytest.raises(DBAPIError, match="ECONOMIC_PAIR_CYCLE_NOT_BOUND"):
             async with s.begin_nested():

@@ -44,20 +44,18 @@ async def read_latest_price(
         return None
     quote = rows[0]
     conflict = await session.scalar(
-        select(
-            select(LatestQuote.id)
-            .where(
-                *eligible,
-                LatestQuote.observed_at == quote.observed_at,
-                or_(
-                    LatestQuote.bid.is_distinct_from(quote.bid),
-                    LatestQuote.ask.is_distinct_from(quote.ask),
-                ),
-            )
-            .exists()
+        select(LatestQuote.id)
+        .where(
+            *eligible,
+            LatestQuote.observed_at == quote.observed_at,
+            or_(
+                LatestQuote.bid.is_distinct_from(quote.bid),
+                LatestQuote.ask.is_distinct_from(quote.ask),
+            ),
         )
+        .limit(1)
     )
-    if conflict:
+    if conflict is not None:
         return None
     artifact = await session.get(DataArtifact, quote.data_artifact_id)
     if (

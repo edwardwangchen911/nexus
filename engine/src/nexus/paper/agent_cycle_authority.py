@@ -692,17 +692,12 @@ async def validate_candidate_manifest(
     return True
 
 
-async def _validate_candidate(
-    session: AsyncSession,
-    *,
-    authority: CycleAuthority,
-    candidate: CandidateManifestEntry,
+async def _unique_candidate_alias(
+    session: AsyncSession, *, authority: CycleAuthority, candidate: CandidateManifestEntry
 ) -> bool:
-    decision_source_policy_id = _decision_source_policy_id(authority)
-    instrument = await session.get(Instrument, candidate.instrument_id)
-    alias_count = await session.scalar(
-        select(func.count())
-        .select_from(InstrumentAlias)
+    # A second row proves ambiguity even if its symbol is identical.
+    matches = await session.scalars(
+        select(InstrumentAlias.symbol)
         .where(
             InstrumentAlias.instrument_id == candidate.instrument_id,
             InstrumentAlias.symbol == candidate.symbol,
@@ -712,7 +707,20 @@ async def _validate_candidate(
             | (InstrumentAlias.valid_to >= authority.decision_session),
             InstrumentAlias.created_at <= authority.decision_time,
         )
+        .limit(2)
     )
+    return len(matches.all()) == 1
+
+
+async def _validate_candidate(
+    session: AsyncSession,
+    *,
+    authority: CycleAuthority,
+    candidate: CandidateManifestEntry,
+) -> bool:
+    decision_source_policy_id = _decision_source_policy_id(authority)
+    instrument = await session.get(Instrument, candidate.instrument_id)
+    alias_unique = await _unique_candidate_alias(session, authority=authority, candidate=candidate)
     member = await session.scalar(
         select(UniverseMember).where(
             UniverseMember.universe_snapshot_id == authority.universe_snapshot_id,
@@ -758,7 +766,7 @@ async def _validate_candidate(
         or instrument.currency != "USD"
         or instrument.exchange not in US_EQUITY_EXCHANGES
         or instrument.asset_type not in {"ETF", "common_stock"}
-        or alias_count != 1
+        or not alias_unique
         or member is None
         or member.inclusion_reason != candidate.inclusion_reason
         or quote is None
