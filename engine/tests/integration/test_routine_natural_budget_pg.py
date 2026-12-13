@@ -190,8 +190,11 @@ async def test_normal_scheduled_cycle_initializes_protection_and_funds_three_tas
                 "openai_extraction_model": selected,
                 "openai_reasoning_model": selected,
                 "agent_daily_budget_usd": limit,
+                "agent_paper_account_id": g["account_id"],
+                "agent_paper_candidate_batch_id": g["batch_id"],
             }
         )
+
         # The production Worker reads wall time, the isolated DB is on a synthetic trading day.
         class TradingClock:
             @staticmethod
@@ -208,7 +211,16 @@ async def test_normal_scheduled_cycle_initializes_protection_and_funds_three_tas
             async with factory() as session:
                 run = await session.get(AgentResearchRunRecord, rid)
                 assert run.model_config_id == settings.agent_paper_formal_model_config_id
-                assert run.status == "completed"
+                if run.status != "completed":
+                    diagnostic = list(
+                        await session.scalars(
+                            text(
+                                "SELECT payload->'diagnostic' FROM agent_research_outputs WHERE run_id=:id"
+                            ),
+                            {"id": rid},
+                        )
+                    )
+                    raise AssertionError((run.status, requests, diagnostic, run.settled_cost_usd))
                 assert run.settled_cost_usd == Decimal("0.3588")
         assert len(requests) == 9
 
