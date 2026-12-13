@@ -327,6 +327,19 @@ async def test_price_loader_uses_exact_schwab_quote_not_conflicting_trade(
                         content_hash=str(offset) * 64,
                     )
                 )
+    from nexus.workbench.snapshot_rows import snapshot_rows
+    from sqlalchemy import text
+
+    async with factory.begin() as db:
+        await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        async with snapshot_rows(db):
+            for _ in range(2):
+                snapshot = await read_latest_price(db, instrument_id=plan.instrument_id, now=_NOW)
+                if same_time_conflict:
+                    assert snapshot is None
+                else:
+                    assert snapshot is not None and snapshot.bid == Decimal("98")
+
     async with factory() as session, session.begin():
         observed = await read_latest_price(session, instrument_id=plan.instrument_id, now=_NOW)
         if same_time_conflict:

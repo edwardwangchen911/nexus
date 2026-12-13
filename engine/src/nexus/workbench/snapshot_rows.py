@@ -24,13 +24,16 @@ from nexus.market.current_listing_revision import _BASE_IDENTITY_ROWS
 from nexus.persistence.models.agents import AgentResearchRunRecord
 from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
 from nexus.persistence.models.data import DataArtifact, DataSnapshot
-from nexus.persistence.models.market import InstrumentAlias
+from nexus.persistence.models.economic import EconomicEvaluationRecord
+from nexus.persistence.models.market import InstrumentAlias, LatestQuote
 from nexus.persistence.models.paper import PaperFillRecord, PaperPositionSnapshotRecord
 
 # Direct, immutable columns only. Neither ORM objects nor evaluated expressions
 # (even a count or an existence check) are valid scalar projections here.
 _COLUMNS = (
     (InstrumentAlias.symbol,),
+    (LatestQuote.id,),
+    (EconomicEvaluationRecord.id,),
     (ExchangeCalendarSessionRecord.session,),
     (PaperPositionSnapshotRecord.as_of,),
     (PaperFillRecord.payload_hash,),

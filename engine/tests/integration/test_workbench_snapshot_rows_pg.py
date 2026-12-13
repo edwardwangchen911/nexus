@@ -501,3 +501,58 @@ async def test_raw_columns_keep_parameters_task_refresh_and_clock_boundaries(
                 for _ in range(2):
                     assert await db.scalar(lookup(first)) == "AAA"
                 assert len(reads) == 11
+
+
+@pytest.mark.asyncio
+async def test_candidate_aliases_keep_duplicate_symbols_and_exact_cutoffs(temporary_database_url):
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from nexus.paper.agent_cycle_authority import _unique_candidate_alias
+
+    now = datetime(2026, 2, 12, 15, tzinfo=UTC)
+    instrument_id = uuid4()
+    candidate = SimpleNamespace(instrument_id=instrument_id, symbol="AAA")
+    async with database(temporary_database_url) as (factory, _):
+        async with factory.begin() as db:
+            await db.execute(
+                text(
+                    "CREATE TABLE instrument_aliases (instrument_id uuid, symbol text, "
+                    "alias_type text, valid_from date, valid_to date, created_at timestamptz)"
+                )
+            )
+            await db.execute(
+                text(
+                    "INSERT INTO instrument_aliases VALUES "
+                    "(:id,'AAA','ticker','2026-01-01',NULL,:first),"
+                    "(:id,'AAA','ticker','2026-02-10','2026-02-12',:second),"
+                    "(:id,'AAA','other','2026-02-11',NULL,:first)"
+                ),
+                {"id": instrument_id, "first": now, "second": now + timedelta(seconds=1)},
+            )
+        reads = []
+
+        def count(_conn, _cursor, statement, *_):
+            if "instrument_aliases" in statement and statement.lstrip().startswith("SELECT"):
+                reads.append(statement)
+
+        event.listen(factory.kw["bind"].sync_engine, "before_cursor_execute", count)
+        async with factory.begin() as db:
+            await readonly(db)
+            async with snapshot_rows(db):
+                for at, accepted in (
+                    (now - timedelta(seconds=1), False),
+                    (now, True),
+                    (now + timedelta(seconds=1), False),
+                    (now + timedelta(days=1), True),
+                ):
+                    authority = SimpleNamespace(decision_time=at, decision_session=at.date())
+                    for _ in range(2):
+                        assert (
+                            await _unique_candidate_alias(
+                                db, authority=authority, candidate=candidate
+                            )
+                            is accepted
+                        )
+                assert len(reads) == 4
