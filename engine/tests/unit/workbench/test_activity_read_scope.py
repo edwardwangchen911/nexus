@@ -147,6 +147,11 @@ async def test_activity_frozen_batches_repeat_checks_and_share_only_immutable_re
         }[str(query)]
 
     async def inputs(session, batch, now, *, current_eligibility, **kwargs):
+        from nexus.agents.paper_context import can_reuse_batch_registrations
+
+        # A nested byte reader must not silently disable original row reuse.
+        eligible = change != "write" and (len(assemblies) % 2 == 0 or change in {"same", "digest"})
+        assert can_reuse_batch_registrations(session) is eligible
         assemblies.append(current_eligibility)
         digest = "b" * 64 if change == "digest" and len(assemblies) == 2 else artifact["sha256"]
         rows = await read_archive_registrations(session, [(artifact["id"], digest)])
@@ -197,3 +202,53 @@ async def test_activity_frozen_batches_repeat_checks_and_share_only_immutable_re
         if change == "same":
             await activity_read.read_activity(session, read_at=now, decision_session=None)
             assert registrations.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", [False, True])
+async def test_trend_registration_reuse_rechecks_uri_and_cutoff(monkeypatch, write):
+    from datetime import timedelta
+    from hashlib import sha256
+
+    from nexus.research import current_price_trends_storage as trends
+
+    now = datetime.now(UTC)
+    location = "s3://synthetic/trends?versionId=first"
+    raw = b"synthetic"
+    document = SimpleNamespace(
+        canonical_bytes=lambda: raw, materialized_at=now, originals=(), available_at=now
+    )
+    row = DataArtifact(
+        id=uuid4(),
+        sha256=sha256(raw).hexdigest(),
+        uri=location,
+        byte_size=len(raw),
+        mime_type="application/json",
+        schema_version=trends.SCHEMA,
+        source=trends.SOURCE,
+        observed_at=now,
+        available_at=now,
+        received_at=now,
+        created_at=now,
+    )
+    registrations = AsyncMock(return_value=[row])
+
+    async def settings(query):
+        return {
+            "SHOW transaction_isolation": "repeatable read",
+            "SHOW transaction_read_only": "off" if write else "on",
+        }[str(query)]
+
+    async def body(session, **kwargs):
+        check = trends._artifacts_valid
+        assert await check(session, document, now, location)
+        assert not await check(session, document, now, location.replace("first", "second"))
+        assert not await check(session, document, now - timedelta(seconds=1), location)
+
+    monkeypatch.setattr(activity_read, "_read_activity", body)
+    async with AsyncSession() as session, session.begin():
+        monkeypatch.setattr(session, "scalar", settings)
+        monkeypatch.setattr(session, "scalars", registrations)
+        for ordinal in (1, 2):
+            await activity_read.read_activity(session, read_at=now, decision_session=None)
+            assert registrations.await_count == ordinal * (3 if write else 1)

@@ -369,7 +369,9 @@ async def _inputs_with_original_reuse(
     reuse = not current_eligibility and can_reuse_batch_registrations(session)
     with (
         identity_parse_scope(reuse_active=True),
-        evidence_read_scope(session),
+        # A fresh wrapper changes the verified store identity and disables the
+        # surrounding snapshot's batched reads, even when its bytes are identical.
+        evidence_read_scope(session, reuse_active=reuse),
         artifact_read_scope(session, reuse_active=reuse),
     ):
         return await _inputs(

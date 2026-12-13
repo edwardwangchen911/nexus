@@ -154,14 +154,20 @@ async def _artifacts_valid(
         (item.content_hash, item.byte_length, _original_schema(item.name), item.received_at)
         for item in document.originals
     )
-    rows = {
-        row.sha256: row
-        for row in await session.scalars(
-            select(DataArtifact).where(
-                DataArtifact.sha256.in_([item[0] for item in expected]),
+    from nexus.agents.paper_context import can_reuse_batch_registrations
+    from nexus.research.artifact_read_scope import read_artifacts
+
+    if can_reuse_batch_registrations(session):
+        rows = await read_artifacts(session, (item[0] for item in expected))
+    else:
+        rows = {
+            row.sha256: row
+            for row in await session.scalars(
+                select(DataArtifact).where(
+                    DataArtifact.sha256.in_([item[0] for item in expected]),
+                )
             )
-        )
-    }
+        }
     return all(
         (row := rows.get(digest)) is not None
         and row.created_at <= as_of
