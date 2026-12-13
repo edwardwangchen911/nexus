@@ -868,12 +868,13 @@ async def reclaim_expired_jobs(
     now: datetime,
     limit: int = 100,
     job_ids: tuple[UUID, ...] | None = None,
+    job_types: Sequence[str] | None = None,
 ) -> int:
     """Fence expired attempts and requeue only jobs with remaining attempts."""
     now = _utc(now, field="now")
     if not 1 <= limit <= 1_000:
         raise ValueError("limit must be between 1 and 1000")
-    if job_ids is not None and not job_ids:
+    if (job_ids is not None and not job_ids) or (job_types is not None and not job_types):
         return 0
     conditions = [
         Job.queue == queue.value,
@@ -884,6 +885,8 @@ async def reclaim_expired_jobs(
     ]
     if job_ids is not None:
         conditions.append(Job.id.in_(job_ids))
+    if job_types is not None:
+        conditions.append(Job.job_type.in_(tuple(job_types)))
     rows = tuple(
         (
             await session.execute(
