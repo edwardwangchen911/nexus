@@ -1621,7 +1621,14 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
     "case",
     (
         "known",
+        "occupancy_deadline",
+        "wrong_stage",
+        "wrong_code",
+        "dependency_timeout",
+        "commit_unknown",
+        "research_direct",
         "version_update",
+        "occupancy_deadline",
         "lost_start_confirmation",
         "changed_generation",
         "second_version_update",
@@ -1640,7 +1647,9 @@ def test_unpublished_monitor_reapplies_original_stop(tmp_path, case):
     root, env = recovery_root(tmp_path)
     registry, original = prior_boot_maintenance(root, env, tmp_path)
     state = json.loads(registry.read_text())
-    state["active_attempt"]["runtime_mode"] = "monitor_only"
+    state["active_attempt"]["runtime_mode"] = (
+        "research_only" if case in ("occupancy_deadline", "research_direct") else "monitor_only"
+    )
     state["attempts"][-1] = state["active_attempt"]
     failed = {
         "id": str(uuid4()),
@@ -1684,6 +1693,14 @@ def test_unpublished_monitor_reapplies_original_stop(tmp_path, case):
     state["attempts"].append(failed)
     registry.write_text(json.dumps(state))
     receipt = original.with_name(f"recovery-activation-{failed['id']}.json")
+    stage, code = {
+        "occupancy_deadline": ("account_occupancy", "RECOVERY_CHECK_DEADLINE_EXCEEDED"),
+        "wrong_stage": ("process_before_check", "RECOVERY_CHECK_DEADLINE_EXCEEDED"),
+        "wrong_code": ("account_occupancy", "PROCESS_QUIESCENCE_UNCONFIRMED"),
+        "dependency_timeout": ("account_occupancy", "RECOVERY_DEPENDENCY_TIMEOUT"),
+        "commit_unknown": ("activation_receipt", "RECOVERY_CHECK_DEADLINE_EXCEEDED"),
+        "research_direct": ("account_occupancy", "RECOVERY_CHECK_DEADLINE_EXCEEDED"),
+    }.get(case, ("process_before_check", "PROCESS_QUIESCENCE_UNCONFIRMED"))
     receipt.write_text(
         json.dumps(
             {key: failed[key] for key in ("boot", "generation", "revision")}
@@ -1692,8 +1709,8 @@ def test_unpublished_monitor_reapplies_original_stop(tmp_path, case):
                 "attempt_id": failed["id"],
                 "phase": "checking" if case == "unknown" else "rejected",
                 "reason": "PRE_ACTIVATION_REJECTED",
-                "failed_stage": "process_before_check",
-                "safe_code": "PROCESS_QUIESCENCE_UNCONFIRMED",
+                "failed_stage": stage,
+                "safe_code": code,
                 "pid": os.getpid() if case == "live_pid" else 917213,
                 "process_started": "test rejected activation",
             }
@@ -1774,11 +1791,18 @@ def test_unpublished_monitor_reapplies_original_stop(tmp_path, case):
         "recover" if case in {"known", "unknown", "other_boot", "live_pid", "paid"} else "start"
     )
     registry_before = registry.read_bytes()
-    result = _invoke(root, env, action, "--project-name", "nexus-fosun-live")
+    result = _invoke(
+        root,
+        env,
+        action,
+        "--project-name",
+        "nexus-fosun-live",
+        *(["--resume-research-only"] if case == "research_direct" else []),
+    )
     after = json.loads(registry.read_text())
     assert original.read_bytes() == original_bytes and receipt.read_bytes() == rejected_bytes
     assert after["stop_proof"] == stop
-    if case in {"known", "version_update", "lost_start_confirmation"}:
+    if case in {"known", "version_update", "lost_start_confirmation", "occupancy_deadline"}:
         assert len(starts(root)) == 1, result.stdout + result.stderr
         assert after["attempt"]["runtime_mode"] == "monitor_only"
         assert after["attempt"]["clean_monitor_stop"] == digest

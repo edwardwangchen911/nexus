@@ -1108,8 +1108,14 @@ def monitor_attempt_never_published(root, state, attempt, current_boot):
         receipt is not None
         and receipt.get("phase") == "rejected"
         and receipt.get("reason") == "PRE_ACTIVATION_REJECTED"
-        and receipt.get("failed_stage") == "process_before_check"
-        and receipt.get("safe_code") == "PROCESS_QUIESCENCE_UNCONFIRMED"
+        # Both exact rejections precede activation. A timeout while checking
+        # occupancy is emitted only by the read-only readiness transaction.
+        # Recheck the original stop and absence of durable publication below.
+        and (receipt.get("failed_stage"), receipt.get("safe_code"))
+        in (
+            ("process_before_check", "PROCESS_QUIESCENCE_UNCONFIRMED"),
+            ("account_occupancy", "RECOVERY_CHECK_DEADLINE_EXCEEDED"),
+        )
         and type(receipt.get("pid")) is int
         and isinstance(receipt.get("process_started"), str)
         and bool(receipt["process_started"])
