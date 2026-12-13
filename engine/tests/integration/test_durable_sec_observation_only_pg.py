@@ -204,12 +204,12 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         else None
     )
     refused_clock = DisposableClock(migrated_database_url) if hold == "claim_slot_refused" else None
-    # New and cutoff-unproven checks must finish in the same scheduled bucket
-    # as their receipt and duplicate readback. Only late_check crosses the boundary.
-    success_clock = (
+    # Claims, receipts and duplicate reads must stay in one bucket even when
+    # collection fails. Only late_check and the later recovery advance it.
+    bucket_clock = (
         DisposableClock(migrated_database_url)
-        if source in {"new", "no_proven_cutoff", "late_check"}
-        and hold is None
+        if source in {"new", "no_proven_cutoff", "late_check", "failed"}
+        and (hold is None or (source == "failed" and hold == "denial"))
         and notice_case is None
         else None
     )
@@ -220,7 +220,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         or refused_clock
         or notice_clock
         or manual_clock
-        or success_clock
+        or bucket_clock
     )
     if controlled_clock is not None:
         migrated_database_url = controlled_clock.uncached_url(migrated_database_url)
@@ -288,7 +288,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 await controlled_clock.set(
                     session,
                     refresh._bucket(db_now) + timedelta(minutes=6),
-                    running=controlled_clock is success_clock,
+                    running=controlled_clock is bucket_clock,
                 )
             logical_now = controlled_clock.now
 
@@ -1078,12 +1078,12 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
             return
         if source == "late_check":
-            assert success_clock is not None
+            assert bucket_clock is not None
             record = host.record_restricted_discovery
 
             async def record_in_next_bucket(session, **kwargs):
                 async with factory.begin() as clock_session:
-                    await success_clock.set(
+                    await bucket_clock.set(
                         clock_session, bucket + timedelta(minutes=5), running=False
                     )
                 return await record(session, **kwargs)
@@ -1365,22 +1365,15 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             # A fresh later bucket may recover without reusing or amending
             # the failed bucket's original claim, receipt, or outcome.
             await factory.kw["bind"].dispose()
-            clock = DisposableClock(migrated_database_url)
+            assert bucket_clock is not None
             later = bucket + timedelta(minutes=5, seconds=2)
             async with factory.begin() as session:
-                now = await clock.set(session, later)
+                now = await bucket_clock.set(session, later)
                 heartbeat = await session.scalar(
                     select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == worker)
                 )
                 heartbeat.seen_at = now
 
-            class TestClock(datetime):
-                @classmethod
-                def now(cls, tz=None):
-                    return clock.now().astimezone(tz)
-
-            monkeypatch.setattr("nexus.research.sec_disclosure_index.datetime", TestClock)
-            monkeypatch.setattr("nexus.ops.research_identity_local.datetime", TestClock)
             captured["clock"][0] = now
             current_source = "new"
             recovered = await invoke(
