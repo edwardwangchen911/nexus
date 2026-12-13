@@ -42,6 +42,7 @@ from nexus.persistence.models.paper import (
 )
 from nexus.persistence.models.runtime import Job
 from nexus.strategy.intents import ResearchIntent
+from nexus.workbench.history_delta import CandidateBinding, HistoryDelta
 
 
 class WorkbenchLimitationResponse(BaseModel):
@@ -373,11 +374,51 @@ async def _project(
     )
 
 
+async def _historical_context_matches(
+    session: AsyncSession,
+    cycle: AgentPaperCycleRecord,
+    run: AgentResearchRunRecord,
+    read_at: datetime,
+    history: HistoryDelta | None,
+) -> bool:
+    key = CandidateBinding(
+        cycle.id,
+        cycle.candidate_hash,
+        run.id,
+        run.data_snapshot_id,
+        run.instrument_id,
+        run.decision_time,
+    )
+    if history is not None and (
+        history.account != cycle.account_id or history.at != read_at or not history.active(session)
+    ):
+        history = None
+    if history is not None and key in history.bindings:
+        # Re-evaluate the DB clock at use, even within a repeatable-read
+        # snapshot. next_clock includes every ancestor price availability
+        # and expiry, plus cleanup visibility. Never retain a source decision.
+        if not await history.within_window(session):
+            raise ValueError("WORKBENCH_HISTORY_WINDOW_CHANGED")
+        return True
+    context = await read_agent_paper_research_context(
+        session,
+        snapshot_id=run.data_snapshot_id,
+        instrument_id=run.instrument_id,
+        as_of=run.decision_time,
+    )
+    if context is None or context[0].cycle_id != cycle.id:
+        return False
+    if history is not None and len(history.bindings) < 15 and history.active(session):
+        history.bindings.add(key)
+    return True
+
+
 async def cycle_candidates(
     session: AsyncSession,
     cycle: AgentPaperCycleRecord,
     *,
     read_at: datetime,
+    history: HistoryDelta | None = None,
 ) -> tuple[WorkbenchCandidateResponse, ...]:
     manifest = parse_candidate_manifest(
         cycle.candidate_manifest,
@@ -475,13 +516,9 @@ async def cycle_candidates(
         snapshot_bound = run is not None and run.data_snapshot_id == candidate.research_snapshot_id
         if run is not None and cycle.execution_session == cycle.decision_session:
             try:
-                context = await read_agent_paper_research_context(
-                    session,
-                    snapshot_id=run.data_snapshot_id,
-                    instrument_id=candidate.instrument_id,
-                    as_of=run.decision_time,
+                snapshot_bound = await _historical_context_matches(
+                    session, cycle, run, read_at, history
                 )
-                snapshot_bound = context is not None and context[0].cycle_id == cycle.id
             except (ValueError, TypeError, KeyError):
                 snapshot_bound = False
         if run is not None and not snapshot_bound:

@@ -673,7 +673,29 @@ async def _scope(
         result.href = f"/decisions/{cycle.id}"
         if result.trigger == "scheduled":
             result.status = selected_display.status
-        result.candidates = await cycle_candidates(session, cycle, read_at=now)
+        # Keep rebuilding the visible candidates, outputs, and job statuses.
+        # Only already released historical displays can share the much larger
+        # verification of their frozen context binding.
+        delta = history.delta
+        if (
+            delta is not None
+            and delta.active(session)
+            and not selected.unresolved
+            and selected_display.status in _CLOSED
+            and cycle.decision_time.date() < now.date()
+            and cycle.decision_session < day
+            and (
+                cycle.id in delta.released
+                or result.request_id in delta.manual
+                or result.trigger == "scheduled"
+                and result.historical
+            )
+        ):
+            if delta.bindings:
+                history.used.add(mode)
+            result.candidates = await cycle_candidates(session, cycle, read_at=now, history=delta)
+        else:
+            result.candidates = await cycle_candidates(session, cycle, read_at=now)
         if mode == "research_and_paper":
             code = selected_display.result_code
             # Only fixed code classification, no free-text inference of a no-trade conclusion.

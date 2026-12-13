@@ -5,7 +5,7 @@ the monitor, a request writer, or cost accounting. A fresh request still selects
 cycles, reads events, members, jobs and live leases, and verifies object bytes.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -29,6 +29,18 @@ from nexus.workbench.history_versions import Versions, read_versions
 
 
 @dataclass(frozen=True, repr=False)
+class CandidateBinding:
+    """Exact identity of a positive display-only context-to-cycle check."""
+
+    cycle: UUID
+    manifest: str
+    run: UUID
+    snapshot: UUID
+    instrument: UUID
+    decision: datetime
+
+
+@dataclass(frozen=True, repr=False)
 class _Witness:
     account: UUID
     settings: bytes
@@ -37,6 +49,7 @@ class _Witness:
     objects: ObjectManifest
     released: frozenset[UUID]
     manual: frozenset[UUID]
+    bindings: frozenset[CandidateBinding]
 
 
 _last: WeakKeyDictionary[Engine, _Witness] = WeakKeyDictionary()
@@ -52,8 +65,12 @@ class HistoryDelta:
     at: datetime
     versions: Versions
     released: set[UUID] = field(default_factory=set)
-
     manual: set[UUID] = field(default_factory=set)
+    bindings: set[CandidateBinding] = field(default_factory=set)
+
+    @property
+    def size(self) -> int:
+        return len(self.manual) + len(self.released) + len(self.bindings)
 
     def active(self, session: AsyncSession) -> bool:
         return (
@@ -64,13 +81,19 @@ class HistoryDelta:
 
     async def within_window(self, session: AsyncSession) -> bool:
         clock = await session.scalar(select(func.clock_timestamp()))
-        return (
-            isinstance(clock, datetime)
-            and self.versions.clock.date() == clock.date()
-            and self.versions.clock <= clock
-            and (self.versions.next_clock is None or clock < self.versions.next_clock)
-            and self.active(session)
-        )
+        if (
+            not isinstance(clock, datetime)
+            or self.versions.clock.date() != clock.date()
+            or self.versions.clock > clock
+            or self.versions.next_clock is not None
+            and clock >= self.versions.next_clock
+            or not self.active(session)
+        ):
+            return False
+        # A new request must be later than the last validated instant, not
+        # merely later than the start of the original proof.
+        self.versions = replace(self.versions, clock=clock)
+        return True
 
     async def remember(self, session: AsyncSession) -> None:
         if not (self.released or self.manual) or not self.active(session):
@@ -86,6 +109,7 @@ class HistoryDelta:
             objects,
             frozenset(self.released),
             frozenset(self.manual),
+            frozenset(self.bindings),
         )
         with _lock:
             previous = _last.get(self.engine)
@@ -142,6 +166,7 @@ async def history_delta(session: AsyncSession, account: UUID, now: datetime) -> 
     ):
         state.released.update(prior.released)
         state.manual.update(prior.manual)
+        state.bindings.update(prior.bindings)
     return state
 
 
@@ -161,7 +186,7 @@ class HistoryRead:
             self.started = True
             self.delta = await history_delta(session, account, now)
             if self.delta is not None:
-                self.initial = len(self.delta.released) + len(self.delta.manual)
+                self.initial = self.delta.size
         if self.delta is None or not self.delta.active(session):
             return None
         return self.delta
@@ -173,6 +198,6 @@ class HistoryRead:
             return not self.used
         if self.used and not await self.delta.within_window(session):
             return False
-        if len(self.delta.released) + len(self.delta.manual) > self.initial:
+        if self.delta.size > self.initial:
             await self.delta.remember(session)
         return True

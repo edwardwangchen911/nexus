@@ -70,3 +70,57 @@ def test_row_budget_is_shared_before_aggregation():
     query = _versions_query(["jobs", "job_leases", "audit_events"])
     assert query.count("LIMIT") == 1
     assert query.rindex("UNION ALL") < query.index("LIMIT") < query.index("GROUP BY")
+
+
+@pytest.mark.asyncio
+async def test_only_exact_positive_historical_context_bindings_can_skip_expansion(monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from nexus.workbench import research_summary as summary
+
+    at = datetime(2026, 12, 11, 15, tzinfo=UTC)
+    cycle = SimpleNamespace(id=uuid4(), candidate_hash="a" * 64, account_id=uuid4())
+    run = SimpleNamespace(
+        id=uuid4(), decision_time=at, data_snapshot_id=uuid4(), instrument_id=uuid4()
+    )
+    check = AsyncMock(return_value=(SimpleNamespace(cycle_id=cycle.id), object()))
+    monkeypatch.setattr(summary, "read_agent_paper_research_context", check)
+    history = SimpleNamespace(
+        account=cycle.account_id,
+        at=at,
+        active=lambda _: True,
+        within_window=AsyncMock(return_value=True),
+        bindings=set(),
+    )
+    session = object()
+
+    async def bound():
+        return await summary._historical_context_matches(session, cycle, run, at, history)
+
+    assert await bound() and await bound()
+    assert check.await_count == 1 and len(history.bindings) == 1
+    history.within_window.assert_awaited_once()
+    history.within_window.return_value = False
+    with pytest.raises(ValueError, match="HISTORY_WINDOW_CHANGED"):
+        await bound()
+    history.within_window.return_value = True
+    check.return_value = None
+    for owner, attr, v in (
+        (cycle, "candidate_hash", "b" * 64),
+        (cycle, "id", uuid4()),
+        (cycle, "account_id", uuid4()),
+        (run, "id", uuid4()),
+        (run, "instrument_id", uuid4()),
+        (run, "data_snapshot_id", uuid4()),
+        (run, "decision_time", at.replace(hour=9)),
+    ):
+        original = getattr(owner, attr)
+        setattr(owner, attr, v)
+        assert not await bound()
+        setattr(owner, attr, original)
+    history.active = lambda _: False
+    assert not await bound()
+    assert len(history.bindings) == 1

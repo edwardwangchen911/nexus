@@ -78,3 +78,40 @@ async def test_positive_only_and_all_visible_versions(migrated_database_url):
                 assert await history_delta(session, account, now) is None
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_historical_candidate_price_window_is_live_even_without_new_rows(
+    migrated_database_url,
+):
+    from dataclasses import replace
+
+    from nexus.persistence.models.agents import AgentModelConfigRecord
+    from nexus.workbench.history_versions import read_versions
+
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    now = datetime.now(UTC)
+    horizon = now + timedelta(minutes=30)
+    try:
+        async with factory.begin() as s:
+            s.add(
+                AgentModelConfigRecord(
+                    model_id="fixture-history-window",
+                    version="fixture-v1",
+                    config_hash="b" * 64,
+                    max_input_tokens=10,
+                    max_output_tokens=5,
+                    max_tool_calls=0,
+                    input_usd_per_million=0,
+                    output_usd_per_million=0,
+                    pricing_available_at=now - timedelta(hours=1),
+                    pricing_expires_at=horizon,
+                )
+            )
+        async with reader(factory) as s:
+            seen = await read_versions(s, now)
+            assert seen is not None and seen.next_clock == horizon and seen.next_read == horizon
+            assert not replace(seen, clock=horizon).unchanged(seen, now)
+            assert not seen.unchanged(seen, horizon)
+    finally:
+        await factory.kw["bind"].dispose()
