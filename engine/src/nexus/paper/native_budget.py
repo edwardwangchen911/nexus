@@ -6,12 +6,11 @@ from decimal import Decimal
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.agents.platform_pricing import ASTRA_MODEL, SOL_MODEL
 from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.settings import EngineSettings
 
-SOL_MODEL = "gpt-6.1-sol"
-ASTRA_MODEL = "gpt-6.3-astra"
 SOL_LIMIT = Decimal(13)
 ASTRA_LIMIT = Decimal(43)
 
