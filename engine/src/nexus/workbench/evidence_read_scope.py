@@ -55,6 +55,7 @@ class _ReadStore:
         self.complete = True
         self.pending = 0
         self.verification = asyncio.Lock()
+        self.failed_probes: set[_Identity] = set()
         self.source: ExhibitStore | None = None
         self.max_bytes = max_bytes
         self.max_entries = max_entries
@@ -80,6 +81,8 @@ class _ReadStore:
         # Only exact versioned URIs are admitted below. A hit needs no
         # second URL parse, including for nested checks of the same evidence.
         identity: _Identity = (kind, key, uri)
+        if self.active and identity in self.outer.failed_probes:
+            raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
         if self.active and identity in self.cache:
             return self.cache[identity]
         outer = self.outer
@@ -171,6 +174,7 @@ def evidence_read_scope(
             session.info.pop(_DEFAULT_READER)
         elif session.info.get("sec_exhibit_store") is not reader:
             reader.outer.complete = False
+        reader.failed_probes.clear()
         reader.cache.clear()
         reader.bytes = 0
         if present:
@@ -269,13 +273,22 @@ async def verify_evidence_manifest(session: AsyncSession, manifest: ObjectManife
         for start in range(0, len(manifest), _BATCH):
             if _manifest_reader(session) is not reader:
                 return False
+            batch = manifest[start : start + _BATCH]
             results = await asyncio.gather(
-                *(_matches(reader, entry) for entry in manifest[start : start + _BATCH]),
+                *(_matches(reader, entry) for entry in batch),
                 return_exceptions=True,
             )
             if any(isinstance(result, asyncio.CancelledError) for result in results):
                 raise asyncio.CancelledError
-            if any(isinstance(result, BaseException) for result in results):
+            # A different mode can still use its ordinary reader. Keep only
+            # failed probe identities, never exceptions, through this request.
+            failed = {
+                entry.identity
+                for entry, result in zip(batch, results, strict=True)
+                if isinstance(result, BaseException)
+            }
+            if failed:
+                reader.outer.failed_probes.update(failed)
                 reader.outer.complete = False
                 raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED") from None
             if not all(results):
