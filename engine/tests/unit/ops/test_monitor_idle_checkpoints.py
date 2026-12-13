@@ -56,7 +56,7 @@ def history(monkeypatch):
 
     state.partitions = partitions
     state.session = SimpleNamespace(
-        scalar=AsyncMock(side_effect=[NOW, False]),
+        scalar=AsyncMock(side_effect=[NOW, False, False]),
         scalars=AsyncMock(side_effect=lambda _: [] if state.pages else rows),
         stream_scalars=AsyncMock(return_value=state),
     )
@@ -89,7 +89,47 @@ async def test_one_ordered_statement_verifies_every_event_and_yields_during_hash
     assert statement._limit_clause is None and statement._offset_clause is None
     assert tuple(statement._order_by_clauses)[0].key == "event_seq"
     history.close.assert_awaited_once()
-    assert history.session.scalar.await_count == 2
+    assert history.session.scalar.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active", [True, False])
+async def test_null_disclosure_rejects_before_opening_history_but_after_activity(history, active):
+    idle.active_monitor_runs.return_value = active
+    history.session.scalar.side_effect = [NOW, True]
+    with pytest.raises(ValueError, match=idle.INVALID) as caught:
+        await idle.require_monitor_probe_idle(history.session, uuid4())
+    assert caught.value._nexus_monitor_idle_check == (
+        idle.PauseCheck.MONITOR_ACTIVITY if active else idle.PauseCheck.DISCLOSURE_PROVIDER_REQUESTS
+    )
+    history.session.stream_scalars.assert_not_awaited()
+    assert history.session.scalar.await_count == (1 if active else 2)
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_null_check_never_turns_into_denial(history):
+    history.session.scalar.side_effect = [NOW, asyncio.CancelledError()]
+    with pytest.raises(asyncio.CancelledError):
+        await idle.require_monitor_probe_idle(history.session, uuid4())
+    history.session.stream_scalars.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continuation", [True, False])
+async def test_special_closure_paths_still_check_every_page(history, continuation, tmp_path):
+    # With no historical approval, both pinned audit lookups return no row.
+    history.session.scalar.side_effect = [NOW, False] if continuation else [None, None, NOW, False]
+    assert (
+        await idle.require_monitor_probe_idle(
+            history.session,
+            uuid4(),
+            continuation_repo_root=tmp_path if continuation else None,
+            accept_historical_capture_close=not continuation,
+        )
+        is None
+    )
+    assert len(history.pages) > 1
+    history.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -106,7 +146,7 @@ async def test_history_tail_cannot_be_skipped(history, damage):
     with pytest.raises(ValueError, match=idle.INVALID):
         await idle.require_monitor_probe_idle(history.session, uuid4())
     history.close.assert_awaited_once()
-    assert len(history.pages) > 1 and history.session.scalar.await_count == 1
+    assert len(history.pages) > 1 and history.session.scalar.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -119,7 +159,7 @@ async def test_external_cancel_closes_stream_and_never_becomes_a_denial(history,
     with pytest.raises(asyncio.CancelledError):
         await task
     history.close.assert_awaited_once()
-    assert history.pages == [0] and history.session.scalar.await_count == 1
+    assert history.pages == [0] and history.session.scalar.await_count == 2
 
 
 @pytest.mark.asyncio

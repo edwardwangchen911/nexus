@@ -22,7 +22,8 @@ def test_private_archive_root_is_idempotent_and_preserves_files(tmp_path):
 def test_unsafe_archive_parent_is_rejected_without_repair(tmp_path, mode):
     secret = tmp_path / ".secrets"
     if mode == "public":
-        secret.mkdir(mode=0o755)
+        secret.mkdir(mode=0o700)
+        secret.chmod(0o755)  # Model an unsafe parent even under a private umask.
     elif mode == "symlink":
         secret.symlink_to(tmp_path, target_is_directory=True)
     else:

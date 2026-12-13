@@ -185,6 +185,8 @@ MERGE_SELECTORS = (
     "engine/tests/integration/test_monitor_market_prepare_pg.py",
     "engine/tests/integration/test_monitor_price_refresh_pg.py",
     "engine/tests/integration/test_monitor_disclosure_refresh_pg.py",
+    "engine/tests/integration/test_monitor_idle_disclosure_pg.py",
+    "engine/tests/integration/test_host_probe_pause_pg.py",
     "engine/tests/integration/test_durable_sec_observation_only_pg.py",
     "engine/tests/integration/test_manual_unknown_hold_pg.py",
     "engine/tests/integration/test_monitor_observation_tick_pg.py",

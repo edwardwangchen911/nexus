@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import stat
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -108,6 +109,13 @@ async def _history(
             .order_by(AuditEvent.event_seq)
         )
     )
+    return _history_state(batch, rows)
+
+
+def _history_state(
+    batch: MonitorObservationBatch, rows: Iterable[AuditEvent]
+) -> tuple[bool, dict[str, object] | None]:
+    """Validate one complete, ordered material history, including ownership."""
     claims: set[str] = set()
     settled: set[str] = set()
     latest = None

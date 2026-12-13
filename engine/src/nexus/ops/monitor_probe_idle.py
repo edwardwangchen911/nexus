@@ -4,14 +4,16 @@ import asyncio
 import os
 import stat
 from collections import defaultdict
-from contextlib import ExitStack
+from collections.abc import AsyncIterator
+from contextlib import ExitStack, asynccontextmanager
 from datetime import datetime
 from hashlib import sha256
+from itertools import batched
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import func, select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import Select, func, select, text
+from sqlalchemy.ext.asyncio import AsyncScalarResult, AsyncSession
 
 from nexus.audit.canonical import AuditChainInput, audit_event_hash, canonical_audit_event
 from nexus.jobs.models import job_input_hash
@@ -26,6 +28,7 @@ from nexus.persistence.models.runtime import AuditEvent
 
 INVALID = "HOST_READ_PROBE_STATE_INVALID"
 _AUDIT_PAGE_SIZE = 128
+_MATERIAL_BATCH_SIZE = 64
 
 
 def _idle_rejection(check: PauseCheck) -> ValueError:
@@ -156,6 +159,66 @@ async def require_held_disclosure_closed(session: AsyncSession, account: UUID) -
         raise _idle_rejection(PauseCheck.DISCLOSURE_HELD_RECEIPT)
 
 
+@asynccontextmanager
+async def _audit_stream(
+    session: AsyncSession, statement: Select[tuple[AuditEvent]]
+) -> AsyncIterator[AsyncScalarResult[AuditEvent]]:
+    items = await session.stream_scalars(statement.execution_options(yield_per=_AUDIT_PAGE_SIZE))
+    cancelled = None
+    try:
+        yield items
+    except asyncio.CancelledError as error:
+        cancelled = error
+        raise
+    finally:
+        try:
+            await items.close()
+        except Exception as cleanup_error:
+            # A close failure must not turn external cancellation into an
+            # ordinary publication failure eligible for denial readback.
+            if cancelled is not None:
+                raise cancelled from cleanup_error
+            raise
+
+
+async def _material_states(
+    session: AsyncSession, account: UUID, batches: set[UUID]
+) -> AsyncIterator[tuple[bool, dict[str, object] | None]]:
+    """Bound round trips under the account lock without trusting the account projection."""
+    for group in batched(batches, _MATERIAL_BATCH_SIZE):
+        await asyncio.sleep(0)
+        records = await session.scalars(
+            select(MonitorObservationBatch).where(MonitorObservationBatch.id.in_(group))
+        )
+        by_id = {batch.id: batch for batch in records}
+        if by_id.keys() != set(group) or any(
+            batch.account_id != account for batch in by_id.values()
+        ):
+            raise _idle_rejection(PauseCheck.MATERIAL_HISTORY)
+        # As in material._history, a claim/result under the wrong account must
+        # still be found by its batch ID and rejected by the shared validator.
+        histories: dict[str, list[AuditEvent]] = {str(key): [] for key in group}
+        statement = (
+            select(AuditEvent)
+            .where(
+                AuditEvent.action.in_((material.CLAIM, material.RESULT)),
+                AuditEvent.payload["batch_id"].astext.in_(tuple(histories)),
+            )
+            .order_by(AuditEvent.event_seq)
+        )
+        async with _audit_stream(session, statement) as items:
+            async for page in items.partitions(_AUDIT_PAGE_SIZE):
+                for event in page:
+                    key = event.payload.get("batch_id")
+                    if not isinstance(key, str) or key not in histories:
+                        raise _idle_rejection(PauseCheck.MATERIAL_HISTORY)
+                    histories[key].append(event)
+                await asyncio.sleep(0)
+        for batch_id in group:
+            await asyncio.sleep(0)
+            yield material._history_state(by_id[batch_id], histories[str(batch_id)])
+
+
 async def require_monitor_probe_idle(
     session: AsyncSession,
     account: UUID,
@@ -173,9 +236,26 @@ async def require_monitor_probe_idle(
         session, account_id=account, now=now
     ):
         raise _idle_rejection(PauseCheck.MONITOR_ACTIVITY)
+    if continuation_repo_root is None and not accept_historical_capture_close:
+        # An explicit JSON null can never pass ordinary disclosure validation.
+        # Report it before other history errors if several defects coexist.
+        # Only a hit rejects. A miss proves nothing at READ COMMITTED, so the
+        # full check below still reads and verifies every applicable event.
+        null_requests = await session.scalar(
+            text("""
+            SELECT EXISTS (
+              SELECT FROM public.audit_events
+              WHERE action=:result AND payload->>'account_id'=:account
+                AND jsonb_typeof(payload->'provider_requests')='null'
+            )
+            """),
+            {"result": disclosure.RESULT, "account": str(account)},
+        )
+        if null_requests is True:
+            raise _idle_rejection(PauseCheck.DISCLOSURE_PROVIDER_REQUESTS)
     # One ordered statement under the existing account lock. Bound the work
     # between cancellation points without splitting the history across snapshots.
-    items = await session.stream_scalars(
+    statement = (
         select(AuditEvent)
         .where(
             AuditEvent.payload["account_id"].astext == str(account),
@@ -191,14 +271,12 @@ async def require_monitor_probe_idle(
             ),
         )
         .order_by(AuditEvent.event_seq)
-        .execution_options(yield_per=_AUDIT_PAGE_SIZE)
     )
     by_price: dict[str, list[AuditEvent]] = defaultdict(list)
     by_market: dict[str, list[AuditEvent]] = defaultdict(list)
     by_disclosure: dict[str, list[AuditEvent]] = defaultdict(list)
     batches: set[UUID] = set()
-    cancelled = None
-    try:
+    async with _audit_stream(session, statement) as items:
         async for page in items.partitions(_AUDIT_PAGE_SIZE):
             for item in page:
                 payload = item.payload
@@ -213,18 +291,6 @@ async def require_monitor_probe_idle(
                 else:
                     by_disclosure[str(payload.get("operation_id"))].append(item)
             await asyncio.sleep(0)
-    except asyncio.CancelledError as error:
-        cancelled = error
-        raise
-    finally:
-        try:
-            await items.close()
-        except Exception as cleanup_error:
-            # A close failure must not turn external cancellation into an
-            # ordinary publication failure eligible for denial readback.
-            if cancelled is not None:
-                raise cancelled from cleanup_error
-            raise
 
     # These validators can hash many groups without any asynchronous I/O.
     for events in by_price.values():
@@ -240,12 +306,7 @@ async def require_monitor_probe_idle(
         await asyncio.sleep(0)
         if market._history_state(tuple(events), account_id=account) not in {"prepared", "blocked"}:
             raise _idle_rejection(PauseCheck.MARKET_HISTORY)
-    for batch_id in batches:
-        await asyncio.sleep(0)
-        batch = await session.get(MonitorObservationBatch, batch_id)
-        if batch is None or batch.account_id != account:
-            raise _idle_rejection(PauseCheck.MATERIAL_HISTORY)
-        open_claim, latest = await material._history(session, batch)
+    async for open_claim, latest in _material_states(session, account, batches):
         if (
             open_claim
             or latest is None
