@@ -41,7 +41,7 @@ GitHub 合并遵守分支保护。本机交付按[项目规则](../../AGENTS.md)
 run 的 head SHA 与待验收提交一致，并一次性检查所有失败或取消的 job；收齐日志、完成归因后
 再修改和推送，避免逐个错误反复触发新 run。时间相关测试优先使用受控时钟或条件等待，复杂
 E2E 可以设置有界的单测试超时，但不得删除断言或降低安全、策略门禁。完成判定以同一 head
-SHA 的全部必需 job 成功为准。
+SHA 的全部必需 job 成功为准。此判定只描述 CI 状态。已授权修复可在归因后直接推进，普通本机验收按本手册开头的边界执行。
 
 ```bash
 NEXUS_OFFLINE_SOCKET_GUARD=1 \
@@ -63,7 +63,11 @@ uv run python scripts/ci/npm_audit_gate.py --report /tmp/nexus-npm-audit.json
 uv run pip-audit --local --skip-editable
 ```
 
-`pip-audit` 跳过两个 editable 的本地 NEXUS package，因为它们不是第三方发行依赖；本地代码由 Pytest、Ruff、Mypy、E2E 和策略门禁覆盖。除下述用户明确批准的限期风险接受外，审计返回任何第三方已知漏洞时 CI 失败。
+`pip-audit` 跳过两个 editable 的本地 NEXUS package，因为它们不是第三方发行依赖；本地代码由 Pytest、Ruff、Mypy、E2E 和策略门禁覆盖。不在有效精确授权范围内的第三方已知漏洞仍阻断 CI。
+
+## 历史记录（以下授权均已到期）
+
+本节仅保留当时的范围和证据。旧候选的合入或部署条件不适用于当前交付。
 
 ### 2026-10-15 批准的唯一限期风险接受
 
