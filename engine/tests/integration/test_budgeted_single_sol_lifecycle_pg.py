@@ -620,20 +620,20 @@ async def test_real_v5_admission_serializes_with_downgrade(
             command.downgrade, Config("engine/alembic.ini"), "0152_sec_saved_bucket_index"
         )
 
-    async def wait_for_blocked_lock(mode, *, relation=None):
+    async def wait_for_blocked_schema_lock(mode):
         async with asyncio.timeout(4):
             async with factory() as db:
                 while not await db.scalar(
                     text("""
                         SELECT EXISTS (SELECT FROM pg_locks WHERE
-                          locktype=CASE WHEN CAST(:relation AS text) IS NULL
-                            THEN 'advisory' ELSE 'relation' END
-                          AND (CAST(:relation AS text) IS NULL OR relation=to_regclass(:relation))
+                          locktype='advisory' AND objsubid=1
+                          AND classid::bigint=((hashtextextended(:key, 0)>>32)&4294967295)
+                          AND objid::bigint=(hashtextextended(:key, 0)&4294967295)
                           AND database=(SELECT oid FROM pg_database
                             WHERE datname=current_database())
                           AND mode=:mode AND NOT granted)
                     """),
-                    {"mode": mode, "relation": relation},
+                    {"mode": mode, "key": SCHEMA_ADMISSION_LOCK_KEY},
                 ):
                     await asyncio.sleep(0.025)
 
@@ -689,11 +689,9 @@ async def test_real_v5_admission_serializes_with_downgrade(
                     is False
                 )
             migration = asyncio.create_task(downgrade())
-            if first == "preparation":
-                # 0154 takes its snapshot-table lock before downgrading 0153.
-                await wait_for_blocked_lock("ShareLock", relation="public.data_snapshots")
-            else:
-                await wait_for_blocked_lock("ExclusiveLock")
+            # 0156 waits on schema admission before reaching 0154's snapshot
+            # lock. Both the admission and preparation writers hold it shared.
+            await wait_for_blocked_schema_lock("ExclusiveLock")
             allow_writer_commit.set()
             assert (await writer).status == ("queued" if first == "admission" else "active")
             with pytest.raises(DBAPIError, match="ROUTINE_SHARED_SOL_DOWNGRADE_PENDING"):
@@ -704,7 +702,7 @@ async def test_real_v5_admission_serializes_with_downgrade(
             migration = asyncio.create_task(downgrade())
             assert await asyncio.to_thread(migration_ready.wait, 5)
             writer = asyncio.create_task(start())
-            await wait_for_blocked_lock("ShareLock")
+            await wait_for_blocked_schema_lock("ShareLock")
             allow_migration_commit.set()
             await migration
             with pytest.raises(ValueError, match="MANUAL_CONFIGURATION_UNAVAILABLE"):

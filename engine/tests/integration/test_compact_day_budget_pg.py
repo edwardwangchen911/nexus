@@ -28,6 +28,16 @@ from nexus.settings import EngineSettings
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 
+_BUDGET_LOCK = "LOCK TABLE single_sol_budget_credits IN SHARE ROW EXCLUSIVE MODE NOWAIT"
+
+
+def _downgrade_budget_revision(connection):
+    revision = ScriptDirectory.from_config(Config("engine/alembic.ini")).get_revision(
+        "0119_compact_budget_obligations"
+    )
+    with Operations.context(MigrationContext.configure(connection)):
+        revision.module.downgrade()
+
 
 @pytest.fixture
 def legacy_day_guard(monkeypatch, request):
@@ -89,15 +99,27 @@ async def test_compact_natural_cycle_consumes_existing_legacy_day_protection(
     convert = single_sol_budget._convert
     fenced = []
 
-    async def concurrent_downgrade(*args, **kwargs):
-        await convert(*args, **kwargs)
+    async def concurrent_downgrade(session, *args, **kwargs):
+        await convert(session, *args, **kwargs)
         if not fenced:
+            # A newer migration can block the full downgrade before 0119. Prove
+            # the budget fence itself against the same uncommitted credit first.
+            async with session.bind.connect() as connection:
+                with pytest.raises(DBAPIError) as credit:
+                    await connection.run_sync(_downgrade_budget_revision)
+            assert getattr(credit.value.orig, "sqlstate", None) == "55P03"
+            assert credit.value.statement == _BUDGET_LOCK
+
             with pytest.raises(DBAPIError) as blocked:
                 await asyncio.to_thread(
                     command.downgrade, Config("engine/alembic.ini"), "0118_compact_sol_profile"
                 )
             assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
-            assert (blocked.value.statement or "").startswith(
+            # 0156 also needs the calendar authority referenced by this cycle.
+            statement = blocked.value.statement or ""
+            assert statement == (
+                "ALTER TABLE bark_sec_notice_bindings DROP CONSTRAINT fk_bark_sec_binding_calendar"
+            ) or statement.startswith(
                 (
                     "LOCK TABLE public.data_snapshots IN SHARE MODE",
                     "LOCK TABLE public.idempotency_records,",
@@ -200,9 +222,6 @@ async def test_downgrade_first_prevents_a_waiting_compact_credit_from_committing
 
     convert, start = single_sol_budget._convert, candidates.start_schwab_agent_paper_cycle
     config = Config("engine/alembic.ini")
-    budget_revision = ScriptDirectory.from_config(config).get_revision(
-        "0119_compact_budget_obligations"
-    )
     factory = session_factory(EngineSettings(database_url=migrated_database_url))
     results = []
 
@@ -214,14 +233,13 @@ async def test_downgrade_first_prevents_a_waiting_compact_credit_from_committing
         # The full downgrade must run after the scheduled claim has rolled back,
         # because the newer SEC migrations also lock the idempotency table.
         def pause_at_lock(_conn, _cursor, statement, _params, _context, _executemany):
-            if statement.startswith("LOCK TABLE single_sol_budget_credits "):
+            if statement == _BUDGET_LOCK:
                 raise BudgetLockHeld
 
         event.listen(connection, "after_cursor_execute", pause_at_lock)
         try:
-            with Operations.context(MigrationContext.configure(connection)):
-                with pytest.raises(BudgetLockHeld):
-                    budget_revision.module.downgrade()
+            with pytest.raises(BudgetLockHeld):
+                _downgrade_budget_revision(connection)
         finally:
             event.remove(connection, "after_cursor_execute", pause_at_lock)
 
