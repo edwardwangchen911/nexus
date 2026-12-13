@@ -20,6 +20,8 @@ from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearc
 from nexus.persistence.models.paper import AgentPaperCycleEventRecord, AgentPaperCycleRecord
 from nexus.settings import EngineSettings
 
+_CYCLE_STATUS: TypeAdapter[CycleStatus] = TypeAdapter(CycleStatus)
+
 
 async def _read_cycle_members(
     session: AsyncSession, ids: tuple[UUID, ...]
@@ -169,14 +171,13 @@ def derive_cycle_members(
     ):
         raise ValueError(invalid)
     previous = None
-    status_adapter: TypeAdapter[CycleStatus] = TypeAdapter(CycleStatus)
     for index, event in enumerate(events, 1):
         try:
-            to_status = status_adapter.validate_python(event.to_status)
+            to_status = _CYCLE_STATUS.validate_python(event.to_status)
             from_status = (
                 None
                 if event.from_status is None
-                else status_adapter.validate_python(event.from_status)
+                else _CYCLE_STATUS.validate_python(event.from_status)
             )
         except ValueError:
             raise ValueError(invalid) from None

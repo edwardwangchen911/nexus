@@ -1,7 +1,7 @@
 """Bounded row reuse inside one verified read-only repeatable-read transaction.
 
-Reuse complete ORM entities and the fixed listing query with its JSON aggregates. Callers run every
-binding, time, hash, policy and qualification check. Nothing survives the scope.
+Reuse complete ORM entities, selected raw columns and the fixed listing query.
+Callers still run every binding, time, hash, policy and qualification check.
 """
 
 import asyncio
@@ -17,11 +17,49 @@ from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapper, ORMExecuteState
 from sqlalchemy.sql import Select, visitors
-from sqlalchemy.sql.elements import TextClause
+from sqlalchemy.sql.elements import ColumnClause, TextClause
 from sqlalchemy.sql.functions import FunctionElement
 
 from nexus.market.current_listing_revision import _BASE_IDENTITY_ROWS
-from nexus.persistence.models.data import DataSnapshot
+from nexus.persistence.models.agents import AgentResearchRunRecord
+from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
+from nexus.persistence.models.data import DataArtifact, DataSnapshot
+from nexus.persistence.models.market import InstrumentAlias
+from nexus.persistence.models.paper import PaperFillRecord, PaperPositionSnapshotRecord
+
+# Direct, immutable columns only. Neither ORM objects nor evaluated expressions
+# (even a count or an existence check) are valid scalar projections here.
+_COLUMNS = (
+    (InstrumentAlias.symbol,),
+    (ExchangeCalendarSessionRecord.session,),
+    (PaperPositionSnapshotRecord.as_of,),
+    (PaperFillRecord.payload_hash,),
+    (
+        AgentResearchRunRecord.id,
+        AgentResearchRunRecord.data_snapshot_id,
+        AgentResearchRunRecord.instrument_id,
+        AgentResearchRunRecord.decision_time,
+    ),
+    (
+        DataArtifact.id,
+        DataArtifact.uri,
+        DataArtifact.sha256,
+        DataArtifact.byte_size,
+        DataArtifact.source,
+        DataArtifact.created_at,
+        DataArtifact.observed_at,
+        DataArtifact.available_at,
+        DataArtifact.received_at,
+    ),
+)
+
+
+def _raw_columns(descriptions: Any) -> bool:
+    return any(
+        len(descriptions) == len(columns)
+        and all(item["expr"] is column for item, column in zip(descriptions, columns, strict=True))
+        for columns in _COLUMNS
+    )
 
 
 @dataclass(frozen=True)
@@ -132,15 +170,18 @@ async def snapshot_rows(
         refresh = state.execution_options.get("populate_existing") or (
             state.is_select and getattr(state.load_options, "_populate_existing", False)
         )
-        if (
-            isinstance(statement, TextClause)
-            and any(statement is query for query in stage_queries)
-            and not refresh
-            and not nested
+        same_reader = (
+            nested is None
             and transaction is not None
             and transaction.is_active
             and reader is not None
             and asyncio.current_task() is reader
+        )
+        if (
+            same_reader
+            and isinstance(statement, TextClause)
+            and any(statement is query for query in stage_queries)
+            and not refresh
             and not any(state.execution_options.get(k) for k in ("yield_per", "stream_results"))
         ):
             bindings = _stage_bindings(state.parameters)
@@ -161,7 +202,8 @@ async def snapshot_rows(
                     return _copy_stage_rows(raw)
             return raw()
         if (
-            not isinstance(statement, Select)
+            not same_reader
+            or not isinstance(statement, Select)
             or not state.is_select
             or not state.is_orm_statement
             or refresh
@@ -190,22 +232,30 @@ async def snapshot_rows(
         descriptions = statement.column_descriptions
         if listing:
             descriptions = descriptions[:2]
-        if (
-            not 1 <= len(descriptions) <= 2
-            or statement._with_options
-            or any(not isinstance(item["expr"], type) for item in descriptions)
+        if statement._with_options or not descriptions:
+            return None
+        columns = not isinstance(descriptions[0]["expr"], type)
+        if columns:
+            if not _raw_columns(descriptions):
+                return None
+        elif len(descriptions) > 2 or any(
+            not isinstance(item["expr"], type) for item in descriptions
         ):
             return None
-        models = frozenset(inspect(item["expr"]).base_mapper for item in descriptions)
+        models = frozenset(
+            inspect(item["entity"] if columns else item["expr"]).base_mapper
+            for item in descriptions
+        )
         if listing:
             models |= {inspect(DataSnapshot)}
         if any(not _simple(mapper) for mapper in models):
             return None
-        width = len(descriptions)
+        width = 0 if columns else len(descriptions)
         # Database clocks and other evaluated expressions are never memoized,
         # even when they occur inside a predicate of an entity SELECT.
         if any(
             isinstance(node, TextClause)
+            or (columns and isinstance(node, ColumnClause) and node.is_literal)
             or (
                 isinstance(node, FunctionElement)
                 and not (listing and node.name in ("jsonb_agg", "jsonb_build_array"))
@@ -247,6 +297,8 @@ async def snapshot_rows(
             + len(values)
             + 32 * len(result.data)
         )
+        if columns:
+            retained += sum(len(repr(tuple(row)).encode()) for row in result.data)
         if listing:
             retained += sum(len(repr(row[2:]).encode()) for row in result.data)
         count = sum(max(1, len(_objects(value, width))) for value in result.data)

@@ -231,10 +231,36 @@ async def formal_stage_output_qualified(
     """
     if not isinstance(decision_time, datetime) or decision_time.tzinfo != UTC:
         return False
-    run = await session.get(AgentResearchRunRecord, run_id, populate_existing=True)
-    if run is None or run.status != "completed" or run.retry_count != 0:
-        return False
-    model = await session.get(AgentModelConfigRecord, run.model_config_id, populate_existing=True)
+    from nexus.agents.paper_context import can_reuse_batch_registrations
+
+    pair = None
+    if can_reuse_batch_registrations(session):
+        # Same verified workbench snapshot. Keep both original reloads and
+        # avoid touching a model belonging to an ineligible run.
+        pair = (
+            await session.execute(
+                select(AgentResearchRunRecord, AgentModelConfigRecord)
+                .join(
+                    AgentModelConfigRecord,
+                    AgentModelConfigRecord.id == AgentResearchRunRecord.model_config_id,
+                )
+                .where(
+                    AgentResearchRunRecord.id == run_id,
+                    AgentResearchRunRecord.status == "completed",
+                    AgentResearchRunRecord.retry_count == 0,
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).one_or_none()
+    if pair is not None:
+        run, model = pair
+    else:
+        run = await session.get(AgentResearchRunRecord, run_id, populate_existing=True)
+        if run is None or run.status != "completed" or run.retry_count != 0:
+            return False
+        model = await session.get(
+            AgentModelConfigRecord, run.model_config_id, populate_existing=True
+        )
     from nexus.agents.platform_profile import sol_business_model_matches
 
     platform = model is not None and sol_business_model_matches(model)

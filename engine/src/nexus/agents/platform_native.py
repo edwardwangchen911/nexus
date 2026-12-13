@@ -11,6 +11,7 @@ from time import monotonic
 from typing import Any
 from uuid import UUID
 
+from pydantic import TypeAdapter
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -41,6 +42,8 @@ from nexus.paper.single_sol_owner import OFF_SESSION_ACTOR, OFF_SESSION_VERSION
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
 from nexus.persistence.models.runtime import Job
 from nexus.settings import AgentRuntimeMode, EngineSettings
+
+_ALLOCATION = TypeAdapter(PlatformAllocation)
 
 
 def credential_for_preparation(settings: EngineSettings) -> PlatformCredential:
@@ -241,8 +244,6 @@ async def read_native_allocation(
     session: AsyncSession, *, run: AgentResearchRunRecord
 ) -> tuple[dict[str, Any], PlatformAllocation]:
     """Historical read: validate the original route, not today's credentials or prices."""
-    from pydantic import TypeAdapter
-
     row = (
         (
             await session.execute(
@@ -259,7 +260,7 @@ async def read_native_allocation(
     if row is None or row["valid"] is not True or row["platform_binding"] is None:
         raise ValueError("PLATFORM_NATIVE_ROUTE_INVALID")
     binding = dict(row["platform_binding"])
-    allocation = TypeAdapter(PlatformAllocation).validate_python(binding["allocation"])
+    allocation = _ALLOCATION.validate_python(binding["allocation"])
     if allocation.allocation_hash != binding["allocation_hash"]:
         raise ValueError("PLATFORM_NATIVE_ROUTE_INVALID")
     return binding, allocation
