@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -858,6 +858,15 @@ async def _require_reviewed_history_receipt(
 
 
 @dataclass(frozen=True)
+class _SealHistory:
+    cycle_id: UUID
+    events: tuple[AgentPaperCycleEventRecord, ...]
+    research_events: tuple[AgentResearchEventRecord, ...]
+    has_synthesis: bool
+    has_outputs: bool
+
+
+@dataclass(frozen=True)
 class _SealRows:
     audit: AuditEvent
     previous: str | None
@@ -865,10 +874,95 @@ class _SealRows:
     job: Job
     attempt: JobAttempt
     lease: JobLease
+    history: _SealHistory | None = None
 
 
 _SealLookup = Callable[[AsyncSession, UUID], _SealRows | None]
 _seal_rows: ContextVar[_SealLookup | None] = ContextVar("history_seal_rows", default=None)
+
+
+async def _load_seal_history(
+    session: AsyncSession, rows: dict[UUID, _SealRows]
+) -> dict[UUID, _SealHistory]:
+    # The original receipt supplies lookup keys only. Its payload, every event
+    # and the resulting proof hash are still checked by the ordinary readers.
+    cycles: dict[UUID, UUID] = {}
+    for rid, row in rows.items():
+        payload = row.audit.payload
+        if not isinstance(payload, dict) or payload.get("run_id") != str(rid):
+            continue
+        try:
+            cid = UUID(str(payload.get("cycle_id")))
+        except ValueError:
+            continue
+        if str(cid) == payload["cycle_id"]:
+            cycles[rid] = cid
+    if not 2 <= len(cycles) <= 200:
+        return {}
+
+    by_cycle: dict[UUID, list[AgentPaperCycleEventRecord]] = {c: [] for c in cycles.values()}
+    by_run: dict[UUID, list[AgentResearchEventRecord]] = {r: [] for r in cycles}
+    # Bounds limit prefetch only. Never validate a truncated stream, nor
+    # exclude events based on status, sequence or time.
+    event = AgentPaperCycleEventRecord
+    cap = 8 * len(by_cycle)
+    events = tuple(
+        await session.scalars(
+            select(event)
+            .where(event.cycle_id.in_(tuple(by_cycle)))
+            .order_by(event.cycle_id, event.sequence)
+            .limit(cap + 1)
+        )
+    )
+    if len(events) > cap:
+        return {}
+    for item in events:
+        if item.cycle_id not in by_cycle:
+            return {}
+        by_cycle[item.cycle_id].append(item)
+
+    research = AgentResearchEventRecord
+    cap = 8 * len(by_run)
+    research_events = tuple(
+        await session.scalars(
+            select(research)
+            .where(research.run_id.in_(tuple(by_run)))
+            .order_by(research.run_id, research.sequence)
+            .limit(cap + 1)
+        )
+    )
+    if len(research_events) > cap:
+        return {}
+    for fact in research_events:
+        if fact.run_id not in by_run:
+            return {}
+        by_run[fact.run_id].append(fact)
+
+    # Both membership queries cover all rows. Never fetch large output
+    # payloads speculatively: any hit keeps the full ordered output reader.
+    synthesis = AgentPortfolioSynthesisRunRecord.cycle_id
+    output = AgentResearchOutputRecord.run_id
+    synthesis_ids = set(
+        await session.scalars(
+            select(synthesis)
+            .where(synthesis.in_(tuple(by_cycle)))
+            .distinct()
+            .limit(len(by_cycle) + 1)
+        )
+    )
+    output_ids = set(
+        await session.scalars(
+            select(output).where(output.in_(tuple(by_run))).distinct().limit(len(by_run) + 1)
+        )
+    )
+    if not synthesis_ids <= by_cycle.keys() or not output_ids <= by_run.keys():
+        return {}
+    return {
+        rid: _SealHistory(
+            cid, tuple(by_cycle[cid]), tuple(by_run[rid]), cid in synthesis_ids, rid in output_ids
+        )
+        for rid, cid in cycles.items()
+    }
 
 
 @asynccontextmanager
@@ -923,19 +1017,33 @@ async def history_seal_rows(session: AsyncSession, ids: set[UUID]) -> AsyncItera
             return None
         value = by_run.get(str(rid))
         if value is not None:
-            for entity in (value.audit, value.reservation, value.job, value.attempt, value.lease):
+            history = value.history
+            for entity in (
+                value.audit,
+                value.reservation,
+                value.job,
+                value.attempt,
+                value.lease,
+                *(history.events if history else ()),
+                *(history.research_events if history else ()),
+            ):
                 state = inspect(entity)
                 if (
                     not isinstance(state, InstanceState)
                     or state.session is not session.sync_session
                     or not state.persistent
                     or state.expired
+                    or state.modified
                     or state.expired_attributes
                     or state.unloaded
                 ):
                     by_run.pop(str(rid), None)
                     return None
         return value
+
+    usable = {rid: row for rid in ids if (row := lookup(session, rid)) is not None}
+    for rid, history in (await _load_seal_history(session, usable)).items():
+        by_run[str(rid)] = replace(usable[rid], history=history)
 
     token = _seal_rows.set(lookup)
     try:
@@ -948,6 +1056,29 @@ async def history_seal_rows(session: AsyncSession, ids: set[UUID]) -> AsyncItera
 def _prefetched(session: AsyncSession, rid: UUID, read_only: bool) -> _SealRows | None:
     get = _seal_rows.get()
     return get(session, rid) if read_only and get is not None else None
+
+
+def _prefetched_history(
+    session: AsyncSession, cycle_id: UUID, run_id: UUID, read_only: bool
+) -> _SealHistory | None:
+    batch = _prefetched(session, run_id, read_only)
+    if batch is None or batch.history is None:
+        return None
+    history = batch.history
+    if (
+        history.cycle_id != cycle_id
+        or batch.audit.payload.get("cycle_id") != str(cycle_id)
+        or batch.audit.payload.get("run_id") != str(run_id)
+        or batch.reservation.run_id != run_id
+        or not isinstance(batch.job.payload, dict)
+        or batch.job.payload.get("run_id") != str(run_id)
+        or batch.attempt.job_id != batch.job.id
+        or batch.lease.job_id != batch.job.id
+        or any(e.cycle_id != cycle_id for e in history.events)
+        or any(e.run_id != run_id for e in history.research_events)
+    ):
+        return None
+    return history
 
 
 async def _legacy_proof(
@@ -970,11 +1101,16 @@ async def _legacy_proof(
         or (not same_day and cycle.decision_time.date() >= now.date())
     ):
         raise ValueError(_BLOCKED)
-    events = tuple(
-        await session.scalars(
-            select(AgentPaperCycleEventRecord)
-            .where(AgentPaperCycleEventRecord.cycle_id == cycle_id)
-            .order_by(AgentPaperCycleEventRecord.sequence)
+    history = _prefetched_history(session, cycle_id, run_id, read_only)
+    events = (
+        history.events
+        if history is not None
+        else tuple(
+            await session.scalars(
+                select(AgentPaperCycleEventRecord)
+                .where(AgentPaperCycleEventRecord.cycle_id == cycle_id)
+                .order_by(AgentPaperCycleEventRecord.sequence)
+            )
         )
     )
     prior = None
@@ -1011,11 +1147,17 @@ async def _legacy_proof(
         or run_id not in run_ids
     ):
         raise ValueError(_BLOCKED)
-    if await session.scalar(
-        select(AgentPortfolioSynthesisRunRecord.id)
-        .where(AgentPortfolioSynthesisRunRecord.cycle_id == cycle_id)
-        .limit(1)
-    ):
+    has_synthesis = (
+        history.has_synthesis
+        if history is not None
+        else await session.scalar(
+            select(AgentPortfolioSynthesisRunRecord.id)
+            .where(AgentPortfolioSynthesisRunRecord.cycle_id == cycle_id)
+            .limit(1)
+        )
+        is not None
+    )
+    if has_synthesis:
         raise ValueError(_BLOCKED)
     run = await session.get(AgentResearchRunRecord, run_id, with_for_update=not read_only)
     if run is None or (
@@ -1127,11 +1269,16 @@ async def _legacy_proof(
         if batch
         else tuple(await session.scalars(select(JobLease).where(JobLease.job_id == job.id)))
     )
-    outputs = tuple(
-        await session.scalars(
-            select(AgentResearchOutputRecord)
-            .where(AgentResearchOutputRecord.run_id == run_id)
-            .order_by(AgentResearchOutputRecord.sequence)
+    history = _prefetched_history(session, cycle_id, run_id, read_only)
+    outputs = (
+        ()
+        if history is not None and not history.has_outputs
+        else tuple(
+            await session.scalars(
+                select(AgentResearchOutputRecord)
+                .where(AgentResearchOutputRecord.run_id == run_id)
+                .order_by(AgentResearchOutputRecord.sequence)
+            )
         )
     )
     if (
@@ -1146,11 +1293,16 @@ async def _legacy_proof(
         or attempts[0].attempt_no != job.attempt_count
     ):
         raise ValueError(_BLOCKED)
-    research_events = tuple(
-        await session.scalars(
-            select(AgentResearchEventRecord)
-            .where(AgentResearchEventRecord.run_id == run_id)
-            .order_by(AgentResearchEventRecord.sequence)
+    history = _prefetched_history(session, cycle_id, run_id, read_only)
+    research_events = (
+        history.research_events
+        if history is not None
+        else tuple(
+            await session.scalars(
+                select(AgentResearchEventRecord)
+                .where(AgentResearchEventRecord.run_id == run_id)
+                .order_by(AgentResearchEventRecord.sequence)
+            )
         )
     )
     from nexus.agents.research_stages.proof import read_terminal_proof
