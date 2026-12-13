@@ -103,15 +103,26 @@ async def test_secondary_only_v6_root_rejects_another_increment(
     # logical instant as this disposable database and all archive producers.
     # Actual asyncio scheduling and timeout contexts remain the real ones.
     import asyncio
+    from contextvars import ContextVar
 
     from nexus.agents.research_stages import executor
 
     real_loop = asyncio.get_running_loop()
-    fixed_monotonic = real_loop.time()
+    # Job deadlines start at each claim, not at fixture setup. Sharing an
+    # earlier anchor can add fixture preparation and sibling work to a lease.
+    claim_anchor = ContextVar("mixed_claim_anchor")
+    execute = executor.execute_staged_claim
+
+    async def execute_at_claim(**kwargs):
+        token = claim_anchor.set(real_loop.time())
+        try:
+            return await execute(**kwargs)
+        finally:
+            claim_anchor.reset(token)
 
     class LogicalLoop:
         def time(self):
-            return fixed_monotonic
+            return claim_anchor.get()
 
         def __getattr__(self, name):
             return getattr(real_loop, name)
@@ -123,6 +134,7 @@ async def test_secondary_only_v6_root_rejects_another_increment(
         def __getattr__(self, name):
             return getattr(asyncio, name)
 
+    monkeypatch.setattr(executor, "execute_staged_claim", execute_at_claim)
     monkeypatch.setattr(executor, "asyncio", LogicalAsyncio())
 
     try:
