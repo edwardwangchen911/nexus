@@ -1306,6 +1306,8 @@ def _start_with_inspection_timeout(root, env, *, recheck):
         "research_commit_unknown",
         "research_config_changed_after_check",
         "research_first_nasdaq_port",
+        "research_profile_switch",
+        "research_profile_missing_recheck",
         "research_initial_timeout",
         "research_recheck_timeout",
         "research_invalid_reply",
@@ -1320,7 +1322,8 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
     target, receipt = prior_boot_maintenance(root, env, tmp_path)
     state = json.loads(target.read_text())
     old = state["active_attempt"]
-    old["runtime_mode"] = "monitor_only"
+    profile = case.startswith("research_profile_")
+    old["runtime_mode"] = "research_only" if profile else "monitor_only"
     state["attempts"][-1] = old
     state["desired"] = "disabled"
     state["project"] = "nexus-fosun-live"
@@ -1352,6 +1355,8 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         "research_commit_unknown",
         "research_config_changed_after_check",
         "research_first_nasdaq_port",
+        "research_profile_switch",
+        "research_profile_missing_recheck",
         "research_initial_timeout",
         "research_recheck_timeout",
         "research_invalid_reply",
@@ -1405,6 +1410,8 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
             "research_commit_unknown": "d" * 64,
             "research_config_changed_after_check": "d" * 64,
             "research_first_nasdaq_port": "d" * 64,
+            "research_profile_switch": "d" * 64,
+            "research_profile_missing_recheck": "d" * 64,
             "bad_seal": "wrong",
         }.get(case),
         recovery_mutate_env=case == "research_config_changed_after_check",
@@ -1446,6 +1453,29 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
     if case == "research_first_nasdaq_port":
         with Path(state["env_file"]).open("ab") as stream:
             stream.write(b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n")
+    if profile:
+        # The engine's independent model/price checks are covered separately.
+        with Path(state["env_file"]).open("ab") as stream:
+            stream.write(b"\nOPENAI_REASONING_MODEL=gpt-6.3-astra\n")
+        engine = root / ".venv/bin/nexus-engine-agent-paper-loop"
+        reply = (
+            "True"
+            if case == "research_profile_switch"
+            else ("not control.with_name('first-check').exists()")
+        )
+        engine.write_text(
+            engine.read_text()
+            .replace(
+                RECOVERY_CHECK_BRANCH,
+                RECOVERY_CHECK_BRANCH
+                + f"    transitioned = {reply}\n"
+                + "    control.with_name('first-check').touch()\n",
+            )
+            .replace(
+                "'checked_config_hash':digest",
+                "'profile_transition':transitioned,'checked_config_hash':digest",
+            )
+        )
     action = ("start", "--resume-research-only") if research else ("enable-recovery",)
     if case in {"research_initial_timeout", "research_recheck_timeout"}:
         result = _start_with_inspection_timeout(
@@ -1529,6 +1559,22 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
                 "mode": "research_only",
                 "observed_at": after["checked_at"],
             }
+        return
+    if profile:
+        assert after["research_profile_transition"] == {
+            "attempt": old["id"],
+            "stop": digest,
+            "source": state["config_hash"],
+            "target": hashlib.sha256(Path(state["env_file"]).read_bytes()).hexdigest(),
+        }
+        if case == "research_profile_missing_recheck":
+            assert result.returncode == 1
+            assert starts(root) == []
+            assert after["attempt"] is None
+        else:
+            assert len(starts(root)) == 1
+            assert after["attempt"]["runtime_mode"] == "research_only"
+            assert after["attempt"]["clean_monitor_stop"] == digest
         return
     if case in {"research_unpublished", "research_commit_unknown"}:
         assert len(starts(root)) == 1, result.stdout + result.stderr

@@ -38,6 +38,8 @@ REVIEW_MATERIAL_SCHEMA_REVISIONS = frozenset(
         "0154_sec_daily_filing_transport",
         "0155_sec_manual_unknown_hold",
         "0156_bark_standing_permits",
+        "0157_astra_profile",
+        "0158_astra_budget",
     }
 )
 

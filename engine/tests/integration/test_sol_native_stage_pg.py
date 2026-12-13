@@ -189,6 +189,7 @@ def install_sol_http(
     store,
     *,
     audit_veto=False,
+    wire_model="gpt-6.1-sol",
     on_request=None,
     model_response=None,
     critique_instruction_bytes=0,
@@ -223,7 +224,7 @@ def install_sol_http(
 
     async def handle(request):
         body = json.loads(request.content)
-        assert body["model"] == "gpt-6.1-sol" and body["reasoning"] == {"effort": "medium"}
+        assert body["model"] == wire_model and body["reasoning"] == {"effort": "medium"}
         assert body["store"] is False and body["tools"] == []
         payload = _restore_view(json.loads(body["input"][1]["content"]))
         if before_headers is not None:
@@ -272,7 +273,7 @@ def install_sol_http(
                 for role in response["roles"]
             ]
         value = terminal()
-        value["response"].update(model="gpt-6.1-sol", service_tier="default", usage=usage())
+        value["response"].update(model=wire_model, service_tier="default", usage=usage())
         if payload["stage"] == "critique" and critique_instruction_bytes:
             value["response"]["instructions"] = "x" * critique_instruction_bytes
         value["response"]["output"][0]["content"][0]["text"] = json.dumps(response)

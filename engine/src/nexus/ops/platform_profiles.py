@@ -70,7 +70,7 @@ async def profile_command(root: Path, args: argparse.Namespace) -> dict[str, obj
             await factory.kw["bind"].dispose()
     inspecting = args.action == "inspect-sol-profile"
     record, source = None, b""
-    if not inspecting:
+    if not inspecting and args.action != "register-astra-profile":
         record = sol_price_record(
             json.loads(_private_bytes(args.price_record, 16 * 1024), object_pairs_hook=_unique)
         )
@@ -96,6 +96,11 @@ async def profile_command(root: Path, args: argparse.Namespace) -> dict[str, obj
                     session, model_config_id=args.model_config_id
                 )
                 receipt["database_writes"] = 0
+            elif args.action == "register-astra-profile":
+                from nexus.agents.astra_profile import register_astra_profile
+
+                model = await register_astra_profile(session)
+                receipt["registration_requested"] = True
             else:
                 model = await register_sol_business_profile(
                     session,

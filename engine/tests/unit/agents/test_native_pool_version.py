@@ -50,6 +50,8 @@ def saved_pool(monkeypatch, version, *, review_target=False):
     )
     credential = platform_native.credential_for_preparation(settings)
     model = AgentModelConfigRecord(id=uuid4(), **sol_business_model_fields(price))
+    settings.openai_reasoning_model = settings.openai_extraction_model = model.model_id
+    settings.agent_paper_formal_model_config_id = model.id
     run = AgentResearchRunRecord(
         id=uuid4(),
         model_config_id=model.id,

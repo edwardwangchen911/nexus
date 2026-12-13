@@ -14,7 +14,7 @@ from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from nexus.agents.platform_pricing import sol_price_record
+from nexus.agents.platform_pricing import ASTRA_MODEL, sol_price_record
 from nexus.agents.platform_schema import (
     COMPACT_PLATFORM_UNITS_VERSION,
     CURRENT_PLATFORM_UNITS_VERSION,
@@ -27,6 +27,8 @@ from nexus.agents.platform_usage import (
 from nexus.agents.platform_wire import platform_wire_profile
 from nexus.persistence.models.agents import AgentModelConfigRecord
 
+# This names the unchanged native protocol, not the selected model. The
+# immutable payload binds the exact wire model, price schema and units.
 SOL_BUSINESS_CONTRACT = "platform-sol-business-v1"
 
 
@@ -44,6 +46,8 @@ def sol_business_model_fields(
     }:
         raise ValueError("PLATFORM_PROFILE_EXISTING_INVALID")
     pricing = sol_price_record(price_record)
+    if pricing.model_id == ASTRA_MODEL and units_version != COMPACT_PLATFORM_UNITS_VERSION:
+        raise ValueError("PLATFORM_PROFILE_EXISTING_INVALID")
     payload = {
         "contract": SOL_BUSINESS_CONTRACT,
         "price_record": pricing.model_dump(mode="json"),
@@ -122,6 +126,11 @@ async def register_sol_business_profile(
     now = await session.scalar(text("SELECT clock_timestamp()"))
     if not isinstance(now, datetime) or not pricing.verified_at <= now < pricing.expires_at:
         raise ValueError("PLATFORM_PRICE_WINDOW_INVALID")
+    if pricing.model_id == ASTRA_MODEL:
+        from nexus.agents.astra_profile import astra_price_from_publication
+
+        if astra_price_from_publication(source_evidence, pricing.verified_at) != pricing:
+            raise ValueError("PLATFORM_PRICE_SOURCE_MISMATCH")
     fields = sol_business_model_fields(pricing, units_version=units_version)
     inserted_id = await session.scalar(
         insert(AgentModelConfigRecord)
@@ -141,7 +150,11 @@ async def register_sol_business_profile(
         await append_audit_event(
             session,
             actor_id="local:platform-profile",
-            action="platform.sol_profile_registered",
+            action=(
+                "platform.astra_profile_registered"
+                if pricing.model_id == ASTRA_MODEL
+                else "platform.sol_profile_registered"
+            ),
             schema_version=SOL_BUSINESS_CONTRACT,
             occurred_at=now,
             payload={

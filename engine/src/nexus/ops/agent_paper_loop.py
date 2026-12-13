@@ -624,12 +624,16 @@ def load_agent_paper_service_environment(
 def _bind_agent_paper_service_environment(
     repo_root: Path, environment: dict[str, str]
 ) -> dict[str, str]:
+    from nexus.agents.platform_pricing import NATIVE_MODELS
+
+    reasoning = environment.get(
+        "OPENAI_REASONING_MODEL", environment.get("AGENT_REASONING_MODEL_ID")
+    )
     if (
         environment.get("AGENT_RUNTIME_MODE", "").strip().lower() == "responses"
-        and environment.get("OPENAI_REASONING_MODEL", environment.get("AGENT_REASONING_MODEL_ID"))
-        == "gpt-6.1-sol"
+        and reasoning in NATIVE_MODELS
         and environment.get("OPENAI_EXTRACTION_MODEL", environment.get("AGENT_EXTRACTION_MODEL_ID"))
-        == "gpt-6.1-sol"
+        == reasoning
         and environment.get("NEXUS_AGENT_PAPER_CYCLE_ENABLED", "").lower()
         not in {"false", "0", "off", "no"}
     ):
@@ -6389,6 +6393,7 @@ def main(argv: list[str] | None = None) -> int:
                             env_file,
                             same_boot=research_only,
                             checked_config_hash=checked_config_hash,
+                            profile_settings=recovery_settings if research_only else None,
                         )
                         if origin is None
                         else None
@@ -6466,6 +6471,7 @@ def main(argv: list[str] | None = None) -> int:
                                 env_file,
                                 same_boot=research_only,
                                 checked_config_hash=checked_config_hash,
+                                profile_settings=recovery_settings if research_only else None,
                             )
                             != clean_stop
                         ):
@@ -6480,6 +6486,8 @@ def main(argv: list[str] | None = None) -> int:
                             result["clean_monitor_stop_hold"] = clean_replacement.digest
                             if checked_config_hash is not None:
                                 result["checked_config_hash"] = checked_config_hash
+                                if clean_stop[1].get("profile_transition") is not None:
+                                    result["profile_transition"] = True
                             if clean_replacement.sealed_history is not None:
                                 result["clean_monitor_seal"] = clean_replacement.sealed_history
                         elif result.get("status") == "ready":

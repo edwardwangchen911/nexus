@@ -1,4 +1,4 @@
-"""Immutable Sol price data, not a sender, model registry or funding authority.
+"""Immutable native price data, not a sender, model registry or funding authority.
 
 Prices are supplied from a verified source record, rather than a daily code
 whitelist. The seven-day window is a local freshness ceiling, not a provider
@@ -18,16 +18,27 @@ from nexus.domain.time import require_utc
 Rate = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,11})(\.[0-9]{1,6})?$")]
 
 
+SOL_MODEL = "gpt-6.1-sol"
+ASTRA_MODEL = "gpt-6.3-astra"
+NATIVE_MODELS = frozenset({SOL_MODEL, ASTRA_MODEL})
+OFFICIAL_PRICE_URL = "https://developers.openai.com/api/docs/pricing.md"
+
+
 class SolPriceRecord(BaseModel):
+    """The original protocol name is retained for archived owners and callers."""
+
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
-    schema_version: Literal["platform-sol-pricing-v1"]
-    model_id: Literal["gpt-6.1-sol"]
+    schema_version: Literal["platform-sol-pricing-v1", "platform-astra-pricing-v1"]
+    model_id: Literal["gpt-6.1-sol", "gpt-6.3-astra"]
     service_tier: Literal["default"]
     cache_mode: Literal["implicit"]
     cache_ttl: Literal["30m"]
     currency: Literal["USD"]
-    source_url: Literal["https://developers.openai.com/api/docs/pricing?latest-pricing=standard"]
+    source_url: Literal[
+        "https://developers.openai.com/api/docs/pricing?latest-pricing=standard",
+        "https://developers.openai.com/api/docs/pricing.md",
+    ]
     source_evidence_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
     verified_at: datetime
     expires_at: datetime
@@ -47,6 +58,13 @@ class SolPriceRecord(BaseModel):
 
     @model_validator(mode="after")
     def bounded_window(self) -> "SolPriceRecord":
+        astra = self.model_id == ASTRA_MODEL
+        if (
+            astra != (self.schema_version == "platform-astra-pricing-v1")
+            or astra != (self.source_url == OFFICIAL_PRICE_URL)
+            or (astra and self.token_picodollars != (8_000_000, 400_000, 10_000_000, 40_000_000))
+        ):
+            raise ValueError("PLATFORM_PRICE_RECORD_INVALID")
         if not timedelta(0) < self.expires_at - self.verified_at <= timedelta(days=7):
             raise ValueError("PLATFORM_PRICE_RECORD_INVALID")
         return self
@@ -59,6 +77,8 @@ class SolPriceRecord(BaseModel):
 
     @property
     def version(self) -> str:
+        if self.model_id == ASTRA_MODEL:
+            return "platform-astra-price-v1-" + self.content_hash
         return "platform-sol-price-v1-" + self.content_hash
 
     @property

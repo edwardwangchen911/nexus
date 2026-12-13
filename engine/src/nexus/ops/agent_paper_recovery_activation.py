@@ -216,6 +216,8 @@ class RecoveryActivation:
                 self.env_file,
                 pending=attempt,
                 same_boot=self._research_only,
+                checked_config_hash=config_hash if self._research_only else None,
+                profile_settings=effective if self._research_only else None,
             )
             hold = attempt.get("clean_monitor_stop_hold")
             if (

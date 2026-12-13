@@ -8,9 +8,9 @@ from itertools import takewhile
 import httpx
 from pydantic import BaseModel, ConfigDict
 
-from nexus.agents.platform_pricing import Rate
+from nexus.agents.platform_pricing import NATIVE_MODELS, SOL_MODEL, Rate
+from nexus.agents.platform_pricing import OFFICIAL_PRICE_URL as OFFICIAL_PRICE_URL
 
-OFFICIAL_PRICE_URL = "https://developers.openai.com/api/docs/pricing.md"
 _MAX_DOCUMENT_BYTES = 64 * 1024
 _STANDARD = "### Standard pricing data"
 _CONTEXTS = "Short context: ≤272K input tokens. Long context: >272K input tokens."
@@ -51,7 +51,9 @@ def _cells(row: str) -> tuple[str, ...]:
     return tuple(cell.strip() for cell in row[1:-1].split("|"))
 
 
-def parse_standard_prices(document: str) -> SolStandardPrices:
+def parse_standard_prices(document: str, *, model_id: str = SOL_MODEL) -> SolStandardPrices:
+    if model_id not in NATIVE_MODELS:
+        raise ValueError(_INVALID)
     lines = [line.strip() for line in document.splitlines()]
     if lines.count(_STANDARD) != 1 or lines.count(_CONTEXTS) != 1:
         raise ValueError(_INVALID)
@@ -64,7 +66,7 @@ def parse_standard_prices(document: str) -> SolStandardPrices:
     table = list(takewhile(lambda line: bool(_cells(line)), section[first_row:]))
     if len(table) < 3 or _cells(table[0]) != _HEADER or _cells(table[1]) != ("---",) * len(_HEADER):
         raise ValueError(_INVALID)
-    rows = [cells for line in section if (cells := _cells(line))[:1] == ("gpt-6.1-sol",)]
+    rows = [cells for line in section if (cells := _cells(line))[:1] == (model_id,)]
     if (
         len(rows) != 1
         or len(rows[0]) != len(_HEADER)

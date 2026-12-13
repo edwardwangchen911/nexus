@@ -582,6 +582,48 @@ def continue_unpublished_monitor(service, root, env_file, project, state, *, rep
     return recover(service, root, env_file, project, report=report)
 
 
+def _stage_research_profile(state, checked, clean_stop, target_hash, *, research_only):
+    """Keep the pre-rebind digest through the second check and child activation."""
+    staged = state.get("research_profile_transition")
+    if checked.get("profile_transition") is not True and staged is None:
+        return
+    active = state.get("active_attempt") or {}
+    if (
+        not research_only
+        or clean_stop is None
+        or state.get("attempt") is not None
+        or active.get("runtime_mode") != "research_only"
+        or state.get("stopped_confirmed") is not True
+        or checked.get("clean_monitor_stop") != clean_stop[0]
+        or checked.get("checked_config_hash") != target_hash
+    ):
+        raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+    if staged is not None:
+        if (
+            not isinstance(staged, dict)
+            or staged.get("attempt") != active.get("id")
+            or staged.get("stop") != clean_stop[0]
+            or staged.get("target") != state.get("config_hash")
+        ):
+            raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+        if checked.get("profile_transition") is True and target_hash == staged["target"]:
+            return
+        # A failed install can be undone before launch by restoring the exact
+        # original file. Never change the previous binding after a pending start.
+        if checked.get("profile_transition") is None and target_hash == staged.get("source"):
+            del state["research_profile_transition"]
+            return
+        raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+    if target_hash == state["config_hash"]:
+        raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+    state["research_profile_transition"] = {
+        "source": state["config_hash"],
+        "target": target_hash,
+        "stop": clean_stop[0],
+        "attempt": active["id"],
+    }
+
+
 def enable(service, root, env_file, project, *, report=True, research_only=False):
     service._private_directory(root)
     previous = read(root)
@@ -689,6 +731,13 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
         target_binding = binding(service, root, env_file, project)
         if research_only and checked.get("checked_config_hash") != target_binding["config_hash"]:
             raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+        _stage_research_profile(
+            previous,
+            checked,
+            clean_stop,
+            target_binding["config_hash"],
+            research_only=research_only,
+        )
         previous.update(target_binding)
         previous.update(
             desired="disabled", generation=str(uuid4()), schema=checked["migration_head"]
@@ -779,6 +828,8 @@ def enrolled_state(service, root, env_file, project, owner, health, previous):
         for key in ("instance", "boot", "revision", "config_hash", "schema")
     ):
         state["active_attempt"] = previous.get("active_attempt")
+        if "previous_research_config_hash" in previous:
+            state["previous_research_config_hash"] = previous["previous_research_config_hash"]
     if previous is not None:
         for key in ("exit_reconciliation", "exit_reconciliation_history"):
             if key in previous:
@@ -1341,6 +1392,14 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
             state["healthy_since"] = now
             state["active_attempt"] = None
         if state.get("attempt") is not None:
+            if staged := state.pop("research_profile_transition", None):
+                if (
+                    state["attempt"].get("runtime_mode") != "research_only"
+                    or state["attempt"].get("clean_monitor_stop") != staged["stop"]
+                    or state["config_hash"] != staged["target"]
+                ):
+                    raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+                state["previous_research_config_hash"] = staged["source"]
             state["active_attempt"] = state["attempt"]
         state.update(instance=owner, boot=current_boot, attempt=None)
         since = state.get("healthy_since")
@@ -1468,6 +1527,10 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
     if check.get("migration_head") != state["schema"]:
         return start_blocked("migration_head")
     if research_only and check.get("checked_config_hash") != state.get("config_hash"):
+        return start_blocked("configuration_binding")
+    if (state.get("research_profile_transition") is not None) != (
+        research_only and check.get("profile_transition") is True
+    ):
         return start_blocked("configuration_binding")
     if (
         unpublished is not None

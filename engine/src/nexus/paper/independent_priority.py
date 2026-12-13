@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.audit.canonical import AuditChainInput, audit_event_hash, canonical_audit_event
 from nexus.audit.service import append_audit_event
+from nexus.paper.native_budget import ASTRA_MODEL, SOL_LIMIT
 from nexus.persistence.models.manual_paper import ManualPaperRequest
 from nexus.persistence.models.runtime import AuditEvent
 from nexus.settings import AgentRuntimeMode, EngineSettings
@@ -24,7 +25,8 @@ ACTOR = "local-independent-priority"
 SCHEMA = "independent_priority_v1"
 SUCCESSOR_SCHEMA = "independent_priority_v2"
 Policy = Literal["one_root_priority_v1", "one_root_priority_successor_v1"]
-LIMIT = Decimal("13")
+# The two existing one-root grants have no Astra successor.
+LIMIT = SOL_LIMIT
 MAXIMUM = Decimal("6.36576")
 
 
@@ -397,6 +399,8 @@ async def authorize(
         session, account_id=account, batch_id=batch_id, as_of=now
     )
     model = await require_formal_stage_model_profile(session, model_config_id=model_id, now=now)
+    if model.model_id == ASTRA_MODEL:
+        raise ValueError(INVALID)
     events = await _events(session, account, key_hash)
     if events:
         if len(events) != 1:
