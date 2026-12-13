@@ -477,7 +477,7 @@ async def test_queue_can_exhaust_preparation_without_extending_scan(monkeypatch,
         calls.append("prepare")
 
     async def scan():
-        calls.append("scan")
+        calls.append(("scan", monitor.scan_bucket))
         return {"status": "scanned"}
 
     async def after(bucket, data):
@@ -488,7 +488,8 @@ async def test_queue_can_exhaust_preparation_without_extending_scan(monkeypatch,
     clock[0] = 240
     await monitor.close()
     assert deadlines == [285]
-    assert calls == ["scan"]
+    assert calls == [("scan", BUCKET)]
+    assert monitor.scan_bucket is None
     assert monitor.last_diagnostic == "MONITOR_OBSERVATIONS_TIMEOUT"
 
 
@@ -509,3 +510,29 @@ async def test_slow_heartbeat_cannot_refresh_or_move_the_observed_bucket(clock):
     assert calls == []
     assert monitor.last_diagnostic == "MONITOR_SCAN_MISSED_BUCKET"
     assert monitor.diagnostic_bucket == monitor.last_bucket == BUCKET
+
+
+@pytest.mark.asyncio
+async def test_busy_kick_cannot_retarget_the_running_scan():
+    entered, release = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def prepare(bucket):
+        entered.set()
+        await release.wait()
+
+    async def scan():
+        seen.append(monitor.scan_bucket)
+
+    monitor = host.PriceMonitorCoordinator(scan, prepare=prepare)
+    assert monitor.kick(BUCKET)
+    await entered.wait()
+    later = BUCKET + timedelta(minutes=5)
+    assert not monitor.kick(later)
+    assert monitor.last_bucket == later
+    assert monitor.scan_bucket == BUCKET
+    release.set()
+    await monitor.close()
+    assert seen == [BUCKET]
+    assert monitor.scan_bucket is None
+    assert monitor.last_diagnostic is None

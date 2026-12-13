@@ -3897,6 +3897,9 @@ def test_local_loop_reinspection_uses_service_environment_loader(
         assert kwargs["account_id"] == UUID(int=1)
         assert kwargs["calendar_authority_id"] == CALENDAR_AUTHORITY_ID
         assert kwargs["env_file"] == (tmp_path / "service.env" if explicit_file else None)
+        assert kwargs["scheduled_at"] == NOW.replace(
+            minute=NOW.minute // 5 * 5, second=0, microsecond=0
+        )
         monitor_calls.append(settings)
         return {"status": "scanned"}
 
