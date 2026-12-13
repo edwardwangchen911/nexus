@@ -139,7 +139,7 @@ def _observe_terminal(
             )
     return _Terminal(
         dict(
-            model=value.get("model") if value.get("model") == "gpt-6.1-sol" else None,
+            model=value.get("model") if value.get("model") == price.model_id else None,
             tier=value.get("service_tier") if value.get("service_tier") == "default" else None,
             response_hash=wire_digest(str(facts.response_id).encode()),
             status=facts.terminal_status,
@@ -166,6 +166,8 @@ class NativePortfolioTransport:
     def supports(self, model: AgentModelConfigRecord) -> bool:
         return (
             model.id == self.settings.agent_paper_formal_model_config_id
+            and model.model_id == self.settings.openai_reasoning_model
+            and model.model_id == self.settings.openai_extraction_model
             and sol_business_model_matches(model)
         )
 

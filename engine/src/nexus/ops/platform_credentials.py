@@ -616,6 +616,9 @@ def main() -> int:
     sub.add_parser(
         "fingerprint", help="Identify the actually resolved credential; no qualification"
     )
+    sub.add_parser(
+        "register-astra-profile", help="Freeze compact Astra from the archived Standard table"
+    )
     register = sub.add_parser(
         "register-sol-profile", help="Register verified local price data only"
     )
@@ -643,6 +646,7 @@ def main() -> int:
     check.add_argument("--input-hash", action="append")
     args = parser.parse_args()
     price_action = args.action in {
+        "register-astra-profile",
         "register-sol-profile",
         "inspect-sol-profile",
         "refresh-sol-prices",

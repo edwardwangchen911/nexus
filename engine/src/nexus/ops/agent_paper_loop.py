@@ -624,12 +624,16 @@ def load_agent_paper_service_environment(
 def _bind_agent_paper_service_environment(
     repo_root: Path, environment: dict[str, str]
 ) -> dict[str, str]:
+    from nexus.agents.platform_pricing import NATIVE_MODELS
+
+    reasoning = environment.get(
+        "OPENAI_REASONING_MODEL", environment.get("AGENT_REASONING_MODEL_ID")
+    )
     if (
         environment.get("AGENT_RUNTIME_MODE", "").strip().lower() == "responses"
-        and environment.get("OPENAI_REASONING_MODEL", environment.get("AGENT_REASONING_MODEL_ID"))
-        == "gpt-6.1-sol"
+        and reasoning in NATIVE_MODELS
         and environment.get("OPENAI_EXTRACTION_MODEL", environment.get("AGENT_EXTRACTION_MODEL_ID"))
-        == "gpt-6.1-sol"
+        == reasoning
         and environment.get("NEXUS_AGENT_PAPER_CYCLE_ENABLED", "").lower()
         not in {"false", "0", "off", "no"}
     ):

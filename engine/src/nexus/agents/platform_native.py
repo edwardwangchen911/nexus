@@ -24,7 +24,7 @@ from nexus.agents.committee import PromptAsset
 from nexus.agents.database_tools import database_read_only_tools
 from nexus.agents.execution_authority import load_frozen_evidence, load_frozen_prompts
 from nexus.agents.models import ResearchRequest
-from nexus.agents.platform_pricing import sol_price_record
+from nexus.agents.platform_pricing import NATIVE_MODELS, sol_price_record
 from nexus.agents.platform_profile import sol_business_model_matches, sol_business_units_version
 from nexus.agents.platform_usage import platform_reservation_usd
 from nexus.agents.platform_wire import (
@@ -68,8 +68,8 @@ def native_runtime_matches(settings: EngineSettings) -> bool:
     """Static supported request configuration; not a model/price or dispatch grant."""
     if (
         settings.agent_runtime_mode is not AgentRuntimeMode.RESPONSES
-        or settings.openai_extraction_model != "gpt-6.1-sol"
-        or settings.openai_reasoning_model != "gpt-6.1-sol"
+        or settings.openai_extraction_model != settings.openai_reasoning_model
+        or settings.openai_reasoning_model not in NATIVE_MODELS
     ):
         return False
     try:
@@ -362,6 +362,9 @@ async def prepare_native_pool(
                 if (
                     model is None
                     or not sol_business_model_matches(model)
+                    or model.model_id != settings.openai_reasoning_model
+                    or model.model_id != settings.openai_extraction_model
+                    or model.id != settings.agent_paper_formal_model_config_id
                     or member.model_config_id != run.model_config_id
                     or member.model_hash != run.model_hash
                     or member.pricing_version != run.pricing_version
