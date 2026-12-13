@@ -32,6 +32,15 @@ from nexus.persistence.models.agents import (
 )
 from nexus.persistence.models.runtime import Job, JobAttempt, JobLease
 
+_AUTHORIZATIONS = text(
+    "SELECT * FROM research_stage_authorization WHERE run_id=:run ORDER BY stage"
+)
+_CLEANUP = text(
+    "SELECT c.stage,c.confirmed,c.observed_at,a.authorized_at "
+    "FROM research_stage_cleanup c JOIN research_stage_authorization a "
+    "USING(run_id,stage) "
+    "WHERE c.run_id=:run AND c.observed_at<=:now ORDER BY c.stage"
+)
 _TERMINAL_MEMBER = text("""
     SELECT m.job_id, m.scope_id, m.work_deadline, s.stopped,
            t.closed_at, t.known, t.evidence, t.observed_stages, t.chain_hash
@@ -217,7 +226,7 @@ async def read_terminal_proof(
     auths = (
         (
             await session.execute(
-                text("SELECT * FROM research_stage_authorization WHERE run_id=:run ORDER BY stage"),
+                _AUTHORIZATIONS,
                 {"run": run.id},
             )
         )
@@ -433,12 +442,7 @@ async def read_terminal_proof(
     cleanup_rows = list(
         (
             await session.execute(
-                text(
-                    "SELECT c.stage,c.confirmed,c.observed_at,a.authorized_at "
-                    "FROM research_stage_cleanup c JOIN research_stage_authorization a "
-                    "USING(run_id,stage) "
-                    "WHERE c.run_id=:run AND c.observed_at<=:now ORDER BY c.stage"
-                ),
+                _CLEANUP,
                 {"run": run.id, "now": now},
             )
         ).mappings()

@@ -75,7 +75,9 @@ async def test_inactive_scope_never_reads_identity_or_collects(monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("age,reuse", [(52, True), (53, False), (299, False)])
+@pytest.mark.parametrize(
+    "age,reuse", [(15, True), (16, False), (52, False), (53, False), (299, False)]
+)
 async def test_registered_reuse_reserves_full_prep_budget(monkeypatch, tmp_path, age, reuse):
     monkeypatch.setattr(host, "_lock", AsyncMock())
     monkeypatch.setattr(host, "rule_state", AsyncMock(return_value="active"))

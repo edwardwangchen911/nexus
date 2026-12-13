@@ -4,11 +4,14 @@ Reuse complete ORM entities and the fixed listing query with its JSON aggregates
 binding, time, hash, policy and qualification check. Nothing survives the scope.
 """
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,6 +44,30 @@ def _read_rows(result: Any, listing: bool) -> Any:
     return result.with_new_rows([(*row[:2], *deepcopy(row[2:])) for row in result.data])()
 
 
+def _stage_bindings(params: Any) -> tuple[Any, ...] | None:
+    # Only exact stage rows from the frozen reader. Never retain route validity,
+    # pricing, lease decisions, clocks or even a terminal qualification.
+    if type(params) is not dict or not isinstance(params.get("run"), UUID):
+        return None
+    if params.keys() == {"run"}:
+        return (params["run"],)
+    if params.keys() == {"run", "now"} and type(params["now"]) is datetime:
+        return params["run"], params["now"].isoformat()
+    if params.keys() != {"run", "o", "v", "c"} or any(
+        type(params[k]) is not list
+        or len(params[k]) > 3
+        or any(type(i) is not int or i not in (1, 2, 3) for i in params[k])
+        for k in ("o", "v", "c")
+    ):
+        return None
+    return params["run"], *(tuple(params[k]) for k in ("o", "v", "c"))
+
+
+def _copy_stage_rows(result: Any) -> Any:
+    # Raw mappings may contain mutable JSON. The original never leaves this scope.
+    return result.with_new_rows([deepcopy(tuple(row)) for row in result.data])()
+
+
 def _simple(mapper: Mapper[Any]) -> bool:
     return all(
         child.local_table is mapper.base_mapper.local_table
@@ -65,6 +92,11 @@ async def snapshot_rows(
     if isolation != "repeatable read" or readonly != "on":
         yield
         return
+    from nexus.agents.research_stages.proof import _AUTHORIZATIONS, _CLEANUP, _TERMINAL_MEMBER
+    from nexus.agents.research_stages.protocol import _FROZEN_EVIDENCE
+
+    stage_queries = (_TERMINAL_MEMBER, _AUTHORIZATIONS, _CLEANUP, _FROZEN_EVIDENCE)
+    reader = asyncio.current_task()
     owner = session.sync_session
     transaction = owner.get_transaction()
     nested = owner.get_nested_transaction()
@@ -100,6 +132,34 @@ async def snapshot_rows(
         refresh = state.execution_options.get("populate_existing") or (
             state.is_select and getattr(state.load_options, "_populate_existing", False)
         )
+        if (
+            isinstance(statement, TextClause)
+            and any(statement is query for query in stage_queries)
+            and not refresh
+            and not nested
+            and transaction is not None
+            and transaction.is_active
+            and reader is not None
+            and asyncio.current_task() is reader
+            and not any(state.execution_options.get(k) for k in ("yield_per", "stream_results"))
+        ):
+            bindings = _stage_bindings(state.parameters)
+            if bindings is None:
+                return None
+            stage_key = (statement, bindings)
+            hit = cache.get(stage_key)
+            if hit is not None:
+                return _copy_stage_rows(hit.result)
+            raw = state.invoke_statement().freeze()
+            n = len(raw.data)
+            if n and n <= 3 and len(cache) < max_entries and rows + n <= max_rows:
+                cost = len(repr((bindings, [tuple(row) for row in raw.data])).encode()) + 32 * n
+                if size + cost <= max_bytes:
+                    cache[stage_key] = _Rows(raw, frozenset(), 0, n, cost)
+                    size += cost
+                    rows += n
+                    return _copy_stage_rows(raw)
+            return raw()
         if (
             not isinstance(statement, Select)
             or not state.is_select
