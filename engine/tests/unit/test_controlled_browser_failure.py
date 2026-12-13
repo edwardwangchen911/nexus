@@ -38,9 +38,13 @@ async def test_failure_archives_pre_cleanup_process_state(
     monkeypatch.setattr(browser, "heartbeat_agent_paper_loop", AsyncMock())
 
     async def application(scope, receive, send):
-        await send({"type": "http.response.start", "status": 200, "headers": []})
+        status = 500 if scope["path"] == "/internal/v1/integrations" else 200
+        await send({"type": "http.response.start", "status": status, "headers": []})
         await send({"type": "http.response.body", "body": b"private"})
 
+    listener = Mock()
+    listener.getsockname.return_value = ("127.0.0.1", 12345)
+    monkeypatch.setattr(browser, "_listen_socket", Mock(return_value=listener))
     monkeypatch.setattr(browser, "app", Mock(return_value=application))
     monkeypatch.setattr(browser.uvicorn, "Config", Mock())
     monkeypatch.setattr(browser, "_web_project_root", lambda root: nullcontext(root))
@@ -60,6 +64,17 @@ async def test_failure_archives_pre_cleanup_process_state(
                         "method": "GET",
                         "path": "/internal/v1/workbench",
                         "headers": [(b"x-request-id", b"018f0000-0000-7000-8000-000000000001")],
+                    },
+                    AsyncMock(),
+                    AsyncMock(),
+                )
+                await application(
+                    {
+                        "type": "http",
+                        "method": "GET",
+                        "path": "/internal/v1/integrations",
+                        "query_string": b"private",
+                        "headers": [(b"x-request-id", b"018f0000-0000-7000-8000-000000000002")],
                     },
                     AsyncMock(),
                     AsyncMock(),
@@ -148,6 +163,10 @@ async def test_failure_archives_pre_cleanup_process_state(
             }
         ],
         "workbench_reads_truncated": False,
+        "integration_api_reads": [
+            {"status": 500, "response_bytes": 7, "exception_type": None, "source_frames": []}
+        ],
+        "integration_api_reads_truncated": False,
     }
     assert "private" not in files[0].read_text()
 
@@ -213,11 +232,26 @@ async def test_workbench_probe_is_bounded_and_ignores_other_routes(tmp_path):
     for _ in range(34):
         await probe(scope, AsyncMock(), AsyncMock())
     assert len(probe.reads) == 32 and probe.truncated is True
+    integration = scope | {"path": "/internal/v1/integrations"}
+    for other in (
+        integration | {"method": "POST"},
+        integration | {"path": "/internal/v1/integrations/extra"},
+        integration | {"path": "/api/v1/integrations"},
+        integration | {"type": "websocket"},
+    ):
+        await probe(other, AsyncMock(), AsyncMock())
+    assert probe.integration_reads == [] and not probe.integration_truncated
+    for _ in range(33):
+        await probe(integration, AsyncMock(), AsyncMock())
+    assert len(probe.integration_reads) == 32 and probe.integration_truncated
+    assert all(fact["status"] == 200 for fact in probe.integration_reads)
+    assert "private" not in json.dumps(probe.integration_reads)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["engine/src/nexus/probe_fixture.py", "outside/private.py"])
-async def test_workbench_probe_keeps_only_repository_source_locations(tmp_path, source):
+@pytest.mark.parametrize("route", ["workbench", "integrations"])
+async def test_probe_keeps_only_repository_source_locations(tmp_path, source, route):
     problem = ValueError("private SQL, parameters and response")
     namespace = {"problem": problem}
     exec(
@@ -231,14 +265,16 @@ async def test_workbench_probe_keeps_only_repository_source_locations(tmp_path, 
     probe = browser.WorkbenchReadbackProbe(namespace["application"], tmp_path)
     with pytest.raises(ValueError) as caught:
         await probe(
-            {"type": "http", "method": "GET", "path": "/internal/v1/workbench"},
+            {"type": "http", "method": "GET", "path": f"/internal/v1/{route}"},
             AsyncMock(),
             AsyncMock(),
         )
     assert caught.value is problem
-    assert probe.reads[0]["source_frames"] == (
+    facts = probe.reads if route == "workbench" else probe.integration_reads
+    assert facts[0]["status"] is None and facts[0]["exception_type"] == "ValueError"
+    assert facts[0]["source_frames"] == (
         [{"module": "nexus.probe_fixture", "function": "application", "line": 2}]
         if source.startswith("engine/src/")
         else []
     )
-    assert "private" not in json.dumps(probe.reads)
+    assert "private" not in json.dumps(facts)

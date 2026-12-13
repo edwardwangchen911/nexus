@@ -49,7 +49,9 @@ def test_invalid_component_rejected_before_creating_children(tmp_path, level, da
     external = tmp_path / "external"
     external.mkdir(mode=0o700)
     if damage == "public":
-        bad.mkdir(mode=0o755)
+        # A private runner umask would silently turn mkdir(0755) into 0700.
+        bad.mkdir(mode=0o700)
+        bad.chmod(0o755)
     elif damage == "symlink":
         bad.symlink_to(external, target_is_directory=True)
     else:
