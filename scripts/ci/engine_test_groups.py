@@ -65,6 +65,7 @@ MERGE_SELECTORS = (
     "engine/tests/integration/test_observation_readback_pg.py",
     "engine/tests/integration/test_budgeted_single_sol_pg.py",
     "engine/tests/integration/test_budgeted_single_sol_lifecycle_pg.py",
+    "engine/tests/integration/test_budgeted_unknown_readback_pg.py",
     "engine/tests/integration/test_formal_cycle_admission.py",
     "engine/tests/integration/test_single_sol_selection_pg.py",
     "engine/tests/integration/test_formal_synthesis_orphan_pg.py",

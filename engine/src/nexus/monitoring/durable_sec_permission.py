@@ -87,6 +87,22 @@ class SecRequestFence:
     async def _validate(self, session: AsyncSession) -> bool:
         from nexus.monitoring.original_occupancy import require_for_account_send, require_for_send
 
+        if self.native_research:
+            from nexus.paper.independent_unknown_acceptance import (
+                require_independent_execution_open,
+            )
+
+            if self.run_id is not None:
+                original_request = await session.scalar(
+                    text(
+                        "SELECT r.scope_id FROM research_stage_route r "
+                        "JOIN research_stage_scope s ON s.id=r.scope_id "
+                        "WHERE r.run_id=:run AND r.kind='independent' FOR SHARE OF s NOWAIT"
+                    ),
+                    {"run": self.run_id},
+                )
+                if original_request is not None:
+                    await require_independent_execution_open(session, request_id=original_request)
         if self.price_check is not None:
             await self.price_check(session)
         if self.run_id is None:
