@@ -9,9 +9,11 @@ test.skip(!fixture || !fs.existsSync(fixture), "requires the isolated single-sto
 test("reads one protected unknown through the real manual lookup and workspace", async ({ page }) => {
   const { request_id, disposition } = JSON.parse(fs.readFileSync(fixture!, "utf8"));
   const methods: string[] = [];
+  const fullReads: string[] = [];
   await page.route("**/*", route => {
     const request = route.request();
     if (!["localhost", "127.0.0.1"].includes(new URL(request.url()).hostname)) return route.abort();
+    if (new URL(request.url()).pathname === "/api/v1/workbench") fullReads.push(request.method());
     if (request.url().includes("/api/")) {
       methods.push(request.method());
       if (request.method() !== "GET") return route.abort();
@@ -39,5 +41,7 @@ test("reads one protected unknown through the real manual lookup and workspace",
     if (disposition === "recheck_required") await expect(page.getByText(/独立研究的接受记录需要重新核验/)).toBeVisible();
   }
   await page.screenshot({ path: path.join(directory!, "workspace.png"), fullPage: true });
+  await expect(page.getByRole("button", { name: "仅研究", exact: true })).toBeDisabled();
+  expect(fullReads).toEqual([]);
   expect(methods.every(m => m === "GET")).toBe(true);
 });

@@ -19,7 +19,9 @@ const memberStatusLabels: Record<string, string> = {
 };
 const qualityLabels: Record<string, string> = { complete: "内容完整", partial: "内容受限" };
 
-export function ManualPaperStart(): React.ReactElement {
+export function ManualPaperStart({ canStart, onInvalidate, onForbidden }: {
+  canStart: boolean; onInvalidate?: () => void; onForbidden?: () => void;
+}): React.ReactElement | null {
   const [attempt, setAttempt] = useState<Attempt | null>(null);
   const [receipt, setReceipt] = useState<ManualReceipt | null>(null);
   const [message, setMessage] = useState("");
@@ -42,10 +44,11 @@ export function ManualPaperStart(): React.ReactElement {
         headers: { "Idempotency-Key": original.key, ...(method === "POST" ? { "Content-Type": "application/json" } : {}) },
         ...(method === "POST" ? { body: JSON.stringify({ mode: original.mode }) } : {}),
       });
+      if (current !== version.current) return;
+      if ((response.status === 401 || response.status === 403) && onForbidden) return onForbidden();
       const body: unknown = await response.json();
       if (current !== version.current) return;
       if (!response.ok) {
-        if (response.status === 401 || response.status === 403) setReceipt(null);
         const reason = (body as { error?: { details?: { reason_code?: unknown } } })?.error?.details?.reason_code;
         if (method === "POST" && [400, 409, 422].includes(response.status) && typeof reason === "string"
           && Object.hasOwn(manualEntryErrors, reason) && !["MANUAL_RESULT_UNKNOWN", "MANUAL_IDEMPOTENCY_CONFLICT", "MANUAL_NOT_FOUND"].includes(reason)) {
@@ -68,7 +71,7 @@ export function ManualPaperStart(): React.ReactElement {
     } finally {
       if (current === version.current) { inFlight.current = false; setBusy(false); }
     }
-  }, []);
+  }, [onForbidden]);
 
   useEffect(() => {
     const lifetime = version;
@@ -90,10 +93,11 @@ export function ManualPaperStart(): React.ReactElement {
   }, [send]);
 
   const start = (mode: ManualMode) => {
-    if (!restored || attempt || inFlight.current) return;
+    if (!canStart || !restored || attempt || inFlight.current) return;
     const original = { key: crypto.randomUUID(), mode };
     try { sessionStorage.setItem(STORAGE_KEY, JSON.stringify(original)); }
     catch { setMessage("无法保存原请求标识，尚未提交。请检查浏览器存储。"); return; }
+    onInvalidate?.();
     setAttempt(original);
     void send(original, "POST");
   };
@@ -104,15 +108,17 @@ export function ManualPaperStart(): React.ReactElement {
     if (busy || !resetAllowed) return;
     try { sessionStorage.removeItem(STORAGE_KEY); }
     catch { setMessage("无法清除本地请求标识，请保留原请求。"); return; }
+    onInvalidate?.();
     setAttempt(null); setReceipt(null); setRejected(false); setMessage("");
   };
+  if (!canStart && !attempt && !message) return null;
   return <section className="pm-panel" aria-label="开始研究与内部模拟">
     <div className="pm-panel__heading"><h2>开始研究或内部模拟</h2><p>沿用已批准候选池与现有预算。仅研究支持盘外处理；内部模拟须通过数据、时段和风控检查。</p></div>
     <div className="pm-panel__body">
       <div className="actions">
-        <button type="button" className="button button--quiet" disabled={!restored || !!attempt || busy} onClick={() => start("research_only")}>仅研究</button>
-        <button type="button" className="button button--quiet" disabled={!restored || !!attempt || busy} onClick={() => start("research_and_monitor")}>研究并持续监控</button>
-        <button type="button" className="button" disabled={!restored || !!attempt || busy} onClick={() => start("research_and_paper")}>研究并内部模拟</button>
+        <button type="button" className="button button--quiet" disabled={!canStart || !restored || !!attempt || busy} onClick={() => start("research_only")}>仅研究</button>
+        <button type="button" className="button button--quiet" disabled={!canStart || !restored || !!attempt || busy} onClick={() => start("research_and_monitor")}>研究并持续监控</button>
+        <button type="button" className="button" disabled={!canStart || !restored || !!attempt || busy} onClick={() => start("research_and_paper")}>研究并内部模拟</button>
       </div>
       <p>实盘执行保持锁定。浏览和刷新不会开始新请求。</p>
       {receipt && <div><p>{receipt.mode === "research_only" ? "仅研究" : receipt.mode === "research_and_monitor" ? "研究并持续监控" : "研究并内部模拟"} · <strong>{receipt.code === "MANUAL_PREPARATION_CANCELLED" ? "准备已安全取消" : (receipt.research_contract ? researchLabels : labels)[receipt.status]}</strong></p>

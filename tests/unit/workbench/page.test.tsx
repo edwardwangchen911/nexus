@@ -67,7 +67,7 @@ function stubWorkbenchAndSummary() {
   const summaryRead = vi.fn<(init?: RequestInit) => Promise<Response>>(async () =>
     Response.json({ data: managementSummary, meta: meta() }));
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input) === "/api/v1/workbench") return workbenchRead();
+    if (String(input) === "/api/v1/workbench/overview") return workbenchRead();
     if (String(input) === "/api/v1/paper/management/portfolio") return summaryRead(init);
     return new Response(null, { status: 404 });
   }));
@@ -179,8 +179,8 @@ describe("decision-first trading workbench", () => {
     vi.stubGlobal("fetch", fetchMock);
     render(<WorkspacePage />);
 
-    expect(await screen.findByText("工作台已更新")).toBeVisible();
-    expect(fetchMock).toHaveBeenCalledWith("/api/v1/workbench", expect.objectContaining({ cache: "no-store" }));
+    expect(await screen.findByText("概览已就绪")).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/workbench/overview", expect.objectContaining({ cache: "no-store" }));
     for (const [, init] of fetchMock.mock.calls) {
       expect((init as RequestInit | undefined)?.method ?? "GET").toBe("GET");
       expect((init as RequestInit | undefined)?.signal).toBeInstanceOf(AbortSignal);
@@ -193,7 +193,7 @@ describe("decision-first trading workbench", () => {
       .mockReturnValueOnce(firstRead.promise)
       .mockResolvedValueOnce(Response.json(readyPayload()));
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
-      String(input) === "/api/v1/workbench" ? workbenchRead() : new Response(null, { status: 404 })));
+      String(input) === "/api/v1/workbench/overview" ? workbenchRead() : new Response(null, { status: 404 })));
     render(<WorkspacePage />);
     const refresh = screen.getByRole("button", { name: "刷新工作台" });
     await waitFor(() => expect(workbenchRead).toHaveBeenCalledTimes(1));
@@ -204,7 +204,7 @@ describe("decision-first trading workbench", () => {
     expect(await screen.findByText("工作台加载失败")).toBeVisible();
     expect(refresh).toBeEnabled();
     fireEvent.click(refresh);
-    expect(await screen.findByText("工作台已更新")).toBeVisible();
+    expect(await screen.findByText("概览已就绪")).toBeVisible();
     expect(workbenchRead).toHaveBeenCalledTimes(2);
   });
 
@@ -219,9 +219,9 @@ describe("decision-first trading workbench", () => {
     payload.data.loop.status = status;
     payload.data.loop.reason_code = reason;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
-      String(input) === "/api/v1/workbench" ? Response.json(payload) : new Response(null, { status: 404 })));
+      String(input) === "/api/v1/workbench/overview" ? Response.json(payload) : new Response(null, { status: 404 })));
     render(<WorkspacePage />);
-    expect(await screen.findByText("工作台已更新")).toBeVisible();
+    expect(await screen.findByText("概览已就绪")).toBeVisible();
     const mode = screen.getByRole("region", { name: "运行模式" });
     expect(mode).toHaveTextContent(label);
     expect(mode).toHaveTextContent("费用仍未知");
@@ -242,7 +242,7 @@ describe("decision-first trading workbench", () => {
     payload.data.loop.status = status;
     payload.data.loop.reason_code = reason;
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
-      String(input) === "/api/v1/workbench" ? Response.json(payload) : new Response(null, { status: 404 })));
+      String(input) === "/api/v1/workbench/overview" ? Response.json(payload) : new Response(null, { status: 404 })));
     render(<WorkspacePage />);
     expect(await screen.findByText("工作台加载失败")).toBeVisible();
     expect(screen.queryByRole("region", { name: "运行模式" })).not.toBeInTheDocument();
@@ -253,7 +253,7 @@ describe("decision-first trading workbench", () => {
     payload.data.loop.status = "degraded";
     payload.data.loop.reason_code = "RESEARCH_SETTLEMENT_HOLD";
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => (
-      String(input) === "/api/v1/workbench"
+      String(input) === "/api/v1/workbench/overview"
         ? Response.json(payload)
         : Response.json({ data: managementSummary, meta: meta() })
     )));
@@ -310,7 +310,7 @@ describe("decision-first trading workbench", () => {
     fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
     expect(await screen.findByText("内部模拟目标与计划摘要暂不可用")).toBeVisible();
     expect(screen.queryByText("目标 V7 · 生效")).not.toBeInTheDocument();
-    expect(screen.getByText("工作台已更新")).toBeVisible();
+    expect(screen.getByText("概览已就绪")).toBeVisible();
     summaryRead.mockResolvedValueOnce(nextSummary());
     fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
     expect(await screen.findByText("目标 V8 · 生效")).toBeVisible();
@@ -422,47 +422,6 @@ const frozenActivity = () => ({ read_at: "2026-10-23T08:00:00Z", read_status: "c
   portfolio_status: "awaiting_cycle", portfolio_reason_code: null, href: null, candidates: [],
 }] });
 
-it("recognizes a preparing request without a cycle as saved facts and retains the same round on timeout", async () => {
-  const payload = readyPayload();
-  payload.data.latest_cycle = null;
-  payload.data.account = null;
-  Object.assign(payload.data, { activity: frozenActivity() });
-  const workbenchRead = vi.fn().mockResolvedValueOnce(Response.json(payload)).mockRejectedValueOnce(new DOMException("Timeout", "TimeoutError"));
-  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => String(input) === "/api/v1/workbench" ? workbenchRead() : Promise.resolve(new Response(null, { status: 404 }))));
-  const timeout = vi.spyOn(AbortSignal, "timeout");
-  render(<WorkspacePage />);
-  expect(await screen.findByText(/正在准备；尚未创建周期/)).toBeVisible();
-  expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", "ready");
-  const before = screen.getByRole("region", { name: "本轮运行与研究限制" }).textContent;
-  fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
-  await waitFor(() => expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", "stale"));
-  expect(screen.getByRole("region", { name: "本轮运行与研究限制" }).textContent).toBe(before);
-  expect(timeout).toHaveBeenCalledWith(25_000);
-});
-
-it.each([401, 403])("clears frozen round detail after access is lost (%s)", async (status) => {
-  const payload = readyPayload();
-  Object.assign(payload.data, { activity: frozenActivity() });
-  const workbenchRead = vi.fn().mockResolvedValueOnce(Response.json(payload)).mockResolvedValueOnce(new Response(null, { status }));
-  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => String(input) === "/api/v1/workbench" ? workbenchRead() : Promise.resolve(new Response(null, { status: 404 }))));
-  render(<WorkspacePage />);
-  expect(await screen.findByText(/正在准备；尚未创建周期/)).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
-  expect(await screen.findByText("无权访问工作台")).toBeVisible();
-  expect(screen.queryByRole("region", { name: "本轮运行与研究限制" })).not.toBeInTheDocument();
-  expect(screen.queryByText("00000000-0000-4000-8000-000000000001")).not.toBeInTheDocument();
-});
-
-it("isolates malformed activity without discarding other valid workbench facts", async () => {
-  const payload = readyPayload();
-  Object.assign(payload.data, { activity: { ...frozenActivity(), scopes: "malformed" } });
-  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(String(input) === "/api/v1/workbench" ? Response.json(payload) : new Response(null, { status: 404 }))));
-  render(<WorkspacePage />);
-  expect(await screen.findByText("本轮摘要格式不可核验；未展示未核验正文。")).toBeVisible();
-  expect(screen.getByRole("region", { name: "最新决策" })).toHaveTextContent("AAPL");
-  expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", "partial");
-});
-
 it.each([
   ["CURRENT_SLOT", "当前定时启动区间"], ["NEXT_SLOT", "下一定时启动区间"], ["SESSION_OPEN", "本交易日定时启动时点"],
 ] as const)("describes %s as the producer's scheduled window", (reason, label) => {
@@ -504,14 +463,15 @@ it("explains the saved precycle risk-input rejection without assuming a provider
   expect(within(readiness).queryByRole("button")).not.toBeInTheDocument();
 });
 
-describe("workbench overview and complete read", () => {
-  function stage(preview: Response, full: Promise<Response>) {
+describe("workbench on-demand activity", () => {
+  function stage(preview: Response, full: Promise<Response>, receipt?: Response) {
     const summary = vi.fn(async () => Response.json({ data: managementSummary, meta: meta() }));
     const reads = vi.fn(() => full);
     const first = vi.fn(async () => preview);
     const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method && init.method !== "GET") throw new Error("Unexpected write");
       switch (String(input)) {
+        case "/api/v1/paper/manual-requests": return Promise.resolve(receipt ?? new Response(null, { status: 404 }));
         case "/api/v1/workbench/overview": return first();
         case "/api/v1/workbench": return reads();
         case "/api/v1/paper/management/portfolio": return summary();
@@ -523,56 +483,195 @@ describe("workbench overview and complete read", () => {
     return { ...view, first, reads, summary, fetchMock };
   }
 
-  it("shows an overview while verification is pending, then replaces it without another card read", async () => {
+  const verify = async () => fireEvent.click(await screen.findByRole("button", { name: "核验活动与研究限制" }));
+  const refresh = () => fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
+  const entry = () => screen.queryByRole("region", { name: "开始研究与内部模拟" });
+  const idle = () => ({
+    ...frozenActivity(),
+    scopes: ["research_and_paper", "research_only", "research_and_monitor"].map(mode => ({
+      ...frozenActivity().scopes[0], mode, selection: "none", request_id: null, requested_at: null, status: null, trigger: null,
+    })),
+  });
+  function fullRead(activity: unknown, payload = readyPayload()) {
+    return Response.json({ ...payload, data: { ...payload.data, activity } });
+  }
+
+  it("reads only the overview until an explicit check, shares one pending read and reuses unchanged cards", async () => {
     const pending = Promise.withResolvers<Response>();
     const { first, reads, summary } = stage(Response.json(readyPayload()), pending.promise);
     expect(await screen.findByText("概览已就绪")).toBeVisible();
+    expect(screen.getByText(/活动与研究限制尚未核验/)).toBeVisible();
+    expect(entry()).toBeNull();
+    expect(reads).not.toHaveBeenCalled();
+    await verify();
+    await verify();
     expect(screen.getByText("正在核验本轮活动和研究限制。")).toBeVisible();
-    expect(screen.queryByRole("region", { name: "开始研究与内部模拟" })).not.toBeInTheDocument();
-    const refresh = screen.getByRole("button", { name: "刷新工作台" });
-    expect(refresh).toBeDisabled();
-    await waitFor(() => expect(summary).toHaveBeenCalledTimes(1));
-    const later = readyPayload();
-    later.data.loop.status = "offline";
-    later.data.loop.reason_code = "HEARTBEAT_STALE";
-    pending.resolve(Response.json(later));
-    await waitFor(() => expect(refresh).toBeEnabled());
-    expect(screen.getAllByText("循环离线").length).toBeGreaterThan(0);
+    expect(entry()).toBeNull();
+    const offline = readyPayload();
+    offline.data.loop.status = "offline";
+    offline.data.loop.reason_code = "HEARTBEAT_STALE";
+    pending.resolve(fullRead(idle(), offline));
+    expect(await screen.findByText("循环离线")).toBeVisible();
     expect(screen.queryByText("概览已就绪")).toBeNull();
+    expect(entry()).toBeNull();
     expect(summary).toHaveBeenCalledTimes(1);
-    reads.mockResolvedValueOnce(Response.json(readyPayload()));
-    fireEvent.click(refresh);
+    first.mockResolvedValueOnce(Response.json(readyPayload()));
+    refresh();
     await waitFor(() => expect(summary).toHaveBeenCalledTimes(2));
-    expect(first).toHaveBeenCalledTimes(1);
-    expect(reads).toHaveBeenCalledTimes(2);
+    expect(first).toHaveBeenCalledTimes(2);
+    expect(reads).toHaveBeenCalledTimes(1);
   });
 
-  it.each([401, 403])("stops at an unauthorized overview (%s)", async status => {
-    const { reads } = stage(new Response(null, { status }), Promise.resolve(Response.json(readyPayload())));
-    await waitFor(() => expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", "forbidden"));
+  it.each([401, 403, 404, 503])("does not fall back to activity for overview HTTP %s", async status => {
+    const { reads } = stage(new Response(null, { status }), Promise.resolve(fullRead(idle())));
+    const state = status === 404 ? "empty" : status === 503 ? "error" : "forbidden";
+    await waitFor(() => expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", state));
     expect(reads).not.toHaveBeenCalled();
+    expect(entry()).toBeNull();
   });
 
   it.each([401, 403, 404])("clears the overview when full access disappears (%s)", async status => {
-    const pending = Promise.withResolvers<Response>();
-    stage(Response.json(readyPayload()), pending.promise);
-    await screen.findByText("概览已就绪");
-    pending.resolve(new Response(null, { status }));
+    stage(Response.json(readyPayload()), Promise.resolve(new Response(null, { status })));
+    await verify();
     await waitFor(() => expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", status === 404 ? "empty" : "forbidden"));
     expect(screen.queryByText("实盘锁定")).toBeNull();
+    expect(entry()).toBeNull();
   });
 
-  it("keeps a verified overview on activity failure without claiming an idle or actionable state", async () => {
-    const { reads } = stage(Response.json(readyPayload()), Promise.resolve(new Response(null, { status: 503 })));
-    expect(await screen.findByText("本轮活动暂时无法核验，请稍后刷新。")).toBeVisible();
+  it("keeps the overview on activity timeout without claiming an actionable state or retrying", async () => {
+    const pending = Promise.withResolvers<Response>();
+    const { reads } = stage(Response.json(readyPayload()), pending.promise);
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    await verify();
+    pending.reject(new DOMException("Timeout", "TimeoutError"));
+    expect(await screen.findByText(/本轮活动暂时无法核验/)).toBeVisible();
     expect(screen.getByText("实盘锁定")).toBeVisible();
-    expect(screen.queryByRole("region", { name: "开始研究与内部模拟" })).not.toBeInTheDocument();
+    expect(entry()).toBeNull();
     expect(reads).toHaveBeenCalledTimes(1);
+    expect(timeout).toHaveBeenCalledWith(25_000);
+  });
+
+  it("recognizes a preparing request without a cycle, clearing it on lost access", async () => {
+    const payload = readyPayload();
+    payload.data.latest_cycle = null;
+    payload.data.account = null;
+    const { first } = stage(Response.json(payload), Promise.resolve(fullRead(frozenActivity(), payload)));
+    await verify();
+    expect(await screen.findByText(/正在准备；尚未创建周期/)).toBeVisible();
+    expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", "ready");
+    expect(entry()).toBeNull();
+    first.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    refresh();
+    expect(await screen.findByText("无权访问工作台")).toBeVisible();
+    expect(screen.queryByText(/正在准备；尚未创建周期/)).toBeNull();
+  });
+
+  it("isolates malformed activity without discarding other valid facts", async () => {
+    stage(Response.json(readyPayload()), Promise.resolve(fullRead({ ...idle(), scopes: "malformed" })));
+    await verify();
+    expect(await screen.findByText("本轮摘要格式不可核验；未展示未核验正文。")).toBeVisible();
+    expect(screen.getByRole("region", { name: "最新决策" })).toHaveTextContent("AAPL");
+    expect(screen.getByRole("region", { name: "交易工作台页面" })).toHaveAttribute("data-state", "partial");
+    expect(entry()).toBeNull();
+  });
+
+  it.each([
+    ["missing", null], ["partial", { ...idle(), read_status: "partial" }],
+    ["missing mode", { ...idle(), scopes: idle().scopes.slice(1) }],
+    ["unresolved", { ...idle(), scopes: idle().scopes.map(s => ({ ...s, occupancy: "unresolved" })) }],
+    ["active", { ...idle(), scopes: idle().scopes.map(s => ({ ...s, selection: "active" })) }],
+  ])("does not offer starts for %s activity", async (_, activity) => {
+    stage(Response.json(readyPayload()), Promise.resolve(fullRead(activity)));
+    await verify();
+    await screen.findByRole("button", { name: "重新核验活动与研究限制" });
+    expect(entry()).toBeNull();
+  });
+
+  it("revokes a released historical check immediately, even if refreshing fails", async () => {
+    const history = { ...idle(), scopes: idle().scopes.map(s => ({ ...s, selection: "historical", historical: true, status: "unknown", occupancy: "released" })) };
+    const { first, reads } = stage(Response.json(readyPayload()), Promise.resolve(fullRead(history)));
+    await verify();
+    await waitFor(() => expect(screen.getByRole("button", { name: "仅研究" })).toBeEnabled());
+    const pending = Promise.withResolvers<Response>();
+    first.mockReturnValueOnce(pending.promise);
+    refresh();
+    expect(entry()).toBeNull();
+    expect(screen.queryByRole("region", { name: "本轮运行与研究限制" })).toBeNull();
+    pending.resolve(new Response(null, { status: 503 }));
+    expect(await screen.findByText("显示上次数据")).toBeVisible();
+    expect(screen.getByText("实盘锁定")).toBeVisible();
+    expect(entry()).toBeNull();
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not carry verification across portfolios", async () => {
+    const next = readyPayload();
+    next.data.account!.portfolio_id = "other";
+    const { summary } = stage(Response.json(readyPayload()), Promise.resolve(fullRead(idle(), next)));
+    await verify();
+    await waitFor(() => expect(summary).toHaveBeenCalledTimes(2));
+    expect(entry()).toBeNull();
+    expect(screen.getByText(/活动与研究限制尚未核验/)).toBeVisible();
+  });
+
+  it("ignores a full response arriving after a newer overview", async () => {
+    const pending = Promise.withResolvers<Response>();
+    const { first, fetchMock } = stage(Response.json(readyPayload()), pending.promise);
+    await verify();
+    const signal = fetchMock.mock.calls.find(([url]) => url === "/api/v1/workbench")?.[1]?.signal;
+    first.mockResolvedValueOnce(Response.json(readyPayload()));
+    refresh();
+    await screen.findByText("概览已就绪");
+    expect(signal?.aborted).toBe(true);
+    await act(async () => pending.resolve(fullRead(idle())));
+    expect(entry()).toBeNull();
+    expect(screen.getByText(/活动与研究限制尚未核验/)).toBeVisible();
+  });
+
+  it("keeps the original request read-only and invalidates a pending check on reset", async () => {
+    const key = "nexus-manual-paper-attempt-v1";
+    sessionStorage.setItem(key, JSON.stringify({ key: "old-unknown", mode: "research_only" }));
+    try {
+      const pending = Promise.withResolvers<Response>();
+      const { fetchMock, reads } = stage(Response.json(readyPayload()), pending.promise, Response.json({ data: {
+        request_id: "0198f7a0-1111-7777-8111-111111111111", mode: "research_only", requested_at: "2026-10-09T14:00:00Z",
+        status: "unknown", code: "MANUAL_RESULT_UNKNOWN", preparation_disposition: "unknown_acknowledged",
+        cycle_id: null, execution_locked: true,
+      } }));
+      const reset = await screen.findByRole("button", { name: "开始新的请求" });
+      expect(reads).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "仅研究" })).toBeDisabled();
+      await verify();
+      fireEvent.click(reset);
+      await act(async () => pending.resolve(fullRead(idle())));
+      expect(sessionStorage.getItem(key)).toBeNull();
+      expect(entry()).toBeNull();
+      expect(screen.getByText(/活动与研究限制尚未核验/)).toBeVisible();
+      const original = fetchMock.mock.calls.filter(([url]) => url === "/api/v1/paper/manual-requests");
+      expect(original.map(([, init]) => [init?.method, new Headers(init?.headers).get("Idempotency-Key")])).toEqual([["GET", "old-unknown"]]);
+    } finally {
+      sessionStorage.removeItem(key);
+    }
+  });
+
+  it("clears stale identity data on denied original receipt without losing the idempotency key", async () => {
+    const key = "nexus-manual-paper-attempt-v1";
+    const stored = JSON.stringify({ key: "old", mode: "research_only" });
+    sessionStorage.setItem(key, stored);
+    try {
+      const { reads } = stage(Response.json(readyPayload()), Promise.resolve(fullRead(idle())), new Response(null, { status: 403 }));
+      expect(await screen.findByText("无权访问工作台")).toBeVisible();
+      expect(screen.queryByText("实盘锁定")).toBeNull();
+      expect(sessionStorage.getItem(key)).toBe(stored);
+      expect(reads).not.toHaveBeenCalled();
+    } finally {
+      sessionStorage.removeItem(key);
+    }
   });
 
   it("cancels the pending complete read when leaving the workspace", async () => {
     const { unmount, fetchMock } = stage(Response.json(readyPayload()), new Promise<Response>(() => {}));
-    await screen.findByText("概览已就绪");
+    await verify();
     const signal = fetchMock.mock.calls.find(([url]) => url === "/api/v1/workbench")?.[1]?.signal;
     unmount();
     expect(signal?.aborted).toBe(true);

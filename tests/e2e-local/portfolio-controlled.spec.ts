@@ -7,12 +7,14 @@ import type { components } from "../../app/lib/generated/schema";
 test("controlled Workspace starts one manual request through the real BFF", async ({ page, request }) => {
   test.skip(process.env.NEXUS_CONTROLLED_MANUAL_SUBMIT !== "1", "isolated manual submission phase required");
   await page.addInitScript(() => Object.defineProperty(crypto, "randomUUID", { value: () => "v10-entry-result" }));
-  await page.goto("/workspace");
   const manual = page.getByRole("region", { name: "开始研究与内部模拟" });
+  const reads: string[] = [];
   const writes: string[] = [];
   page.on("request", (r) => {
+    if (new URL(r.url()).pathname === "/api/v1/workbench") reads.push(r.method());
     if (!["GET", "HEAD"].includes(r.method())) writes.push(r.method());
   });
+  await page.goto("/workspace");
   const recoveredId = process.env.NEXUS_CONTROLLED_RECOVERED_MANUAL_ID;
   let original: unknown;
   if (recoveredId) {
@@ -29,6 +31,14 @@ test("controlled Workspace starts one manual request through the real BFF", asyn
     expect(await page.evaluate(() => sessionStorage.getItem("nexus-manual-paper-attempt-v1"))).toBeNull();
     expect(writes).toEqual([]);
   }
+  const check = page.getByRole("button", { name: "核验活动与研究限制", exact: true });
+  await expect(check).toBeEnabled();
+  await expect(manual.getByRole("button", { name: "研究并内部模拟", exact: true })).toHaveCount(0);
+  expect(reads).toEqual([]);
+  await check.click();
+  await expect(manual.getByRole("button", { name: "研究并内部模拟", exact: true })).toBeEnabled();
+  expect(reads).toEqual(["GET"]);
+  expect(writes).toEqual([]);
   const response = page.waitForResponse((r) => r.url().endsWith("/api/v1/paper/manual-requests") && r.request().method() === "POST");
   await manual.getByRole("button", { name: "研究并内部模拟", exact: true }).click();
   const posted = await response;
@@ -42,6 +52,7 @@ test("controlled Workspace starts one manual request through the real BFF", asyn
   await page.reload();
   await expect(manual.getByText(/已登记，等待宿主处理/)).toBeVisible();
   expect(writes).toEqual(["POST"]);
+  expect(reads).toEqual(["GET"]);
   if (recoveredId) {
     expect(data.request_id).not.toBe(recoveredId);
     const old = await request.get("/api/v1/paper/manual-requests", { headers: { "Idempotency-Key": "interrupted" } });
@@ -143,7 +154,7 @@ test("controlled multi-candidate two-fill cycle is readable through BFF and four
   const workbenchReads: { status: number; code: string | null; response_request_id: string | null }[] = [];
   let workbenchReadsTruncated = false;
   page.on("response", async (response) => {
-    if (new URL(response.url()).pathname !== "/api/v1/workbench" || response.request().method() !== "GET") return;
+    if (!["/api/v1/workbench/overview", "/api/v1/workbench"].includes(new URL(response.url()).pathname) || response.request().method() !== "GET") return;
     if (workbenchReads.length >= 8) { workbenchReadsTruncated = true; return; }
     const fact = { status: response.status(), code: null as string | null, response_request_id: null as string | null };
     workbenchReads.push(fact);
@@ -171,7 +182,10 @@ test("controlled multi-candidate two-fill cycle is readable through BFF and four
     expect(data.status).toBe("completed");
     await manual.getByRole("button", { name: "开始新的请求", exact: true }).click();
     expect(await page.evaluate(() => sessionStorage.getItem("nexus-manual-paper-attempt-v1"))).toBeNull();
-    await expect(manual.getByRole("button", { name: "研究并内部模拟", exact: true })).toBeEnabled();
+    const entry = manual.getByRole("button", { name: "研究并内部模拟", exact: true });
+    await expect(entry).toHaveCount(0);
+    await page.getByRole("button", { name: "核验活动与研究限制", exact: true }).click();
+    await expect(entry).toBeEnabled();
   }
   try {
     await expect(page.locator(".workbench-candidates li")).toHaveCount(candidateCount);

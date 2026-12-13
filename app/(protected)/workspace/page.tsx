@@ -37,144 +37,176 @@ export default function WorkspacePage(): React.ReactElement {
   return <EconomicContextBoundary view="workspace"><DefaultWorkspacePage /></EconomicContextBoundary>;
 }
 
-type ActivityCheck = "checking" | "failed";
+type ActivityCheck = "unchecked" | "checking" | "failed" | "checked";
+type ReadKind = "overview" | "verify";
 
 function DefaultWorkspacePage(): React.ReactElement {
   const [state, setState] = useState<WorkbenchPageState>("loading");
   const [payload, setPayload] = useState<WorkbenchPayload | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [activityCheck, setActivityCheck] = useState<ActivityCheck | null>(null);
+  const [activityCheck, setActivityCheck] = useState<ActivityCheck>("unchecked");
   const [cardVersion, setCardVersion] = useState<object>();
-  const activeRead = useRef<AbortController | null>(null);
+  const activeRead = useRef<{ kind: ReadKind; controller: AbortController } | null>(null);
 
-  const refresh = useCallback(async (): Promise<void> => {
-    if (activeRead.current) return;
+  const clear = useCallback((nextState: "forbidden" | "empty") => {
+    activeRead.current?.controller.abort();
+    activeRead.current = null;
+    setRefreshing(false);
+    setPayload(null);
+    setCardVersion(undefined);
+    setActivityCheck("unchecked");
+    setState(nextState);
+  }, []);
+  const denyAccess = useCallback(() => clear("forbidden"), [clear]);
+
+  const read = useCallback(async (kind: ReadKind): Promise<void> => {
+    const overview = kind === "overview";
+    const previous = activeRead.current;
+    if (previous && (!overview || previous.kind === "overview")) return;
+    previous?.controller.abort();
     const controller = new AbortController();
-    activeRead.current = controller;
-    const signal = controller.signal;
-    const clear = (nextState: "forbidden" | "empty") => {
-      setPayload(null);
-      setCardVersion(undefined);
-      setActivityCheck(null);
-      setState(nextState);
-    };
-    if (payload) setRefreshing(true);
-    else setState("loading");
-    let overview: WorkbenchPayload | null = null;
+    activeRead.current = { kind, controller };
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(overview ? 3_000 : LOAD_TIMEOUT_MS)]);
+    // Revoke the preceding check immediately, even if this refresh later fails.
+    setActivityCheck(overview ? "unchecked" : "checking");
+    if (overview) {
+      if (payload) setRefreshing(true);
+      else setState("loading");
+    }
     try {
-      // The overview is optional during rolling upgrades. Never retry the full read.
-      if (!payload) {
-        try {
-          const response = await fetch("/api/v1/workbench/overview", {
-            cache: "no-store",
-            signal: AbortSignal.any([signal, AbortSignal.timeout(3_000)]),
-          });
-          if (signal.aborted) return;
-          if (response.status === 401 || response.status === 403) return clear("forbidden");
-          if (response.ok) {
-            const value: unknown = await response.json();
-            if (signal.aborted) return;
-            if (isWorkbenchPayload(value) && value.data.activity == null) {
-              overview = value;
-              setPayload(value);
-              setCardVersion(value);
-              setActivityCheck("checking");
-              setState("partial");
-            }
-          }
-        } catch {
-          if (signal.aborted) return;
-        }
-      }
-      const response = await fetch("/api/v1/workbench", {
-        cache: "no-store",
-        signal: AbortSignal.any([signal, AbortSignal.timeout(LOAD_TIMEOUT_MS)]),
+      const response = await fetch(overview ? "/api/v1/workbench/overview" : "/api/v1/workbench", {
+        cache: "no-store", signal,
       });
-      if (signal.aborted) return;
-      if (response.status === 401 || response.status === 403) return clear("forbidden");
+      signal.throwIfAborted();
+      if (response.status === 401 || response.status === 403) return denyAccess();
       if (response.status === 404) return clear("empty");
       if (!response.ok) {
-        if (overview) setActivityCheck("failed");
-        else if (!activityCheck) setState(payload ? "stale" : response.status === 409 || response.status === 422 ? "partial" : "error");
+        if (!overview) setActivityCheck("failed");
+        else setState(payload ? "stale" : response.status === 409 || response.status === 422 ? "partial" : "error");
         return;
       }
       const value: unknown = await response.json();
-      if (signal.aborted) return;
-      if (!isWorkbenchPayload(value)) throw new Error("invalid workbench response");
-      // Replace the entire snapshot. Independent panels read once per user refresh,
-      // unless the account or decision changed between the two reads.
-      if (!overview || overview.data.account?.portfolio_id !== value.data.account?.portfolio_id
-        || overview.data.session.decision_session !== value.data.session.decision_session
-        || overview.data.latest_cycle?.cycle_id !== value.data.latest_cycle?.cycle_id) {
+      signal.throwIfAborted();
+      if (!isWorkbenchPayload(value) || (overview && value.data.activity != null)) throw new Error("invalid workbench response");
+
+      const changedAccount = payload?.data.account?.portfolio_id !== value.data.account?.portfolio_id;
+      if (overview || changedAccount || payload?.data.session.decision_session !== value.data.session.decision_session
+        || payload?.data.latest_cycle?.cycle_id !== value.data.latest_cycle?.cycle_id) {
         setCardVersion(value);
       }
       setPayload(value);
-      setActivityCheck(null);
+      setActivityCheck(overview || changedAccount ? "unchecked" : "checked");
       setState(deriveState(value.data));
     } catch {
-      if (signal.aborted) return;
-      if (overview) setActivityCheck("failed");
-      else if (!activityCheck) setState(payload ? "stale" : "error");
+      if (controller.signal.aborted) return;
+      if (overview) setState(payload ? "stale" : "error");
+      else setActivityCheck("failed");
     } finally {
-      if (activeRead.current === controller) {
+      if (activeRead.current?.controller === controller) {
         activeRead.current = null;
         setRefreshing(false);
       }
     }
-  }, [payload, activityCheck]);
+  }, [payload, clear, denyAccess]);
 
-  const initialRead = useRef(refresh);
+  function invalidateCheck() {
+    if (activeRead.current?.kind === "verify") {
+      activeRead.current.controller.abort();
+      activeRead.current = null;
+    }
+    setActivityCheck("unchecked");
+  }
+
+  const initialRead = useRef(read);
   useEffect(() => {
-    const timer = globalThis.setTimeout(() => void initialRead.current(), 0);
+    const timer = globalThis.setTimeout(() => void initialRead.current("overview"), 0);
     return () => {
       globalThis.clearTimeout(timer);
-      activeRead.current?.abort();
+      activeRead.current?.controller.abort();
       activeRead.current = null;
     };
   }, []);
 
   return <WorkbenchPanel state={state} payload={payload} refreshing={refreshing} activityCheck={activityCheck}
-    cardVersion={cardVersion} onRefresh={() => void refresh()} />;
+    cardVersion={cardVersion} onRefresh={() => void read("overview")} onVerify={() => void read("verify")}
+    onInvalidate={invalidateCheck} onForbidden={denyAccess} />;
 }
 
-function ActivityNotice({ stage }: { stage: ActivityCheck }): React.ReactElement {
-  return <section className="workbench-panel workbench-activity" aria-label="本轮运行与研究限制" aria-busy={stage === "checking"}>
-    <header className="workbench-panel__heading"><h2>本轮运行与研究限制</h2></header>
-    <p role="status">{stage === "checking" ? "正在核验本轮活动和研究限制。" : "本轮活动暂时无法核验，请稍后刷新。"}</p>
-  </section>;
+// Only gate the controls. The server rechecks admission for each actual submission.
+function startRestriction(data: WorkbenchPayload["data"]): string | null {
+  const activity = data.activity;
+  if (!validActivity(activity) || activity.read_status !== "complete" || activity.scopes.length !== 3
+    || activity.scopes.some(scope => ["ambiguous", "unavailable"].includes(scope.selection)
+      || scope.occupancy === "unverified" || scope.candidates.some(item => item.read_status !== "verified"))) {
+    return "活动信息不完整，暂不能开始新研究。";
+  }
+  if (activity.scopes.some(scope => scope.occupancy === "unresolved"
+    || scope.selection === "active" || scope.selection === "historical_unresolved")) {
+    return "有进行中或尚未结清的活动，请先核对原请求。";
+  }
+  if (data.loop.status !== "online" || data.compatibility?.status === "incompatible"
+    || data.compatibility?.release_status === "mismatching") {
+    return "研究服务当前不可用，请核对服务状态。";
+  }
+  return null;
 }
 
+function ActivityCheckBar({ stage, restriction, disabled, onVerify }: {
+  stage: ActivityCheck; restriction: string | null; disabled: boolean; onVerify: () => void;
+}): React.ReactElement {
+  const messages = {
+    unchecked: "活动与研究限制尚未核验。查看历史活动或开始研究前，请先核验。",
+    checking: "正在核验本轮活动和研究限制。",
+    failed: "本轮活动暂时无法核验，暂不能开始新研究。请稍后重新核验。",
+    checked: restriction ?? "已核验本轮活动。开始研究时，服务端会再次检查准入条件。",
+  };
+  return <div className="workbench-panel workbench-check">
+    <p role="status">{messages[stage]}</p>
+    <button type="button" className="button button--quiet" onClick={onVerify} disabled={disabled || stage === "checking"}>
+      {stage === "checked" ? "重新核验活动与研究限制" : "核验活动与研究限制"}
+    </button>
+  </div>;
+}
 
 export function WorkbenchPanel({
-  state, payload, refreshing, onRefresh, activityCheck, cardVersion,
+  state, payload, refreshing, onRefresh, activityCheck, cardVersion, onVerify, onInvalidate, onForbidden,
 }: {
   state: WorkbenchPageState;
   payload: WorkbenchPayload | null;
   refreshing: boolean;
-  activityCheck?: ActivityCheck | null;
+  activityCheck?: ActivityCheck;
+  onVerify?: () => void;
+  onInvalidate?: () => void;
+  onForbidden?: () => void;
   cardVersion?: object;
   onRefresh: () => void;
 }): React.ReactElement {
   const copy = stateCopy[state];
-  const label = refreshing ? "正在刷新" : activityCheck === "checking" ? "概览已就绪" : activityCheck === "failed" ? "概览可用，活动核验失败" : copy.label;
+  const checked = activityCheck === "checked" && !refreshing;
+  const restriction = checked && payload ? startRestriction(payload.data) : null;
+  const label = refreshing ? "正在刷新" : activityCheck === "failed" ? "概览可用，活动核验失败"
+    : state === "ready" && activityCheck && !checked ? "概览已就绪" : copy.label;
   return (
     <section className="workbench-page" data-state={state} aria-label="交易工作台页面">
       <header className="workbench-page__heading">
         <div><p className="eyebrow">AGENT PAPER WORKBENCH</p><h1>交易工作台</h1><p>查看 Agent 决策、确定性风控、内部模拟执行与账户结果。</p></div>
-        <button className="button button--quiet" type="button" onClick={onRefresh} disabled={state === "loading" || refreshing || activityCheck === "checking"} aria-label="刷新工作台">
+        <button className="button button--quiet" type="button" onClick={onRefresh} disabled={state === "loading" || refreshing} aria-label="刷新工作台">
           <RefreshCw aria-hidden="true" size={17} />{refreshing ? "正在刷新…" : "刷新"}
         </button>
       </header>
 
       <p className="workbench-announcement" role="status" aria-label="工作台状态" aria-live="polite" aria-atomic="true">
-        <strong>{label}</strong>{!activityCheck && <span>{refreshing ? "保留当前事实，等待只读刷新结果。" : copy.detail}</span>}
+        <strong>{label}</strong>{(state !== "ready" || !activityCheck || checked) && <span>{refreshing ? "保留当前事实，等待只读刷新结果。" : copy.detail}</span>}
       </p>
 
-      {!activityCheck && state !== "forbidden" && state !== "loading" && <ManualPaperStart />}
+      {payload && activityCheck && onVerify && <ActivityCheckBar stage={activityCheck} restriction={restriction}
+        disabled={refreshing} onVerify={onVerify} />}
+      {state !== "forbidden" && state !== "loading" && <ManualPaperStart key={payload?.data.account?.portfolio_id}
+        canStart={!!payload && checked && !restriction} onInvalidate={onInvalidate} onForbidden={onForbidden} />}
 
       {payload ? <>
         <ModeStrip workbench={payload.data} />
-        {activityCheck ? <ActivityNotice stage={activityCheck} /> : <ActivitySummary activity={"activity" in payload.data ? payload.data.activity : undefined} />}
+        {(!activityCheck || checked) && <ActivitySummary activity={"activity" in payload.data ? payload.data.activity : undefined} />}
         <ManagementSummaryCard readVersion={cardVersion ?? payload} />
         <ReadinessSummary workbench={payload.data} />
         <div className="workbench-primary-grid">

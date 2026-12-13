@@ -12,6 +12,8 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import UUID
 
 import httpx
@@ -21,6 +23,7 @@ from helpers.paper_api import app, headers
 from helpers.paper_api import settings as paper_api_settings
 from nexus.ops.agent_paper_loop import heartbeat_agent_paper_loop
 from nexus.settings import EngineSettings
+from sqlalchemy import literal
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
@@ -40,7 +43,12 @@ class WorkbenchReadbackProbe:
         if (
             scope["type"] != "http"
             or scope.get("method") != "GET"
-            or path not in ("/internal/v1/workbench", "/internal/v1/integrations")
+            or path
+            not in (
+                "/internal/v1/workbench",
+                "/internal/v1/workbench/overview",
+                "/internal/v1/integrations",
+            )
         ):
             await self.application(scope, receive, send)
             return
@@ -340,6 +348,15 @@ async def verify_controlled_browser(
             environment["NEXUS_CONTROLLED_MANUAL_REQUEST_ID"] = str(manual_request_id)
             environment["NEXUS_CONTROLLED_MANUAL_KEY"] = "v10-entry-result"
         if submit_manual:
+            # The caller froze the host heartbeat and admission clock at api_now.
+            # Workbench reads the DB clock in the heartbeat SELECT, outside the
+            # fixture's scalar clock hook. Keep the real rows and classification.
+            isolation.enter_context(
+                patch(
+                    "nexus.workbench.read_service.func",
+                    SimpleNamespace(clock_timestamp=lambda: literal(api_now)),
+                )
+            )
             environment["NEXUS_CONTROLLED_MANUAL_SUBMIT"] = "1"
             environment["NEXUS_CONTROLLED_MANUAL_RECEIPT_PATH"] = str(receipt_path)
         if recovered_manual_request_id is not None:

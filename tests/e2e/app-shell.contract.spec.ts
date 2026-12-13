@@ -1,5 +1,8 @@
 import { expect, test } from "@playwright/test";
 
+import { overviewData } from "../unit/optimize/fixtures";
+import { agentPaperCycle, meta } from "../unit/paper/fixtures";
+
 const expectedNavigation = [
   ["交易工作台", "/workspace"],
   ["决策记录", "/decisions"],
@@ -9,6 +12,21 @@ const expectedNavigation = [
 ];
 
 test("mobile drawer keeps both navigation groups nested and enforces the hit-area contract", async ({ page }) => {
+  // This test asserts a clean console across both routes without a running engine.
+  await page.route("**/api/v1/integrations", route => route.fulfill({ json: { data: [], meta: meta() } }));
+  await page.route("**/api/v1/overview**", route => route.fulfill({ json: { data: overviewData(), meta: meta() } }));
+  await page.route("**/api/v1/paper/cycles/latest", route => route.fulfill({ json: { data: agentPaperCycle, meta: meta() } }));
+  await page.route("**/api/v1/paper/cycles?**", route => route.fulfill({ json: {
+    data: {
+      items: [agentPaperCycle],
+      summary: {
+        decision_session: agentPaperCycle.decision_session, status: "completed", cycle_count: 1, completed_count: 1,
+        last_completed_decision_at: agentPaperCycle.decision_time, next_eligible_at: null, next_eligible_reason: null,
+        latest_result_code: agentPaperCycle.result_code, execution_locked: true,
+      },
+      version_observation: null, version_history: [], version_evaluation: null,
+    }, meta: meta(),
+  } }));
   const browserErrors: string[] = [];
   page.on("console", (message) => { if (message.type() === "error") browserErrors.push(message.text()); });
   await page.goto("/overview");
