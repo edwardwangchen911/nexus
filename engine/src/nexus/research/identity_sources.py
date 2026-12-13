@@ -4,8 +4,9 @@ import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from hashlib import sha256
 from typing import Any, NoReturn
+
+from nexus.market.current_identity import identity_original_digest
 
 _EXCHANGES = {"Nasdaq": "XNAS", "NYSE": "XNYS", "NYSE American": "XASE"}
 
@@ -48,7 +49,7 @@ def identity_source_parse_scope(*, reuse: IdentitySourceParses | None = None) ->
 
 def directory_binding_from_raw(raw: bytes, symbol: str) -> tuple[str, str]:
     scope = _PARSE_SCOPE.get()
-    key = (sha256(raw).hexdigest(), symbol)
+    key = (identity_original_digest(raw), symbol)
     if scope is not None and scope.usable() and key in scope.directory:
         return scope.directory[key]
     result = directory_binding(parse_identity_source(raw), symbol)
@@ -59,7 +60,7 @@ def directory_binding_from_raw(raw: bytes, symbol: str) -> tuple[str, str]:
 
 def require_submissions_from_raw(raw: bytes, symbol: str, cik: str, exchange: str) -> None:
     scope = _PARSE_SCOPE.get()
-    key = (sha256(raw).hexdigest(), symbol, cik, exchange)
+    key = (identity_original_digest(raw), symbol, cik, exchange)
     if scope is not None and scope.usable() and key in scope.submissions:
         return
     require_submissions_binding(parse_identity_source(raw), symbol, cik, exchange)

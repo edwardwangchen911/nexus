@@ -46,3 +46,30 @@ def test_same_read_reuses_mapping_but_checks_every_receipt_and_cutoff(monkeypatc
     with identity_sources.identity_source_parse_scope():
         assert check(data, now) == first
     assert calls.count("directory") == 2
+
+
+def test_original_digests_reused_only_inside_identity_read(monkeypatch):
+    from nexus.market import current_identity
+
+    now = datetime(2026, 1, 8, 14, tzinfo=UTC)
+    data = originals(now)
+    expected = check(data, now)
+    native = current_identity.sha256
+    originals_read = []
+
+    def counted(value):
+        if value is data[0] or value is data[2]:
+            originals_read.append(value)
+        return native(value)
+
+    monkeypatch.setattr(current_identity, "sha256", counted)
+    with current_identity.identity_parse_scope(), identity_sources.identity_source_parse_scope():
+        assert check(data, now) == check(data, now) == expected
+        assert originals_read == [data[0], data[2]]
+        with pytest.raises(ValueError, match="RESEARCH_IDENTITY_SOURCE_INVALID"):
+            check(data, now - timedelta(microseconds=1))
+        with pytest.raises(ValueError, match="RESEARCH_IDENTITY_SOURCE_INVALID"):
+            check(
+                (data[0], data[1].replace(b'"http_status": 200', b'"http_status": 404'), *data[2:]),
+                now,
+            )

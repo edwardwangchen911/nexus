@@ -10,6 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from nexus.domain.time import require_utc
+from nexus.market.current_identity import identity_original_digest
 from nexus.providers.fmp_profile import validate_symbol
 from nexus.research.fmp_profile_archive import _read
 from nexus.research.identity_sources import (
@@ -96,7 +97,7 @@ def validate_identity_source_originals(
                     "source_url": url,
                     "http_status": 200,
                     "received_at": receipt["received_at"],
-                    "sha256": sha256(raw).hexdigest(),
+                    "sha256": identity_original_digest(raw),
                     "byte_length": len(raw),
                 }
             ):
