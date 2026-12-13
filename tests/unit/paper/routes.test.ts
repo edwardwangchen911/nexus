@@ -138,12 +138,18 @@ describe("internal-paper BFF routes", () => {
 
   it("forwards the management summary as one query-free GET", async () => {
     const { GET } = await import("../../../app/api/v1/paper/management/portfolio/route");
-    await GET(new Request("https://nexus.test/api/v1/paper/management/portfolio"));
+    const controller = new AbortController();
+    await GET(new Request("https://nexus.test/api/v1/paper/management/portfolio", { signal: controller.signal }));
 
+    expect(engineFetch).toHaveBeenCalledTimes(1);
     expect(engineFetch).toHaveBeenCalledWith(
       "/internal/v1/paper/management/portfolio",
-      { method: "GET", actor },
+      { method: "GET", actor, signal: expect.any(AbortSignal) },
     );
+    const { signal } = engineFetch.mock.calls[0][1];
+    expect(signal.aborted).toBe(false);
+    controller.abort();
+    expect(signal.aborted).toBe(true);
 
     engineFetch.mockClear();
     const rejected = await GET(new Request("https://nexus.test/api/v1/paper/management/portfolio?account_id=secret"));

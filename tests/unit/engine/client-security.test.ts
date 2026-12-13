@@ -997,3 +997,56 @@ describe("engineFetch runtime boundary", () => {
    expect(result.status).toBe(200);
    expect(result.headers.get("server-timing")).toBeNull();
  });
+
+vi.mock("../../../app/lib/auth/nexus-user", () => ({
+  NexusApiAuthError: class NexusApiAuthError extends Error {},
+  requireNexusApiActor: vi.fn(async () => actor),
+}));
+
+describe("portfolio card read failure diagnostics", () => {
+  const url = "https://nexus.test/api/v1/paper/management/portfolio";
+
+  it.each(["prepare", "transport", "response", "upstream", "deadline", "caller_cancelled"] as const)(
+    "keeps one bounded diagnostic for %s without replaying the read", async (phase) => {
+      const { GET } = await import("../../../app/api/v1/paper/management/portfolio/route");
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      if (phase !== "prepare") setEngineEnvironment();
+      const controller = new AbortController();
+      if (phase === "deadline") vi.spyOn(AbortSignal, "timeout").mockReturnValue(AbortSignal.abort());
+      const outbound = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async () => {
+        if (phase === "response") return new Response("private-upstream-payload");
+        if (phase === "upstream") return new Response("private-upstream-payload", { status: 503 });
+        if (phase === "caller_cancelled") controller.abort();
+        throw new TypeError("private-transport-detail");
+      });
+      vi.stubGlobal("fetch", outbound);
+      await expectSafeInternalError(await GET(new Request(url, { signal: controller.signal })));
+      expect(outbound).toHaveBeenCalledTimes(phase === "prepare" ? 0 : 1);
+      if (phase === "caller_cancelled") expect(outbound.mock.calls[0][1]?.signal?.aborted).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(warn.mock.calls[0][0])).toEqual({
+        event: "nexus_portfolio_read_failed",
+        phase,
+        elapsed_ms: expect.any(Number),
+        upstream_status: phase === "response" ? 200 : phase === "upstream" ? 503 : null,
+      });
+    },
+  );
+
+  it("reports final sanitization failure separately and leaves validation failures quiet", async () => {
+    const { withNexusBff } = await import("../../../app/lib/engine/with-nexus-bff");
+    const { GET } = await import("../../../app/api/v1/paper/management/portfolio/route");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect((await GET(new Request(url + "?untrusted=1"))).status).toBe(400);
+    expect(warn).not.toHaveBeenCalled();
+    const route = withNexusBff(async () => new Response("private-response"), { diagnosePortfolioRead: true });
+    await expectSafeInternalError(await route(new Request(url)));
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(warn.mock.calls[0][0])).toEqual({
+      event: "nexus_portfolio_read_failed",
+      phase: "bff_response",
+      elapsed_ms: expect.any(Number),
+      upstream_status: null,
+    });
+  });
+});

@@ -4,5 +4,5 @@ import { rejectQuery } from "../../../../../lib/paper/bff";
 
 export const GET = withNexusBff(async (request, actor) => {
   rejectQuery(request, "The paper management summary query is invalid.");
-  return engineFetch("/internal/v1/paper/management/portfolio", { method: "GET", actor });
-});
+  return engineFetch("/internal/v1/paper/management/portfolio", { method: "GET", actor, signal: request.signal });
+}, { diagnosePortfolioRead: true });

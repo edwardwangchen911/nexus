@@ -67,7 +67,8 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
   for (const [name, value] of Object.entries(protectedHeaders)) headers.set(name, value);
 
   const researchDetail = method === "GET" && typeof target !== "string" && target.template === "/internal/v1/research-runs/{run_id}";
-  const started = researchDetail ? performance.now() : null;
+  const portfolioRead = method === "GET" && target === "/internal/v1/paper/management/portfolio";
+  const started = researchDetail || portfolioRead ? performance.now() : null;
   let deadline: AbortSignal | undefined;
   let upstreamStatus: number | null = null;
   let result: EngineResponse<Path>;
@@ -82,10 +83,11 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
 
   if (started !== null && result.status >= 500) {
     let phase = upstreamStatus === null ? "transport" : "response";
+    if (portfolioRead && upstreamStatus !== null && upstreamStatus >= 500) phase = "upstream";
     if (deadline?.aborted) phase = "deadline";
     else if (init.signal?.aborted) phase = "caller_cancelled";
     console.warn(JSON.stringify({
-      event: "nexus_research_detail_read_failed",
+      event: portfolioRead ? "nexus_portfolio_read_failed" : "nexus_research_detail_read_failed",
       phase,
       elapsed_ms: Math.round(performance.now() - started),
       upstream_status: upstreamStatus,
