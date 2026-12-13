@@ -5,7 +5,7 @@
   justify-content: space-between;
   gap: 4px 16px;
 }
-.workbench-history summary { cursor: pointer; font-size: .94rem; font-weight: 700; padding-block: 6px; }
+.workbench-history summary { min-block-size: 44px; align-items: center; cursor: pointer; font-size: .94rem; font-weight: 700; padding-block: 6px; }
 .workbench-history summary::before { content: "＋"; color: var(--color-info); }
 .workbench-history[open] summary::before { content: "−"; }
 .workbench-history summary span { margin-inline-start: auto; font-weight: 500; }

@@ -49,7 +49,7 @@ for (const viewport of [{ width: 1280, height: 910 }, { width: 390, height: 844 
     const table = page.getByRole("table", { name: "确定性目标对照" });
     expect((await conclusion.boundingBox())!.y).toBeLessThan((await table.boundingBox())!.y);
     await expect(table).toContainText("不更新研究有效期");
-    const disclosure = page.getByText("查看政策版本与证据依据", { exact: true });
+    const disclosure = page.getByText("查看政策版本与原始记录", { exact: true });
     await disclosure.focus(); await page.keyboard.press("Enter");
     await expect(page.getByText("提案有效期", { exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
