@@ -30,6 +30,7 @@ from nexus.agents.paper_context import (
     AgentPaperResearchContext,
     FrozenAgentPaperContextStatus,
     _validate_frozen_paper_binding,
+    current_daily_sec_parses,
     read_agent_paper_research_context,
 )
 from nexus.agents.persistence import _schema_hash
@@ -42,7 +43,7 @@ from nexus.api.research_stages import validate_stage_trace_with_outputs
 from nexus.domain.evidence import EvidenceRef
 from nexus.domain.time import require_utc
 from nexus.jobs.repository import job_lease_consumed
-from nexus.monitoring.admission import require_increment_binding
+from nexus.monitoring.admission import _require_increment_bound_context, require_increment_binding
 from nexus.monitoring.context import (
     MonitorResearchContext,
     is_monitor_snapshot,
@@ -98,13 +99,21 @@ async def _qualify_source(
     )
     paper = None
     if is_monitor_snapshot(snapshot):
-        member = await require_increment_binding(session, run)
-        monitor = await read_monitor_context(
-            session,
-            snapshot_id=run.data_snapshot_id,
-            instrument_id=run.instrument_id,
-            as_of=run.decision_time,
-        )
+        # Use the original checked by this invocation only. If ownership changed
+        # across an await, or outside a verified snapshot, keep the separate read.
+        owner = current_daily_sec_parses(session)
+        monitor = None
+        if owner is None:
+            member = await require_increment_binding(session, run)
+        else:
+            member, monitor = await _require_increment_bound_context(session, run)
+        if monitor is None or current_daily_sec_parses(session) is not owner:
+            monitor = await read_monitor_context(
+                session,
+                snapshot_id=run.data_snapshot_id,
+                instrument_id=run.instrument_id,
+                as_of=run.decision_time,
+            )
         trigger = await session.get(MonitorTrigger, member.trigger_id)
         if (
             monitor is None

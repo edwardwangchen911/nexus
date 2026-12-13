@@ -252,3 +252,122 @@ async def test_trend_registration_reuse_rechecks_uri_and_cutoff(monkeypatch, wri
         for ordinal in (1, 2):
             await activity_read.read_activity(session, read_at=now, decision_session=None)
             assert registrations.await_count == ordinal * (3 if write else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["frozen", "write", "store_changed"])
+async def test_increment_source_rebuilds_once_per_verified_invocation(monkeypatch, mode):
+    from nexus.agents.research_job_identity import research_run_job_input_hash
+    from nexus.monitoring import admission
+    from nexus.monitoring import source_qualification as source
+    from nexus.persistence.models.data import DataSnapshot
+    from nexus.persistence.models.monitoring import MonitorTrigger
+    from nexus.persistence.models.runtime import Job
+
+    now = datetime.now(UTC)
+    account, instrument = uuid4(), uuid4()
+    run = SimpleNamespace(
+        id=uuid4(),
+        actor_id="monitor",
+        decision_time=now,
+        data_snapshot_id=uuid4(),
+        instrument_id=instrument,
+        pricing_version="original",
+        **dict.fromkeys(
+            [
+                "input_hash",
+                "schema_hash",
+                "model_hash",
+                "prompt_hash",
+                "tool_hash",
+                "evidence_hash",
+            ],
+            "a" * 64,
+        ),
+    )
+    job = SimpleNamespace(
+        id=uuid4(),
+        payload={"run_id": str(run.id)},
+        job_type="agent.paper.research",
+        schema_version="agent_research_job_v1",
+        max_attempts=1,
+        manual_retry_count=0,
+        scope_kind="instrument",
+        scope_id=str(instrument),
+        effective_at=now,
+        input_hash=research_run_job_input_hash(run),
+    )
+    trigger = SimpleNamespace(
+        id=uuid4(),
+        kind="price",
+        status="unknown",
+        research_run_id=run.id,
+        reason="unknown",
+        account_id=account,
+        instrument_id=instrument,
+    )
+    member = SimpleNamespace(
+        account_id=account,
+        instrument_id=instrument,
+        batch_id=None,
+        trigger_id=trigger.id,
+        plan_id=uuid4(),
+        job_id=job.id,
+        snapshot_id=run.data_snapshot_id,
+        research_as_of=now,
+        session_date=now.date(),
+        reserved_sdk_calls=3,
+        daily_sdk_call_limit=9,
+        context_hash="b" * 64,
+    )
+    member.manifest_hash = admission.increment_manifest_hash(member, run, job)
+    snapshot = SimpleNamespace(
+        source="nexus_price_monitor_increment",
+        schema_version="price_monitor_increment_v1",
+        payload={},
+    )
+    context = SimpleNamespace(account_id=account, plan_id=member.plan_id, trigger_checks=[member])
+    evidence = SimpleNamespace(content_hash=member.context_hash)
+
+    async def original(session, **kwargs):
+        if mode == "store_changed":
+            session.info["sec_exhibit_store"] = object()
+        return context, evidence
+
+    reads = AsyncMock(side_effect=original)
+    monkeypatch.setattr(admission, "read_monitor_context", reads)
+    monkeypatch.setattr(source, "read_monitor_context", reads)
+
+    async def body(session, **kwargs):
+        options = dict(run=run, output=None, intent=None, account_id=account, now=now)
+        # The binding alone is insufficient. An unknown trigger still rejects.
+        with pytest.raises(ValueError, match="MONITOR_SOURCE_INVALID"):
+            await source._qualify_source(session, **options)
+        assert reads.await_count == (1 if mode == "frozen" else 2)
+        evidence.content_hash = "d" * 64
+        with pytest.raises(ValueError, match="MONITOR_INCREMENT_BINDING_INVALID"):
+            await source._qualify_source(session, **options)
+        assert reads.await_count == (2 if mode == "frozen" else 3)
+
+    async def scalar(statement):
+        return {
+            "SHOW transaction_read_only": "off" if mode == "write" else "on",
+            "SHOW transaction_isolation": "repeatable read",
+        }.get(str(statement), member)
+
+    monkeypatch.setattr(activity_read, "_read_activity", body)
+    async with AsyncSession() as session, session.begin():
+        monkeypatch.setattr(
+            session,
+            "get",
+            AsyncMock(
+                side_effect=lambda model, key: {
+                    DataSnapshot: snapshot,
+                    Job: job,
+                    MonitorTrigger: trigger,
+                }[model]
+            ),
+        )
+        monkeypatch.setattr(session, "scalar", scalar)
+        monkeypatch.setattr(session, "scalars", AsyncMock(return_value=[trigger]))
+        await activity_read.read_activity(session, read_at=now, decision_session=None)
