@@ -122,7 +122,7 @@ describe("decision-first trading workbench", () => {
     expect(within(screen.getByRole("region", { name: "最新决策" })).getByText("本周期订单已终态")).toBeVisible();
     const orders = screen.getByRole("region", { name: "活动订单" });
     expect(within(orders).getByText("本周期订单已终态")).toBeVisible();
-    expect(within(orders).getByRole("link", { name: "查看全部订单" })).toHaveAttribute("href", "/paper");
+    expect(within(orders).getByRole("link", { name: "查看全部订单" })).toHaveAttribute("href", "/paper#paper-orders-title");
     expect(screen.queryByText("已成交")).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByRole("region", { name: "内部模拟目标与计划摘要" })).toHaveTextContent("目标 V7"));
   });
@@ -150,7 +150,7 @@ describe("decision-first trading workbench", () => {
     const decision = screen.getByRole("region", { name: "最新决策" });
     const start = screen.getByRole("button", { name: "核验活动与研究限制" });
 
-    expect(readiness.compareDocumentPosition(decision) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(decision.compareDocumentPosition(readiness) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(decision.compareDocumentPosition(start) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.queryByRole("region", { name: "开始研究与内部模拟" })).toBeNull();
     await screen.findByText("内部模拟目标与计划摘要暂不可用");
@@ -609,6 +609,21 @@ describe("workbench on-demand activity", () => {
   function fullRead(activity: unknown, payload = readyPayload()) {
     return Response.json({ ...payload, data: { ...payload.data, activity } });
   }
+
+  it("opens and closes recent request history without an admission or manual request read", async () => {
+    const payload = readyPayload();
+    const rows = [{ request_id: "r1", mode: "research_only", status: "unknown", requested_at: payload.meta.as_of, cycle_id: null }];
+    const { reads, fetchMock } = stage(Response.json({ ...payload, data: { ...payload.data, recent_requests: rows } }), Promise.resolve(fullRead(idle())));
+    const summary = await screen.findByText("查看历史活动");
+    const count = fetchMock.mock.calls.length;
+    fireEvent.click(summary);
+    expect(screen.getByText("结果待核对")).toBeVisible();
+    expect(screen.queryByRole("link", { name: "查看原周期" })).toBeNull();
+    fireEvent.click(summary);
+    expect(fetchMock.mock.calls.length).toBe(count);
+    expect(reads).not.toHaveBeenCalled();
+    expect(entry()).toBeNull();
+  });
 
   it("reads only the overview until an explicit check, shares one pending read and reuses unchanged cards", async () => {
     const pending = Promise.withResolvers<Response>();

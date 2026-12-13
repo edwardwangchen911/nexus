@@ -3,6 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isManualReceipt, manualEntryErrors, type ManualMode, type ManualReceipt } from "../../lib/paper/manual-receipt";
 
+import { ConfirmDialog } from "../ui/confirm-dialog";
+import { modeLabels, ResearchPreview, type Preview } from "./research-preview";
+import "./interaction.css";
+
 const STORAGE_KEY = "nexus-manual-paper-attempt-v1";
 type Attempt = { key: string; mode: ManualMode };
 const labels: Record<ManualReceipt["status"], string> = {
@@ -19,7 +23,8 @@ const memberStatusLabels: Record<string, string> = {
 };
 const qualityLabels: Record<string, string> = { complete: "内容完整", partial: "内容受限" };
 
-export function ManualPaperStart({ canStart, onInvalidate, onForbidden }: {
+export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview, asOf }: {
+  preview?: Preview | null; asOf?: string;
   canStart: boolean; onInvalidate?: () => void; onForbidden?: () => void;
 }): React.ReactElement | null {
   const [attempt, setAttempt] = useState<Attempt | null>(null);
@@ -92,11 +97,19 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden }: {
     return () => { globalThis.clearTimeout(timer); ++lifetime.current; flight.current = false; };
   }, [send]);
 
+  const nativeBatch = Boolean(preview);
   const start = (mode: ManualMode) => {
+    if (mode === "research_only" && nativeBatch) return;
+    if (preview && preview.budget_day !== new Date().toISOString().slice(0, 10)) {
+      onInvalidate?.();
+      setMessage("预算已跨 UTC 账日，尚未提交。请重新核验。");
+      return;
+    }
     if (!canStart || !restored || attempt || inFlight.current) return;
     const original = { key: crypto.randomUUID(), mode };
     try { sessionStorage.setItem(STORAGE_KEY, JSON.stringify(original)); }
     catch { setMessage("无法保存原请求标识，尚未提交。请检查浏览器存储。"); return; }
+    setMessage("");
     onInvalidate?.();
     setAttempt(original);
     void send(original, "POST");
@@ -113,13 +126,21 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden }: {
   };
   if (!canStart && !attempt && !message) return null;
   return <section className="pm-panel" aria-label="开始研究与内部模拟">
-    <div className="pm-panel__heading"><h2>开始研究或内部模拟</h2><p>沿用已批准候选池与现有预算。仅研究支持盘外处理；内部模拟须通过数据、时段和风控检查。</p></div>
+    <div className="pm-panel__heading"><h2>开始研究或内部模拟</h2><p>选择模式后先查看标的与费用，确认后才提交。</p></div>
     <div className="pm-panel__body">
       <div className="actions">
-        <button type="button" className="button button--quiet" disabled={!canStart || !restored || !!attempt || busy} onClick={() => start("research_only")}>仅研究</button>
-        <button type="button" className="button button--quiet" disabled={!canStart || !restored || !!attempt || busy} onClick={() => start("research_and_monitor")}>研究并持续监控</button>
-        <button type="button" className="button" disabled={!canStart || !restored || !!attempt || busy} onClick={() => start("research_and_paper")}>研究并内部模拟</button>
+        {(Object.keys(modeLabels) as ManualMode[]).map(mode => (
+          <ConfirmDialog key={`${mode}:${asOf ?? ""}:${canStart}`} title={`确认${modeLabels[mode]}`}
+            description={<ResearchPreview mode={mode} preview={preview} asOf={asOf} />}
+            confirmLabel="确认提交研究" onConfirm={() => start(mode)}>
+            <button type="button" className="button button--quiet"
+              disabled={!canStart || !restored || !!attempt || busy || (nativeBatch && mode === "research_only")}>
+              {modeLabels[mode]}
+            </button>
+          </ConfirmDialog>
+        ))}
       </div>
+      {nativeBatch && canStart ? <p>当前模型不支持批量“仅研究”。持续监控和内部模拟需要分别确认。</p> : null}
       <p>实盘执行保持锁定。浏览和刷新不会开始新请求。</p>
       {receipt && <div><p>{receipt.mode === "research_only" ? "仅研究" : receipt.mode === "research_and_monitor" ? "研究并持续监控" : "研究并内部模拟"} · <strong>{receipt.code === "MANUAL_PREPARATION_CANCELLED" ? "准备已安全取消" : (receipt.research_contract ? researchLabels : labels)[receipt.status]}</strong></p>
         <p>请求时间：<time dateTime={receipt.requested_at}>{receipt.requested_at}</time></p>

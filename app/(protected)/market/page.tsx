@@ -358,7 +358,11 @@ export function MarketPanel({
       </p>
 
       {!hasData ? (
-        <DataState state={state} title={stateTitle(state)} detail={stateDetail(state)} />
+        <>
+          {watchlistOnly && state !== "forbidden" && <button className="button button--quiet" type="button"
+            onClick={onToggleWatchlistOnly} disabled={refreshing || state === "loading"}>清除观察列表筛选</button>}
+          <DataState state={state} title={stateTitle(state)} detail={stateDetail(state)} />
+        </>
       ) : (
         <div className="market-workspace">
           <aside className="market-rail" aria-label="股票池与观察列表">

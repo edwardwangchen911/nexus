@@ -14,7 +14,7 @@ const actionLabels: Record<Attention["safe_action"], string> = {
 
 export function AttentionList({ items }: { items: Attention[] }): React.ReactElement {
   return (
-    <section className="workbench-panel workbench-attention" data-clear={items.length === 0} aria-label="需要处理">
+    <section id="workbench-attention" className="workbench-panel workbench-attention" data-clear={items.length === 0} aria-label="需要处理">
       <header className="workbench-panel__heading">
         <h2>需要处理</h2>
         {items.length > 0 ? <span className="workbench-attention__count numeric-data">{items.length}</span> : null}

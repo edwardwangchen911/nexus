@@ -41,6 +41,7 @@ test("controlled Workspace starts one manual request through the real BFF", asyn
   expect(writes).toEqual([]);
   const response = page.waitForResponse((r) => r.url().endsWith("/api/v1/paper/manual-requests") && r.request().method() === "POST");
   await manual.getByRole("button", { name: "研究并内部模拟", exact: true }).click();
+  await page.getByRole("button", { name: "确认提交研究" }).click();
   const posted = await response;
   expect(posted.status()).toBe(200);
   const data = (await posted.json()).data;

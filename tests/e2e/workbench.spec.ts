@@ -103,7 +103,8 @@ for (const viewport of [{ name: "desktop", width: 1440, height: 1000 }, { name: 
     await page.evaluate(() => window.scrollTo(0, 0));
     const decisionBox = await decision.boundingBox();
     const verifyBox = await verifyButton(page).boundingBox();
-    const readinessBox = await readiness.getByText("本周期已完成", { exact: true }).boundingBox();
+    const readinessBox = await page.getByRole("link", { name: "运行诊断 · 本周期已完成" }).boundingBox();
+    expect(decisionBox!.y).toBeLessThan(viewport.height);
     expect(readinessBox!.y + readinessBox!.height).toBeLessThan(viewport.height);
     expect(decisionBox!.y).toBeLessThan(verifyBox!.y);
     const attentionBox = await attention.boundingBox();
@@ -241,6 +242,7 @@ test("daily single-study refusal is specific and never automatically resubmits",
   await page.goto("/workspace");
   await verifyButton(page).click();
   await page.getByRole("button", { name: "仅研究", exact: true }).click();
+  await page.getByRole("button", { name: "确认提交研究" }).click();
   const panel = page.getByRole("region", { name: "开始研究与内部模拟", exact: true });
   await expect(panel.getByText("当日单股研究额度已登记，不能再次申请；原请求费用与预算按原记录保留。", { exact: true })).toBeVisible();
   await expect(panel.getByText(/提交结果尚未确认|private material/)).toHaveCount(0);
@@ -266,6 +268,7 @@ test("manual start survives refresh as a readonly original-request lookup", asyn
   await expect(page.getByRole("button", { name: "仅研究", exact: true })).toBeEnabled();
   expect(calls).toHaveLength(0);
   await page.getByRole("button", { name: "仅研究", exact: true }).click();
+  await page.getByRole("button", { name: "确认提交研究" }).click();
   await expect(page.getByText("已登记，等待宿主处理", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "研究并内部模拟", exact: true })).toBeDisabled();
   await page.reload();
@@ -311,6 +314,7 @@ for (const viewport of [{ name: "desktop", width: 1440, height: 1000 }, { name: 
     await expect(panel.getByRole("button", { name: "仅研究", exact: true })).toBeEnabled();
     expect(calls.every((call) => call.method === "GET")).toBe(true);
     await panel.getByRole("button", { name: "仅研究", exact: true }).click();
+    await page.getByRole("button", { name: "确认提交研究" }).click();
     await expect(panel.getByText("已登记，等待宿主处理", { exact: true })).toBeVisible();
     expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
   });
@@ -555,6 +559,7 @@ for (const [reason, message] of [
     await page.goto("/workspace");
     await verifyButton(page).click();
     await page.getByRole("button", { name: "研究并持续监控", exact: true }).click();
+    await page.getByRole("button", { name: "确认提交研究" }).click();
     const panel = page.getByRole("region", { name: "开始研究与内部模拟", exact: true });
     await expect(panel.getByText(message, { exact: true })).toBeVisible();
     await expect(panel.getByText(/提交结果尚未确认|private material/)).toHaveCount(0);

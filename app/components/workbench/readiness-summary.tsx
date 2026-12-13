@@ -30,12 +30,17 @@ function shortRevision(revision: string | null | undefined): string {
   return revision ? revision.slice(0, 12) : "未知";
 }
 
+export function runStage({ compatibility, readiness, loop, session }: Workbench) {
+  const recovery = compatibility?.status === "incompatible"
+    || (loop.status === "offline" && ["in_progress", "ready"].includes(session.status));
+  return recovery ? stages.recovery : readiness ? stages[readiness.stage] : "当前服务尚未提供运行解释";
+}
+
 export function ReadinessSummary({ workbench }: { workbench: Workbench }): React.ReactElement {
   const { readiness, compatibility, session, loop } = workbench;
   const incompatible = compatibility?.status === "incompatible";
-  const recovery = incompatible || (loop.status === "offline" && ["in_progress", "ready"].includes(session.status));
   const nextReason = session.next_eligible_reason ? nextReasons[session.next_eligible_reason] : "下一运行时间未知";
-  const stage = recovery ? stages.recovery : readiness ? stages[readiness.stage] : "当前服务尚未提供运行解释";
+  const stage = runStage(workbench);
   const blocker = readiness ? blockers[readiness.blocker] : "原因尚不能确定";
   const loopStatus = loopPresentation(loop, session);
   const showLoopWarning = loop.reason_code === "RESEARCH_SETTLEMENT_HOLD"
@@ -57,7 +62,7 @@ export function ReadinessSummary({ workbench }: { workbench: Workbench }): React
   ].filter((note): note is string => typeof note === "string");
 
   return (
-    <section className="workbench-panel workbench-readiness" aria-label="运行就绪与阻断">
+    <section id="workbench-run" className="workbench-panel workbench-readiness" aria-label="运行就绪与阻断">
       <header className="workbench-overview__heading"><h2>本轮运行</h2></header>
       {warnings.length ? (
         <div className="workbench-overview__warning">

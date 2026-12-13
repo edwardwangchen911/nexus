@@ -387,3 +387,7 @@
   .pm-summary { align-items: flex-start; flex-direction: column; gap: 10px; }
   .pm-evidence > div { grid-template-columns: 90px minmax(0, 1fr); }
 }
+
+.research-coverage { display: flex; align-items: center; gap: 4px 16px; flex-wrap: wrap; font-size: .875rem; }
+.research-coverage a { display: inline-flex; align-items: center; min-block-size: 44px; color: var(--color-info); }
+#research-sec-evidence, #research-price-evidence { scroll-margin-block-start: 5rem; min-inline-size: 0; }
