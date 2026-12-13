@@ -25,6 +25,11 @@ def test_merge_groups_cover_inventory_once_without_manual_suite() -> None:
     assert "engine/tests" not in selected
 
 
+def test_portfolio_proposal_activation_and_continuation_are_merge_required() -> None:
+    for name in ("portfolio_proposal", "paper_target_activation", "portfolio_plan_continuation"):
+        assert MERGE_SELECTORS.count(f"engine/tests/integration/test_{name}_pg.py") == 1
+
+
 def test_budgeted_single_owner_safety_suites_are_merge_required() -> None:
     for module in (
         "test_budgeted_single_sol_pg.py",

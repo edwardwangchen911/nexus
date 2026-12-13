@@ -310,10 +310,12 @@ async def test_fresh_same_hash_decision_reuses_target_and_replay_never_creates_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("position_quantity", "expects_plan"),
+    ("position_quantity", "expects_plan", "has_target"),
     [
-        (Decimal("5"), False),
-        (Decimal("8"), True),
+        (Decimal("5"), False, True),
+        (Decimal("6"), True, True),
+        (Decimal("8"), False, True),
+        (Decimal("8"), False, False),
     ],
 )
 async def test_same_target_raw_drift_delegates_remainder_to_private_batch(
@@ -321,15 +323,26 @@ async def test_same_target_raw_drift_delegates_remainder_to_private_batch(
     monkeypatch,
     position_quantity,
     expects_plan,
+    has_target,
 ):
     from types import SimpleNamespace
+
+    # Isolate the drift decision from the initial plan. The old fixture used
+    # an all-deferred zero as if it were an authorized liquidation.
+    from unittest.mock import AsyncMock
 
     from nexus.paper import service, target_service
     from nexus.paper.projection import load_paper_projection
     from nexus.risk.canonical import canonical_paper_projection_hash
     from nexus.risk.models import PaperPositionBalance
 
-    engine, sessions, args = await proposal_source(migrated_database_url)
+    if has_target:
+        engine, sessions, args = await tradeable_proposal_source(migrated_database_url, monkeypatch)
+    else:
+        engine, sessions, args = await proposal_source(migrated_database_url)
+    monkeypatch.setattr(
+        service, "_create_target_aware_paper_order_batch", AsyncMock(return_value=None)
+    )
     try:
         async with sessions.begin() as session:
             first_proposal = await persist_portfolio_proposal(session, **args)
@@ -347,6 +360,11 @@ async def test_same_target_raw_drift_delegates_remainder_to_private_batch(
                 as_of=args["now"] + timedelta(seconds=2),
             )
         instrument_id = next(iter(first_proposal.proposal.weights))
+        expected_weight = Decimal("0.10") if has_target else Decimal(0)
+        assert first_proposal.proposal.weights[instrument_id] == expected_weight
+        # Each share represents 1% of NAV, so 8 shares fall below the 3% drift
+        # threshold for a 10% target, and must not trigger a deferred zero either.
+        price = base.nav / 100
         fresh = PersistedPortfolioProposal(
             decision_id=uuid4(),
             account_id=first_proposal.account_id,
@@ -365,15 +383,16 @@ async def test_same_target_raw_drift_delegates_remainder_to_private_batch(
         )
         projection = base.model_copy(
             update={
+                "available_cash": base.available_cash - position_quantity * price,
                 "positions": (
                     PaperPositionBalance(
                         instrument_id=instrument_id,
                         quantity=position_quantity,
                         reserved_quantity=Decimal(0),
-                        cost_basis=position_quantity * Decimal(100),
-                        reference_close=Decimal(100),
+                        cost_basis=position_quantity * price,
+                        reference_close=price,
                     ),
-                )
+                ),
             }
         )
         projection = projection.model_copy(
@@ -404,7 +423,7 @@ async def test_same_target_raw_drift_delegates_remainder_to_private_batch(
                 idempotency_key=f"risk-remainder-{position_quantity}",
             )
             assert (activated.batch_id is not None) is expects_plan
-            assert bool(calls) is True
+            assert bool(calls) is (has_target and position_quantity < 8)
     finally:
         await engine.dispose()
 

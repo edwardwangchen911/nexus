@@ -1541,6 +1541,7 @@ async def _create_paper_order_batch_impl(
                 or decision_record.agent_paper_cycle_id is None
             ):
                 raise ValueError("portfolio execution authority missing")
+            execution_weights = proposal.execution_weights
             decision = _PortfolioDecisionAuthority(
                 cycle_id=decision_record.agent_paper_cycle_id,
                 account_id=decision_record.account_id,
@@ -1662,6 +1663,11 @@ async def _create_paper_order_batch_impl(
         assert isinstance(decision, _PortfolioDecisionAuthority)
         decision = decision.model_copy(
             update={
+                # Preserve all research and position proofs above. Only the
+                # subsequent quantity calculation uses the execution subset.
+                "targets": tuple(
+                    item for item in decision.targets if item.instrument_id in execution_weights
+                ),
                 "portfolio_projection_hash": projection.projection_hash,
                 "authority_hash": market.authority_hash,
             }
