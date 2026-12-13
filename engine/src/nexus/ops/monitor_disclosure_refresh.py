@@ -57,8 +57,8 @@ FEED = "sec_disclosure_index"
 OBSERVATION_WRITE_UNCONFIRMED = "SEC_OBSERVATION_WRITE_UNCONFIRMED"
 TOTAL_TIMEOUT_SECONDS = 90
 # SEC observation refresh runs before the remaining host preparation and scan.
-# Reserve their full 240s + 8s budgets within the unchanged 300s source window.
-REUSE_MAX_AGE_SECONDS = 300 - 240 - 8
+# Keep the whole 285s coordinator budget inside the 300s source window.
+REUSE_MAX_AGE_SECONDS = 15
 
 
 class _RefreshAccountLockBusy(Exception):

@@ -847,6 +847,84 @@ def test_policy_uses_bound_calendar_windows_across_sessions(
 
 
 @pytest.mark.asyncio
+async def test_busy_scan_keeps_independent_heartbeats_until_account_turn_released():
+    from nexus.monitoring.host import PriceMonitorCoordinator
+    from nexus.paper.account_transaction_turn import account_transaction_turn
+    from nexus.settings import EngineSettings
+
+    settings = EngineSettings.for_test().model_copy(
+        update={
+            "database_url": "postgresql+asyncpg://localhost/fixture",
+            "agent_paper_account_id": UUID(int=1),
+        }
+    )
+    started, release = asyncio.Event(), asyncio.Event()
+    elapsed = 0.0
+    beats, probes = [], []
+    states = iter(
+        (
+            loop.AgentPaperLoopSnapshot(
+                now=NOW - timedelta(minutes=2),
+                calendar_authority_id=CALENDAR_AUTHORITY_ID,
+                decision_window_start_at=NOW,
+                decision_window_end_at=NOW + timedelta(hours=6),
+                next_decision_window_start_at=NOW + timedelta(days=1),
+            ),
+            loop.AgentPaperLoopSnapshot(now=NOW, enabled=False),
+        )
+    )
+
+    async def scan():
+        started.set()
+        await release.wait()
+        return {"status": "scanned"}
+
+    monitor = PriceMonitorCoordinator(scan, scan_turn=lambda: account_transaction_turn(settings))
+
+    async def inspect():
+        return next(states)
+
+    async def heartbeat(seen_at):
+        beats.append(((seen_at - NOW).total_seconds(), monitor.busy))
+
+    async def pending():
+        probes.append(elapsed)
+        return True
+
+    async def sleep(seconds):
+        nonlocal elapsed
+        await started.wait()
+        elapsed += seconds
+        if elapsed >= 60:
+            release.set()
+            await monitor.close()
+
+    async def execute(*_):
+        pytest.fail("a busy monitor cannot admit work")
+
+    try:
+        async with asyncio.timeout(3):
+            result = await loop.run_foreground_loop(
+                inspect=inspect,
+                execute=execute,
+                sleep=sleep,
+                heartbeat=heartbeat,
+                wake_for_pending_work=pending,
+                kick_monitor=monitor.kick,
+                monitor_busy=lambda: monitor.busy,
+                clock=lambda: NOW + timedelta(seconds=elapsed),
+                monotonic=lambda: elapsed,
+            )
+    finally:
+        release.set()
+        await monitor.close()
+    assert result == A.STOP_DISABLED
+    assert beats[:5] == [(0, False), (15, True), (30, True), (45, True), (60, False)]
+    assert probes == [60]
+    assert monitor.last_diagnostic is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["overdue", "short", "failure", "shutdown", "cancel"])
 async def test_idle_heartbeat_does_not_postpone_or_trigger_pending_work(case):
     elapsed = 0.0
@@ -3885,6 +3963,7 @@ def test_local_loop_reinspection_uses_service_environment_loader(
             ),
             account_id=UUID(int=1),
             repo_root=tmp_path,
+            clock=lambda: NOW,
             **({"env_file": tmp_path / "service.env"} if explicit_file else {}),
         )
     )

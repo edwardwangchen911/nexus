@@ -321,13 +321,13 @@ def _candidate_deadline(preparation: float, bucket: float, now: float) -> float 
     from nexus.ops.sec_atom_candidates import REQUEST_TIMEOUT_SECONDS
 
     # Existing providers each own 90s; price closeout 5s. Preserve a further
-    # 25s for the existing bridge/account turn and 8s for the separate scan.
+    # 25s for the bridge/account turn and at least 8s for the bounded scan.
     deadline = min(now + REQUEST_TIMEOUT_SECONDS, preparation - 210, bucket - 218)
     return deadline if deadline > now else None
 
 
 def _filing_deadline(preparation: float, bucket: float, daily: float | None) -> float:
-    # The last provider call still owns 90s, with 5s closeout and the 8s scan.
+    # The last provider call owns 90s, with 5s closeout and an 8s scan reserve.
     return min(preparation, bucket, daily if daily is not None else bucket) - 103
 
 
@@ -381,7 +381,7 @@ async def refresh_configured_observations(
         await factory.kw["bind"].dispose()
     # Cold completed-study verification can span several securities. Commit its
     # normal guarded reconciliation within the existing preparation allowance,
-    # before source capture; the subsequent scan keeps its eight-second bound
+    # before source capture; the scan uses only the remaining turn budget
     # and still checks for results that completed after this transaction.
     bucket_deadline = (
         sampled

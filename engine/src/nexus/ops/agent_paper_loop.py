@@ -3699,7 +3699,7 @@ async def run_local_agent_paper_loop(
                     and not monitor.busy
                     and not shutdown.is_set()
                 ):
-                    restricted_monitor.kick(seen_at)
+                    restricted_monitor.kick(seen_at, dispatched_at=clock())
 
             async def heartbeat(seen_at: datetime) -> None:
                 if verify_research_activation is not None:
@@ -3717,7 +3717,7 @@ async def run_local_agent_paper_loop(
 
             def kick_monitor(seen_at: datetime) -> None:
                 if settings.agent_paper_cycle_enabled and not shutdown.is_set():
-                    monitor.kick(seen_at)
+                    monitor.kick(seen_at, dispatched_at=clock())
 
             observed_monitor_bucket: datetime | None = None
 

@@ -1,7 +1,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager, nullcontext
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -290,17 +290,68 @@ def test_listed_request_count_requires_exact_separate_attempt_receipt(
     assert _request_count(tmp_path) == 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age_us,reuse", [(15_000_000, True), (15_000_001, False), (-1, False)])
+async def test_sec_reuse_boundary_never_reclaims_existing_bucket(
+    tmp_path, monkeypatch, age_us, reuse
+):
+    from unittest.mock import AsyncMock
+
+    from nexus.research import durable_sec_index_storage
+
+    scheduled = datetime(2026, 10, 9, 14, tzinfo=UTC)
+    now = scheduled + timedelta(seconds=30)
+    identity = uuid4()
+    rule = SimpleNamespace(
+        id=uuid4(),
+        account_id=uuid4(),
+        instrument_id=uuid4(),
+        issuer_cik="0000000001",
+        created_at=scheduled,
+        effective_at=scheduled,
+    )
+    index = SimpleNamespace(
+        instrument_id=rule.instrument_id,
+        issuer_cik=rule.issuer_cik,
+        identity_snapshot_id=identity,
+        received_at=now - timedelta(microseconds=age_us),
+        entries=(),
+    )
+    monkeypatch.setattr(durable_sec_host, "_lock", AsyncMock())
+    monkeypatch.setattr(durable_sec_host, "rule_state", AsyncMock(return_value="active"))
+    monkeypatch.setattr(durable_sec_host, "current_identity", AsyncMock(return_value=identity))
+    monkeypatch.setattr(
+        durable_sec_host, "latest_capture", AsyncMock(return_value=SimpleNamespace(id=uuid4()))
+    )
+    monkeypatch.setattr(durable_sec_host, "configured_exhibit_store", lambda _: object())
+    monkeypatch.setattr(
+        durable_sec_index_storage,
+        "read_durable_index_capture",
+        AsyncMock(return_value=(None, SimpleNamespace(index=index))),
+    )
+    # Only the existing claim lookup is available. No new capture can be written.
+    session = SimpleNamespace(scalar=AsyncMock(return_value=uuid4()))
+    result = await durable_sec_host.claim_refresh(
+        session, rule=rule, now=now, scheduled=scheduled, repo_root=tmp_path, contact=None
+    )
+    assert result == (None if reuse else {"status": "already_claimed"})
+    assert session.scalar.await_count == (0 if reuse else 1)
+
+
 def test_reuse_budget_covers_default_host_preparation_and_scan():
     from inspect import signature
 
-    from nexus.monitoring.host import PriceMonitorCoordinator
+    from nexus.monitoring.host import MONITOR_WORK_BUDGET_SECONDS, PriceMonitorCoordinator
     from nexus.ops.monitor_disclosure_refresh import REUSE_MAX_AGE_SECONDS, TOTAL_TIMEOUT_SECONDS
 
     parameters = signature(PriceMonitorCoordinator).parameters
     preparation = parameters["preparation_timeout_seconds"].default
     scan = parameters["timeout_seconds"].default
     assert TOTAL_TIMEOUT_SECONDS <= preparation
-    assert 0 < REUSE_MAX_AGE_SECONDS + preparation + scan <= 300
+    assert (preparation, scan) == (240.0, 90.0)
+    assert 0 < REUSE_MAX_AGE_SECONDS <= 15
+    assert MONITOR_WORK_BUDGET_SECONDS == 285.0
+    assert REUSE_MAX_AGE_SECONDS + MONITOR_WORK_BUDGET_SECONDS <= 300
 
 
 @pytest.mark.asyncio

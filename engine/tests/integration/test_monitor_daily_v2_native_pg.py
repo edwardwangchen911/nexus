@@ -328,17 +328,33 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
             model: await session.scalar(select(func.count()).select_from(model))
             for model in guarded
         }
-    async with factory() as session, session.begin():
-        repeated = await reconcile_account_results(
-            session, account_id=pointer.account_id, instrument_ids=(pointer.instrument_id,), now=now
-        )
-        assert repeated["unverified"] == 0, repeated
-        assert repeated["awaiting_native_finish"] == 0, repeated
-        assert repeated["recorded"] == 0, repeated
-        assert all(
-            repeated[status] == 0
-            for status in ("installed", "retained", "gap", "unknown", "superseded")
-        ), repeated
+    # A stored outcome is verified from its frozen binding, receipts and audits.
+    # The initial reconciliation above still performed the full qualification.
+    from nexus.monitoring import reconciliation
+
+    original = reconciliation._scope_evidence
+
+    async def require_new_run(session, *, run, account_id):
+        if run.id == target.id:
+            pytest.fail("settled daily event was sent through new source qualification")
+        return await original(session, run=run, account_id=account_id)
+
+    with monkeypatch.context() as readback:
+        readback.setattr(reconciliation, "_scope_evidence", require_new_run)
+        async with factory() as session, session.begin():
+            repeated = await reconcile_account_results(
+                session,
+                account_id=pointer.account_id,
+                instrument_ids=(pointer.instrument_id,),
+                now=now,
+            )
+            assert repeated["unverified"] == 0, repeated
+            assert repeated["awaiting_native_finish"] == 0, repeated
+            assert repeated["recorded"] == 0, repeated
+            assert all(
+                repeated[status] == 0
+                for status in ("installed", "retained", "gap", "unknown", "superseded")
+            ), repeated
     async with factory() as session:
         assert {
             model: await session.scalar(select(func.count()).select_from(model))
