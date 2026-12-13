@@ -75,16 +75,14 @@ test("one persisted portfolio cycle agrees across four read-only pages", async (
   });
 
   await page.goto("/workspace");
-  await page.waitForLoadState("networkidle");
   await expect(page.getByRole("heading", { name: "交易工作台" })).toBeVisible();
-  await expect(page.locator("body")).toContainText("代码提交、迁移与心跳报告匹配");
+  await page.getByText("查看版本与迁移证据", { exact: true }).press("Enter");
+  await expect(page.getByText("代码提交、迁移与心跳报告匹配", { exact: true })).toBeVisible();
 
   await page.goto("/decisions");
-  await page.waitForLoadState("networkidle");
   await expect(page.getByRole("heading", { name: "决策记录", exact: true })).toBeVisible();
-  await expect(page.locator(`a[href="/decisions/${latest.cycle_id}?session=${latest.decision_session}"]`)).toBeVisible();
-  await page.locator(`a[href="/decisions/${latest.cycle_id}?session=${latest.decision_session}"]`).click();
-  await page.waitForLoadState("networkidle");
+  const latestLink = page.locator(`a[href="/decisions/${latest.cycle_id}?session=${latest.decision_session}"]`);
+  await latestLink.click();
   const record = page.getByText("查看政策版本与原始记录", { exact: true });
   if (latestDetail.candidate_batch || latestDetail.proposal || latestDetail.blocker || latestDetail.synthesis
     || latestDetail.activation_result || latestDetail.plan_summary?.target_version_id || latestDetail.blocking_plan) {
@@ -98,18 +96,15 @@ test("one persisted portfolio cycle agrees across four read-only pages", async (
 
   if (latest.cycle_id !== cycle.cycle_id) {
     await page.goto("/decisions");
-    await page.waitForLoadState("networkidle");
     await page.getByLabel("决策日期").fill(cycle.decision_session);
-    await expect(page.locator(`a[href="/decisions/${cycle.cycle_id}?session=${cycle.decision_session}"]`)).toBeVisible();
+    const cycleLink = page.locator(`a[href="/decisions/${cycle.cycle_id}?session=${cycle.decision_session}"]`);
 
-    await page.locator(`a[href="/decisions/${cycle.cycle_id}?session=${cycle.decision_session}"]`).click();
-    await page.waitForLoadState("networkidle");
+    await cycleLink.click();
   }
   await expect(page.getByRole("heading", { name: "组合决策详情" })).toBeVisible();
   await expect(page.getByText("当前生效目标", { exact: true }).first()).toBeVisible();
 
   await page.goto("/paper");
-  await page.waitForLoadState("networkidle");
   await expect(page.getByRole("heading", { name: "内部模拟盘" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "当前实际持仓与现金" })).toBeVisible();
   await expect(page.locator("#paper-current-actual")).toContainText("可用现金");
@@ -131,7 +126,6 @@ test("one persisted portfolio cycle agrees across four read-only pages", async (
   await expect(page.locator("body")).toContainText(targetId!);
 
   await page.goto("/portfolio");
-  await page.waitForLoadState("networkidle");
   await expect(page.getByRole("heading", { name: "组合事实" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "内部模拟目标与计划" })).toBeVisible();
 

@@ -1,8 +1,22 @@
-import { expect, test, type Locator } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { chmod, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { formatDisplayDecimal } from "../../app/lib/display-decimal";
 import type { components } from "../../app/lib/generated/schema";
+
+async function reloadWithReceipt(page: Page, key: string) {
+  // Wait for the original GET before navigating away. Otherwise the reload
+  // can abort the in-flight overview before the BFF has contacted the Engine.
+  const check = page.getByRole("button", { name: "核验活动与研究限制", exact: true });
+  await expect(check).toBeEnabled();
+  await page.evaluate((originalKey) => sessionStorage.setItem("nexus-manual-paper-attempt-v1",
+    JSON.stringify({ key: originalKey, mode: "research_and_paper" })), key);
+  const overview = page.waitForResponse((r) =>
+    new URL(r.url()).pathname === "/api/v1/workbench/overview" && r.request().method() === "GET");
+  await page.reload();
+  expect((await overview).status()).toBe(200);
+  await expect(check).toBeEnabled();
+}
 
 test("controlled Workspace starts one manual request through the real BFF", async ({ page, request }) => {
   test.skip(process.env.NEXUS_CONTROLLED_MANUAL_SUBMIT !== "1", "isolated manual submission phase required");
@@ -22,8 +36,7 @@ test("controlled Workspace starts one manual request through the real BFF", asyn
     expect(old.status()).toBe(200);
     original = (await old.json()).data;
     expect(original).toMatchObject({ request_id: recoveredId, status: "unknown", cycle_id: null, preparation_disposition: "unknown_acknowledged", execution_locked: true });
-    await page.evaluate(() => sessionStorage.setItem("nexus-manual-paper-attempt-v1", JSON.stringify({ key: "interrupted", mode: "research_and_paper" })));
-    await page.reload();
+    await reloadWithReceipt(page, "interrupted");
     await expect(manual.getByText("周期结果尚未确认", { exact: true })).toBeVisible();
     await expect(manual.getByText(/准备结果未知已明确接受，调度占用已解除/)).toBeVisible();
     await expect(manual.getByRole("button", { name: "研究并内部模拟", exact: true })).toBeDisabled();
@@ -171,8 +184,7 @@ test("controlled multi-candidate two-fill cycle is readable through BFF and four
   await page.goto("/workspace");
   await expect(page.getByRole("heading", { name: "交易工作台" })).toBeVisible();
   if (manualRequestId) {
-    await page.evaluate((key) => sessionStorage.setItem("nexus-manual-paper-attempt-v1", JSON.stringify({ key, mode: "research_and_paper" })), process.env.NEXUS_CONTROLLED_MANUAL_KEY!);
-    await page.reload();
+    await reloadWithReceipt(page, process.env.NEXUS_CONTROLLED_MANUAL_KEY!);
     const manual = page.getByRole("region", { name: "开始研究与内部模拟" });
     await expect(manual.getByText("周期已完成", { exact: false })).toBeVisible();
     const receipt = await request.get("/api/v1/paper/manual-requests", { headers: { "Idempotency-Key": process.env.NEXUS_CONTROLLED_MANUAL_KEY! } });
@@ -300,7 +312,8 @@ test("partial assessment closes without execution through normal BFF and pages",
         expect(saved.status()).toBe(200);
         latest = (await saved.json()).data;
         expect(latest.decision_session).not.toBe(currentData.session.decision_session);
-        await expect(latestRegion.getByText("历史记录", { exact: true })).toBeVisible();
+        const label = currentData.session.decision_session === null ? "已保存记录" : "历史记录";
+        await expect(latestRegion.getByText(label, { exact: true })).toBeVisible();
       }
     } else {
       expect(latest.decision_session).toBe(currentData.session.decision_session);

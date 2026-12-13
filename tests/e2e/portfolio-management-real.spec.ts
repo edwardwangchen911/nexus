@@ -32,7 +32,13 @@ test("one real portfolio cycle is readable across API and product pages", async 
   expect(summary.read_as_of).toBeTruthy();
 
   await page.goto("/paper");
-  await expect(page.getByRole("heading", { name: "内部模拟目标与计划" })).toBeVisible();
-  await expect(page.getByText("实盘保持锁定")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "内部模拟盘" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "当前实际持仓与现金" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /创建订单|下单|实盘买入|实盘卖出/ })).toHaveCount(0);
+
+  await page.goto("/portfolio");
+  const management = page.getByRole("region", { name: "内部模拟目标与计划摘要" });
+  await expect(management.getByRole("heading", { name: "内部模拟目标与计划" })).toBeVisible();
+  await expect(management).toContainText("实盘保持锁定");
   await expect(page.getByRole("button", { name: /创建订单|下单|实盘买入|实盘卖出/ })).toHaveCount(0);
 });
