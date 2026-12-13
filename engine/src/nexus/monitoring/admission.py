@@ -23,6 +23,7 @@ from nexus.persistence.models.agents import (
 )
 from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.monitoring import MonitorIncrement, MonitorTrigger
+from nexus.persistence.models.research import ResearchEvidenceRef
 from nexus.persistence.models.runtime import Job, JobLease
 
 
@@ -58,6 +59,16 @@ def increment_manifest_hash(member: MonitorIncrement, run: AgentResearchRunRecor
 async def require_increment_binding(
     session: AsyncSession, run: AgentResearchRunRecord
 ) -> MonitorIncrement:
+    member, _ = await _require_increment_bound_context(session, run)
+    return member
+
+
+async def _require_increment_bound_context(
+    session: AsyncSession, run: AgentResearchRunRecord
+) -> tuple[
+    MonitorIncrement, tuple[MonitorResearchContext | MixedMonitorContext, ResearchEvidenceRef]
+]:
+    """Return the original context validated by this binding check."""
     from nexus.agents.codex_formal_stage import _formal_stage_job_hash
 
     invalid = "MONITOR_INCREMENT_BINDING_INVALID"
@@ -123,7 +134,7 @@ async def require_increment_binding(
         )
     ):
         raise ValueError(invalid)
-    return member
+    return member, bound
 
 
 async def require_monitor_account_available(
