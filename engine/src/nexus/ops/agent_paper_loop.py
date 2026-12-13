@@ -2564,14 +2564,17 @@ async def run_foreground_loop(
         return None
 
     last_heartbeat_at: datetime | None = None
+    last_heartbeat_start: float | None = None
     prepared_market_open_at: datetime | None = None
 
     async def persist_heartbeat() -> datetime:
-        nonlocal last_heartbeat_at
+        nonlocal last_heartbeat_at, last_heartbeat_start
+        started = monotonic()
         seen_at = clock()
         async with asyncio.timeout(interval_seconds):
             await heartbeat(seen_at)
         last_heartbeat_at = seen_at
+        last_heartbeat_start = started
         return seen_at
 
     def stop_unknown(
@@ -2613,7 +2616,25 @@ async def run_foreground_loop(
         wall_started_at = last_heartbeat_at
         while remaining > 0 or must_probe:
             duration = interval_seconds if must_probe else min(remaining, interval_seconds)
-            await (wait_sleep or sleep)(duration)
+            # A heartbeat write and pending-work check can together cost a
+            # full interval. Renew only the heartbeat before another long
+            # sleep, keeping the original business wake and probe cadence.
+            delay = duration
+            before_wait = monotonic()
+            if (
+                last_heartbeat_start is not None
+                and before_wait - last_heartbeat_start >= interval_seconds
+            ):
+                if shutdown_requested():
+                    return AgentPaperLoopAction.STOP_REQUESTED
+                try:
+                    await persist_heartbeat()
+                except Exception as error:
+                    return stop_unknown("heartbeat", error=error)
+                if shutdown_requested():
+                    return AgentPaperLoopAction.STOP_REQUESTED
+                delay = max(0.0, before_wait + duration - monotonic())
+            await (wait_sleep or sleep)(delay)
             if shutdown_requested():
                 return AgentPaperLoopAction.STOP_REQUESTED
             try:

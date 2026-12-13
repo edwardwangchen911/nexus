@@ -11,15 +11,19 @@ from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.selectable import CompoundSelect
 
-from nexus.agents.paper_context import verified_paper_context_scope
+from nexus.agents.paper_context import can_reuse_batch_registrations, verified_paper_context_scope
 from nexus.api.errors import NexusError
+from nexus.api.schemas.paper import AgentPaperCycleResponse
 from nexus.market.current_identity import identity_parse_scope
 from nexus.monitoring.filing_content import filing_text_parse_scope
 from nexus.paper.independent_unknown_acceptance import read_independent_disposition
 from nexus.paper.manual_preparation_close import preparation_closed
 from nexus.paper.manual_request import (
     ManualMode,
+    _cycle_research_ids,
+    _load_terminal_cycle_runs,
     _require_cycle_jobs_settled,
+    _TerminalCycleRuns,
     account_history_evidence_scope,
     read_manual_request,
 )
@@ -43,6 +47,7 @@ from nexus.workbench.research_summary import cycle_candidates, research_candidat
 
 _LIMIT = 20
 _NY = ZoneInfo("America/New_York")
+_CLOSED = frozenset({"completed", "unavailable", "failed"})
 
 
 def _job_unsettled(run_id: InstrumentedAttribute[UUID], now: datetime) -> ColumnElement[bool]:
@@ -87,10 +92,57 @@ def _unsettled_cycles(now: datetime) -> CompoundSelect[tuple[UUID]]:
     return research.union(synthesis)
 
 
-async def _cycle_settled(session: AsyncSession, cycle_id: UUID, now: datetime) -> bool:
+async def _cycle_display(paper: PaperReadService, cycle_id: UUID) -> AgentPaperCycleResponse:
+    # Keep the complete detail read, including its order and manifest checks.
+    detail = await paper.agent_cycle_detail(cycle_id)
+    if detail is None:
+        raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
+    return detail.cycle
+
+
+async def _scheduled_inputs(
+    session: AsyncSession, displays: dict[UUID, AgentPaperCycleResponse], now: datetime
+) -> dict[UUID, _TerminalCycleRuns]:
+    closed = [key for key, cycle in displays.items() if cycle.status in _CLOSED]
+    if len(closed) < 2 or not can_reuse_batch_registrations(session):
+        return {}
+    # Occupancy checks the entire history, including events beyond the display cutoff.
+    facts: dict[UUID, list[dict[str, object]]] = {key: [] for key in closed}
+    for key, payload in await session.execute(
+        select(AgentPaperCycleEventRecord.cycle_id, AgentPaperCycleEventRecord.fact_ids).where(
+            AgentPaperCycleEventRecord.cycle_id.in_(closed)
+        )
+    ):
+        facts[key].append(payload)
+    valid = []
+    for key in closed:
+        try:
+            _cycle_research_ids(facts[key])
+        except ValueError as error:
+            if str(error) != "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN":
+                raise
+            # Let this cycle's ordinary reader classify its own malformed facts.
+            continue
+        valid.append(key)
+    if not valid or not can_reuse_batch_registrations(session):
+        return {}
+    return await _load_terminal_cycle_runs(session, valid, facts, now)
+
+
+async def _cycle_settled(
+    session: AsyncSession,
+    cycle_id: UUID,
+    now: datetime,
+    inputs: _TerminalCycleRuns | None = None,
+) -> bool:
     try:
         await _require_cycle_jobs_settled(
-            session, cycle_id=cycle_id, now=now, allow_accepted_synthesis=True, read_only=True
+            session,
+            cycle_id=cycle_id,
+            now=now,
+            allow_accepted_synthesis=True,
+            read_only=True,
+            _terminal_runs=inputs,
         )
         return True
     except ValueError as error:
@@ -261,19 +313,29 @@ async def _scope(
     objects = []
     views = {}
     released = {}
-    for row in requests.values():
-        view = await read_manual_request(session, row)
-        event_future = await session.scalar(
-            select(
-                exists().where(
-                    ManualPaperRequestEvent.request_id == row.id,
-                    or_(
-                        ManualPaperRequestEvent.occurred_at > now,
-                        ManualPaperRequestEvent.created_at > now,
-                    ),
-                )
+    future_event = or_(
+        ManualPaperRequestEvent.occurred_at > now,
+        ManualPaperRequestEvent.created_at > now,
+    )
+    future_ids = None
+    if len(requests) > 1 and can_reuse_batch_registrations(session):
+        future_ids = set(
+            await session.scalars(
+                select(ManualPaperRequestEvent.request_id)
+                .distinct()
+                .where(ManualPaperRequestEvent.request_id.in_(tuple(requests)), future_event)
             )
         )
+    for row in requests.values():
+        view = await read_manual_request(session, row)
+        event_future: bool | None
+        if future_ids is not None and can_reuse_batch_registrations(session):
+            event_future = row.id in future_ids
+        else:
+            future_ids = None
+            event_future = await session.scalar(
+                select(exists().where(ManualPaperRequestEvent.request_id == row.id, future_event))
+            )
         if event_future:
             raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
         disposition = (
@@ -360,6 +422,7 @@ async def _scope(
             )
         )
     cycle_rows = {}
+    displays: dict[UUID, AgentPaperCycleResponse] = {}
     if mode == "research_and_paper":
         status = (
             select(AgentPaperCycleEventRecord.to_status)
@@ -409,17 +472,25 @@ async def _scope(
         cycle_rows = {row.id: row for row in scheduled}
         if last_cycle is not None:
             cycle_rows[last_cycle.id] = last_cycle
+        for key in cycle_rows:
+            if not can_reuse_batch_registrations(session):
+                break
+            displays[key] = await _cycle_display(paper, key)
+        groups = await _scheduled_inputs(session, displays, now)
         for cycle_row in cycle_rows.values():
-            detail = await paper.agent_cycle_detail(cycle_row.id)
-            if detail is None:
-                raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
+            if not can_reuse_batch_registrations(session):
+                displays.clear()
+                groups.clear()
+            display = displays.get(cycle_row.id) or await _cycle_display(paper, cycle_row.id)
             objects.append(
                 ActivityObject(
                     cycle_row.id,
                     cycle_row.decision_time,
                     cycle_row.decision_session == decision_session,
-                    detail.cycle.status not in {"completed", "unavailable", "failed"}
-                    or not await _cycle_settled(session, cycle_row.id, now),
+                    display.status not in _CLOSED
+                    or not await _cycle_settled(
+                        session, cycle_row.id, now, groups.get(cycle_row.id)
+                    ),
                 )
             )
     selected, selection = choose_activity(objects)
@@ -464,16 +535,20 @@ async def _scope(
         result.cycle_id = cycle.id
         result.trigger = "scheduled"
     if cycle is not None:
-        detail = await paper.agent_cycle_detail(cycle.id)
-        if detail is None:
-            raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
+        selected_display = (
+            displays.get(cycle.id)
+            if result.trigger == "scheduled" and can_reuse_batch_registrations(session)
+            else None
+        )
+        if selected_display is None:
+            selected_display = await _cycle_display(paper, cycle.id)
         result.selected_decision_session = cycle.decision_session
         result.href = f"/decisions/{cycle.id}"
         if result.trigger == "scheduled":
-            result.status = detail.cycle.status
+            result.status = selected_display.status
         result.candidates = await cycle_candidates(session, cycle, read_at=now)
         if mode == "research_and_paper":
-            code = detail.cycle.result_code
+            code = selected_display.result_code
             # Only fixed code classification, no free-text inference of a no-trade conclusion.
             known = {
                 "PORTFOLIO_ASSESSMENT_DEFERRED",
@@ -492,9 +567,9 @@ async def _scope(
                 else "no_order_required"
                 if code == "NO_ORDER_REQUIRED"
                 else "recorded"
-                if detail.cycle.decision is not None
+                if selected_display.decision is not None
                 else "unavailable"
-                if detail.cycle.status in {"unavailable", "failed"}
+                if selected_display.status in {"unavailable", "failed"}
                 else "pending"
             )
     return result

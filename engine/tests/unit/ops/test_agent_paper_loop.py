@@ -846,6 +846,98 @@ def test_policy_uses_bound_calendar_windows_across_sessions(
     assert loop.choose_loop_action(state) == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["overdue", "short", "failure", "shutdown", "cancel"])
+async def test_idle_heartbeat_does_not_postpone_or_trigger_pending_work(case):
+    elapsed = 0.0
+    shutdown = False
+    beats = []
+    checks = []
+    monitors = []
+    sleeps = []
+    states = iter(
+        (
+            loop.AgentPaperLoopSnapshot(
+                now=NOW - timedelta(minutes=2),
+                calendar_authority_id=UUID(int=9),
+                decision_window_start_at=NOW,
+                decision_window_end_at=NOW + timedelta(hours=6),
+                next_decision_window_start_at=NOW + timedelta(days=1),
+            ),
+            loop.AgentPaperLoopSnapshot(now=NOW, enabled=False),
+        )
+    )
+
+    async def inspect():
+        return next(states)
+
+    async def execute(*_):
+        raise AssertionError("waiting must not execute a product action")
+
+    async def sleep(seconds):
+        nonlocal elapsed
+        sleeps.append(seconds)
+        elapsed += seconds
+
+    async def heartbeat(seen_at):
+        nonlocal elapsed, shutdown
+        beats.append((seen_at - NOW).total_seconds())
+        if elapsed == 45:
+            if case == "failure":
+                raise TimeoutError
+            if case == "cancel":
+                raise asyncio.CancelledError
+            shutdown = case == "shutdown"
+        elapsed += 8
+
+    async def pending():
+        nonlocal elapsed
+        checks.append(elapsed)
+        if len(checks) == 1:
+            elapsed += 2 if case == "short" else 14
+            return False
+        return True
+
+    run = loop.run_foreground_loop(
+        inspect=inspect,
+        execute=execute,
+        sleep=sleep,
+        heartbeat=heartbeat,
+        wake_for_pending_work=pending,
+        kick_monitor=lambda seen_at: monitors.append((seen_at - NOW).total_seconds()),
+        shutdown_requested=lambda: shutdown,
+        clock=lambda: NOW + timedelta(seconds=elapsed),
+        monotonic=lambda: elapsed,
+    )
+    if case == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    else:
+        result = await run
+        if case == "failure":
+            assert result == A.STOP_RESULT_UNKNOWN
+        elif case == "shutdown":
+            assert result == A.STOP_REQUESTED
+        else:
+            assert result == A.STOP_DISABLED
+    if case == "overdue":
+        # The second business wake stays at t=60, despite a slow heartbeat and
+        # probe. The heartbeat at t=45 cannot start another probe or monitor.
+        assert beats == [0, 23, 45, 60]
+        assert sleeps == [15, 7]
+        assert checks == [31, 68]
+        assert monitors == [0, 23, 60]
+    elif case == "short":
+        assert beats == monitors == [0, 23, 48]
+        assert checks == [31, 56]
+        assert sleeps == [15, 15]
+    else:
+        assert beats == [0, 23, 45]
+        assert monitors == [0, 23]
+        assert checks == [31]
+        assert sleeps == [15]
+
+
 def test_foreground_loop_waits_for_session_without_product_side_effects() -> None:
     start = datetime(2026, 7, 6, 14, tzinfo=UTC)
     states = iter(
