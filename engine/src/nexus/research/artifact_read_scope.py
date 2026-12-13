@@ -5,6 +5,7 @@ and its digest is unique. Callers still check every binding, time and original.
 Pending ORM writes and changed or expired mapped objects retain the original query.
 """
 
+import asyncio
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
@@ -33,9 +34,17 @@ class ArtifactRegistration:
     created_at: datetime
 
 
+def _reader() -> asyncio.Task[object] | None:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
 class _Scope:
     def __init__(self, session: AsyncSession, limit: int) -> None:
         self.owner = session
+        self.reader = _reader()
         self.limit = limit
         self.active = True
         # ORM projections use a digest. Only a scalar database read may fill
@@ -86,7 +95,13 @@ def artifact_read_scope(
 
 def _scope_for_read(session: AsyncSession) -> _Scope | None:
     scope = session.info.get(_KEY)
-    if not isinstance(scope, _Scope) or scope.owner is not session or not scope.active:
+    if (
+        not isinstance(scope, _Scope)
+        or scope.owner is not session
+        or not scope.active
+        or scope.reader is None
+        or scope.reader is not _reader()
+    ):
         return None
     current = _transaction(session)
     usable = _usable(session)
@@ -140,6 +155,20 @@ async def read_artifact(
     if scope is not None and registration is not None and _scope_for_read(session) is scope:
         _remember(scope, registration, digest)
     return registration
+
+
+async def prefetch_registrations(session: AsyncSession, digests: Iterable[str]) -> None:
+    """Fill the existing scoped cache. Readers still check its owner and each ORM row."""
+    from nexus.agents.paper_context import can_reuse_batch_registrations
+
+    if not can_reuse_batch_registrations(session):
+        return
+    scope = _scope_for_read(session)
+    if scope is None:
+        return
+    requested = set(digests) - scope.rows.keys()
+    if 1 < len(requested) <= scope.limit - len(scope.rows):
+        await read_artifacts(session, requested)
 
 
 async def read_artifacts(

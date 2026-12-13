@@ -516,6 +516,7 @@ async def _scope(
             # The separately selected latest cycle never consumes a scan slot.
             if sum(row.id not in must_close for row in scheduled) > _LIMIT:
                 return overflow
+        from nexus.agents.research_stages.proof_rows import terminal_proof_rows
         from nexus.paper.history_seal import history_seal_rows
 
         unknown = {
@@ -524,7 +525,13 @@ async def _scope(
             for run in group.research
             if run.settled_cost_usd is None
         }
-        async with history_seal_rows(session, unknown):
+        staged = {
+            run.id
+            for group in groups.values()
+            if isinstance(group, _TerminalCycleRuns) and group.stage_jobs is not None
+            for run in group.research
+        }
+        async with history_seal_rows(session, unknown), terminal_proof_rows(session, staged):
             for cycle_row in cycle_rows.values():
                 if overflow is not None and current_daily_sec_parses(session) is not scan_owner:
                     return overflow

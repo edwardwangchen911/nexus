@@ -76,9 +76,12 @@ async def test_formal_roots_real_worker_sdk_and_public_closeout(
                 == 3
             )
             runs = tuple(await session.scalars(select(AgentResearchRunRecord)))
+            expected = {}
             for run in runs:
                 proof = await read_terminal_proof(session, run_id=run.id, now=captured["clock"][0])
                 assert proof.known and proof.cleanup_confirmed and not proof.orphan
+                expected[run.id] = proof
+        await check_batched_proofs(factory, expected, captured["clock"][0])
         assert len(calls) == 9
         for close, thread in calls:
             thread.run.assert_awaited_once()
@@ -131,6 +134,90 @@ async def test_formal_roots_real_worker_sdk_and_public_closeout(
             await disclosure_observations.reader_source(
                 migrated_database_url, monkeypatch, tmp_path
             )
+
+
+async def check_batched_proofs(factory, expected, now):
+    import asyncio
+    from dataclasses import replace
+    from datetime import timedelta
+    from unittest.mock import patch
+    from uuid import uuid4
+
+    from nexus.agents.paper_context import verified_paper_context_scope
+    from nexus.agents.research_stages import proof as reader
+    from nexus.agents.research_stages.proof import read_terminal_proof
+    from nexus.agents.research_stages.proof_rows import (
+        execution_rows,
+        member_rows,
+        terminal_proof_rows,
+    )
+    from nexus.agents.research_stages.protocol import ProtocolRejected
+
+    runs = set(expected)
+    first = next(iter(runs))
+    async with factory() as session:
+        async with terminal_proof_rows(session, runs):
+            assert member_rows(session, first) is None
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        async with verified_paper_context_scope(session, reuse_daily_sec_parses=True):
+            with pytest.raises(asyncio.CancelledError):
+                async with terminal_proof_rows(session, runs):
+                    for key, proof in expected.items():
+                        assert member_rows(session, key) is not None
+                        assert await execution_rows(session, key) is not None
+                        assert await read_terminal_proof(session, run_id=key, now=now) == proof
+                    with pytest.raises(ProtocolRejected):
+                        await read_terminal_proof(
+                            session, run_id=first, now=now, expected_job_id=uuid4()
+                        )
+                    member = member_rows(session, first)
+                    with pytest.raises(ProtocolRejected):
+                        await read_terminal_proof(
+                            session,
+                            run_id=first,
+                            now=member.terminal["closed_at"] - timedelta(microseconds=1),
+                        )
+                    assert await asyncio.create_task(execution_rows(session, first)) is None
+                    # Replay no work. Move only the lifecycle receipt in this
+                    # projection and verify the two as-of cuts against one row set.
+                    later = now + timedelta(seconds=1)
+                    late = replace(
+                        member,
+                        stages=tuple(dict(row, observed_at=later) for row in member.stages),
+                    )
+                    with patch.object(reader, "member_rows", return_value=late):
+                        before = await read_terminal_proof(
+                            session, run_id=first, now=later - timedelta(microseconds=1)
+                        )
+                        after = await read_terminal_proof(session, run_id=first, now=later)
+                        assert not before.cleanup_confirmed and after.cleanup_confirmed
+                        assert before.cleanup_hash != after.cleanup_hash
+                        assert (
+                            replace(before, cleanup_confirmed=True, cleanup_hash=after.cleanup_hash)
+                            == after
+                        )
+                    saved = await execution_rows(session, first)
+                    original_owner = reader.owner
+
+                    async def expire_after_read(*args):
+                        result = await original_owner(*args)
+                        session.expire(saved.budget, ["state"])
+                        session.expunge(saved.lease)
+                        saved.lease.worker_id = "detached"
+                        return result
+
+                    with patch.object(reader, "owner", expire_after_read):
+                        assert (
+                            await read_terminal_proof(session, run_id=first, now=now)
+                            == expected[first]
+                        )
+                    assert await execution_rows(session, first) is None
+                    session.info["sec_exhibit_store"] = object()
+                    assert member_rows(session, first) is None
+                    raise asyncio.CancelledError
+            session.info.pop("sec_exhibit_store")
+            assert member_rows(session, first) is None
+            assert await execution_rows(session, first) is None
 
 
 def advancing_formal_clock(monkeypatch):

@@ -70,7 +70,7 @@ async def _inputs(
     classify_expired_capture: bool = False,
 ) -> BatchInputs:
     from nexus.agents.codex_formal_stage import require_formal_stage_model_profile
-    from nexus.agents.paper_context import AgentPaperResearchContext
+    from nexus.agents.paper_context import AgentPaperResearchContext, can_reuse_batch_registrations
     from nexus.monitoring.batches import disclosure_source_current
     from nexus.monitoring.disclosure_observations import read_disclosure_observation
     from nexus.monitoring.filing_content import require_html_entry
@@ -79,7 +79,13 @@ async def _inputs(
     from nexus.research.sec_disclosure_index import SecIndexEntry
     from nexus.research.sec_listed_history import SecMetadataEntry
 
-    readonly = await session.scalar(text("SELECT current_setting('transaction_read_only')"))
+    # The verified snapshot already established READ ONLY. Keep the database
+    # validator itself on every call, including repeated historical checks.
+    readonly = (
+        "on"
+        if not current_eligibility and can_reuse_batch_registrations(session)
+        else await session.scalar(text("SELECT current_setting('transaction_read_only')"))
+    )
     validator = (
         "nexus_monitor_validate_batch_readonly"
         if readonly == "on"

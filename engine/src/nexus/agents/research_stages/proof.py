@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexus.agents.codex_formal_stage import _formal_stage_job_hash
 from nexus.agents.execution import _hash, usage_cost
 from nexus.agents.research_stages.catalog import uses_current_stage_schema
+from nexus.agents.research_stages.proof_rows import execution_rows, member_rows
 from nexus.agents.research_stages.protocol import (
     ProtocolRejected,
     _usage_and_accounting,
@@ -93,7 +94,12 @@ async def read_terminal_proof(
         and await session.scalar(text("SELECT to_regclass('research_stage_member')")) is None
     ):
         return None
-    terminal = (await session.execute(_TERMINAL_MEMBER, {"run": run_id})).mappings().one_or_none()
+    member = member_rows(session, run_id)
+    terminal = (
+        member.terminal
+        if member is not None
+        else (await session.execute(_TERMINAL_MEMBER, {"run": run_id})).mappings().one_or_none()
+    )
     if terminal is None:
         if (
             current
@@ -108,8 +114,13 @@ async def read_terminal_proof(
         raise ProtocolRejected(invalid)
     probe_terminal_proof_step("owner_binding")
     run = await session.get(AgentResearchRunRecord, run_id)
-    jobs = tuple(
-        await session.scalars(select(Job).where(Job.payload["run_id"].astext == str(run_id)))
+    execution = await execution_rows(session, run_id)
+    jobs = (
+        (execution.job,)
+        if execution is not None
+        else tuple(
+            await session.scalars(select(Job).where(Job.payload["run_id"].astext == str(run_id)))
+        )
     )
     if run is None or len(jobs) != 1 or jobs[0].id != terminal["job_id"]:
         raise ProtocolRejected(invalid)
@@ -132,7 +143,7 @@ async def read_terminal_proof(
 
     probe_terminal_proof_step("job_reservation")
     # Only these two reads explicitly reload the identity map. Keep the
-    # budget and lease reads separate, including their original refresh policy.
+    # budget and lease reads on their original non-refresh policy.
     paired = (
         tuple(
             await session.execute(
@@ -149,13 +160,25 @@ async def read_terminal_proof(
     model = (
         paired[0][0] if paired else await read_stage_accounting_model(session, run.model_config_id)
     )
-    budget = await session.scalar(
-        select(AgentDailyBudgetReservationRecord).where(
-            AgentDailyBudgetReservationRecord.run_id == run.id
+    # The owner check may await an evidence store. An expired or detached
+    # row, or a different verified scope, must go back to the original reads.
+    if execution is not None and await execution_rows(session, run_id) is not execution:
+        execution = None
+    budget = (
+        execution.budget
+        if execution is not None
+        else await session.scalar(
+            select(AgentDailyBudgetReservationRecord).where(
+                AgentDailyBudgetReservationRecord.run_id == run.id
+            )
         )
     )
     probe_terminal_proof_step("lease_attempt")
-    leases = tuple(await session.scalars(select(JobLease).where(JobLease.job_id == job.id)))
+    leases = (
+        (execution.lease,)
+        if execution is not None
+        else tuple(await session.scalars(select(JobLease).where(JobLease.job_id == job.id)))
+    )
     attempts = (
         tuple(row[1] for row in paired)
         if paired
@@ -246,15 +269,20 @@ async def read_terminal_proof(
     ):
         raise ProtocolRejected(invalid)
     probe_terminal_proof_step("stage_evidence")
+    member = member_rows(session, run_id)
     auths = (
-        (
-            await session.execute(
-                _AUTHORIZATIONS,
-                {"run": run.id},
+        member.stages
+        if member is not None
+        else (
+            (
+                await session.execute(
+                    _AUTHORIZATIONS,
+                    {"run": run.id},
+                )
             )
+            .mappings()
+            .all()
         )
-        .mappings()
-        .all()
     )
     if not auths and not (
         close_empty_unknown
@@ -462,13 +490,18 @@ async def read_terminal_proof(
     # confirmation from the exact original authorization. As-of filtering also
     # pins historical seal readback to the facts available at that seal.
     probe_terminal_proof_step("cleanup")
-    cleanup_rows = list(
-        (
-            await session.execute(
-                _CLEANUP,
-                {"run": run.id, "now": now},
-            )
-        ).mappings()
+    member = member_rows(session, run_id)
+    cleanup_rows = (
+        [c for c in member.stages if c["observed_at"] is not None and c["observed_at"] <= now]
+        if member is not None
+        else list(
+            (
+                await session.execute(
+                    _CLEANUP,
+                    {"run": run.id, "now": now},
+                )
+            ).mappings()
+        )
     )
     if any(c["observed_at"] < c["authorized_at"] for c in cleanup_rows):
         raise ProtocolRejected(invalid)

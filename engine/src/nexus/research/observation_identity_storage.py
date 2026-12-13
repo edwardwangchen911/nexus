@@ -132,6 +132,11 @@ class _OriginalChecks:
         )
         if key in self.sources:
             return
+        from nexus.research.artifact_read_scope import prefetch_registrations
+
+        await prefetch_registrations(
+            self.session, (item.sha256 for item in document.source_artifacts)
+        )
         raw = [
             await _read_artifact(self.session, self.store, item, self.cutoff)
             for item in document.source_artifacts

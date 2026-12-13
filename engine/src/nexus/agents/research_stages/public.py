@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from nexus.agents.research_stages.catalog import uses_current_stage_schema
 from nexus.agents.research_stages.proof import read_terminal_proof
+from nexus.agents.research_stages.proof_rows import member_rows
 from nexus.agents.research_stages.protocol import ProtocolRejected
 from nexus.agents.research_stages.routes import owner, selected_route
 from nexus.jobs.models import JobStatus
@@ -319,8 +320,12 @@ async def _selected_member_settled(
         or route["version"] != VERSION
     ):
         raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
-    staged = await session.scalar(
-        text("SELECT 1 FROM research_stage_member WHERE run_id=:run"), {"run": member.run_id}
+    staged = (
+        1
+        if member_rows(session, member.run_id) is not None
+        else await session.scalar(
+            text("SELECT 1 FROM research_stage_member WHERE run_id=:run"), {"run": member.run_id}
+        )
     )
     if staged is None:
         # No terminal proof follows this path: keep the full legacy route
