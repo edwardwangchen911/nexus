@@ -24,7 +24,13 @@ from nexus.jobs.daily_pipeline import (
 )
 from nexus.jobs.models import JobType, QueueName, RetryPolicy
 from nexus.jobs.registry import JobHandlerContext, JobHandlerResult, JobHandlerSpec
+from nexus.jobs.repository import upsert_worker_heartbeat
 from nexus.jobs.worker import run_job_worker_once
+from nexus.ops.general_worker_status import _pulse, daily_report
+from nexus.persistence.migrations import (
+    CURRENT_GENERAL_WORKER_PROCESS_VERSION,
+    CURRENT_MIGRATION_HEAD,
+)
 from nexus.persistence.models.backtest import (
     ExchangeCalendarAuthorityRecord,
     ExchangeCalendarSessionRecord,
@@ -1520,6 +1526,41 @@ async def test_general_root_materializes_provider_children_without_registering_h
 
 
 @pytest.mark.asyncio
+async def test_resident_worker_inspection_requires_one_fresh_compatible_identity(
+    migrated_database_url: str,
+) -> None:
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    engine = factory.kw["bind"]
+
+    async def beat(identity: str, version: str = CURRENT_GENERAL_WORKER_PROCESS_VERSION):
+        async with factory.begin() as session:
+            now = await session.scalar(text("SELECT clock_timestamp()"))
+            await upsert_worker_heartbeat(
+                session,
+                queue=QueueName.GENERAL,
+                worker_id=identity,
+                process_version=version,
+                migration_head=CURRENT_MIGRATION_HEAD,
+                started_at=now,
+                seen_at=now,
+            )
+
+    await beat("agent-once-test")
+    await beat("portfolio-decision-test")
+    async with engine.begin() as db:
+        assert (await _pulse(db)).state == "missing_or_stale"
+        assert await db.scalar(text("SHOW transaction_read_only")) == "on"
+        assert await db.scalar(text("SHOW transaction_isolation")) == "repeatable read"
+    await beat("agent-general-first")
+    async with engine.begin() as db:
+        assert (await _pulse(db)).state == "fresh"
+    await beat("agent-general-second", "old-protocol")
+    async with engine.begin() as db:
+        assert (await _pulse(db)).state == "duplicate"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_local_audit_manifest_runs_only_with_injected_object_store(
     migrated_database_url: str,
 ) -> None:
@@ -1566,6 +1607,26 @@ async def test_local_audit_manifest_runs_only_with_injected_object_store(
     assert len(store.objects) == 1
     content = gzip.decompress(next(iter(store.objects.values())))
     assert b"must-not-export" not in content
+
+    # The same physical history can be healthy or have a gap depending on
+    # the first session that was actually managed. No backfill is performed.
+    async with factory.kw["bind"].begin() as db:
+        await _pulse(db)
+        current = await daily_report(db, start=_FRIDAY, source="fosun", at=now)
+        assert current["ok"]
+        done, upcoming = current["sessions"]
+        assert done["status"] == "completed_with_skips" and done["skipped"] > 0
+        assert done["audit_record"] and done["roots"] == 1 and done["failed"] == 0
+        assert upcoming["status"] == "not_due" and upcoming["session"] == _MONDAY.isoformat()
+        gap = await daily_report(db, start=_THURSDAY, source="fosun", at=now)
+        assert not gap["ok"] and gap["sessions"][0]["status"] == "missing"
+        other = await daily_report(db, start=_FRIDAY, source="alpaca", at=now)
+        assert not other["ok"] and other["sessions"][0]["status"] == "missing"
+        exhausted = await daily_report(
+            db, start=_FRIDAY, source="fosun", at=now + timedelta(days=3)
+        )
+        assert not exhausted["ok"] and exhausted["sessions"][-1]["status"] == "calendar_incomplete"
+        assert await db.scalar(text("SHOW transaction_read_only")) == "on"
 
 
 @pytest.mark.parametrize("legacy_market_policy", (False, True))
