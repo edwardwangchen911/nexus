@@ -2132,6 +2132,76 @@ export const runtimeContractSchemas = {
     "title": "AggregateMetric",
     "type": "object"
   },
+  "AstraPricingStatus": {
+    "additionalProperties": false,
+    "properties": {
+      "configured_price_expires_at": {
+        "anyOf": [
+          {
+            "format": "date-time",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Configured Price Expires At"
+      },
+      "configured_price_status": {
+        "default": "unconfirmed",
+        "enum": [
+          "valid",
+          "expired",
+          "changed",
+          "unconfirmed"
+        ],
+        "title": "Configured Price Status",
+        "type": "string"
+      },
+      "last_check_failed": {
+        "default": false,
+        "title": "Last Check Failed",
+        "type": "boolean"
+      },
+      "prices": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/SolStandardPrices"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "status": {
+        "enum": [
+          "not_checked",
+          "verified",
+          "stale",
+          "unavailable"
+        ],
+        "title": "Status",
+        "type": "string"
+      },
+      "verified_at": {
+        "anyOf": [
+          {
+            "format": "date-time",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Verified At"
+      }
+    },
+    "required": [
+      "status"
+    ],
+    "title": "AstraPricingStatus",
+    "type": "object"
+  },
   "BacktestEvidenceSummaryResponse": {
     "additionalProperties": false,
     "properties": {
@@ -6278,6 +6348,16 @@ export const runtimeContractSchemas = {
           }
         ],
         "title": "As Of"
+      },
+      "astra_pricing": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/AstraPricingStatus"
+          },
+          {
+            "type": "null"
+          }
+        ]
       },
       "capability_expires_at": {
         "anyOf": [

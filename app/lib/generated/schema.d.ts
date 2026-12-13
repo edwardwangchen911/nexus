@@ -2078,6 +2078,30 @@ export interface components {
             /** Value */
             value?: number | null;
         };
+        /** AstraPricingStatus */
+        AstraPricingStatus: {
+            /** Configured Price Expires At */
+            configured_price_expires_at?: string | null;
+            /**
+             * Configured Price Status
+             * @default unconfirmed
+             * @enum {string}
+             */
+            configured_price_status: "valid" | "expired" | "changed" | "unconfirmed";
+            /**
+             * Last Check Failed
+             * @default false
+             */
+            last_check_failed: boolean;
+            prices?: components["schemas"]["SolStandardPrices"] | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "not_checked" | "verified" | "stale" | "unavailable";
+            /** Verified At */
+            verified_at?: string | null;
+        };
         /** BacktestEvidenceSummaryResponse */
         BacktestEvidenceSummaryResponse: {
             /** Benchmark Comparison Complete */
@@ -3916,6 +3940,7 @@ export interface components {
         IntegrationStatusResponse: {
             /** As Of */
             as_of: string | null;
+            astra_pricing?: components["schemas"]["AstraPricingStatus"] | null;
             /** Capability Expires At */
             capability_expires_at: string | null;
             /** Contract Hash */

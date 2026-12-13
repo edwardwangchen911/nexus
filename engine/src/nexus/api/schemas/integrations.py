@@ -5,6 +5,7 @@ from typing import Literal
 from uuid import UUID
 
 from nexus.api.errors import ErrorCode
+from nexus.ops.astra_pricing_status import AstraPricingStatus
 from nexus.ops.sol_pricing_refresh import SolPricingStatus
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -27,6 +28,9 @@ class IntegrationStatusResponse(_StrictSchema):
     contract_hash: str | None
     next_action: str | None
     version: int = Field(ge=0)
+    astra_pricing: AstraPricingStatus | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     sol_pricing: SolPricingStatus | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
