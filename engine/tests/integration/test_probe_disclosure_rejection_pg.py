@@ -30,7 +30,7 @@ async def test_probe_rejection_only_for_same_account_disclosure_result(migrated_
                     actor_id="research-monitor",
                     action=action,
                     schema_version=disclosure.SCHEMA,
-                    payload=payload,
+                    payload={**payload, "operation_id": str(uuid4())},
                     occurred_at=await session.scalar(select(func.clock_timestamp())),
                 )
         async with factory.begin() as reader:
