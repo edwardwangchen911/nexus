@@ -21,7 +21,7 @@ STAGES = frozenset(
     }
 )
 BEFORE_MANUAL_REQUESTS = "before_manual_requests"
-READ_PHASES = STAGES | {BEFORE_MANUAL_REQUESTS}
+READ_PHASES = STAGES | {BEFORE_MANUAL_REQUESTS, "engine_dispose"}
 
 INDEPENDENT_PROOF_STEPS = frozenset(
     {
@@ -139,6 +139,7 @@ class ProbeTrace:
     refused_baseline_read: ObjectIOSlotUnavailable | None = None
     closed_saturation: ReadProbeSaturation | None = None
     owner: asyncio.Task[object] | None = None
+    timer: asyncio.Timeout | None = None
     started: float = field(default_factory=monotonic)
     independent_proof_step: str | None = None
     terminal_proof_step: str | None = None
@@ -150,11 +151,15 @@ class ProbeTrace:
         if phase in READ_PHASES:
             self.phase_seconds[phase] = self.phase_seconds.get(phase, 0.0) + (end - self.since)
 
-    def deadline(self, end: float) -> ReadProbeDeadline:
-        self.accumulate_phase(end)
+    def deadline(self, end: float, *, dispose_started: float | None = None) -> ReadProbeDeadline:
+        # Keep persisted stage names compatible. Only diagnostics split out cleanup.
+        read_end = end if dispose_started is None else dispose_started
+        self.accumulate_phase(read_end)
+        if dispose_started is not None:
+            self.phase_seconds["engine_dispose"] = end - dispose_started
         return ReadProbeDeadline(
             self.stage,
-            int((end - self.since) * 1000),
+            int((read_end - self.since) * 1000),
             int((end - self.started) * 1000),
             independent_proof_step=self.independent_proof_step,
             terminal_proof_step=self.terminal_proof_step,
@@ -210,7 +215,7 @@ async def bounded_probe(
     read: Callable[[], Awaitable[bool]], timer: asyncio.Timeout
 ) -> bool | ReadProbeDeadline | ReadProbeSaturation:
     started = monotonic()
-    current = ProbeTrace(owner=asyncio.current_task(), started=started, since=started)
+    current = ProbeTrace(owner=asyncio.current_task(), timer=timer, started=started, since=started)
     token = trace.set(current)
     try:
         with track_object_readers() as readers:

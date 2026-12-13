@@ -502,6 +502,116 @@ async def test_only_ended_owned_read_is_a_safe_deadline(monkeypatch, failure):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "case",
+    [
+        "normal",
+        "idle",
+        "queued",
+        "external",
+        "second_cancel",
+        "replaced_cancel",
+        "read_failed",
+        "session_failed",
+        "dispose_failed",
+        "driver_timeout",
+        "drain_timeout",
+        "swallowed_cancel",
+        "borrowed_connection",
+        "unknown_pool",
+    ],
+)
+async def test_only_own_deadline_after_a_confirmed_dispose_can_pause(
+    monkeypatch, pending_read, case
+):
+    from nexus.ops.pending_probe import ReadProbeDeadline, bounded_probe
+
+    session, read = pending_read
+    timer = asyncio.timeout(None)
+    entered, release = asyncio.Event(), asyncio.Event()
+    closes = []
+
+    @asynccontextmanager
+    async def begin():
+        yield session
+        if case == "session_failed":
+            raise OSError("session close")
+
+    async def peek(*args, **kwargs):
+        host.probe_stage("native_claims")
+        if case == "read_failed":
+            raise ValueError("read failed")
+        return None if case == "idle" else object()
+
+    async def dispose():
+        closes.append(asyncio.current_task())
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            if case != "swallowed_cancel":
+                raise
+        if case == "dispose_failed":
+            raise OSError("dispose")
+        if case == "driver_timeout":
+            raise TimeoutError("driver")
+
+    async def probe():
+        try:
+            return await read(peek)
+        except asyncio.CancelledError:
+            if case == "replaced_cancel":
+                raise asyncio.CancelledError from None
+            raise
+
+    pool = (
+        None
+        if case == "unknown_pool"
+        else SimpleNamespace(checkedout=lambda: int(case == "borrowed_connection"))
+    )
+    factory = SimpleNamespace(begin=begin, kw={"bind": SimpleNamespace(dispose=dispose, pool=pool)})
+    monkeypatch.setattr(host, "session_factory", lambda _: factory)
+    if case in {"drain_timeout", "swallowed_cancel"}:
+        monkeypatch.setattr(host, "_DISPOSE_DRAIN_SECONDS", 0.0)
+    task = asyncio.create_task(bounded_probe(probe, timer))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if case == "external":
+            task.cancel()
+        elif case != "normal":
+            timer.reschedule(asyncio.get_running_loop().time())
+            while not timer.expired():
+                await asyncio.sleep(0)
+            await asyncio.sleep(0)  # Deliver the first cancellation before any second one.
+            if case == "second_cancel":
+                task.cancel()
+        if case not in {"drain_timeout", "swallowed_cancel"}:
+            release.set()
+        if case == "normal":
+            assert await task is True
+        elif case in {"idle", "queued"}:
+            result = await task
+            assert isinstance(result, ReadProbeDeadline)
+            assert result.stage == "native_claims"
+            assert "engine_dispose" in dict(result.read_phase_ms)
+        else:
+            with pytest.raises(
+                {
+                    "external": asyncio.CancelledError,
+                    "second_cancel": asyncio.CancelledError,
+                    "dispose_failed": OSError,
+                }.get(case, TimeoutError)
+            ):
+                await task
+        assert len(closes) == 1 and closes[0].done()
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "finish",
     [
         "queued",

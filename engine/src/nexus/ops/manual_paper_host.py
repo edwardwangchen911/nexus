@@ -11,11 +11,11 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from nexus.agents.research_stages.catalog import stage_catalog_scope
 from nexus.market.current_identity import identity_parse_scope
-from nexus.ops.pending_probe import ReadProbeSaturation, probe_stage, trace
+from nexus.ops.pending_probe import ProbeTrace, ReadProbeSaturation, probe_stage, trace
 from nexus.paper.agent_cycle_authority import select_agent_paper_service_calendar_authority
 from nexus.paper.current_preparation_recovery import (
     begin_preparation_effects,
@@ -458,6 +458,43 @@ def _mark_pending_failure(error: BaseException, phase: str) -> None:
         return
 
 
+_DISPOSE_DRAIN_SECONDS = 1.0
+
+
+async def _dispose_completed_probe(engine: AsyncEngine, current: ProbeTrace) -> None:
+    """Join the one close after a successful read-only transaction, even at the deadline."""
+    started = monotonic()
+    # Dispose replaces the pool. Inspect the original, since a checked-out
+    # connection can outlive disposal and must never count as a closed read.
+    pool = getattr(engine, "pool", None)
+    cleanup = asyncio.create_task(engine.dispose())
+    try:
+        await asyncio.shield(cleanup)
+    except asyncio.CancelledError as error:
+        if (
+            current.timer is None
+            or not current.timer.expired()
+            or current.owner is None
+            or current.owner.cancelling() != 1
+        ):
+            cleanup.cancel()
+            await asyncio.gather(cleanup, return_exceptions=True)
+            raise
+        cutoff = monotonic()
+        # This grace only drains the existing task. Never reuse the read result.
+        async with asyncio.timeout(_DISPOSE_DRAIN_SECONDS) as drain:
+            await cleanup
+        if drain.expired() or cleanup.cancelling() or monotonic() - cutoff > _DISPOSE_DRAIN_SECONDS:
+            raise TimeoutError
+        checked_out = getattr(pool, "checkedout", None)
+        if not callable(checked_out) or checked_out() != 0 or current.owner.cancelling() != 1:
+            raise
+        current.interrupted = current.deadline(cutoff, dispose_started=started)
+        current.closed_cancel = error
+        # bounded_probe still checks the timer, cancellation identity and live readers.
+        raise
+
+
 async def manual_work_pending(settings: EngineSettings, *, account_id: UUID) -> bool:
     """Read-only wakeup signal, never permission to collect or resume unknown work."""
     if not settings.agent_paper_manual_enabled:
@@ -470,6 +507,7 @@ async def manual_work_pending(settings: EngineSettings, *, account_id: UUID) -> 
     cancelled = closed = None
     refused = None
     closed_saturation = False
+    session_closed = False
     try:
         async with factory.begin() as session:
             try:
@@ -512,6 +550,7 @@ async def manual_work_pending(settings: EngineSettings, *, account_id: UUID) -> 
                 raise
             finally:
                 phase = "session_close"
+        session_closed = True
         return pending
     except (Exception, asyncio.CancelledError) as error:
         if error is cancelled:
@@ -522,7 +561,10 @@ async def manual_work_pending(settings: EngineSettings, *, account_id: UUID) -> 
         raise
     finally:
         try:
-            await factory.kw["bind"].dispose()
+            if session_closed and current is not None and current.owner is asyncio.current_task():
+                await _dispose_completed_probe(factory.kw["bind"], current)
+            else:
+                await factory.kw["bind"].dispose()
             if current is not None:
                 current.closed_cancel = closed
                 if closed_saturation:
