@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import select, text
@@ -413,6 +414,40 @@ class PersistedPortfolioProposal:
     account_id: UUID
     cycle_id: UUID
     proposal: PortfolioProposalV1
+    # Only derived from the validated active target. Never supplied by the agent
+    # or inferred from a zero-weight row, its exit flag, or a content hash.
+    prior_exit_ids: frozenset[UUID] = frozenset()
+
+    @property
+    def exit_ids(self) -> frozenset[UUID]:
+        """Trace zeros back to a verified exit or a reduction from a positive target."""
+        proposal = self.proposal
+        exits: set[UUID] = set()
+        for key, weight in proposal.weights.items():
+            if weight != 0:
+                continue
+            previous = proposal.baseline.weights.get(key)
+            if previous is None:
+                continue
+            if previous > 0 and proposal.reasons[key] in {"EXIT", "REDUCE"}:
+                exits.add(key)
+            elif (
+                previous == 0
+                and proposal.baseline.target_version_id is not None
+                and key in self.prior_exit_ids
+            ):
+                exits.add(key)
+        return frozenset(exits)
+
+    @property
+    def execution_weights(self) -> dict[UUID, Decimal]:
+        """Keep display-only rows in the audit trail, outside the executable target."""
+        exits = self.exit_ids
+        return {
+            key: weight
+            for key, weight in self.proposal.weights.items()
+            if weight > 0 or key in exits
+        }
 
 
 async def _load_portfolio_target_baseline(
@@ -536,7 +571,7 @@ async def _rebuild_portfolio_proposal(
     now: datetime | None,
     candidate_stage_capacity: bool = False,
     formal_stage_capacity: bool = False,
-) -> PortfolioProposalV1:
+) -> tuple[PortfolioProposalV1, frozenset[UUID]]:
     output = await session.get(
         AgentPortfolioSynthesisOutputRecord, output_id, populate_existing=True
     )
@@ -634,6 +669,7 @@ async def _rebuild_portfolio_proposal(
         )
         if current_target != frozen.active_target_version_id:
             raise ValueError("PORTFOLIO_PROPOSAL_BASELINE_CONFLICT")
+    prior_exit_ids: frozenset[UUID] = frozenset()
     if frozen.active_target_version_id is None:
         approval = await session.scalar(
             select(PaperInitialTargetApprovalRecord).where(
@@ -677,6 +713,7 @@ async def _rebuild_portfolio_proposal(
             or prior.proposal.cash_weight != frozen.active_target_cash_weight
         ):
             raise ValueError("PORTFOLIO_PROPOSAL_TARGET_CONFLICT")
+        prior_exit_ids = prior.exit_ids
         baseline = PortfolioBaselineV1(
             weights=prior.proposal.weights,
             cash_weight=prior.proposal.cash_weight,
@@ -699,7 +736,7 @@ async def _rebuild_portfolio_proposal(
         candidate_stage_capacity=candidate_stage_capacity,
         formal_stage_capacity=formal_stage_capacity,
     )
-    return proposal
+    return proposal, prior_exit_ids
 
 
 def _target_priority(proposal: PortfolioProposalV1, instrument_id: UUID) -> int:
@@ -741,7 +778,7 @@ async def load_portfolio_proposal(
         or record.portfolio_synthesis_output_id is None
     ):
         raise ValueError("PORTFOLIO_PROPOSAL_RECORD_CONFLICT")
-    proposal = await _rebuild_portfolio_proposal(
+    proposal, prior_exit_ids = await _rebuild_portfolio_proposal(
         session,
         cycle=cycle,
         output_id=record.portfolio_synthesis_output_id,
@@ -810,7 +847,7 @@ async def load_portfolio_proposal(
         )
     ):
         raise ValueError("PORTFOLIO_PROPOSAL_RECORD_CONFLICT")
-    return PersistedPortfolioProposal(record.id, account_id, cycle.id, proposal)
+    return PersistedPortfolioProposal(record.id, account_id, cycle.id, proposal, prior_exit_ids)
 
 
 async def persist_portfolio_proposal(
@@ -855,7 +892,7 @@ async def persist_portfolio_proposal(
         ):
             raise ValueError("PORTFOLIO_PROPOSAL_CONTENT_CONFLICT")
         return stored
-    rebuilt = await _rebuild_portfolio_proposal(
+    rebuilt, prior_exit_ids = await _rebuild_portfolio_proposal(
         session,
         cycle=cycle,
         output_id=synthesis_output_id,
@@ -937,4 +974,6 @@ async def persist_portfolio_proposal(
         for binding in bindings
     )
     await session.flush()
-    return PersistedPortfolioProposal(decision_id, cycle.account_id, cycle.id, rebuilt)
+    return PersistedPortfolioProposal(
+        decision_id, cycle.account_id, cycle.id, rebuilt, prior_exit_ids
+    )

@@ -308,6 +308,41 @@ def test_target_content_ignores_research_identity_and_zero_candidates():
     ) == canonical_portfolio_target_content_hash(second)
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_mixed_defer_preserves_only_the_existing_allocation(existing):
+    from nexus.paper.portfolio_proposal import canonical_portfolio_target_content_hash
+
+    base = PortfolioBaselineV1(
+        weights={A: Decimal("0.10")} if existing else {},
+        roles={A: "core"} if existing else {},
+        cash_weight=Decimal("0.90") if existing else Decimal(1),
+        target_version_id=UUID(int=50),
+        content_hash="b" * 64,
+    )
+    include = (B, "include", "tactical", 1)
+    mixed = build(base, intent((A, "defer", "none", None), include))
+    independent = build(base, intent(include))
+
+    assert mixed.baseline == base
+    assert mixed.reasons[A] == "DEFER"
+    assert mixed.weights[A] == base.weights.get(A, Decimal(0))
+    assert mixed.roles[A] == base.roles.get(A, "none")
+    assert mixed.weights[B] == Decimal("0.05")
+    assert mixed.cash_weight == base.cash_weight - Decimal("0.05")
+    assert mixed.decision_hash != independent.decision_hash
+    assert canonical_portfolio_target_content_hash(
+        mixed
+    ) == canonical_portfolio_target_content_hash(independent)
+
+
+def test_mixed_defer_and_include_cannot_supply_missing_baseline_authority():
+    # The allocation boundary revalidates even an unchecked in-process baseline.
+    unapproved = baseline({}, "1").model_copy(update={"target_version_id": None})
+    choices = intent((A, "defer", "none", None), (B, "include", "tactical", 1))
+    with pytest.raises(ValueError, match="PORTFOLIO_BASELINE_INVALID"):
+        build(unapproved, choices)
+
+
 @pytest.mark.parametrize(
     "count,cash,expected", [(40, "1", "0.024390243920"), (6, "0", None), (3, "0", "0.000000000001")]
 )

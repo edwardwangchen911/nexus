@@ -656,15 +656,13 @@ async def activate_portfolio_target(
         position.instrument_id: position.quantity * position.reference_close / projection.nav
         for position in projection.positions
     }
-    gaps: list[Decimal] = []
-    for instrument_id in set(proposal.weights) | set(actual_weights):
-        delta = proposal.weights.get(instrument_id, Decimal(0)) - actual_weights.get(
-            instrument_id, Decimal(0)
-        )
-        if delta == 0:
-            continue
-        gaps.append(abs(delta))
-    needs_plan = requires_portfolio_plan(tuple(gaps), target_created=created)
+    # A holding without a target still contributes to NAV and risk exposure,
+    # but cannot trigger a plan for the other instruments.
+    gaps = tuple(
+        abs(weight - actual_weights.get(instrument_id, Decimal(0)))
+        for instrument_id, weight in persisted.execution_weights.items()
+    )
+    needs_plan = requires_portfolio_plan(gaps, target_created=created)
     batch_id = None
     if needs_plan:
         from nexus.paper.service import _create_target_aware_paper_order_batch
