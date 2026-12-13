@@ -7,8 +7,9 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import Boolean, String, Uuid, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from nexus.agents.codex_formal_stage import formal_stage_job_qualified
 from nexus.agents.execution_authority import load_frozen_evidence
@@ -306,17 +307,47 @@ async def _selected_route_row(session: AsyncSession, job_id: UUID) -> Mapping[st
     return result
 
 
+def _route_keys(run: AgentResearchRunRecord, scope: UUID, kind: str) -> dict[str, UUID | str]:
+    return {"run_id": run.id, "scope_id": scope, "kind": kind, "version": VERSION}
+
+
+def _current_route_guard(
+    run: AgentResearchRunRecord, job: Job, scope: UUID, kind: str
+) -> ColumnElement[bool] | None:
+    # Only canonical jobs can use this shortcut. Other payloads need the
+    # ordinary route reader's rejection order and exact error classification.
+    if job.payload != {"run_id": str(run.id)} or research_run_id(job) != run.id:
+        return None
+    # job_id is UNIQUE. Use the real native validator on every execution,
+    # before a model or attempt is allowed to refresh the identity map.
+    route = (
+        _CURRENT_ROUTE.bindparams(job=job.id)
+        .columns(
+            run_id=Uuid(),
+            job_id=Uuid(),
+            scope_id=Uuid(),
+            kind=String(),
+            version=String(),
+            binding_valid=Boolean(),
+        )
+        .subquery()
+    )
+    return (
+        select(route.c.job_id)
+        .where(
+            route.c.binding_valid.is_(True),
+            *(route.c[key] == value for key, value in _route_keys(run, scope, kind).items()),
+        )
+        .exists()
+    )
+
+
 def _bind_selected_route(
     row: Mapping[str, Any], run: AgentResearchRunRecord, job: Job, scope: UUID, kind: str
 ) -> Mapping[str, Any]:
     if row["job_id"] != job.id or research_run_id(job) != run.id:
         raise ProtocolRejected("STAGED_ROUTE_BINDING_INVALID")
-    if (row["run_id"], row["scope_id"], row["kind"], row["version"]) != (
-        run.id,
-        scope,
-        kind,
-        VERSION,
-    ):
+    if any(row[key] != value for key, value in _route_keys(run, scope, kind).items()):
         raise ProtocolRejected("STAGED_ROUTE_BINDING_INVALID")
     result = dict(row)
     if result["platform_binding"] is None:
