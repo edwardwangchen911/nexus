@@ -82,10 +82,15 @@ test("one persisted portfolio cycle agrees across four read-only pages", async (
   await page.goto("/decisions");
   await page.waitForLoadState("networkidle");
   await expect(page.getByRole("heading", { name: "决策记录", exact: true })).toBeVisible();
-  await expect(page.locator(`a[href="/decisions/${latest.cycle_id}"]`)).toBeVisible();
-  await page.goto(`/decisions/${latest.cycle_id}`);
+  await expect(page.locator(`a[href="/decisions/${latest.cycle_id}?session=${latest.decision_session}"]`)).toBeVisible();
+  await page.locator(`a[href="/decisions/${latest.cycle_id}?session=${latest.decision_session}"]`).click();
   await page.waitForLoadState("networkidle");
-  await expect(page.locator(".decision-detail-hero dd").nth(1)).toHaveText(latest.cycle_id);
+  const record = page.getByText("查看政策版本与原始记录", { exact: true });
+  if (latestDetail.candidate_batch || latestDetail.proposal || latestDetail.blocker || latestDetail.synthesis
+    || latestDetail.activation_result || latestDetail.plan_summary?.target_version_id || latestDetail.blocking_plan) {
+    await record.press("Enter");
+  }
+  await expect(page.getByText("周期 ID", { exact: true }).locator("..").locator("dd")).toHaveText(latest.cycle_id);
   if (latest.status === "unavailable" && latest.result_code === "RESEARCH_OUTPUT_NOT_ACTIONABLE") {
     await expect(page.locator("body")).toContainText(/研究任务运行失败|研究未通过交易准入/);
     await expect(page.locator("body")).not.toContainText("本周期已完成，确定性结果不需要创建订单。");
@@ -95,9 +100,9 @@ test("one persisted portfolio cycle agrees across four read-only pages", async (
     await page.goto("/decisions");
     await page.waitForLoadState("networkidle");
     await page.getByLabel("决策日期").fill(cycle.decision_session);
-    await expect(page.locator(`a[href="/decisions/${cycle.cycle_id}"]`)).toBeVisible();
+    await expect(page.locator(`a[href="/decisions/${cycle.cycle_id}?session=${cycle.decision_session}"]`)).toBeVisible();
 
-    await page.goto(`/decisions/${cycle.cycle_id}`);
+    await page.locator(`a[href="/decisions/${cycle.cycle_id}?session=${cycle.decision_session}"]`).click();
     await page.waitForLoadState("networkidle");
   }
   await expect(page.getByRole("heading", { name: "组合决策详情" })).toBeVisible();

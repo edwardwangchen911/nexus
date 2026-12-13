@@ -206,15 +206,19 @@ test("controlled multi-candidate two-fill cycle is readable through BFF and four
 
   await page.goto("/decisions");
   await expect(page.getByRole("heading", { name: "决策记录", exact: true })).toBeVisible();
-  const cycleLink = page.locator(`a[href="/decisions/${cycleId}"]`);
+  const cycleLink = page.locator(`a[href="/decisions/${cycleId}?session=${detail.cycle.decision_session}"]`);
   await expect(cycleLink).toBeVisible();
   await capture("decisions", cycleLink);
-  await page.goto(`/decisions/${cycleId}`);
+  await cycleLink.click();
   await expect(page.getByRole("heading", { name: "组合决策详情" })).toBeVisible();
-  await expect(page.locator("body")).toContainText(targetId!);
-  await expect(page.locator(".pm-agent strong")).toHaveCount(candidateCount);
-  await expect(page.locator(".pm-agent strong").filter({ hasText: "暂缓" })).toHaveCount(deferCount);
-  await capture("decision-detail", page.getByRole("heading", { name: "本轮组合取舍", exact: true }));
+  const judgments = page.getByRole("region", { name: "本轮投资判断" });
+  await expect(judgments.locator(":scope > ul > li, :scope > article")).toHaveCount(candidateCount);
+  await expect(judgments.getByText("暂缓判断", { exact: true })).toHaveCount(deferCount);
+  const record = page.getByText("查看政策版本与原始记录", { exact: true });
+  await record.press("Enter");
+  await expect(page.getByText("当前目标 ID", { exact: true }).locator("..").locator("dd")).toHaveText(targetId!);
+  await expect(page.getByText(cycleId, { exact: true })).toBeVisible();
+  await capture("decision-detail", judgments);
 
   await page.goto("/paper");
   await expect(page.getByRole("heading", { name: "内部模拟盘" })).toBeVisible();
@@ -285,13 +289,23 @@ test("partial assessment closes without execution through normal BFF and pages",
     const currentCycles = (await cycles.json()).data;
     expect(currentData.latest_cycle).toEqual(currentCycles.items[0] ?? null);
     // Real clock stays intact: a historical import is not today's scheduled cycle.
-    if (currentData.latest_cycle === null) {
-      await expect(page.getByRole("region", { name: "最新决策" })).toContainText("尚无已保存");
+    const latestRegion = page.getByRole("region", { name: "最新决策" });
+    let latest = currentData.latest_cycle;
+    if (latest === null) {
       expect(currentData.session.decision_session).not.toBe(original.cycle.decision_session);
+      const saved = await request.get("/api/v1/paper/cycles/latest");
+      if (saved.status() === 404) {
+        await expect(latestRegion).toContainText("尚无已保存的决策记录");
+      } else {
+        expect(saved.status()).toBe(200);
+        latest = (await saved.json()).data;
+        expect(latest.decision_session).not.toBe(currentData.session.decision_session);
+        await expect(latestRegion.getByText("历史记录", { exact: true })).toBeVisible();
+      }
     } else {
-      const latest = currentData.latest_cycle;
       expect(latest.decision_session).toBe(currentData.session.decision_session);
-      const latestRegion = page.getByRole("region", { name: "最新决策" });
+    }
+    if (latest !== null) {
       await expect(latestRegion.getByRole("link", { name: "查看完整决策" }))
         .toHaveAttribute("href", `/decisions/${latest.cycle_id}`);
       await expect(latestRegion.locator("time")).toHaveAttribute("datetime", latest.decision_time);
@@ -306,13 +320,13 @@ test("partial assessment closes without execution through normal BFF and pages",
     await expect(page.getByRole("region", { name: "最新决策" })).toContainText("暂缓");
   }
   await page.goto("/decisions");
-  await expect(page.locator(`a[href="/decisions/${id}"]`)).toBeVisible();
-  await page.goto(`/decisions/${id}`);
+  await page.getByLabel("决策日期").fill(original.cycle.decision_session);
+  await page.locator(`a[href="/decisions/${id}?session=${original.cycle.decision_session}"]`).click();
   await expect(page.getByRole("heading", { name: "组合决策详情" })).toBeVisible();
   if (process.env.NEXUS_CONTROLLED_HISTORICAL_ARCHIVE === "1") {
     await expect(page.getByRole("note", { name: "历史归档来源" })).toContainText("不可执行");
   }
-  await expect(page.locator(".pm-agent strong").filter({ hasText: "暂缓" })).toHaveCount(3);
+  await expect(page.getByRole("region", { name: "本轮投资判断" }).getByText("暂缓判断", { exact: true })).toHaveCount(3);
   await expect(page.getByRole("note", { name: "目标生效结论" }).getByText("已保留研究缺口与组合暂缓结果，本轮非执行收尾。", { exact: true })).toBeVisible();
   await page.reload();
   await expect(page.getByRole("note", { name: "目标生效结论" }).getByText("已保留研究缺口与组合暂缓结果，本轮非执行收尾。", { exact: true })).toBeVisible();
