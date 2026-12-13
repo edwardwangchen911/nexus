@@ -38,6 +38,29 @@ describe("portfolio vertical slice", () => {
     expect(summary).toHaveTextContent("独立于真实账户");
     expect(within(summary).queryByRole("table")).not.toBeInTheDocument();
   });
+  it("refreshes the simulation summary independently and labels the frozen snapshot time", async () => {
+    let reads = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.includes("management/portfolio")) {
+        reads += 1;
+        return reads === 1 ? Response.json({ data: managementSummary }) : new Response(null, { status: 503 });
+      }
+      if (path.includes("snapshots/latest")) return Response.json({ data: snapshot });
+      if (path.includes("/portfolios?")) return Response.json({ data: { items: [portfolio], next_cursor: null } });
+      return new Response(null, { status: 404 });
+    }));
+    render(<PortfolioPage />);
+    expect(await screen.findByText("快照已读取")).toBeVisible();
+    expect(screen.getByText(/真实账户 · 数据源时间 2026-08-23 16:00:00 北京时间/)).toBeVisible();
+    expect(await screen.findByRole("region", { name: "内部模拟目标与计划摘要" })).toHaveTextContent("目标 V7");
+    fireEvent.click(screen.getByRole("button", { name: "刷新页面数据" }));
+    expect(await screen.findByText("内部模拟目标与计划摘要暂不可用")).toBeVisible();
+    expect(reads).toBe(2);
+    expect(screen.queryByText(/目标 V7/)).not.toBeInTheDocument();
+    expect(screen.getByText("快照已读取")).toBeVisible();
+  });
+
   it("connects a partial frozen Agent report without calling a model or promoting readiness", () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
@@ -202,7 +225,7 @@ describe("portfolio vertical slice", () => {
       onRefresh={vi.fn()}
     />);
 
-    expect(screen.getByText(`快照展示：${label}`)).toBeVisible();
+    expect(screen.getByText(state === "ready" ? "快照已读取" : `快照 · ${label}`)).toBeVisible();
     expect(screen.getByRole("region", { name: "组合事实页面" })).toHaveAttribute("data-state", state);
   });
 
@@ -223,7 +246,7 @@ describe("portfolio vertical slice", () => {
 
   it("prioritizes value and allocation while frozen quantities remain visible before opening details", () => {
     render(<PortfolioSummary portfolio={portfolio} snapshot={snapshot} currency="HKD" showValuation={false} />);
-    const holdings = screen.getByRole("region", { name: "HKD 持仓表，可横向滚动" });
+    const holdings = screen.getByRole("region", { name: "HKD 持仓表" });
     expect(within(holdings).getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(["标的", "持仓市值", "资产占比（含现金）", "现价", "总量", "AI 研究", "账户明细"]);
     expect(screen.getByText("70.91%")).toBeVisible();
     expect(screen.getByText("冻结 200")).toBeVisible();

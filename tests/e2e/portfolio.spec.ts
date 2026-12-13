@@ -95,6 +95,10 @@ for (const viewport of releaseViewports) {
       await assets.getByText("配置、来源与估值口径").click();
     }
     if (viewport.width < 768) {
+      const holdings = page.getByRole("region", { name: "HKD 持仓表" });
+      expect(await holdings.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+      await expect(holdings.getByRole("columnheader")).toHaveCount(7);
+      await expect(holdings.getByText("70.91%")).toBeVisible();
       expect(metric!.y + metric!.height).toBeLessThan(viewport.height);
       expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeLessThan(3200);
     }
