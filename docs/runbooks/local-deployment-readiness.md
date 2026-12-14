@@ -3,6 +3,17 @@
 API/Worker 健康、源码一致和一次纯研究成功不代表已启用的正式定时服务正在运行。
 部署完成必须同时核对预期运行模式、托管进程、当前版本和数据库心跳。切换前和验收后见[既有环境切换与清理](#既有环境切换与清理)。
 
+## 只读核对
+
+```bash
+.venv/bin/nexus-local-stack verify-deployment \
+  --repo-root "$PWD" --env-file infra/.env.local --project-name nexus-fosun-live
+```
+
+`verify-deployment` 只读检查，不构建、不启动或停止服务、不采集数据、不调用模型或发送通知。进程恢复前先查原记录。
+
+## 已授权的启动与恢复
+
 正常 `nexus-local-stack up` 已包含：先启动依赖，然后在配置启用时启动宿主并核对新鲜心跳。
 采用已构建镜像独立切换 API/Worker 时，切换前须证明旧任务已收尾，并保留业务审计、用户文件、备份和兼容回滚版本；不得在调用在途时切换。
 
@@ -13,11 +24,9 @@ API/Worker 健康、源码一致和一次纯研究成功不代表已启用的正
 ```bash
 .venv/bin/python scripts/macos/agent-paper-loop-service.py start --resume-research-only \
   --repo-root "$PWD" --env-file infra/.env.local --project-name nexus-fosun-live
-.venv/bin/nexus-local-stack verify-deployment \
-  --repo-root "$PWD" --env-file infra/.env.local --project-name nexus-fosun-live
 ```
 
-`verify-deployment` 只读检查，不构建、不启动或停止服务、不采集数据、不调用模型。
+启动完成后单独执行上方[只读核对](#只读核对)。
 
 启动返回 `AGENT_PAPER_RECOVERY_START_UNCONFIRMED` 时，先用同一宿主的 `status` 和原尝试回执确认结果。监督器按原启动身份核验回执及心跳，确认 READY 后再执行部署检查。若原回执已记录拒绝或退出，核对该终态的原因。此状态不授权第二次启动。
 
@@ -45,6 +54,23 @@ API/Worker 健康、源码一致和一次纯研究成功不代表已启用的正
 研究宿主存活与接单分开判断。`--service-status` 的心跳即使是 `fresh`，若 `dispatch_ready=false` 仍应报告暂停接单，核对 `dispatch_reason` 与原实例。不要只看 `runtime_ready` 或为清除暂停而重启。仅在实际版本支持且准入通过时按恢复手册处理。
 
 基础服务 readiness 与必要页面仍需独立验收。不得用基础 API 200、Compose Up、配置 true 或刚退出的一次性研究宿主的 fresh 心跳代替上述检查。`status` 保持逐项诊断用途，部署完成使用 `verify-deployment`。
+
+## 保存本机 Compose 恢复配置
+
+本机 API、已启用的通用 Worker、SEC 专用发送器使用临时覆盖文件时，从运行目录按以下步骤留存恢复依据。命令只读取 Docker，不启动、切换或修改服务。
+
+```bash
+.venv/bin/python -B scripts/macos/compose-recovery.py export "$name"
+```
+
+使用新的归档名，将成功输出的 SHA-256 单独保存在私有验收记录。只使用有独立指纹且验证成功的清单，失败目录不复用。离线核对归档和依赖用 `verify`，有 Docker 时用 `check` 补查本机镜像标识并重算完整渲染。
+
+```bash
+.venv/bin/python -B scripts/macos/compose-recovery.py verify "$name" --sha256 "$pin"
+.venv/bin/python -B scripts/macos/compose-recovery.py check "$name" --sha256 "$pin"
+```
+
+恢复前按 `outputs/compose-recovery/<name>/manifest.json` 分服务读取原项目、目录、配置文件顺序与 profiles。归档依赖原路径下的基础文件、私有设置与本机镜像，不包含凭据、镜像和数据备份。不要打印渲染内容。核对在用配置与归档后的变更，按下节验证空闲、备份和兼容回滚，再切换。成功导出不会更新正在运行的容器标签。
 
 ## 既有环境切换与清理
 
@@ -76,6 +102,7 @@ IFS= read -r -d '' first < <(git worktree list --porcelain -z) &&
 "$primary/.venv/bin/python" -B "$primary/scripts/worktree_context.py" --delivery --check --json
 ```
 
+- 涉及项目技能时可重复加 `--skill nexus-runtime-check`、`--skill nexus-workbench-profile` 或 `--skill nexus-delivery`，仅对照选中的技能。
 - `--delivery` 加查本手册和 CI 手册。`--check` 在所选文件全部一致时返回 0，读取主文档或 Git 失败返回 1，当前副本有差异、缺失或不安全的链接返回 2。仅阻塞依赖差异的操作，规则变更按本次授权核对后同步，不批量改写历史副本。
 - `--json` 只输出摘要，与 `--show` 互斥。`documents_match` 只反映所选文件。版本信息分别列出两个检出的 HEAD 与本地缓存的 `origin/main`，缺少跟踪引用时为 `null`。不联网，不要求提交相同。另核对未提交改动、远端主线、运行版本和兼容性。
 

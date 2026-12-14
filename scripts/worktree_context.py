@@ -9,6 +9,7 @@ from pathlib import Path
 
 BASE = ("AGENTS.md", "docs/HANDOFF.md")
 DELIVERY = ("docs/runbooks/ci-release-gates.md", "docs/runbooks/local-deployment-readiness.md")
+SKILLS = ("nexus-delivery", "nexus-runtime-check", "nexus-workbench-profile")
 LABELS = {"match": "一致", "different": "不同", "missing_or_unsafe": "缺失或非普通文件"}
 
 
@@ -20,9 +21,14 @@ def primary_path(listing: bytes) -> Path:
     return root
 
 
-def compare(root: Path, current: Path, *, delivery: bool) -> tuple[dict[str, str], dict[str, str]]:
+def compare(
+    root: Path, current: Path, *, delivery: bool, skills: tuple[str, ...] = ()
+) -> tuple[dict[str, str], dict[str, str]]:
     statuses, contents = {}, {}
-    for relative in BASE + (DELIVERY if delivery else ()):
+    if not set(skills).issubset(SKILLS):
+        raise ValueError("unknown project skill")
+    selected = tuple(f".agents/skills/{name}/SKILL.md" for name in dict.fromkeys(skills))
+    for relative in BASE + (DELIVERY if delivery else ()) + selected:
         source = root / relative
         if not source.is_file() or source.resolve() != source:
             raise ValueError("invalid primary document")
@@ -73,13 +79,18 @@ def main(argv: list[str] | None = None) -> int:
     output.add_argument("--json", action="store_true", help="只输出 JSON 摘要")
     parser.add_argument("--check", action="store_true", help="所选文件不一致时返回 2")
     parser.add_argument("--delivery", action="store_true", help="加查 CI 与部署手册")
+    parser.add_argument(
+        "--skill", choices=SKILLS, action="append", default=[], help="只加查指定的项目技能，可重复"
+    )
     args = parser.parse_args(argv)
     try:
         listing = subprocess.check_output(["git", "worktree", "list", "--porcelain", "-z"])
         root = primary_path(listing)
         top = subprocess.check_output(["git", "rev-parse", "--show-toplevel"])
         current = Path(os.fsdecode(top.removesuffix(b"\n")))
-        statuses, contents = compare(root, current, delivery=args.delivery)
+        statuses, contents = compare(
+            root, current, delivery=args.delivery, skills=tuple(args.skill)
+        )
         matched = all(status == "match" for status in statuses.values())
         revisions = {}
         if args.json or args.check or args.delivery:

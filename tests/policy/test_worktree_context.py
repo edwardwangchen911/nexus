@@ -117,3 +117,25 @@ def test_missing_primary_document_reports_error_without_local_fallback(checkouts
     (root / "AGENTS.md").unlink()
     assert context.main(["--json"]) == 1
     assert json.loads(capsys.readouterr().out) == {"error": "context_unavailable"}
+
+
+def test_only_selected_skill_is_checked_and_never_followed(checkouts, capsys):
+    root, current = checkouts
+    name = "nexus-runtime-check"
+    relative = f".agents/skills/{name}/SKILL.md"
+    for checkout in checkouts:
+        (checkout / relative).parent.mkdir(parents=True)
+    (root / relative).write_text("runtime rules")
+    (current / relative).symlink_to(root / relative)
+    assert context.main(["--check", "--delivery"]) == 0
+    capsys.readouterr()
+    args = ["--check", "--delivery", "--json", "--skill", name]
+    assert context.main(args) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["documents"][relative] == "missing_or_unsafe"
+    (current / relative).unlink()
+    (current / relative).write_text("runtime rules")
+    assert context.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["documents_match"]
+    with pytest.raises(ValueError):
+        context.compare(root, current, delivery=False, skills=("../../private",))
