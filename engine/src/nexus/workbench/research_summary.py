@@ -242,6 +242,33 @@ async def _validated_intent(
     return intent
 
 
+def _usage_timeout_detail(payload: dict[str, object]) -> str | None:
+    """Describe the recorded timeout without inferring billing or dispatch state."""
+    from nexus.agents.committee import StageFailureDiagnostic
+
+    try:
+        diagnostic = StageFailureDiagnostic.model_validate(payload.get("diagnostic"), strict=True)
+    except ValueError:
+        return None
+    facts = diagnostic.http_failure_facts
+    if (
+        diagnostic.boundary != "invocation"
+        or diagnostic.invocation_phase != "response_check"
+        or diagnostic.invocation_kind != "response_incomplete"
+        or facts is None
+        or facts.phase != "stream"
+        or facts.error_kind != "timeout"
+        or facts.http_status != 200
+        or facts.protocol_code != "RESPONSES_WORK_DEADLINE"
+        or facts.terminal_seen is not False
+    ):
+        return None
+    stage = {"research": "初步研究", "critique": "交叉审查", "synthesis": "综合研判"}[
+        diagnostic.stage
+    ]
+    return f"{stage}阶段已收到服务响应，但在收到结束标记前超时。费用未知，原预算预留不变。"
+
+
 async def _project(
     session: AsyncSession,
     *,
@@ -333,6 +360,9 @@ async def _project(
                     reason = raw
         if reason is None:
             return base.model_copy(update={"reason_code": "RESEARCH_FAILURE_DETAIL_UNVERIFIED"})
+        if reason == "model_usage_uncertain" and run.status == "failed":
+            if detail := _usage_timeout_detail(output.payload):
+                safe_reasons[reason] = detail
         if reason == "model_research_stopped":
             from nexus.agents.research_stages.proof import read_terminal_proof
             from nexus.api.research_failure import read_output_limit_reason

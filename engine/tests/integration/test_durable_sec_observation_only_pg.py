@@ -185,7 +185,6 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         }
         or wait_case
     )
-    notice_clock = DisposableClock(migrated_database_url) if notice_case else None
     if notice_case:
         hold = {
             "notice_probe_deadline": "committed_pause",
@@ -193,37 +192,20 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             "notice_pause_unknown": "denial",
         }.get(notice_case)
     real_scalar = AsyncSession.scalar
-    ack_clock = (
-        DisposableClock(migrated_database_url)
-        if hold == "observation_ack_lost_after_commit"
-        else None
-    )
-    saturation_clock = (
-        (notice_clock or DisposableClock(migrated_database_url))
-        if hold in {"saturation", "saturation-lost-ack", "saturation-rollback", "synthesis-timeout"}
-        else None
-    )
-    refused_clock = DisposableClock(migrated_database_url) if hold == "claim_slot_refused" else None
-    # Claims, receipts and duplicate reads must stay in one bucket even when
-    # collection fails. Only late_check and the later recovery advance it.
-    bucket_clock = (
-        DisposableClock(migrated_database_url)
-        if source in {"new", "no_proven_cutoff", "late_check", "failed"}
-        and (hold is None or (source == "failed" and hold == "denial"))
-        and notice_case is None
-        else None
-    )
-    manual_clock = DisposableClock(migrated_database_url) if hold == "manual_unknown" else None
-    controlled_clock = (
-        ack_clock
-        or saturation_clock
-        or refused_clock
-        or notice_clock
-        or manual_clock
-        or bucket_clock
-    )
-    if controlled_clock is not None:
-        migrated_database_url = controlled_clock.uncached_url(migrated_database_url)
+    # Every case needs an isolated bucket, including repeated checks after a
+    # reviewed closure. Only scenarios that drive their own time start frozen.
+    clock = DisposableClock(migrated_database_url)
+    ack_lost = hold == "observation_ack_lost_after_commit"
+    saturation = hold in {
+        "saturation",
+        "saturation-lost-ack",
+        "saturation-rollback",
+        "synthesis-timeout",
+    }
+    slot_refused = hold == "claim_slot_refused"
+    manual_unknown = hold == "manual_unknown"
+    frozen = bool(notice_case or ack_lost or saturation or slot_refused or manual_unknown)
+    migrated_database_url = clock.uncached_url(migrated_database_url)
     factory, store, captured, pointer, calls, client, invoke = await setup(
         migrated_database_url, monkeypatch, tmp_path
     )
@@ -258,7 +240,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
         config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
         code, predecessor = (
             ("SEC_OBJECT_PROBE_COMPATIBLE_READER_REQUIRED", "0147_sec_daily_batch_partition")
-            if saturation_clock is not None
+            if saturation
             else ("SEC_PROBE_COMPATIBLE_READER_ROLLBACK_REQUIRED", "0143_frozen_sol_reserve")
         )
         if hold == "manual_unknown":
@@ -282,30 +264,29 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             )
 
     try:
-        if controlled_clock is not None:
-            async with factory.begin() as session:
-                db_now = await session.scalar(select(func.clock_timestamp()))
-                await controlled_clock.set(
-                    session,
-                    refresh._bucket(db_now) + timedelta(minutes=6),
-                    running=controlled_clock is bucket_clock,
-                )
-            logical_now = controlled_clock.now
+        async with factory.begin() as session:
+            db_now = await session.scalar(select(func.clock_timestamp()))
+            await clock.set(
+                session,
+                refresh._bucket(db_now) + timedelta(minutes=6),
+                running=not frozen,
+            )
 
-            class AckClock(datetime):
-                @classmethod
-                def now(cls, tz=None):
-                    return logical_now().astimezone(tz)
+        class ScenarioClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock.now().astimezone(tz)
 
-            monkeypatch.setattr("nexus.research.sec_disclosure_index.datetime", AckClock)
-            monkeypatch.setattr("nexus.ops.research_identity_local.datetime", AckClock)
+        monkeypatch.setattr("nexus.research.sec_disclosure_index.datetime", ScenarioClock)
+        monkeypatch.setattr("nexus.ops.research_identity_local.datetime", ScenarioClock)
+
         async with factory.begin() as session:
             plan = await session.scalar(select(MonitorPlan).where(MonitorPlan.kind == "disclosure"))
             assert plan is not None
             rule = await storage.enable_rule(
                 session, account_id=pointer.account_id, plan_id=plan.id
             )
-        if notice_clock is not None:
+        if notice_case:
             sender = BarkSecWorkerSettings.model_validate(
                 {
                     "DATABASE_URL": migrated_database_url,
@@ -333,7 +314,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                         else timedelta(hours=1)
                     ),
                 )
-            effective_at = notice_clock.now() + timedelta(seconds=45)
+            effective_at = clock.now() + timedelta(seconds=45)
             if notice_case != "permit_only":
                 operator = bark_sec.OperatorSettings.model_validate(
                     {
@@ -363,7 +344,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                         effective_at.isoformat()
                     )
             async with factory.begin() as session:
-                await notice_clock.set(session, effective_at + timedelta(seconds=5), running=False)
+                await clock.set(session, effective_at + timedelta(seconds=5), running=False)
         async with factory.begin() as session:
             now = await session.scalar(select(func.clock_timestamp()))
             bucket = refresh._bucket(now)
@@ -439,9 +420,9 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     reason="READ_PROBE_DEADLINE" if committed else probe.DENY_REASON,
                     pause_outcome=None if committed else "commit_unknown",
                 )
-                if refused_clock is not None:
+                if slot_refused:
                     proof = proof.model_copy(update={"pause_outcome": "rejected"})
-                if saturation_clock is not None or manual_clock is not None:
+                if saturation or manual_unknown:
                     proof = proof.model_copy(
                         update={
                             "reason": "RESEARCH_ONLY_ACTIVE",
@@ -451,7 +432,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                             "pause_outcome": None,
                         }
                     )
-                if manual_clock is not None:
+                if manual_unknown:
                     probe._append_bark_hold(
                         session, pointer.account_id, operation, proof.sealed_history
                     )
@@ -578,7 +559,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                         },
                     )
             job_count = await session.scalar(select(func.count()).select_from(Job))
-        if manual_clock is not None:
+        if manual_unknown:
             from unittest.mock import AsyncMock
 
             from nexus.paper import manual_unknown_hold
@@ -597,7 +578,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             )
             bucket += timedelta(minutes=5)
             async with factory.begin() as session:
-                now = await manual_clock.set(session, bucket + timedelta(seconds=2), running=False)
+                now = await clock.set(session, bucket + timedelta(seconds=2), running=False)
                 heartbeat = await session.scalar(
                     select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == worker)
                 )
@@ -672,7 +653,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 return None
 
             monkeypatch.setattr(storage, "bind_observation_notice", omit_binding)
-        if saturation_clock is not None:
+        if saturation:
             from nexus.jobs.models import QueueName
             from nexus.jobs.repository import upsert_worker_heartbeat
             from nexus.ops.pending_probe import ReadProbeSaturation
@@ -794,7 +775,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 )
                 now += timedelta(seconds=3)
                 async with factory.begin() as session:
-                    await saturation_clock.set(session, now, running=False)
+                    await clock.set(session, now, running=False)
                     await upsert_worker_heartbeat(
                         session,
                         queue=QueueName.AGENT_PAPER,
@@ -861,7 +842,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             while now < next_bucket:
                 now += timedelta(seconds=15)
                 async with factory.begin() as session:
-                    await saturation_clock.set(session, now, running=False)
+                    await clock.set(session, now, running=False)
                     await probe.require_monitor_only_capture(
                         session, pointer.account_id, worker, expected_probe=state
                     )
@@ -912,7 +893,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             monkeypatch.setattr(
                 host, "record_restricted_discovery", missing_observation_acknowledgement
             )
-        elif ack_clock is not None:
+        elif ack_lost:
             real_record = host.record_restricted_discovery
             real_commit = SessionTransaction.commit
 
@@ -970,7 +951,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     evidence_file.write_bytes(verified_bytes)
                     evidence_file.chmod(0o600)
             evidence_file.write_bytes(verified_bytes)
-        if refused_clock is not None:
+        if slot_refused:
 
             def unexpected_read():
                 pytest.fail("slot refusal must happen before an object reader starts")
@@ -1004,7 +985,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 )
                 assert await probe.latest_probe_state(session, pointer.account_id) == expected_probe
                 later = bucket + timedelta(minutes=5, seconds=1)
-                now = await refused_clock.set(session, later, running=False)
+                now = await clock.set(session, later, running=False)
                 heartbeat = await session.scalar(
                     select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == worker)
                 )
@@ -1078,14 +1059,11 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
             return
         if source == "late_check":
-            assert bucket_clock is not None
             record = host.record_restricted_discovery
 
             async def record_in_next_bucket(session, **kwargs):
                 async with factory.begin() as clock_session:
-                    await bucket_clock.set(
-                        clock_session, bucket + timedelta(minutes=5), running=False
-                    )
+                    await clock.set(clock_session, bucket + timedelta(minutes=5), running=False)
                 return await record(session, **kwargs)
 
             monkeypatch.setattr(host, "record_restricted_discovery", record_in_next_bucket)
@@ -1124,7 +1102,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             assert repeated["status"] == "missed_bucket" and repeated["provider_requests"] == 0
             assert len(calls) == 2
             return
-        if ack_clock is not None:
+        if ack_lost:
             from nexus.ops.monitor_probe_idle import require_monitor_probe_idle
 
             assert result["status"] == "unknown"
@@ -1149,7 +1127,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             assert repeated["provider_requests"] == 0
 
             async with factory.begin() as session:
-                await ack_clock.set(session, end, running=False)
+                await clock.set(session, end, running=False)
             expired = await invoke(
                 scheduled_at=bucket,
                 calendar_id=calendar_id,
@@ -1201,7 +1179,6 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             await check_downgrade_is_refused()
 
             await factory.kw["bind"].dispose()
-            clock = DisposableClock(migrated_database_url)
             async with factory.begin() as session:
                 restarted_at = await clock.set(session, now + timedelta(minutes=1))
             new_operation = uuid4()
@@ -1365,10 +1342,9 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             # A fresh later bucket may recover without reusing or amending
             # the failed bucket's original claim, receipt, or outcome.
             await factory.kw["bind"].dispose()
-            assert bucket_clock is not None
             later = bucket + timedelta(minutes=5, seconds=2)
             async with factory.begin() as session:
-                now = await bucket_clock.set(session, later)
+                now = await clock.set(session, later)
                 heartbeat = await session.scalar(
                     select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == worker)
                 )
@@ -1398,7 +1374,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 )
                 assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
             return
-        if manual_clock is not None:
+        if manual_unknown:
             await check_downgrade_is_refused()
             # Exercise the installed production trigger directly. Corrupt inputs are
             # confined to a disposable database and rolled back after each rejection.
@@ -1489,7 +1465,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 ) as transport:
                     assert (
                         await run_bark_sec_worker(
-                            sender, run_forever=False, client=transport, clock=notice_clock.now
+                            sender, run_forever=False, client=transport, clock=clock.now
                         )
                         == 0
                     )
@@ -1528,7 +1504,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 ) as transport:
                     assert (
                         await run_bark_sec_worker(
-                            sender, run_forever=False, client=transport, clock=notice_clock.now
+                            sender, run_forever=False, client=transport, clock=clock.now
                         )
                         == 0
                     )
@@ -1596,7 +1572,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                                 UPDATE fixture_clock.durable_clock_owner SET logical_at=:at
                                 WHERE database_name=current_database() AND token=:owner
                             """),
-                                {"at": boundary, "owner": notice_clock.token},
+                                {"at": boundary, "owner": clock.token},
                             )
                             if notice_case != "notice_heartbeat_wait":
                                 pulse = await advance.scalar(
@@ -1605,7 +1581,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                                     )
                                 )
                                 pulse.seen_at = boundary
-                        notice_clock.logical = boundary
+                        clock.logical = boundary
                         crossed_boundaries.append(boundary)
                     await sending
 
@@ -1613,11 +1589,11 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
 
             async with httpx.AsyncClient(transport=httpx.MockTransport(accept)) as transport:
                 await run_bark_sec_worker(
-                    sender, run_forever=False, client=transport, clock=notice_clock.now
+                    sender, run_forever=False, client=transport, clock=clock.now
                 )
                 assert (
                     await run_bark_sec_worker(
-                        sender, run_forever=False, client=transport, clock=notice_clock.now
+                        sender, run_forever=False, client=transport, clock=clock.now
                     )
                     == 0
                 )
@@ -1650,9 +1626,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             resumed_worker = f"agent-paper-loop-{resumed_operation}:manual:{'e' * 64}"
             await factory.kw["bind"].dispose()
             async with factory.begin() as session:
-                resumed_at = await notice_clock.set(
-                    session, now + timedelta(seconds=2), running=False
-                )
+                resumed_at = await clock.set(session, now + timedelta(seconds=2), running=False)
                 original_beat = await session.scalar(
                     select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == worker)
                 )
@@ -1705,7 +1679,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             ) as transport:
                 assert (
                     await run_bark_sec_worker(
-                        sender, run_forever=False, client=transport, clock=notice_clock.now
+                        sender, run_forever=False, client=transport, clock=clock.now
                     )
                     == 0
                 )
@@ -1728,7 +1702,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                             "operation": operation,
                         },
                     )
-        if hold == "denial" or saturation_clock is not None:
+        if hold == "denial" or saturation:
             await check_downgrade_is_refused()
             races = ["newer_hold", "unmarked_event"]
             if hold == "synthesis-timeout":

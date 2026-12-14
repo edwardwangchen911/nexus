@@ -368,3 +368,44 @@ async def test_capture_reuse_requires_exact_body_revision_and_same_snapshot(samp
         assert await parse() is not first
     assert not scope.captures
     assert await parse() is not first
+
+
+@pytest.mark.asyncio
+async def test_new_receipts_share_only_matching_frozen_metadata(sample):
+    from nexus.research.durable_sec_index_storage import DurableIndexCapture, _capture_syntax
+    from nexus.research.sec_index_storage import IndexArchiveBinding
+
+    evidence = index.build_durable_index(*sec.originals(), **sec.arguments(), now=sample.now)
+    original = IndexArchiveBinding(artifact_id=uuid4(), uri="one", sha256="a" * 64, byte_size=1)
+    first = DurableIndexCapture(**evidence.model_dump(), originals=(original,) * 4)
+    second = first.model_copy(
+        update={"originals": (original.model_copy(update={"uri": "two"}),) * 4}
+    )
+
+    def record(value):
+        return Obj(
+            payload=value.model_dump(mode="json"), revision=sha256(value.canonical()).hexdigest()
+        )
+
+    async with paper.verified_paper_context_scope(sample.session, reuse_daily_sec_parses=True):
+        parsed = _capture_syntax(sample.session, record(first))
+        row = record(second)
+        row.revision = "f" * 64
+        with pytest.raises(ValueError, match="SEC_INDEX_CAPTURE_INVALID"):
+            _capture_syntax(sample.session, row)
+
+        next_capture = _capture_syntax(sample.session, record(second))
+        assert next_capture == second and next_capture != parsed
+        assert next_capture.metadata_entries[0] is parsed.metadata_entries[0]
+
+        row = record(second)
+        row.payload["metadata_entries"][0]["form"] = "changed"
+        with pytest.raises(ValueError, match="SEC_INDEX_CAPTURE_INVALID"):
+            _capture_syntax(sample.session, row)
+        changed = DurableIndexCapture.model_validate(row.payload)
+        assert _capture_syntax(sample.session, record(changed)) == changed
+
+        row = record(second)
+        del row.payload["metadata_entries"]
+        with pytest.raises(ValueError):
+            _capture_syntax(sample.session, row)
