@@ -8,6 +8,7 @@ import WorkspacePage, {
 } from "../../../app/(protected)/workspace/page";
 import { agentPaperCycle, cancellableOrder, meta, paperPortfolio } from "../paper/fixtures";
 import { managementSummary } from "../paper/management-fixtures";
+import { researchPreview } from "../manual-paper/research-fixture";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -716,11 +717,33 @@ describe("workbench on-demand activity", () => {
     expect(entry()).toBeNull();
   });
 
+  it.each([
+    ["missing", null], ["invalid", { ...researchPreview(meta().as_of), model: "" }],
+    ["expired", researchPreview(meta().as_of)],
+  ])("blocks %s estimates after a successful activity check without discarding the overview", async (_, preview) => {
+    const payload = readyPayload();
+    payload.data.research_preview = preview;
+    const { reads, fetchMock } = stage(Response.json(readyPayload()), Promise.resolve(fullRead(idle(), payload)));
+    await verify();
+    expect(await screen.findByText(/费用预览.*重新核验|已跨 UTC 账日.*重新核验/)).toBeVisible();
+    expect(screen.getByRole("region", { name: "最新决策" })).toHaveTextContent("AAPL");
+    expect(screen.getByRole("button", { name: "重新核验活动与研究限制" })).toBeEnabled();
+    for (const name of ["仅研究", "研究并持续监控", "研究并内部模拟"]) {
+      expect(screen.getByRole("button", { name })).toBeDisabled();
+    }
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.some(([url]) => url === "/api/v1/paper/manual-requests")).toBe(false);
+  });
+
   it("revokes a released historical check immediately, even if refreshing fails", async () => {
     const history = { ...idle(), scopes: idle().scopes.map(s => ({ ...s, selection: "historical", historical: true, status: "unknown", occupancy: "released" })) };
-    const { first, reads } = stage(Response.json(readyPayload()), Promise.resolve(fullRead(history)));
+    const payload = readyPayload();
+    payload.meta.as_of = new Date().toISOString();
+    payload.data.research_preview = researchPreview(payload.meta.as_of);
+    const { first, reads } = stage(Response.json(readyPayload()), Promise.resolve(fullRead(history, payload)));
     await verify();
-    await waitFor(() => expect(screen.getByRole("button", { name: "仅研究" })).toBeEnabled());
+    await waitFor(() => expect(screen.getByRole("button", { name: "研究并持续监控" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "仅研究" })).toBeDisabled();
     const pending = Promise.withResolvers<Response>();
     first.mockReturnValueOnce(pending.promise);
     refresh();

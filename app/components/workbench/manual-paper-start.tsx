@@ -4,11 +4,37 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isManualReceipt, manualEntryErrors, type ManualMode, type ManualReceipt } from "../../lib/paper/manual-receipt";
 
 import { ConfirmDialog } from "../ui/confirm-dialog";
-import { modeLabels, ResearchPreview, type Preview } from "./research-preview";
+import { modeLabels, previewRestriction, ResearchPreview, type Preview } from "./research-preview";
 import "./interaction.css";
 
 const STORAGE_KEY = "nexus-manual-paper-attempt-v1";
 type Attempt = { key: string; mode: ManualMode };
+// Only a refused admission can release the local key. A failed read, a conflict,
+// and an unknown outcome all need the same original key, including after reload.
+const admissionRefusals = new Set([
+  "MANUAL_ENTRY_DISABLED", "MANUAL_CONFIGURATION_UNAVAILABLE", "MANUAL_HOST_NOT_READY",
+  "MANUAL_SESSION_UNAVAILABLE", "MANUAL_BUDGET_PROTECTED", "MANUAL_REQUEST_INVALID",
+  "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN", "SINGLE_SOL_BUDGET_SCOPE_ALREADY_EXISTS",
+  "INDEPENDENT_RECHECK_UNAVAILABLE", "INDEPENDENT_PRIORITY_INVALID", "INDEPENDENT_SHARED_BUDGET_EXHAUSTED",
+  "INDEPENDENT_HISTORY_SCOPE_UNSUPPORTED", "INDEPENDENT_HISTORY_PROOF_INVALID", "INDEPENDENT_NATURAL_BUDGET_PROTECTED",
+  "INDEPENDENT_NATURAL_WINDOW_PROTECTED", "INDEPENDENT_ECONOMIC_SCOPE_CONFLICT",
+]);
+
+function storedAttempt(): Attempt | null {
+  const stored = sessionStorage.getItem(STORAGE_KEY);
+  if (stored === null) return null;
+  const parsed = JSON.parse(stored) as Attempt;
+  if (typeof parsed?.key !== "string" || !/^[a-zA-Z0-9-]{1,255}$/.test(parsed.key)
+    || !["research_only", "research_and_paper", "research_and_monitor"].includes(parsed.mode)) throw new Error("invalid attempt");
+  return parsed;
+}
+
+function releaseAttempt(attempt: Attempt) {
+  const stored = storedAttempt();
+  if (stored?.key !== attempt.key || stored.mode !== attempt.mode) throw new Error("changed attempt");
+  sessionStorage.removeItem(STORAGE_KEY);
+}
+
 const labels: Record<ManualReceipt["status"], string> = {
   queued: "已登记，等待宿主处理", preparing: "正在准备研究输入", active: "周期正在运行",
   completed: "周期已完成", unavailable: "输入条件未满足，周期已结束", unknown: "周期结果尚未确认",
@@ -30,6 +56,7 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview,
   const [attempt, setAttempt] = useState<Attempt | null>(null);
   const [receipt, setReceipt] = useState<ManualReceipt | null>(null);
   const [message, setMessage] = useState("");
+  const [invalidated, setInvalidated] = useState<{ asOf?: string; reason: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [restored, setRestored] = useState(false);
   const [rejected, setRejected] = useState(false);
@@ -44,19 +71,25 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview,
     setRejected(false);
     setReceipt(null);
     try {
+      const signal = AbortSignal.timeout(10_000);
       const response = await fetch("/api/v1/paper/manual-requests", {
-        method, cache: "no-store", signal: AbortSignal.timeout(10_000),
+        method, cache: "no-store", signal,
         headers: { "Idempotency-Key": original.key, ...(method === "POST" ? { "Content-Type": "application/json" } : {}) },
         ...(method === "POST" ? { body: JSON.stringify({ mode: original.mode }) } : {}),
       });
       if (current !== version.current) return;
+      signal.throwIfAborted();
       if ((response.status === 401 || response.status === 403) && onForbidden) return onForbidden();
       const body: unknown = await response.json();
       if (current !== version.current) return;
+      signal.throwIfAborted();
       if (!response.ok) {
-        const reason = (body as { error?: { details?: { reason_code?: unknown } } })?.error?.details?.reason_code;
-        if (method === "POST" && [400, 409, 422].includes(response.status) && typeof reason === "string"
-          && Object.hasOwn(manualEntryErrors, reason) && !["MANUAL_RESULT_UNKNOWN", "MANUAL_IDEMPOTENCY_CONFLICT", "MANUAL_NOT_FOUND"].includes(reason)) {
+        const error = (body as { error?: { code?: unknown; details?: { reason_code?: unknown } } })?.error;
+        const reason = error?.details?.reason_code;
+        if (method === "POST" && response.status === 409 && error?.code === "PROPOSAL_NOT_EXECUTABLE"
+          && body && typeof body === "object" && Object.keys(body).length === 1
+          && typeof reason === "string" && admissionRefusals.has(reason)) {
+          releaseAttempt(original);
           setMessage(manualEntryErrors[reason]);
           setRejected(true);
           return;
@@ -83,11 +116,8 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview,
     const flight = inFlight;
     const timer = globalThis.setTimeout(() => {
       try {
-        const stored = sessionStorage.getItem(STORAGE_KEY);
-        if (stored) {
-          const parsed = JSON.parse(stored) as Attempt;
-          if (typeof parsed.key !== "string" || !/^[a-zA-Z0-9-]{1,255}$/.test(parsed.key)
-            || !["research_only", "research_and_paper", "research_and_monitor"].includes(parsed.mode)) throw new Error("invalid attempt");
+        const parsed = storedAttempt();
+        if (parsed) {
           setAttempt(parsed);
           void send(parsed, "GET");
         }
@@ -97,18 +127,25 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview,
     return () => { globalThis.clearTimeout(timer); ++lifetime.current; flight.current = false; };
   }, [send]);
 
-  const nativeBatch = Boolean(preview);
+  const restriction = canStart ? previewRestriction(preview, asOf)
+    : invalidated?.asOf === asOf ? invalidated?.reason : null;
   const start = (mode: ManualMode) => {
-    if (mode === "research_only" && nativeBatch) return;
-    if (preview && preview.budget_day !== new Date().toISOString().slice(0, 10)) {
+    // Current previews only cover the native batch. Old research-only receipts remain readable.
+    if (mode === "research_only" || !canStart || !restored || attempt || inFlight.current) return;
+    const blocked = previewRestriction(preview, asOf);
+    if (blocked) {
       onInvalidate?.();
-      setMessage("预算已跨 UTC 账日，尚未提交。请重新核验。");
+      setInvalidated({ asOf, reason: blocked });
       return;
     }
-    if (!canStart || !restored || attempt || inFlight.current) return;
     const original = { key: crypto.randomUUID(), mode };
-    try { sessionStorage.setItem(STORAGE_KEY, JSON.stringify(original)); }
-    catch { setMessage("无法保存原请求标识，尚未提交。请检查浏览器存储。"); return; }
+    try {
+      if (storedAttempt()) {
+        setMessage("原请求标识已变更，尚未提交。请刷新工作台核对原请求。");
+        return;
+      }
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(original));
+    } catch { setMessage("无法保存原请求标识，尚未提交。请检查浏览器存储。"); return; }
     setMessage("");
     onInvalidate?.();
     setAttempt(original);
@@ -118,29 +155,31 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview,
     || receipt?.status === "unknown" && (receipt.preparation_disposition === "unknown_acknowledged"
       || receipt.independent_disposition === "unknown_acknowledged");
   const reset = () => {
-    if (busy || !resetAllowed) return;
-    try { sessionStorage.removeItem(STORAGE_KEY); }
+    if (!attempt || busy || inFlight.current || !resetAllowed) return;
+    try { if (!rejected) releaseAttempt(attempt); }
     catch { setMessage("无法清除本地请求标识，请保留原请求。"); return; }
     onInvalidate?.();
     setAttempt(null); setReceipt(null); setRejected(false); setMessage("");
   };
-  if (!canStart && !attempt && !message) return null;
+  if (!canStart && !attempt && !message && !restriction) return null;
+  const reviewKey = JSON.stringify([asOf, canStart, restriction ? null : preview]);
   return <section className="pm-panel" aria-label="开始研究与内部模拟">
     <div className="pm-panel__heading"><h2>开始研究或内部模拟</h2><p>选择模式后先查看标的与费用，确认后才提交。</p></div>
     <div className="pm-panel__body">
       <div className="actions">
         {(Object.keys(modeLabels) as ManualMode[]).map(mode => (
-          <ConfirmDialog key={`${mode}:${asOf ?? ""}:${canStart}`} title={`确认${modeLabels[mode]}`}
+          <ConfirmDialog key={`${mode}:${reviewKey}`} title={`确认${modeLabels[mode]}`}
             description={<ResearchPreview mode={mode} preview={preview} asOf={asOf} />}
             confirmLabel="确认提交研究" onConfirm={() => start(mode)}>
             <button type="button" className="button button--quiet"
-              disabled={!canStart || !restored || !!attempt || busy || (nativeBatch && mode === "research_only")}>
+              disabled={!canStart || !restored || !!attempt || busy || !!restriction || mode === "research_only"}>
               {modeLabels[mode]}
             </button>
           </ConfirmDialog>
         ))}
       </div>
-      {nativeBatch && canStart ? <p>当前模型不支持批量“仅研究”。持续监控和内部模拟需要分别确认。</p> : null}
+      {restriction && !attempt && <p role="status">{restriction}</p>}
+      {!restriction && canStart ? <p>当前模型不支持批量“仅研究”。持续监控和内部模拟需要分别确认。</p> : null}
       <p>实盘执行保持锁定。浏览和刷新不会开始新请求。</p>
       {receipt && <div><p>{receipt.mode === "research_only" ? "仅研究" : receipt.mode === "research_and_monitor" ? "研究并持续监控" : "研究并内部模拟"} · <strong>{receipt.code === "MANUAL_PREPARATION_CANCELLED" ? "准备已安全取消" : (receipt.research_contract ? researchLabels : labels)[receipt.status]}</strong></p>
         <p>请求时间：<time dateTime={receipt.requested_at}>{receipt.requested_at}</time></p>
@@ -169,7 +208,7 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview,
         {receipt.cycle_id && <a href={`/decisions/${receipt.cycle_id}`}>查看周期决策</a>}
       </div>}
       {message && <p role="status">{message}</p>}
-      {attempt && <button type="button" className="button button--quiet" disabled={busy} onClick={() => void send(attempt, "GET")}>{busy ? "正在核对…" : "核对原请求"}</button>}
+      {attempt && !rejected && <button type="button" className="button button--quiet" disabled={busy} onClick={() => void send(attempt, "GET")}>{busy ? "正在核对…" : "核对原请求"}</button>}
       {resetAllowed && <button type="button" className="button button--quiet" disabled={busy} onClick={reset}>开始新的请求</button>}
     </div>
   </section>;

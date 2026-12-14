@@ -1,3 +1,4 @@
+import { decimalDifference } from "../../lib/display-decimal";
 import { formatDisplayTime } from "../../lib/display-format";
 import type { components } from "../../lib/generated/schema";
 import type { ManualMode } from "../../lib/paper/manual-receipt";
@@ -40,24 +41,46 @@ function amount(value: unknown): value is string {
   return typeof value === "string" && /^(0|[1-9]\d*)(\.\d+)?$/.test(value) && value.length <= 40;
 }
 
+function positiveAmount(value: unknown): value is string {
+  return amount(value) && /[1-9]/.test(value);
+}
+
+// The API can establish a ceiling without being able to reconcile today's usage.
+// Only explicit null represents an unknown balance, never a missing or malformed field.
+export function previewRestriction(preview?: Preview | null, asOf?: string): string | null {
+  if (!preview || !Array.isArray(preview.symbols) || !preview.symbols.length || preview.symbols.length > 5
+    || !preview.symbols.every(s => typeof s === "string" && s.trim())
+    || new Set(preview.symbols.map(s => s.trim().toUpperCase())).size !== preview.symbols.length
+    || typeof preview.model !== "string" || !preview.model.trim() || preview.model.length > 80
+    || !positiveAmount(preview.daily_limit_usd) || !positiveAmount(preview.research_max_usd)
+    || !positiveAmount(preview.with_synthesis_max_usd)
+    || decimalDifference(preview.with_synthesis_max_usd, preview.research_max_usd).startsWith("-")
+    || (preview.ledger_remaining_usd !== null && (!amount(preview.ledger_remaining_usd)
+      || decimalDifference(preview.daily_limit_usd, preview.ledger_remaining_usd).startsWith("-")))
+    || typeof asOf !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$/.test(asOf)
+    || !Number.isFinite(Date.parse(asOf)) || new Date(asOf).toISOString().slice(0, 19) !== asOf.slice(0, 19)
+    || preview.budget_day !== asOf.slice(0, 10)) {
+    return "费用预览缺失或不完整，暂不能开始研究。请重新核验活动与研究限制。";
+  }
+  return preview.budget_day === new Date().toISOString().slice(0, 10)
+    ? null : "预算已跨 UTC 账日，尚未提交。请重新核验活动与研究限制。";
+}
+
 export function ResearchPreview({ preview, mode, asOf }: {
   preview?: Preview | null; mode: ManualMode; asOf?: string;
 }) {
-  const valid = preview && Array.isArray(preview.symbols) && preview.symbols.length > 0
-    && preview.symbols.every(s => typeof s === "string" && s.trim()) && typeof preview.model === "string"
-    && amount(preview.daily_limit_usd) && amount(preview.research_max_usd) && amount(preview.with_synthesis_max_usd)
-    && asOf?.slice(0, 10) === preview.budget_day;
+  const restriction = previewRestriction(preview, asOf);
   const paper = mode === "research_and_paper";
   return <>
     <p>{effects[mode]}</p>
-    {preview && valid ? <dl className="research-estimate">
+    {preview && !restriction ? <dl className="research-estimate">
       <div><dt>已批准标的</dt><dd>{preview.symbols.join(" · ")}</dd></div>
       <div><dt>模型</dt><dd>{preview.model}</dd></div>
       <div><dt>本轮最高预留</dt><dd>USD {paper ? preview.with_synthesis_max_usd : preview.research_max_usd}</dd></div>
       <div><dt>每日上限</dt><dd>USD {preview.daily_limit_usd}</dd></div>
       <div><dt>账面剩余</dt><dd>{amount(preview.ledger_remaining_usd) ? `USD ${preview.ledger_remaining_usd}` : "待核对"}</dd></div>
       <div><dt>UTC 账日</dt><dd>{preview.budget_day}</dd></div>
-    </dl> : <p className="research-estimate__notice">沿用已批准候选池。当前无法核对标的明细、模型、费用上限和余额。</p>}
+    </dl> : <p className="research-estimate__notice">{restriction}</p>}
     <p>可能产生模型费用。预留按上限计算，账面剩余未扣未来任务保护额度。服务端提交时重新核验，实盘保持锁定。</p>
     {asOf ? <small>核验快照 · {formatDisplayTime(asOf)}</small> : null}
   </>;
