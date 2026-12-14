@@ -5,7 +5,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.persistence import select_authoritative_snapshot
@@ -712,6 +712,24 @@ async def _unique_candidate_alias(
     return len(matches.all()) == 1
 
 
+def _prior_bar_query(
+    authority: PriceBarSetAuthority, instrument_id: UUID
+) -> Select[tuple[PriceBarRecord]]:
+    # History versions cover all revisions of a single-session manifest.
+    # Other lookups still run normally but cannot seed display reuse.
+    return (
+        select(PriceBarRecord)
+        .where(
+            PriceBarRecord.price_series_manifest_id == authority.price_series_manifest_id,
+            PriceBarRecord.instrument_id == instrument_id,
+        )
+        .execution_options(
+            nexus_single_session_bars=authority.first_session is not None
+            and authority.first_session == authority.last_session
+        )
+    )
+
+
 async def _validate_candidate(
     session: AsyncSession,
     *,
@@ -850,12 +868,7 @@ async def _validate_candidate(
     ):
         return False
     prior_manifest = await session.get(PriceSeriesManifest, prior_daily.price_series_manifest_id)
-    prior_bar = await session.scalar(
-        select(PriceBarRecord).where(
-            PriceBarRecord.price_series_manifest_id == prior_daily.price_series_manifest_id,
-            PriceBarRecord.instrument_id == candidate.instrument_id,
-        )
-    )
+    prior_bar = await session.scalar(_prior_bar_query(prior_daily, candidate.instrument_id))
     return bool(
         prior_daily.source_policy_id == PAPER_DECISION_SOURCE_POLICY_ID
         and prior_daily.available_at <= authority.decision_time

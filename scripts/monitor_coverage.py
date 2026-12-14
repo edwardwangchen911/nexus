@@ -4,7 +4,9 @@ import argparse
 import asyncio
 import json
 import logging
-from datetime import date
+import os
+import stat
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from nexus.ops.agent_paper_once import _validate_local_database
@@ -85,7 +87,78 @@ async def capacity(db: AsyncConnection) -> dict[str, int | bool]:
     )
 
 
-async def read(url: str, day: date, *, elapsed: bool, history_capacity: bool) -> dict[str, object]:
+# Optional local observations only. No stderr text or identifiers are returned.
+_SCAN_CODES = (
+    "MONITOR_OBSERVATIONS_CANCELLED",
+    "MONITOR_OBSERVATIONS_FAILED",
+    "MONITOR_OBSERVATIONS_INCOMPLETE",
+    "MONITOR_OBSERVATIONS_TIMEOUT",
+    "MONITOR_SCAN_TIMEOUT",
+    "MONITOR_SCAN_FAILED",
+    "MONITOR_SCAN_CANCELLED",
+    "MONITOR_SCAN_MISSED_BUCKET",
+    "MONITOR_SCAN_SKIPPED_BUSY",
+    "MONITOR_SCAN_SKIPPED_UNCONFIRMED",
+    "MONITOR_SCAN_SKIPPED_SHUTDOWN",
+)
+_LOG_BYTES = 2 * 1024 * 1024
+
+
+def local_scan_log(missing: set[str]) -> dict[str, object]:
+    """Match only exact scheduled UTC slots. Log silence cannot prove downtime."""
+    if not missing:
+        return {"status": "not_applicable", "signals": []}
+    directory = Path.home() / "Library/Logs/nexus-agent-paper"
+    unavailable: dict[str, object] = {"status": "unavailable", "signals": []}
+    try:
+        info = directory.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o700
+        ):
+            return unavailable
+        fd = os.open(directory / "service.stderr.log", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1
+            ):
+                return unavailable
+            offset = max(0, info.st_size - _LOG_BYTES)
+            data = os.pread(fd, _LOG_BYTES, offset)
+        finally:
+            os.close(fd)
+    except OSError:
+        return unavailable
+    # Ignore a possible partial first line and any still-being-written final line.
+    if offset:
+        data = data.partition(b"\n")[2]
+    signals: set[tuple[str, str]] = set()
+    for line in data.split(b"\n")[:-1]:
+        if len(line) > 4096 or not line.startswith(b"{"):
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict) or event.get("event") != "research.monitor.scan_failed":
+            continue
+        at, code = event.get("scheduled_at"), event.get("error_code")
+        if isinstance(at, str) and at in missing and code in _SCAN_CODES:
+            signals.add((at, code))
+    return {
+        "status": "tail_only" if offset else "read",
+        "signals": [{"scheduled_utc": at, "error_code": code} for at, code in sorted(signals)],
+    }
+
+
+async def read(
+    url: str, day: date, *, elapsed: bool, history_capacity: bool, scan_log: bool = False
+) -> dict[str, object]:
     _validate_local_database(url)
     engine = create_async_engine(url, connect_args={"timeout": 5}, hide_parameters=True)
     try:
@@ -102,16 +175,27 @@ async def read(url: str, day: date, *, elapsed: bool, history_capacity: bool) ->
                 await db.exec_driver_sql(statement)
             checks = await db.exec_driver_sql(coverage_query(), (day.isoformat(), elapsed))
             events = await db.exec_driver_sql(EVENTS, (day,))
+            summary = dict(checks.mappings().one())
             result: dict[str, object] = {
                 "session_date": day,
                 "as_of": await db.scalar(text("SELECT current_timestamp")),
-                "checks": dict(checks.mappings().one()),
+                "checks": summary,
                 "discoveries_by_first_seen_day": dict(events.mappings().one()),
             }
             if history_capacity:
                 result["history_capacity"] = await capacity(db)
             await db.rollback()
-            return result
+        if scan_log:
+            result["local_scan_log"] = local_scan_log(
+                {
+                    (
+                        datetime.fromisoformat(run["start_utc"]) + timedelta(minutes=5 * i)
+                    ).isoformat()
+                    for run in summary["missing_intervals"] or []
+                    for i in range(run["slots"])
+                }
+            )
+        return result
     finally:
         await engine.dispose()
 
@@ -121,6 +205,11 @@ def main() -> int:
     parser.add_argument("session_date", type=date.fromisoformat)
     parser.add_argument("--elapsed", action="store_true")
     parser.add_argument("--history-capacity", action="store_true")
+    parser.add_argument(
+        "--scan-log",
+        action="store_true",
+        help="Correlate local agent-paper scan codes by missing slot only (last 2 MiB)",
+    )
     parser.add_argument("--repo-root", type=Path, default=ROOT)
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
@@ -128,7 +217,11 @@ def main() -> int:
         url = load_local_environment(args.repo_root, {})["DATABASE_URL"]
         result = asyncio.run(
             read(
-                url, args.session_date, elapsed=args.elapsed, history_capacity=args.history_capacity
+                url,
+                args.session_date,
+                elapsed=args.elapsed,
+                history_capacity=args.history_capacity,
+                scan_log=args.scan_log,
             )
         )
     except Exception:

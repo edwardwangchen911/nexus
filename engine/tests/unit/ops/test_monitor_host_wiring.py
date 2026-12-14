@@ -59,9 +59,9 @@ async def test_host_heartbeat_does_not_wait_for_scan_and_shutdown_collects_it(
         await kwargs["heartbeat"](AT + timedelta(seconds=15))
         kwargs["kick_monitor"](AT + timedelta(seconds=15))
         assert not finished.is_set() and len(heartbeats) == 2
-        # A new bucket while busy is consumed; it must not queue a catch-up scan.
+        # Recording a busy heartbeat must not queue a catch-up scan on shutdown.
         await kwargs["heartbeat"](AT + timedelta(minutes=5))
-        kwargs["kick_monitor"](AT + timedelta(minutes=5))
+        kwargs["note_busy_monitor"](AT + timedelta(minutes=5))
         release.set()
         return loop.AgentPaperLoopAction.STOP_REQUESTED
 
@@ -142,7 +142,7 @@ async def test_host_keeps_one_safe_diagnostic_per_failed_bucket_including_exit(
     import json
 
     first, second = asyncio.Event(), asyncio.Event()
-    scans = []
+    scans, initial = [], []
 
     async def scan(*_args, **_kwargs):
         scans.append(True)
@@ -159,6 +159,10 @@ async def test_host_keeps_one_safe_diagnostic_per_failed_bucket_including_exit(
         await kwargs["heartbeat"](AT)
         kwargs["kick_monitor"](AT)
         await first.wait()
+        # A new dispatch may precede the next progress report. Diagnostics
+        # belong to the original scan and are available even without a pulse.
+        initial.append(capsys.readouterr())
+        assert "MONITOR_SCAN_FAILED" in initial[0].err
         await kwargs["heartbeat"](AT + timedelta(seconds=15))
         kwargs["kick_monitor"](AT + timedelta(seconds=15))
         await kwargs["heartbeat"](AT + timedelta(seconds=30))
@@ -185,8 +189,10 @@ async def test_host_keeps_one_safe_diagnostic_per_failed_bucket_including_exit(
     )
     assert result == loop.AgentPaperLoopAction.STOP_REQUESTED
     captured = capsys.readouterr()
-    assert "private-provider-canary" not in captured.out + captured.err
-    assert [json.loads(line) for line in captured.err.splitlines()] == [
+    assert "private-provider-canary" not in (
+        initial[0].out + initial[0].err + captured.out + captured.err
+    )
+    assert [json.loads(line) for line in (initial[0].err + captured.err).splitlines()] == [
         {
             "event": "research.monitor.scan_failed",
             "error_code": "MONITOR_SCAN_FAILED",

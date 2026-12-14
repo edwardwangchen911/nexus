@@ -58,7 +58,14 @@ async def test_confirmed_first_bucket_discovery_uses_ordinary_preparation_once(
     for module in (candidate, batches, refresh_fixture, filing_fixture, reader):
         monkeypatch.setattr(module, "AT", at)
     factory, settings, store, captured, pointer = await batches.installed(
-        migrated_database_url, monkeypatch, tmp_path, kinds=("disclosure",), independent=True
+        migrated_database_url,
+        monkeypatch,
+        tmp_path,
+        kinds=("disclosure",),
+        independent=True,
+        # Friday's frozen decision must still cover Monday before 15:00 UTC.
+        # The expiry case below crosses the actual plan boundary separately.
+        monitoring_lifetime_days=4,
     )
     monkeypatch.setattr(AsyncSession, "scalar", original_scalar)
     monkeypatch.setattr(durable, "configured_exhibit_store", lambda session: store)
