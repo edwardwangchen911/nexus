@@ -300,3 +300,76 @@ def test_nested_store_replacement_taints_default_scope_even_after_restore(config
             session.info["sec_exhibit_store"] = Store()
         session.info["sec_exhibit_store"] = outer
         assert evidence_manifest(session) is None
+
+
+@pytest.mark.asyncio
+async def test_large_original_does_not_block_other_slots(configured):
+    session, source = configured
+    with evidence_read_scope(session):
+        for i in range(6):
+            key = f"raw/{i}"
+            await session.info["sec_exhibit_store"].read_raw(key, uri=_uri(key))
+        manifest = evidence_manifest(session)
+    fifth = asyncio.Event()
+    read = source.read_raw
+    started = []
+
+    async def delayed(key, *, uri):
+        started.append(key)
+        if key == "raw/0":
+            await asyncio.wait_for(fifth.wait(), 2)
+        if key == "raw/4":
+            fifth.set()
+        return await read(key, uri=uri)
+
+    source.read_raw = delayed
+    with evidence_read_scope(session):
+        assert await verify_evidence_manifest(session, manifest)
+        assert evidence_manifest(session) == manifest
+        assert len(set(started)) == len(started) == 6
+
+
+@pytest.mark.asyncio
+async def test_probe_failure_drains_other_slots_and_stops_dispatch(configured):
+    session, source = configured
+    with evidence_read_scope(session):
+        for i in range(8):
+            key = f"raw/{i}"
+            await session.info["sec_exhibit_store"].read_raw(key, uri=_uri(key))
+        manifest = evidence_manifest(session)
+    source.calls.clear()
+    source.fail = "raw/0"
+    with evidence_read_scope(session):
+        with pytest.raises(ValueError, match="^WORKBENCH_ACTIVITY_UNVERIFIED$"):
+            await verify_evidence_manifest(session, manifest)
+        assert source.open == 0 and len(source.calls) == 4
+        assert evidence_manifest(session) is None
+
+
+@pytest.mark.asyncio
+async def test_cancellation_keeps_concurrent_failure_closed_in_same_request(configured):
+    session, source = configured
+    with evidence_read_scope(session):
+        for key in ("raw/a", "raw/b"):
+            await session.info["sec_exhibit_store"].read_raw(key, uri=_uri(key))
+        manifest = evidence_manifest(session)
+
+    async def interrupted(key, *, uri):
+        await asyncio.sleep(0)
+        if key == "raw/a":
+            raise RuntimeError("original unavailable")
+        raise asyncio.CancelledError
+
+    read = source.read_raw
+    source.read_raw = interrupted
+    with evidence_read_scope(session):
+        with pytest.raises(asyncio.CancelledError):
+            await verify_evidence_manifest(session, manifest)
+        assert evidence_manifest(session) is None
+        source.read_raw = read
+        reader = session.info["sec_exhibit_store"]
+        assert not reader.pending
+        for key in ("raw/a", "raw/b"):
+            with pytest.raises(ValueError, match="^WORKBENCH_ACTIVITY_UNVERIFIED$"):
+                await reader.read_raw(key, uri=_uri(key))
+        assert len(source.calls) == 2

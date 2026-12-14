@@ -49,6 +49,7 @@ from nexus.workbench.activity_schema import (
 )
 from nexus.workbench.cycle_display_rows import cycle_display_rows
 from nexus.workbench.history_delta import HistoryRead
+from nexus.workbench.manual_rows import load_manual_rows, use_manual_rows
 from nexus.workbench.research_summary import cycle_candidates, research_candidates
 
 _LIMIT = 20
@@ -170,7 +171,7 @@ async def read_activity(
     # Contexts and ORM rows never outlive the current snapshot.
     with (
         identity_parse_scope(reuse_cover_parses=True),
-        account_history_evidence_scope(session),
+        account_history_evidence_scope(session, registration_limit=512),
         filing_text_parse_scope(),
     ):
         async with verified_paper_context_scope(
@@ -348,8 +349,10 @@ async def _scope(
                 .where(ManualPaperRequestEvent.request_id.in_(tuple(requests)), future_event)
             )
         )
+    inputs = await load_manual_rows(session, requests)
     for row in requests.values():
-        view = await read_manual_request(session, row)
+        with use_manual_rows(inputs.get(row.id)):
+            view = await read_manual_request(session, row)
         event_future: bool | None
         if future_ids is not None and can_reuse_batch_registrations(session):
             event_future = row.id in future_ids
@@ -375,13 +378,14 @@ async def _scope(
             views[row.id] = view
             released[row.id] = view.status == "unknown"
             continue
-        disposition = (
-            await read_independent_disposition(session, row, now=now)
-            if row.contract_version in {3, 4, 5}
-            and view.status == "unknown"
-            and view.research is not None
-            else None
-        )
+        with use_manual_rows(inputs.get(row.id)):
+            disposition = (
+                await read_independent_disposition(session, row, now=now)
+                if row.contract_version in {3, 4, 5}
+                and view.status == "unknown"
+                and view.research is not None
+                else None
+            )
         closed = view.status == "unknown" and (
             disposition == "unknown_acknowledged"
             or disposition is None
@@ -656,7 +660,8 @@ async def _scope(
             ):
                 raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
         elif view.research is not None:
-            result.candidates = await research_candidates(session, row, view, read_at=now)
+            with use_manual_rows(inputs.get(row.id)):
+                result.candidates = await research_candidates(session, row, view, read_at=now)
     else:
         cycle = cycle_rows[selected.identity]
         result.cycle_id = cycle.id

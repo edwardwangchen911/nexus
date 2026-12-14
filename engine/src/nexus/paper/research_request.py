@@ -112,7 +112,7 @@ def pending_manifest_reads(session: AsyncSession) -> Iterator[None]:
 
 
 async def _observed_members(
-    session: AsyncSession, manifest_id: UUID, *, refresh: bool
+    session: AsyncSession, manifest_id: UUID | tuple[UUID, ...], *, refresh: bool
 ) -> list[tuple[ResearchRequestMember, AgentResearchRunRecord | None, Job | None, object, object]]:
     # Keep missing bindings visible to the same validation below. Only purpose
     # and latest quality are needed from the potentially large JSON documents.
@@ -138,7 +138,11 @@ async def _observed_members(
         )
         .outerjoin(Job, Job.id == ResearchRequestMember.job_id)
         .outerjoin(DataSnapshot, DataSnapshot.id == ResearchRequestMember.data_snapshot_id)
-        .where(ResearchRequestMember.manifest_id == manifest_id)
+        .where(
+            ResearchRequestMember.manifest_id.in_(manifest_id)
+            if isinstance(manifest_id, tuple)
+            else ResearchRequestMember.manifest_id == manifest_id
+        )
         .order_by(ResearchRequestMember.ordinal)
         .execution_options(populate_existing=refresh)
     )
@@ -151,8 +155,15 @@ async def _observed_members(
 async def read_research_manifest(
     session: AsyncSession, row: ManualPaperRequest
 ) -> ResearchManifestView | None:
-    manifest = await session.scalar(
-        select(ResearchRequestManifest).where(ResearchRequestManifest.request_id == row.id)
+    from nexus.workbench.manual_rows import current_manual_rows
+
+    prepared = current_manual_rows(session, row)
+    manifest = (
+        prepared.manifest
+        if prepared is not None
+        else await session.scalar(
+            select(ResearchRequestManifest).where(ResearchRequestManifest.request_id == row.id)
+        )
     )
     if manifest is None:
         return None
@@ -165,7 +176,11 @@ async def read_research_manifest(
     if (wake or can_reuse_batch_registrations(session)) and not (
         session.new or session.dirty or session.deleted
     ):
-        joined = await _observed_members(session, manifest.id, refresh=wake)
+        joined = (
+            prepared.members
+            if prepared is not None
+            else await _observed_members(session, manifest.id, refresh=wake)
+        )
         members = [item[0] for item in joined]
     else:
         members = list(

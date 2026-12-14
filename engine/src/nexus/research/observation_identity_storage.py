@@ -4,13 +4,14 @@ The new purpose never upgrades the old current-identity policy or grants executi
 """
 
 import json
+import re
 from datetime import date, datetime
 from hashlib import sha256
 from typing import Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
-from sqlalchemy import Select, func, or_, select
+from sqlalchemy import Row, Select, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -101,6 +102,44 @@ def _rows(
     )
 
 
+def _batch_read(session: AsyncSession) -> bool:
+    from nexus.agents.paper_context import can_reuse_batch_registrations
+    from nexus.paper.history_seal import terminal_proof_read_session
+
+    return terminal_proof_read_session.get() is session and can_reuse_batch_registrations(session)
+
+
+async def _prefetch_documents(
+    session: AsyncSession, rows: list[Row[tuple[DataSnapshot, ResearchEvidenceRef]]]
+) -> None:
+    # This is only a hint for a bounded database lookup. Never open a URI
+    # from unvalidated JSON. Every caller still checks canonical bytes, the
+    # outer-joined evidence row, sources, availability and alias bindings.
+    if not rows or len(rows) > 256 or not _batch_read(session):
+        return
+    from nexus.research.artifact_read_scope import prefetch_registrations
+
+    digests = set()
+    for snapshot, _ in rows:
+        if isinstance(snapshot.revision, str) and re.fullmatch("[0-9a-f]{64}", snapshot.revision):
+            digests.add(snapshot.revision)
+        if len(digests) > 256:
+            return
+        if not isinstance(snapshot.payload, dict):
+            continue
+        for field in ("source_artifacts", "identity_artifacts"):
+            items = snapshot.payload.get(field)
+            if not isinstance(items, list) or len(items) != 4:
+                continue
+            for item in items:
+                value = item.get("sha256") if isinstance(item, dict) else None
+                if isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value):
+                    digests.add(value)
+                    if len(digests) > 256:
+                        return
+    await prefetch_registrations(session, digests)
+
+
 class _OriginalChecks:
     """Share verified originals only within one identity read at one fixed cutoff."""
 
@@ -167,7 +206,13 @@ async def _verify_document(
         raise ValueError("RESEARCH_OBSERVATION_ORIGINAL_MISSING")
     content = document.canonical_bytes()
     digest = sha256(content).hexdigest()
-    canonical = await session.scalar(select(DataArtifact).where(DataArtifact.sha256 == digest))
+    from nexus.research.artifact_read_scope import read_artifact
+
+    canonical = (
+        await read_artifact(session, digest)
+        if _batch_read(session)
+        else await session.scalar(select(DataArtifact).where(DataArtifact.sha256 == digest))
+    )
     if (
         canonical is None
         or canonical.source != snapshot.source
@@ -299,6 +344,7 @@ async def _known_originals(
 ]:
     session, store, cutoff = checks.session, checks.store, checks.cutoff
     rows = list(await session.execute(_rows(instrument_id, CURRENT_SOURCE, cutoff)))
+    await _prefetch_documents(session, rows)
     if not rows:
         raise ValueError("RESEARCH_OBSERVATION_ORIGINAL_MISSING")
     verified = []
@@ -482,6 +528,7 @@ async def read_observation_identity_bindings(
         originals, alias = await _known_originals(checks, instrument_id)
         original_docs = {ref.id: doc for _, ref, doc in originals}
         rows = list(await session.execute(_rows(instrument_id, SOURCE, cutoff)))
+        await _prefetch_documents(session, rows)
         verified = {}
         for snapshot, evidence in rows:
             document = ResearchObservationIdentityBinding.model_validate(snapshot.payload)

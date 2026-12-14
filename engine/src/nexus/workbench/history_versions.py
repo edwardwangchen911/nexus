@@ -108,8 +108,9 @@ def _versions_query(tables: list[str]) -> str:
     # independent full scan budget, and never compare a truncated witness.
     return f"""
         SELECT relation, count(*) AS total,
-               sha256(convert_to(string_agg(pos::text||'/'||tx::text,',' ORDER BY pos),
-                                 'UTF8')) AS digest,
+               -- Fixed-width binary tid + xid, in physical order, for every visible row.
+               sha256(string_agg(pg_catalog.tidsend(pos) || pg_catalog.xidsend(tx),
+                                 ''::bytea ORDER BY pos)) AS digest,
                min(next_read) AS next_read, min(next_clock) AS next_clock
         FROM ({" UNION ALL ".join(map(_stamp, tables))}
               LIMIT {_MAX_ROWS + 1}) AS visible
