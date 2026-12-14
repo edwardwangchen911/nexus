@@ -767,3 +767,258 @@ def test_invalid_config_fails_before_launchctl_or_engine(tmp_path, invalid):
     assert _invoke(root, environment, "start", *extra).returncode == 1
     assert _calls(root) == []
     assert not (root / ".secrets").exists()
+
+
+@pytest.fixture
+def stop_controller(monkeypatch):
+    """Run only isolated adapters. Never delegate to ps, sysctl, launchctl or the engine."""
+    import importlib.util
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    spec = importlib.util.spec_from_file_location("nexus_stop_test", SOURCE)
+    service = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, service)
+    spec.loader.exec_module(service)
+    service.held = False
+    service.actions = []
+    service._emit = Mock()
+
+    @contextmanager
+    def lock():
+        assert not service.held
+        service.held = True
+        try:
+            yield
+        finally:
+            service.held = False
+
+    def run(argv, **kwargs):
+        assert service.held
+        service.actions.append(tuple(argv[1:-1]))
+        return SimpleNamespace(returncode=0)
+
+    service._service_control_lock = lock
+    service._validate_config = lambda root, env, project: (root, env)
+    service.shutil = SimpleNamespace(which=lambda _: "fake-launchctl")
+    service.subprocess = SimpleNamespace(run=run, DEVNULL=None)
+    service.time = SimpleNamespace(sleep=Mock())
+    return service
+
+
+def _stop_args(root):
+    return [
+        "stop",
+        "--repo-root",
+        str(root),
+        "--env-file",
+        str(root / "fixture"),
+        "--project-name",
+        "nexus-fosun-live",
+    ]
+
+
+@pytest.mark.parametrize("last,expected", [(0, 0), (None, 1), (75, 1)])
+def test_stop_checks_last_wait_once_without_increasing_budget(
+    stop_controller, tmp_path, last, expected
+):
+    service = stop_controller
+
+    def inspect(*args, **kwargs):
+        waits = service.time.sleep.call_count
+        if not waits:
+            return "running", None
+        return "inactive", last if waits == 50 else None
+
+    service._launchctl_inspection = inspect
+    assert service.main(_stop_args(tmp_path)) == expected
+    assert service.time.sleep.call_count == 50
+    assert all(call.args == (0.2,) for call in service.time.sleep.call_args_list)
+    assert service.actions == [("kill", "SIGINT")] + ([("bootout",)] if last == 0 else [])
+
+
+@pytest.fixture
+def late_stop(stop_controller, tmp_path):
+    from uuid import uuid4
+
+    service = stop_controller
+    recovery = service._recovery_module()
+    service._recovery_module = lambda: recovery
+    service._checkout_revision = lambda _: "a" * 40
+    recovery.process = lambda _: None
+    recovery.disable = lambda *_: pytest.fail("the original stop already disabled recovery")
+    boot = str(uuid4())
+    recovery.boot_id = lambda: boot
+    active = {
+        "id": str(uuid4()),
+        "generation": str(uuid4()),
+        "at": 1,
+        "boot": boot,
+        "revision": "a" * 40,
+        "runtime_mode": "research_only",
+    }
+    root = tmp_path
+    config = root / "fixture"
+    config.write_bytes(b"")
+    recovery.path(root).parent.mkdir(parents=True)
+    state = {
+        **recovery.binding(service, root, config, "nexus-fosun-live"),
+        "instance": {"pid": 123, "started": "fixture-start"},
+        "checked_at": 2,
+        "failure_streak": 0,
+        "desired": "disabled",
+        "version": 1,
+        "generation": str(uuid4()),
+        "boot": boot,
+        "stopped_confirmed": False,
+        "active_attempt": active,
+        "attempts": [active],
+    }
+    recovery.write(root, state)
+    target = recovery.path(root).parent / f"recovery-activation-{active['id']}.json"
+    target.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "attempt_id": active["id"],
+                "generation": active["generation"],
+                "boot": boot,
+                "revision": active["revision"],
+                "pid": 123,
+                "process_started": "fixture-start",
+                "phase": "exited",
+                "reason": "stop_requested",
+            }
+        )
+    )
+    target.chmod(0o600)
+    service.command = _stop_args(root) + ["--finish-stop-attempt-id", active["id"]]
+    service.inspections = 0
+    service.observed = ("inactive", 0)
+    service.on_recheck = lambda: None
+
+    def inspect(*args, allow_legacy=False):
+        assert service.held and not allow_legacy
+        service.inspections += 1
+        if service.inspections == 2:
+            service.on_recheck()
+        return ("stopped", None) if service.actions else service.observed
+
+    service._launchctl_inspection = inspect
+    return service, recovery, root, target, state
+
+
+def test_late_stop_uses_original_exit_without_renewing_or_signalling(late_stop):
+    service, recovery, root, target, state = late_stop
+    before = target.read_bytes(), target.stat().st_mtime_ns
+    assert service.main(service.command) == 0
+    assert service.actions == [("bootout",)]
+    assert not service.time.sleep.called
+    saved = recovery.read(root)
+    assert recovery.stopped_monitor_proof(root, saved, "stopped", None)
+    assert saved == {**state, "stopped_confirmed": True, "stop_proof": saved["stop_proof"]}
+    assert (target.read_bytes(), target.stat().st_mtime_ns) == before
+    assert service.main(service.command) == 1
+    assert service.actions == [("bootout",)]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wrong_attempt",
+        "generation",
+        "different_boot",
+        "checkout",
+        "configuration",
+        "active",
+        "pending",
+        "reconciliation",
+        "unknown_exit",
+        "history",
+        "reused_pid",
+        "owner_changed",
+        "receipt_changed",
+        "receipt_pending",
+        "receipt_missing",
+        "wrong_reason",
+        "wrong_phase",
+        "wrong_pid",
+        "wrong_start",
+        "wrong_revision",
+        "running",
+        "absent",
+        "missing_code",
+        "nonzero",
+        "uncertain",
+        "acknowledge",
+        "start",
+    ],
+)
+def test_late_stop_requires_the_same_clean_exit_twice(late_stop, case):
+    from uuid import uuid4
+
+    service, recovery, root, target, state = late_stop
+    if case == "wrong_attempt":
+        service.command[-1] = str(uuid4())
+    elif case == "generation":
+        state["generation"] = state["active_attempt"]["generation"]
+    elif case == "different_boot":
+        recovery.boot_id = lambda: str(uuid4())
+    elif case == "checkout":
+        service._checkout_revision = lambda _: "b" * 40
+    elif case == "configuration":
+        (root / "fixture").write_text("changed")
+    elif case == "active":
+        state["desired"] = "enabled"
+    elif case == "pending":
+        state["attempt"] = state["active_attempt"]
+    elif case == "reconciliation":
+        state["exit_reconciliation"] = {}
+    elif case == "unknown_exit":
+        state["unconfirmed_exit"] = {}
+    elif case == "history":
+        state["attempts"].append({**state["active_attempt"], "id": str(uuid4())})
+    elif case == "reused_pid":
+        recovery.process = lambda _: {"pid": 123, "started": "different"}
+    elif case == "owner_changed":
+        service.on_recheck = lambda: setattr(service, "observed", ("running", None))
+    elif case == "receipt_changed":
+
+        def replace():
+            duplicate = target.with_suffix(".duplicate")
+            duplicate.write_bytes(target.read_bytes())
+            duplicate.chmod(0o600)
+            duplicate.replace(target)
+
+        service.on_recheck = replace
+    elif case == "receipt_pending":
+        target.with_suffix(".write-pending").touch()
+    elif case == "receipt_missing":
+        target.unlink()
+    elif case.startswith("wrong_"):
+        key = {
+            "wrong_reason": "reason",
+            "wrong_phase": "phase",
+            "wrong_pid": "pid",
+            "wrong_start": "process_started",
+            "wrong_revision": "revision",
+        }[case]
+        target.write_text(json.dumps({**json.loads(target.read_text()), key: "other"}))
+    elif case == "acknowledge":
+        service.command.append("--acknowledge-unconfirmed")
+    elif case == "start":
+        service.command[0] = "start"
+    else:
+        service.observed = {
+            "running": ("running", None),
+            "absent": ("stopped", None),
+            "missing_code": ("inactive", None),
+            "nonzero": ("inactive", 1),
+            "uncertain": ("inactive", 75),
+        }[case]
+    recovery.write(root, state)
+    before = recovery.path(root).read_bytes()
+    assert service.main(service.command) != 0
+    assert service.actions == [] and not service.time.sleep.called
+    assert recovery.path(root).read_bytes() == before

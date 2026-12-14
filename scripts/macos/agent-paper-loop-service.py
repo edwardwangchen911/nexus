@@ -604,8 +604,80 @@ def _status(root: Path, env_file: Path, project: str) -> int:
     return 1 if "error_code" in result else 0
 
 
-def _stop(root: Path, env_file: Path, project: str, *, acknowledge: bool = False) -> int:
-    if _has_recovery(root):
+def _finish_requested_stop(
+    root: Path, env_file: Path, project: str, launchctl: str, attempt_id: str
+) -> None:
+    """Finish a late clean exit under the existing service lock, without a signal."""
+    service = sys.modules[__name__]
+    recovery = _recovery_module()
+    unconfirmed = "AGENT_PAPER_SERVICE_STOP_UNCONFIRMED"
+
+    def witness():
+        state = recovery.read(root)
+        if state is None:
+            raise ValueError(unconfirmed)
+        recovery.bound(service, root, env_file, project, state)
+        owner = state.get("instance")
+        active = state.get("active_attempt")
+        if (
+            project != "nexus-fosun-live"
+            or state["desired"] != "disabled"
+            or state.get("stopped_confirmed") is not False
+            or any(
+                state.get(key) is not None
+                for key in ("attempt", "rejected_start", "unconfirmed_exit", "exit_reconciliation")
+            )
+            or not isinstance(active, dict)
+            or active["id"] != attempt_id
+            or state["attempts"][-1:] != [active]
+            or active.get("runtime_mode") not in {"monitor_only", "research_only"}
+            or active["generation"] == state["generation"]
+            or active.get("revision") != state["revision"]
+            or active["boot"] != state["boot"]
+            or state["boot"] != recovery.boot_id()
+            or owner is None
+            or recovery.process(owner["pid"]) is not None
+        ):
+            raise ValueError(unconfirmed)
+        source = recovery.activation_receipt(root, state, active, include_file_identity=True)
+        if source is None:
+            raise ValueError(unconfirmed)
+        receipt, identity = source
+        if (
+            receipt.get("phase") != "exited"
+            or receipt.get("reason") != "stop_requested"
+            or type(receipt.get("pid")) is not int
+            or receipt["pid"] != owner["pid"]
+            or receipt.get("process_started") != owner["started"]
+        ):
+            raise ValueError(unconfirmed)
+        return state, receipt, identity
+
+    original = witness()
+    if _launchctl_inspection(launchctl, root, env_file, project) != ("inactive", 0):
+        raise ValueError(unconfirmed)
+    if witness() != original:
+        raise ValueError(unconfirmed)
+    # Use the ordinary stop writer only after both reads agree. Never rewrite
+    # the original activation receipt or rotate the disabled generation.
+    recovery.record_stop(service, root, observed_clean_exit=True)
+    saved = recovery.read(root)
+    if saved is None or recovery.clean_monitor_stop(root, saved) is None:
+        raise ValueError(unconfirmed)
+    if _launchctl_inspection(launchctl, root, env_file, project) != ("inactive", 0):
+        raise ValueError(unconfirmed)
+
+
+def _stop(
+    root: Path,
+    env_file: Path,
+    project: str,
+    *,
+    acknowledge: bool = False,
+    finish_attempt_id: str | None = None,
+) -> int:
+    finishing = finish_attempt_id is not None
+    if not finishing and _has_recovery(root):
         _recovery_module().disable(root)
     launchctl = shutil.which("launchctl")
     if launchctl is None:
@@ -614,10 +686,13 @@ def _stop(root: Path, env_file: Path, project: str, *, acknowledge: bool = False
     domain_label = f"gui/{os.getuid()}/{LABEL}"
     try:
         state, last_exit_code = _launchctl_inspection(
-            launchctl, root, env_file, project, allow_legacy=not acknowledge
+            launchctl, root, env_file, project, allow_legacy=not (acknowledge or finishing)
         )
     except RuntimeError as error:
         _emit({"error_code": str(error)})
+        return 1
+    if finishing and (acknowledge or (state, last_exit_code) != ("inactive", 0)):
+        _emit({"error_code": "AGENT_PAPER_SERVICE_STOP_UNCONFIRMED"})
         return 1
     if acknowledge and (state != "inactive" or last_exit_code == 0):
         _emit({"error_code": "AGENT_PAPER_SERVICE_ACKNOWLEDGEMENT_INVALID"})
@@ -636,6 +711,8 @@ def _stop(root: Path, env_file: Path, project: str, *, acknowledge: bool = False
             _emit({"error_code": "AGENT_PAPER_SERVICE_STOP_FAILED"})
             return 1
         for _ in range(50):
+            # Inspect after every wait, including the last 200 ms of the same budget.
+            time.sleep(0.2)
             try:
                 state, last_exit_code = _launchctl_inspection(
                     launchctl, root, env_file, project, allow_legacy=True
@@ -650,12 +727,11 @@ def _stop(root: Path, env_file: Path, project: str, *, acknowledge: bool = False
                 return 1
             if state != "running" and not (state == "inactive" and last_exit_code is None):
                 break
-            time.sleep(0.2)
         if state == "running" or last_exit_code == 75:
             _emit({"error_code": "AGENT_PAPER_SERVICE_STOP_UNCONFIRMED"})
             return 1
     reconciled = False
-    if not acknowledge and _has_recovery(root):
+    if not finishing and not acknowledge and _has_recovery(root):
         recovery = _recovery_module()
         managed = recovery.read(root)
         if managed.get("exit_reconciliation") is not None and (
@@ -673,7 +749,9 @@ def _stop(root: Path, env_file: Path, project: str, *, acknowledge: bool = False
     ):
         _emit({"error_code": "AGENT_PAPER_SERVICE_STOP_UNCONFIRMED"})
         return 1
-    if not acknowledge and not reconciled and _has_recovery(root):
+    if finish_attempt_id is not None:
+        _finish_requested_stop(root, env_file, project, launchctl, finish_attempt_id)
+    elif not acknowledge and not reconciled and _has_recovery(root):
         _recovery_module().record_stop(
             sys.modules[__name__],
             root,
@@ -689,6 +767,9 @@ def _stop(root: Path, env_file: Path, project: str, *, acknowledge: bool = False
         if removed.returncode != 0:
             _emit({"error_code": "AGENT_PAPER_SERVICE_STOP_FAILED"})
             return 1
+    if finishing and _launchctl_inspection(launchctl, root, env_file, project) != ("stopped", None):
+        _emit({"error_code": "AGENT_PAPER_SERVICE_STOP_UNCONFIRMED"})
+        return 1
     if reconciled:
         _reconciliation_module().confirm_retirement(
             sys.modules[__name__], _recovery_module(), root, env_file, project
@@ -719,6 +800,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--env-file", type=Path, required=True)
     parser.add_argument("--project-name", required=True)
     parser.add_argument("--acknowledge-unconfirmed", action="store_true")
+    parser.add_argument("--finish-stop-attempt-id")
     parser.add_argument("--resume-research-only", action="store_true")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--target-model-config-id")
@@ -729,6 +811,10 @@ def main(argv: list[str] | None = None) -> int:
         (
             (args.check_only or args.target_model_config_id is not None)
             and args.action != "reconcile-exit"
+        )
+        or (
+            args.finish_stop_attempt_id is not None
+            and (args.action != "stop" or args.acknowledge_unconfirmed)
         )
         or (args.acknowledge_unconfirmed and args.action != "stop")
         or (args.resume_research_only and args.action != "start")
@@ -878,6 +964,7 @@ def main(argv: list[str] | None = None) -> int:
                 env_file,
                 args.project_name,
                 acknowledge=args.acknowledge_unconfirmed,
+                finish_attempt_id=args.finish_stop_attempt_id,
             )
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
         code = str(error)

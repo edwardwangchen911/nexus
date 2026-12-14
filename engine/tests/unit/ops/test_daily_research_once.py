@@ -1,7 +1,7 @@
 """Explicit research commands never broaden a single native worker's scope."""
 
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 from uuid import UUID
 
 import pytest
@@ -20,9 +20,15 @@ from nexus.worker import run_agent_worker_once
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ids", [None, (), (UUID(int=1),)])
 async def test_agent_once_forwards_exact_optional_scope(monkeypatch, ids):
+    route = AsyncMock(return_value=None)
+    monkeypatch.setattr("nexus.agents.research_stages.routes.selected_route", route)
     worker = AsyncMock(return_value=False)
     monkeypatch.setattr("nexus.worker.run_job_worker_once", worker)
     assert not await run_agent_worker_once(EngineSettings.for_test(), job_ids=ids)
+    if ids:
+        route.assert_awaited_once_with(ANY, ids[0])
+    else:
+        route.assert_not_awaited()
     assert worker.await_count == 1
     assert worker.call_args.kwargs["job_ids"] == ids
     assert worker.call_args.kwargs["claim_registered_only"] is True
@@ -30,6 +36,8 @@ async def test_agent_once_forwards_exact_optional_scope(monkeypatch, ids):
 
 @pytest.mark.asyncio
 async def test_agent_once_forwards_guard_to_actual_claim_transaction(monkeypatch):
+    route = AsyncMock(return_value=None)
+    monkeypatch.setattr("nexus.agents.research_stages.routes.selected_route", route)
     worker = AsyncMock(return_value=False)
     guard = AsyncMock()
     monkeypatch.setattr("nexus.worker.run_job_worker_once", worker)
@@ -38,6 +46,7 @@ async def test_agent_once_forwards_guard_to_actual_claim_transaction(monkeypatch
         job_ids=(UUID(int=1),),
         preclaim_guard=guard,
     )
+    route.assert_awaited_once_with(ANY, UUID(int=1))
     assert worker.call_args.kwargs["preclaim_guard"] is guard
 
 

@@ -869,7 +869,9 @@ def test_broker_identity_gap_receipt_is_private_minimal_and_immutable(tmp_path) 
 
 def test_broker_identity_gap_rejects_unprotected_parent(tmp_path) -> None:
     parent = tmp_path / "unsafe"
-    parent.mkdir(mode=0o755)
+    parent.mkdir()
+    # A private process umask must not turn this rejection case into a safe directory.
+    parent.chmod(0o755)
     page = GatewayResponsePage(
         items=(),
         source_request_id="synthetic",
@@ -980,7 +982,8 @@ def test_broker_identity_gap_rejects_unsafe_secret_ancestor(tmp_path, symlink):
         outside.mkdir(mode=0o700)
         ancestor.symlink_to(outside, target_is_directory=True)
     else:
-        ancestor.mkdir(mode=0o755)
+        ancestor.mkdir()
+        ancestor.chmod(0o755)
     parent = ancestor / "nexus-fosun-local"
     parent.mkdir(mode=0o700)
     page = GatewayResponsePage(
