@@ -13,6 +13,9 @@ from nexus.workbench.research_summary import _project, _validated_intent
 from sqlalchemy import select, text
 
 from engine.tests.integration.test_observation_readback_pg import V11, digest, seed_observation
+from engine.tests.integration.test_research_request_pg import (
+    research_snapshot_uses_database_clock as research_snapshot_uses_database_clock,
+)
 
 
 @pytest.mark.parametrize(
