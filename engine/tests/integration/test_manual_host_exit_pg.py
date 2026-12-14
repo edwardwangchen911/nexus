@@ -469,3 +469,70 @@ async def test_exit_then_waiting_heartbeat_is_rejected(migrated_database_url):
                 await task
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["read", "snapshot", "retired", "stale", "general", "writable"])
+async def test_stopped_host_inspection_cannot_take_a_live_heartbeat_lock(
+    migrated_database_url, monkeypatch, mode
+):
+    from datetime import timedelta
+    from uuid import uuid4
+
+    from nexus.paper import manual_request
+    from nexus.paper.manual_host_exit import record_host_exit
+    from nexus.paper.target_service import try_lock_portfolio_account
+
+    async def reached_history(*args, **kwargs):
+        raise ValueError("REACHED_HISTORY")
+
+    monkeypatch.setattr(manual_request, "_require_account_state", reached_history)
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    account = uuid4()
+    blocked = mode in {"read", "snapshot"}
+    try:
+        if mode in {"general", "stale"}:
+            async with factory.begin() as seed:
+                seen = await seed.scalar(select(func.clock_timestamp()))
+                if mode == "stale":
+                    seen -= timedelta(seconds=31)
+                await upsert_worker_heartbeat(
+                    seed,
+                    queue=QueueName.GENERAL if mode == "general" else QueueName.AGENT_PAPER,
+                    worker_id="fixture",
+                    process_version="fixture",
+                    migration_head=CURRENT_MIGRATION_HEAD,
+                    started_at=seen,
+                    seen_at=seen,
+                )
+        else:
+            host = await seed_host(factory)
+            if mode == "retired":
+                async with factory.begin() as exit_session:
+                    await record_host_exit(
+                        exit_session,
+                        worker_id=host.worker_id,
+                        started_at=host.started_at,
+                        process_version=host.process_version,
+                    )
+        async with factory.begin() as session:
+            if mode == "read":
+                await session.execute(text("SET TRANSACTION READ ONLY"))
+            elif mode != "writable":
+                await session.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                )
+            now = await session.scalar(select(func.clock_timestamp()))
+            expected = "AGENT_PAPER_RECOVERY_HOST_PRESENT" if blocked else "REACHED_HISTORY"
+            with pytest.raises(ValueError, match=expected):
+                await manual_request.inspect_recovery_terminal_holds(
+                    session,
+                    account_id=account,
+                    now=now + timedelta(days=1),
+                    read_only=mode != "writable",
+                )
+            # A second transaction needs this same advisory lock for a heartbeat.
+            async with factory.begin() as heartbeat:
+                assert await try_lock_portfolio_account(heartbeat, account) is blocked
+    finally:
+        await factory.kw["bind"].dispose()
