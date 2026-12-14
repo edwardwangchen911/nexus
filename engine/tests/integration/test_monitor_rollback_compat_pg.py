@@ -136,6 +136,7 @@ async def test_older_image_writes_daily_proof_and_serves_authenticated_reads(
         monkeypatch,
         tmp_path / "partial",
         before_reconcile=before_reconcile,
+        with_price_plan=True,
     )
     try:
         assert saved["report"]["status"] == "passed"
