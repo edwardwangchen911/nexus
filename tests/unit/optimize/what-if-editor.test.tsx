@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { WhatIfEditor } from "../../../app/components/what-if-editor";
@@ -69,7 +69,10 @@ describe("what-if analysis", () => {
   });
   it("submits Decimal strings for only the selected proposal universe", async () => {
     const group = proposalGroup();
-    const onEvaluate = vi.fn().mockResolvedValue(evaluation);
+    let finish!: () => void;
+    const onEvaluate = vi.fn().mockReturnValueOnce(new Promise((resolve) => {
+      finish = () => resolve(evaluation);
+    }));
     render(<WhatIfEditor group={group} proposalId={proposalIds.minimum_change} onEvaluate={onEvaluate} />);
 
     const weightInputs = screen.getAllByRole("textbox", { name: /目标权重/ });
@@ -77,7 +80,8 @@ describe("what-if analysis", () => {
     fireEvent.change(weightInputs[0], { target: { value: "0.1400" } });
     fireEvent.click(screen.getByRole("button", { name: "评估情景" }));
 
-    await waitFor(() => expect(onEvaluate).toHaveBeenCalledTimes(1));
+    expect(onEvaluate).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("情景试算结果")).not.toBeInTheDocument();
     expect(onEvaluate.mock.calls[0][0]).toEqual({
       proposal_group_id: group.proposal_group_id,
       proposal_id: proposalIds.minimum_change,
@@ -88,7 +92,8 @@ describe("what-if analysis", () => {
       ],
     });
     expect(screen.getByText(/试算不会保存修改或生成订单/)).toBeVisible();
-    expect(screen.getByText(/VOLATILITY_REQUIRES_PRICE_HISTORY/)).toBeVisible();
+    finish();
+    expect(await screen.findByText(/VOLATILITY_REQUIRES_PRICE_HISTORY/)).toBeVisible();
     fireEvent.click(screen.getByText("本次试算权重（0–1）"));
     expect(screen.getByText("0.1400")).toBeVisible();
     expect(screen.queryByText(/下单|交易/)).not.toBeInTheDocument();

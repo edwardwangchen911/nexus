@@ -281,6 +281,9 @@ async def verify_controlled_browser(
     server = uvicorn.Server(
         uvicorn.Config(
             readback,
+            # A cold page load can straddle the fixture's HTTP/1.1 idle timeout.
+            # Close explicitly so concurrent reads cannot inherit an expiring socket.
+            headers=[("Connection", "close")],
             log_config=None,
             access_log=False,
         )

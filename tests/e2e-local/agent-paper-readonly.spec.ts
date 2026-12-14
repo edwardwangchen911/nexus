@@ -74,9 +74,16 @@ test("one persisted portfolio cycle agrees across four read-only pages", async (
     else await route.abort();
   });
 
-  await page.goto("/workspace");
+  const [overview] = await Promise.all([
+    page.waitForResponse((response) =>
+      response.request().method() === "GET" && new URL(response.url()).pathname === "/api/v1/workbench/overview"),
+    page.goto("/workspace"),
+  ]);
+  expect(overview.status(), "initial workbench overview").toBe(200);
   await expect(page.getByRole("heading", { name: "交易工作台" })).toBeVisible();
-  await page.getByText("查看版本与迁移证据", { exact: true }).press("Enter");
+  const readiness = page.getByRole("region", { name: "运行就绪与阻断" });
+  await expect(readiness).toBeVisible();
+  await readiness.getByText("查看版本与迁移证据", { exact: true }).press("Enter");
   await expect(page.getByText("代码提交、迁移与心跳报告匹配", { exact: true })).toBeVisible();
 
   await page.goto("/decisions");
