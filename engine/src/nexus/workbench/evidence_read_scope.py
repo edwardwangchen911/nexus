@@ -183,7 +183,7 @@ def evidence_read_scope(
             session.info.pop("sec_exhibit_store", None)
 
 
-def _manifest_reader(session: AsyncSession) -> _ReadStore | None:
+def _current_reader(session: AsyncSession) -> _ReadStore | None:
     # An independently bounded nested wrapper reads through the same outer
     # store. Its overflow or failed read invalidates the entire inventory.
     outer = session.info.get(_DEFAULT_READER)
@@ -201,7 +201,12 @@ def _manifest_reader(session: AsyncSession) -> _ReadStore | None:
     ):
         outer.complete = False
         return None
-    return current if not outer.pending else None
+    return current
+
+
+def _manifest_reader(session: AsyncSession) -> _ReadStore | None:
+    current = _current_reader(session)
+    return current if current is not None and not current.outer.pending else None
 
 
 def _supported(reader: _ReadStore, identity: _Identity) -> bool:
@@ -270,27 +275,42 @@ async def verify_evidence_manifest(session: AsyncSession, manifest: ObjectManife
             return False
         seen.add(entry.identity)
     async with reader.outer.verification:
-        for start in range(0, len(manifest), _BATCH):
-            if _manifest_reader(session) is not reader:
-                return False
-            batch = manifest[start : start + _BATCH]
-            results = await asyncio.gather(
-                *(_matches(reader, entry) for entry in batch),
-                return_exceptions=True,
-            )
-            if any(isinstance(result, asyncio.CancelledError) for result in results):
-                raise asyncio.CancelledError
-            # A different mode can still use its ordinary reader. Keep only
-            # failed probe identities, never exceptions, through this request.
-            failed = {
-                entry.identity
-                for entry, result in zip(batch, results, strict=True)
-                if isinstance(result, BaseException)
-            }
-            if failed:
-                reader.outer.failed_probes.update(failed)
-                reader.outer.complete = False
-                raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED") from None
-            if not all(results):
-                return False
-        return _manifest_reader(session) is reader
+        if _manifest_reader(session) is not reader:
+            return False
+        # Keep at most four storage reads in flight. A large original must
+        # not stall the other slots. Never hand a database query to a worker.
+        remaining = iter(manifest)
+        failed = False
+        stopped = False
+
+        async def verify_next() -> None:
+            nonlocal stopped, failed
+            while not stopped:
+                if _current_reader(session) is not reader:
+                    stopped = True
+                    return
+                entry = next(remaining, None)
+                if entry is None:
+                    return
+                try:
+                    if not await _matches(reader, entry):
+                        stopped = True
+                except (Exception, asyncio.CancelledError) as error:
+                    # Publish each failure before a sibling or caller can cancel us.
+                    # No retry of this version in another mode of the same request.
+                    reader.outer.failed_probes.add(entry.identity)
+                    reader.outer.complete = False
+                    stopped = failed = True
+                    if isinstance(error, asyncio.CancelledError):
+                        raise
+
+        results = await asyncio.gather(
+            *(verify_next() for _ in range(min(len(manifest), _BATCH))),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        if failed:
+            raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED") from None
+        return not stopped and _manifest_reader(session) is reader

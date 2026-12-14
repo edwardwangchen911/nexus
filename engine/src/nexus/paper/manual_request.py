@@ -189,13 +189,20 @@ def manual_request_hash(
 
 
 async def read_manual_request(session: AsyncSession, row: ManualPaperRequest) -> ManualRequestView:
+    from nexus.workbench.manual_rows import current_manual_rows
+
+    prepared = current_manual_rows(session, row)
     events = (
-        await session.scalars(
-            select(ManualPaperRequestEvent)
-            .where(ManualPaperRequestEvent.request_id == row.id)
-            .order_by(ManualPaperRequestEvent.sequence)
-        )
-    ).all()
+        prepared.events
+        if prepared is not None
+        else (
+            await session.scalars(
+                select(ManualPaperRequestEvent)
+                .where(ManualPaperRequestEvent.request_id == row.id)
+                .order_by(ManualPaperRequestEvent.sequence)
+            )
+        ).all()
+    )
     if row.contract_version in {4, 5, 6, OFF_SESSION_VERSION}:
         binding_for(row)
     from nexus.paper.independent_history_scope import binding as history_binding
@@ -411,7 +418,9 @@ async def require_manual_account_state_available(
 
 
 @contextmanager
-def account_history_evidence_scope(session: AsyncSession) -> Iterator[None]:
+def account_history_evidence_scope(
+    session: AsyncSession, *, registration_limit: int = 256
+) -> Iterator[None]:
     """Share immutable evidence inputs for one check; retain no admission result."""
     from nexus.agents.research_stages.catalog import stage_catalog_scope
     from nexus.backtest.universe import universe_definition_parse_scope
@@ -428,7 +437,7 @@ def account_history_evidence_scope(session: AsyncSession) -> Iterator[None]:
         identity_parse_scope(reuse_active=True),
         identity_source_parse_scope(),
         durable_sec_row_parse_scope(),
-        artifact_read_scope(session),
+        artifact_read_scope(session, max_entries=registration_limit),
         evidence_read_scope(session),
         universe_definition_parse_scope(),
     ):

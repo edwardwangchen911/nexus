@@ -372,7 +372,8 @@ async def _inputs_with_original_reuse(
         # A fresh wrapper changes the verified store identity and disables the
         # surrounding snapshot's batched reads, even when its bytes are identical.
         evidence_read_scope(session, reuse_active=reuse),
-        artifact_read_scope(session, reuse_active=reuse),
+        # Inherit the workbench registration budget only for its frozen read.
+        artifact_read_scope(session, max_entries=512 if reuse else 256, reuse_active=reuse),
     ):
         return await _inputs(
             session,
