@@ -38,6 +38,9 @@ SOURCE = "sec_durable_disclosure_index"
 SCHEMA: Literal["sec_durable_index_v1"] = "sec_durable_index_v1"
 DIRECTORY_URL = "https://www.sec.gov/files/company_tickers_exchange.json"
 
+_MAX_CAPTURE_BYTES = 512 * 1024
+_MAX_CAPTURE_COUNT = 24
+
 SecIndexPhase = Literal[
     "client_open",
     "source_identity",
@@ -189,8 +192,30 @@ def _capture_syntax(session: AsyncSession, row: DataSnapshot) -> DurableIndexCap
             if sha256(body).hexdigest() != row.revision:
                 raise ValueError("SEC_INDEX_CAPTURE_INVALID")
             return parsed
-    capture = DurableIndexCapture.model_validate(row.payload)
-    canonical = capture.canonical()
+    capture = None
+    # A new receipt can attest the very same submissions body. The digest
+    # is only a lookup hint. The complete canonical candidate (including the
+    # metadata) must reproduce these exact bytes, or validate the row afresh.
+    if (
+        scope is not None
+        and body is not None
+        and len(body) <= _MAX_CAPTURE_BYTES
+        and len(scope.captures) < _MAX_CAPTURE_COUNT
+    ):
+        for other in scope.captures.values():
+            if other.raw_content_hash != row.payload.get("raw_content_hash"):
+                continue
+            candidate = DurableIndexCapture.model_validate(
+                {**row.payload, "metadata_entries": other.metadata_entries}
+            )
+            if body == candidate.canonical() and scope.usable():
+                capture = candidate
+            break
+    if capture is None or body is None:
+        capture = DurableIndexCapture.model_validate(row.payload)
+        canonical = capture.canonical()
+    else:
+        canonical = body
     if sha256(canonical).hexdigest() != row.revision:
         raise ValueError("SEC_INDEX_CAPTURE_INVALID")
     # Frozen models, tuples and scalar values throughout. Never retain any
@@ -198,8 +223,8 @@ def _capture_syntax(session: AsyncSession, row: DataSnapshot) -> DurableIndexCap
     if (
         scope is not None
         and body == canonical
-        and len(canonical) <= 512 * 1024
-        and len(scope.captures) < 24
+        and len(canonical) <= _MAX_CAPTURE_BYTES
+        and len(scope.captures) < _MAX_CAPTURE_COUNT
         and scope.usable()
     ):
         scope.captures[canonical] = capture
