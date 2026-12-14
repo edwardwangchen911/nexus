@@ -8,7 +8,7 @@ from datetime import timedelta
 from uuid import UUID
 
 import pytest
-from helpers.mixed_stage import install_mixed_responses
+from helpers.mixed_stage import install_mixed_responses, use_prepared_stage_fixture
 from integration import test_monitor_daily_v2_native_pg as native_fixture
 from integration.test_daily_v2_frozen_context_pg import (
     CALENDAR_ID,
@@ -256,7 +256,7 @@ async def close_daily_cycle(factory, settings, captured, pointer, result, now, m
         assert (await session.get(AgentPaperCycleRecord, result.cycle_id)).execution_locked is True
 
 
-async def partial_daily(url, monkeypatch, root, *, before_reconcile=None):
+async def partial_daily(url, monkeypatch, root, *, before_reconcile=None, with_price_plan=False):
     saved = []
     prepare = native_fixture.ready_host_batch
 
@@ -276,7 +276,7 @@ async def partial_daily(url, monkeypatch, root, *, before_reconcile=None):
         old_hash,
         now,
         result,
-        _,
+        native,
     ) = await native_fixture.unresolved_then_daily(url, monkeypatch, root)
     captured = saved[0][2]
     async with factory() as session:
@@ -297,8 +297,12 @@ async def partial_daily(url, monkeypatch, root, *, before_reconcile=None):
             )
         )
 
-    def daily_response(body, wire):
-        if wire["stage"] == "synthesis":
+    async def daily_response(body, wire):
+        if with_price_plan:
+            # The rollback writer must actually install a successor price plan.
+            # The default synthetic response deliberately has no monitor proposal.
+            await use_prepared_stage_fixture(body, wire, native)
+        elif wire["stage"] == "synthesis":
             assessment = body["synthesis_assessment"]
             assessment.update(review_conclusion="sufficient", uncertainties=[])
             for review in assessment["reviews"]:

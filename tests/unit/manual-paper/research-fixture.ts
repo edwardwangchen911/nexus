@@ -1,3 +1,10 @@
+export function researchPreview(asOf: string) {
+  return {
+    model: "example", symbols: ["AAA", "BBB", "CCC"], research_max_usd: "6.30", with_synthesis_max_usd: "8.40",
+    daily_limit_usd: "13", ledger_remaining_usd: null, budget_day: asOf.slice(0, 10),
+  };
+}
+
 export const researchReceipt = {
   request_id: "0198f7a0-1111-7777-8111-111111111111",
   mode: "research_only",

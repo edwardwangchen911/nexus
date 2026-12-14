@@ -20,6 +20,7 @@ async function reloadWithReceipt(page: Page, key: string) {
 
 test("controlled Workspace starts one manual request through the real BFF", async ({ page, request }) => {
   test.skip(process.env.NEXUS_CONTROLLED_MANUAL_SUBMIT !== "1", "isolated manual submission phase required");
+  await page.clock.setFixedTime(new Date(process.env.NEXUS_CONTROLLED_API_NOW!));
   await page.addInitScript(() => Object.defineProperty(crypto, "randomUUID", { value: () => "v10-entry-result" }));
   const manual = page.getByRole("region", { name: "开始研究与内部模拟" });
   const reads: string[] = [];
@@ -54,6 +55,7 @@ test("controlled Workspace starts one manual request through the real BFF", asyn
   expect(writes).toEqual([]);
   const response = page.waitForResponse((r) => r.url().endsWith("/api/v1/paper/manual-requests") && r.request().method() === "POST");
   await manual.getByRole("button", { name: "研究并内部模拟", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("使用 Codex SDK 套餐额度");
   await page.getByRole("button", { name: "确认提交研究" }).click();
   const posted = await response;
   expect(posted.status()).toBe(200);
@@ -181,6 +183,7 @@ test("controlled multi-candidate two-fill cycle is readable through BFF and four
     } catch { fact.code = "READBACK_BODY_UNAVAILABLE"; }
   });
   const manualRequestId = process.env.NEXUS_CONTROLLED_MANUAL_REQUEST_ID;
+  if (manualRequestId) await page.clock.setFixedTime(new Date(process.env.NEXUS_CONTROLLED_API_NOW!));
   await page.goto("/workspace");
   await expect(page.getByRole("heading", { name: "交易工作台" })).toBeVisible();
   if (manualRequestId) {

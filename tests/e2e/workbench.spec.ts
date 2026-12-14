@@ -4,6 +4,7 @@ import type { components } from "../../app/lib/generated/schema";
 import { agentPaperCycle, cancellableOrder, meta, paperPortfolio } from "../unit/paper/fixtures";
 import { assertReleaseAccessibility } from "./helpers/accessibility";
 import { managementSummary } from "../unit/paper/management-fixtures";
+import { researchPreview } from "../unit/manual-paper/research-fixture";
 
 test("workbench portfolio management is only a summary", async ({ page }) => {
   await installFixtures(page, readyWorkbench(), []);
@@ -17,7 +18,7 @@ test("workbench portfolio management is only a summary", async ({ page }) => {
 
 type WorkbenchPayload = components["schemas"]["WorkbenchEnvelope"];
 
-const readyWorkbench = (): WorkbenchPayload => ({
+const readyWorkbench = (asOf = new Date().toISOString()): WorkbenchPayload => ({
   data: {
     mode: "internal_paper",
     execution_locked: true,
@@ -42,6 +43,7 @@ const readyWorkbench = (): WorkbenchPayload => ({
     readiness: { stage: "completed", blocker: "none", reason_code: "NO_ORDER_REQUIRED", previous_cycle_id: null, changes: [] },
     compatibility: { status: "compatible", release_status: "matching", expected_process_version: "agent-paper-loop-v1", expected_release_revision: "a".repeat(40), expected_migration_head: "0064_prompt_release_channel", reported_process_version: "agent-paper-loop-v1+a" + "a".repeat(39), reported_release_revision: "a".repeat(40), reported_migration_head: "0064_prompt_release_channel", database_migration_heads: ["0064_prompt_release_channel"] },
     attention: [],
+    research_preview: researchPreview(asOf),
     activity: {
       read_at: "2026-08-26T20:00:00Z", read_status: "complete",
       scopes: (["research_and_paper", "research_only", "research_and_monitor"] as const).map(mode => ({
@@ -54,7 +56,7 @@ const readyWorkbench = (): WorkbenchPayload => ({
       })),
     },
   },
-  meta: { ...meta(), schema_version: "1" as const },
+  meta: { ...meta(), as_of: asOf, schema_version: "1" as const },
 });
 
 for (const viewport of [{ name: "desktop", width: 1440, height: 1000 }, { name: "mobile", width: 390, height: 844 }]) {
@@ -207,7 +209,7 @@ async function installFixtures(page: Page, payload: WorkbenchPayload, methods: s
     }),
   }));
   await page.route("**/api/v1/workbench/overview", route =>
-    route.fulfill({ json: { ...payload, data: { ...payload.data, activity: null } } }));
+    route.fulfill({ json: { ...payload, data: { ...payload.data, activity: null, research_preview: null } } }));
   await page.route("**/api/v1/workbench", route => route.fulfill({ json: payload }));
 }
 
@@ -241,14 +243,22 @@ test("daily single-study refusal is specific and never automatically resubmits",
   });
   await page.goto("/workspace");
   await verifyButton(page).click();
-  await page.getByRole("button", { name: "仅研究", exact: true }).click();
+  await page.getByRole("button", { name: "研究并持续监控", exact: true }).click();
   await page.getByRole("button", { name: "确认提交研究" }).click();
   const panel = page.getByRole("region", { name: "开始研究与内部模拟", exact: true });
   await expect(panel.getByText("当日单股研究额度已登记，不能再次申请；原请求费用与预算按原记录保留。", { exact: true })).toBeVisible();
   await expect(panel.getByText(/提交结果尚未确认|private material/)).toHaveCount(0);
   expect(methods).toEqual(["POST"]);
   await expect(panel.getByRole("button", { name: "仅研究", exact: true })).toBeDisabled();
+  await expect(panel.getByRole("button", { name: "研究并持续监控", exact: true })).toBeDisabled();
   await expect(panel.getByRole("button", { name: "开始新的请求", exact: true })).toBeVisible();
+  await expect(panel.getByRole("button", { name: "核对原请求" })).toHaveCount(0);
+  await page.reload();
+  await expect(verifyButton(page)).toBeVisible();
+  await expect(startButtons(page)).toHaveCount(0);
+  await verifyButton(page).click();
+  await expect(panel.getByRole("button", { name: "研究并持续监控", exact: true })).toBeEnabled();
+  expect(methods).toEqual(["POST"]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
@@ -256,18 +266,18 @@ test("manual start survives refresh as a readonly original-request lookup", asyn
   const reads: string[] = [];
   await installFixtures(page, readyWorkbench(), reads);
   const calls: { method: string; key: string | undefined }[] = [];
-  const receipt = { request_id: "0198f7a0-1111-7777-8111-111111111111", mode: "research_only", requested_at: "2026-10-09T14:00:00Z", status: "queued", code: "MANUAL_REQUEST_QUEUED", cycle_id: null, execution_locked: true };
+  const receipt = { request_id: "0198f7a0-1111-7777-8111-111111111111", mode: "research_and_monitor", research_contract: "independent_monitor_research_v1", requested_at: "2026-10-09T14:00:00Z", status: "queued", code: "MANUAL_REQUEST_QUEUED", cycle_id: null, execution_locked: true };
   await page.route("**/api/v1/paper/manual-requests", async (route) => {
     const request = route.request();
     calls.push({ method: request.method(), key: request.headers()["idempotency-key"] });
-    if (request.method() === "POST") expect(request.postDataJSON()).toEqual({ mode: "research_only" });
+    if (request.method() === "POST") expect(request.postDataJSON()).toEqual({ mode: "research_and_monitor" });
     await route.fulfill({ json: { data: receipt, meta: meta() } });
   });
   await page.goto("/workspace");
   await verifyButton(page).click();
-  await expect(page.getByRole("button", { name: "仅研究", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "研究并持续监控", exact: true })).toBeEnabled();
   expect(calls).toHaveLength(0);
-  await page.getByRole("button", { name: "仅研究", exact: true }).click();
+  await page.getByRole("button", { name: "研究并持续监控", exact: true }).click();
   await page.getByRole("button", { name: "确认提交研究" }).click();
   await expect(page.getByText("已登记，等待宿主处理", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "研究并内部模拟", exact: true })).toBeDisabled();
@@ -294,9 +304,9 @@ for (const viewport of [{ name: "desktop", width: 1440, height: 1000 }, { name: 
       calls.push({ method: request.method(), key: request.headers()["idempotency-key"] });
       if (request.method() === "GET") await route.fulfill({ json: { data: unknown, meta: meta() } });
       else {
-        expect(request.postDataJSON()).toEqual({ mode: "research_only" });
+        expect(request.postDataJSON()).toEqual({ mode: "research_and_monitor" });
         expect(request.headers()["idempotency-key"]).not.toBe("old-unknown");
-        await route.fulfill({ json: { data: { ...unknown, request_id: "0198f7a0-2222-7777-8111-111111111111", status: "queued", code: "MANUAL_REQUEST_QUEUED", preparation_disposition: null }, meta: meta() } });
+        await route.fulfill({ json: { data: { ...unknown, mode: "research_and_monitor", research_contract: "independent_monitor_research_v1", request_id: "0198f7a0-2222-7777-8111-111111111111", status: "queued", code: "MANUAL_REQUEST_QUEUED", preparation_disposition: null }, meta: meta() } });
       }
     });
     await page.goto("/workspace");
@@ -311,9 +321,9 @@ for (const viewport of [{ name: "desktop", width: 1440, height: 1000 }, { name: 
     expect(await page.evaluate(() => sessionStorage.getItem("nexus-manual-paper-attempt-v1"))).toBeNull();
     await expect(startButtons(page)).toHaveCount(0);
     await verifyButton(page).click();
-    await expect(panel.getByRole("button", { name: "仅研究", exact: true })).toBeEnabled();
+    await expect(panel.getByRole("button", { name: "研究并持续监控", exact: true })).toBeEnabled();
     expect(calls.every((call) => call.method === "GET")).toBe(true);
-    await panel.getByRole("button", { name: "仅研究", exact: true }).click();
+    await panel.getByRole("button", { name: "研究并持续监控", exact: true }).click();
     await page.getByRole("button", { name: "确认提交研究" }).click();
     await expect(panel.getByText("已登记，等待宿主处理", { exact: true })).toBeVisible();
     expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
@@ -608,7 +618,32 @@ test("overview, refocus, refresh and failures never request activity or submit",
   expect(writes).toEqual([]);
 });
 
-test("one explicit check enables the three entries until the next overview", async ({ page }) => {
+test("a missing fee preview blocks every mode until an explicit fresh check", async ({ page }) => {
+  const payload = readyWorkbench();
+  payload.data.research_preview = null;
+  const reads: string[] = [];
+  const manual: string[] = [];
+  await installFixtures(page, payload, reads);
+  await page.route("**/api/v1/paper/manual-requests", route => {
+    manual.push(route.request().method());
+    return route.abort();
+  });
+  await page.goto("/workspace");
+  await verifyButton(page).click();
+  await expect(page.getByText(/费用预览.*重新核验/)).toBeVisible();
+  await expect(startButtons(page)).toHaveCount(3);
+  for (const button of await startButtons(page).all()) await expect(button).toBeDisabled();
+  payload.data.research_preview = researchPreview(payload.meta.as_of);
+  await page.getByRole("button", { name: "重新核验活动与研究限制" }).click();
+  await page.getByRole("button", { name: "研究并内部模拟", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText("USD 8.40");
+  await expect(page.getByRole("dialog")).toContainText("待核对");
+  await page.getByRole("button", { name: "取消" }).click();
+  expect(reads).toEqual(["GET overview", "GET full", "GET full"]);
+  expect(manual).toEqual([]);
+});
+
+test("one explicit check enables only the two supported batch modes until the next overview", async ({ page }) => {
   const reads: string[] = [];
   const manual: string[] = [];
   await installFixtures(page, readyWorkbench(), reads);
@@ -621,7 +656,9 @@ test("one explicit check enables the three entries until the next overview", asy
   const scope = page.getByRole("region", { name: "独立研究与持续监控" });
   await expect(scope).toContainText("今日手动未登记");
   await expect(startButtons(page)).toHaveCount(3);
-  for (const button of await startButtons(page).all()) await expect(button).toBeEnabled();
+  await expect(page.getByRole("button", { name: "仅研究", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "研究并持续监控", exact: true })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "研究并内部模拟", exact: true })).toBeEnabled();
   await expect(page.getByText("实盘执行保持锁定。浏览和刷新不会开始新请求。", { exact: true })).toBeVisible();
   const decisionBox = await page.getByRole("region", { name: "最新决策" }).boundingBox();
   const manualStartBox = await page.getByRole("region", { name: "开始研究与内部模拟" }).boundingBox();

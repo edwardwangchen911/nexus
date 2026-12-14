@@ -171,6 +171,7 @@ MERGE_SELECTORS = (
     "engine/tests/integration/test_bark_sec_permits_pg.py",
     "engine/tests/integration/test_bark_standing_permits_pg.py",
     "engine/tests/integration/test_durable_sec_view_pg.py",
+    "engine/tests/integration/test_sec_day_coverage_pg.py",
     "engine/tests/integration/test_single_sol_budget_pg.py",
     "engine/tests/integration/test_monitor_filing_content_pg.py",
     "engine/tests/integration/test_monitor_content_collector_pg.py",

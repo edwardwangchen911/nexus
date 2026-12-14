@@ -1,7 +1,11 @@
--- One closed New York session. Use psql -X -v session_date=YYYY-MM-DD.
+-- One New York session. Add -v elapsed=true to assess only fully elapsed slots before close. Use psql -X -v session_date=YYYY-MM-DD.
 -- No identifiers, event data or balances. This tests saved facts only, never delivery.
 \set ON_ERROR_STOP on
 \set QUIET on
+\if :{?elapsed}
+\else
+\set elapsed false
+\endif
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL DateStyle = 'ISO, YMD';
@@ -13,7 +17,7 @@ SET LOCAL idle_in_transaction_session_timeout = '15s';
 WITH
 request AS (
     SELECT CASE WHEN :'session_date' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
-                THEN :'session_date'::date END AS day, interval '5 minutes' AS step
+                THEN :'session_date'::date END AS day, :'elapsed'::boolean AS elapsed, interval '5 minutes' AS step
 ),
 -- A later calendar cannot prove a past interval. Time bounds only bound the grid.
 cal AS MATERIALIZED (
@@ -42,11 +46,11 @@ slots AS (
         SELECT count(DISTINCT (opens,closes))=1
            AND bool_and(coalesce(saved<=t AND opens<=t AND t+step<=closes,false)) AS ok
         FROM cal WHERE published<=t
-    ) v WHERE b.end_at<=current_timestamp
+    ) v WHERE (elapsed OR b.end_at<=current_timestamp) AND t+step<=current_timestamp
 ),
 rules AS MATERIALIZED (
     SELECT r.* FROM sec_monitor_rules r CROSS JOIN bounds b
-    WHERE least(r.created_at,r.effective_at)<b.end_at AND b.end_at<=current_timestamp
+    WHERE least(r.created_at,r.effective_at)<b.end_at AND EXISTS (SELECT 1 FROM slots)
 ),
 states AS MATERIALIZED (
     SELECT s.* FROM sec_monitor_rule_states s JOIN rules r ON r.id=s.rule_id CROSS JOIN bounds b
@@ -86,7 +90,7 @@ validity AS (
     FROM history h JOIN rules r ON r.id=h.rule_id GROUP BY h.rule_id
 ),
 grid AS (
-    SELECT t,c.coverage,c.result,
+    SELECT t,c.coverage,c.result,c.reason,
        CASE WHEN NOT window_ok OR rp.seen IS NULL OR r.created_at<>r.effective_at
                       OR v.ok IS NOT TRUE THEN 'uncertain'
             WHEN until_at<=r.effective_at THEN 'inactive'
@@ -103,6 +107,15 @@ grid AS (
     LEFT JOIN checks c ON c.rule_id=r.id AND c.scheduled_at=t
     LEFT JOIN proof cp ON cp.kind='sec_discovery_checks' AND cp.id=c.id
 ),
+-- Merge only truly consecutive five-minute buckets, never bridge uncertainty.
+missing AS (
+    SELECT t,t-row_number() OVER (ORDER BY t)*interval '5 minutes' AS segment
+    FROM (SELECT DISTINCT t FROM grid WHERE grade='missing') m
+),
+runs AS (
+    SELECT min(t) AS start_at,max(t) AS last_at,count(*) AS length
+    FROM missing GROUP BY segment
+),
 summary AS (
     SELECT count(*) FILTER (WHERE grade='uncertain') AS uncertain_rule_slots,
            count(*) FILTER (WHERE grade='recorded') AS recorded_rule_slots,
@@ -110,15 +123,29 @@ summary AS (
            count(*) FILTER (WHERE grade='recorded' AND result='unknown') AS unknown_rule_slots,
            count(*) FILTER (WHERE grade='missing') AS missing_rule_slots,
            count(DISTINCT t) FILTER (WHERE grade='missing') AS missing_distinct_slots,
+           count(*) FILTER (WHERE grade='recorded' AND result='true') AS positive_rule_slots,
+           count(*) FILTER (WHERE grade='recorded'
+               AND reason='DURABLE_SEC_ACCEPTED_CUTOFF_UNPROVEN') AS cutoff_unproven_rule_slots,
+           max(t) FILTER (WHERE grade='recorded') AS last_recorded_utc,
            min(t) FILTER (WHERE grade='missing') AS first_missing_utc,
            max(t) FILTER (WHERE grade='missing') AS last_missing_utc
     FROM grid HAVING count(*)>0
 )
 SELECT CASE WHEN b.end_at IS NULL THEN 'session_unverified'
-            WHEN b.end_at>current_timestamp THEN 'session_not_closed'
+            WHEN b.end_at>current_timestamp AND NOT elapsed THEN 'session_not_closed'
+            WHEN b.start_at>current_timestamp THEN 'session_not_started'
+            WHEN NOT EXISTS (SELECT 1 FROM slots) THEN 'no_elapsed_slots'
             WHEN s.uncertain_rule_slots IS NULL THEN 'no_applicable_rules'
             WHEN s.uncertain_rule_slots>0 THEN 'uncertain'
             WHEN s.recorded_rule_slots+s.missing_rule_slots=0 THEN 'no_active_slots'
-            ELSE 'assessed' END AS assessment, s.*
-FROM bounds b LEFT JOIN summary s ON true;
+            WHEN b.end_at>current_timestamp THEN 'elapsed_only'
+            ELSE 'assessed' END AS assessment, s.*,
+       (SELECT max(t) FROM slots) AS last_elapsed_utc,
+       CASE WHEN s.missing_rule_slots IS NOT NULL THEN (SELECT count(*) FROM runs) END AS missing_runs,
+       CASE WHEN s.missing_rule_slots IS NOT NULL THEN coalesce((SELECT max(length) FROM runs),0) END
+           AS longest_missing_slots,
+       CASE WHEN s.missing_rule_slots IS NOT NULL THEN coalesce((
+           SELECT length FROM runs WHERE last_at=(SELECT max(t) FROM slots)),0) END
+           AS trailing_missing_slots
+FROM bounds b CROSS JOIN request LEFT JOIN summary s ON true;
 ROLLBACK;

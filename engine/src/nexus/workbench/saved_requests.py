@@ -10,6 +10,7 @@ from sqlalchemy import cast as sql_cast
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.codex_formal_stage import require_formal_stage_model_profile
+from nexus.agents.codex_sdk import MODEL_ID as SDK_MODEL
 from nexus.agents.persistence import _shared_daily_budget_used
 from nexus.api.errors import NexusError
 from nexus.api.schemas.workbench import ResearchBudgetPreview, SavedRequestSummary
@@ -22,7 +23,7 @@ from nexus.paper.native_budget import (
 )
 from nexus.persistence.models.manual_paper import ManualPaperRequest, ManualPaperRequestEvent
 from nexus.persistence.models.paper import AgentPaperCycleEventRecord, AgentPaperCycleRecord
-from nexus.settings import EngineSettings
+from nexus.settings import AgentRuntimeMode, EngineSettings
 
 
 async def read_recent_requests(
@@ -122,13 +123,25 @@ async def research_preview(
         model = await require_formal_stage_model_profile(
             session, model_config_id=settings.agent_paper_formal_model_config_id, now=now
         )
-        if not native_budget_matches(
-            settings, model, read_only=await credentialless_read_only(session, settings)
-        ):
-            return None
         cap = settings.agent_daily_budget_usd
-        await require_compatible_budget_day(session, day=now.date(), daily_limit_usd=cap)
         unit = model.worst_case_cost_usd
+        if settings.agent_runtime_mode == AgentRuntimeMode.CODEX_SDK:
+            # A validated SDK profile uses subscription quota. It cannot stand in
+            # for native pricing or borrow a native daily allocation.
+            if (
+                model.platform_profile is not None
+                or model.model_id != SDK_MODEL
+                or unit != 0
+                or settings.openai_reasoning_model is not None
+                or settings.openai_extraction_model is not None
+            ):
+                return None
+        else:
+            if not native_budget_matches(
+                settings, model, read_only=await credentialless_read_only(session, settings)
+            ):
+                return None
+            await require_compatible_budget_day(session, day=now.date(), daily_limit_usd=cap)
         remaining = None
         try:
             used = await _shared_daily_budget_used(session, business_date=now.date())
