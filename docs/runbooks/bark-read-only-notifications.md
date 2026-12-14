@@ -256,6 +256,8 @@ psql -X -v session_date=2025-02-07 -f docs/runbooks/sec-day-coverage.sql
 
 - `session_not_started`、`no_elapsed_slots` 分别表示未开盘和首段尚未结束。盘中 `elapsed_only` 只统计已结束的整段。未收盘默认仍为 `session_not_closed`。诊断时间为 UTC，交易日按纽约时间。
 - `missing_runs` 是至少一条应查规则缺档的连续时段组数。`longest_missing_slots` 和 `trailing_missing_slots` 分别是最长连续缺档和截至最后已结束时段的连续缺档数。每段五分钟，可涉及不同规则。证据不足的格子单列，不补齐。`cutoff_unproven_rule_slots` 只数有审计且明确记录来源截止未证实的检查。
+- `received_without_cutoff_rule_slots` 统计有审计、绑定快照并记录原件收到时间、但完整受理截止明确为空的 v1 部分覆盖检查。独立发现新增或存在冲突的检查也可能计入，与上述原因数有重叠，不能相加。缺档、旧版、缺失字段及没有原件接收记录的检查不计入。核对采集执行结果时，仍按原操作编号匹配领取、结果和快照。
+- [SEC 公告索引](https://www.sec.gov/search-filings/edgar-application-programming-interfaces) 随公开分发更新。[受理至网站可见的间隔](https://www.sec.gov/about/webmaster-frequently-asked-questions) 没有保证上限。原件新鲜、没有坏行、已读完历史分片或多次返回相同内容，都不足以证明此前受理的公告已经列齐。稍后才出现的公告继续按受理时间、规则生效时间和公告编号核对。
 - `missing_intervals` 给出连续缺档的 UTC 起点和不包含的终点、相邻完整记录与实际检查时间。心跳取自已有观测，不能还原进程完整寿命。可加 `--scan-log` 关联本机日志末 2 MiB 中同一计划时点的固定失败码。没有匹配时按原回执核对启停、扫描和采集，不推断停机。只有部分规则缺档时也要分别查看记录数和缺失数。
 - `unknown_other_rule_slots` 只数已记录且原因不属于截止未证实的未知检查。维护切换尽量安排在盘外，盘中必要切换时记录停机、恢复心跳和第一批实际检查，单列未覆盖时段。
 - `discoveries_by_first_seen_day` 按纽约首次发现日统计，每一列按发现去重，包括此后才结算的结果。认领、认领对应的发送尝试、专用观察通知、服务发布和设备实收要分开。发布只证明服务回执。研究完成和费用结算分开判断。无日历、未开盘时也可能有独立的历史发现，不能据此推断盘中覆盖。

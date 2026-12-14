@@ -9,11 +9,11 @@ type Notice = components["schemas"]["DurableSecNoticeView"];
 type ResearchStatus = NonNullable<components["schemas"]["DurableSecEventView"]["research_status"]>;
 const states = { active: "规则已启用", paused: "规则已暂停", revoked: "规则已撤销", unknown: "规则状态待核验" } as const;
 const coverage = { complete: "完整覆盖", partial: "部分覆盖", unknown: "覆盖范围未知" } as const;
-const results = { true: "发现规则生效后发布的新公告", false: "本次完整覆盖区间未发现新公告", unknown: "本次检查无法确认是否有新公告" } as const;
+const results = { true: "发现规则生效后由 SEC 受理的新公告", false: "本次完整覆盖区间未发现新公告", unknown: "本次检查无法确认是否有新公告" } as const;
 const reasons = {
   evidence_unverified: "检查依据尚未核验完整。",
   coverage_incomplete: "覆盖依据尚不完整；独立可证的新增仍会单独核验，其余保持未知。",
-  accepted_cutoff_unproven: "SEC 原件已核验，尚无完整受理截止证明。",
+  accepted_cutoff_unproven: "SEC 索引未标明截至何时受理的公告已全部列出。后续检查仍可发现补列的公告。",
   coverage_conflict: "覆盖记录或公告元数据存在矛盾，受影响部分保持未知。",
   source_stale: "此前留存的原件已超过新鲜度要求。",
   collection_failed: "本轮 SEC 原件采集失败，暂时无法确认是否有新公告。",
@@ -122,15 +122,22 @@ function CollectionCard({ collection, historical = false }: { collection: NonNul
   return <section className="decision-card__section" aria-label={historical ? "本桶 SEC 采集回执" : "最近 SEC 采集回执"}>
       <h3>{historical ? "本桶 SEC 采集回执" : "最近 SEC 采集回执"}</h3>
       <p>{collectionStatuses[collection.status]}</p>
+      {collection.status === "archived" ? <p>回执只确认此次归档，无法证明公告已列齐。</p> : null}
       <dl className="decision-card__versions">
         <div><dt>计划采集时间</dt><dd><time dateTime={collection.scheduled_at}>{formatDisplayTime(collection.scheduled_at)}</time></dd></div>
         <div><dt>领取时间</dt><dd>{formatDisplayTime(collection.claimed_at)}</dd></div>
-        {collection.finished_at ? <div><dt>回执时间</dt><dd>{formatDisplayTime(collection.finished_at)}</dd></div> : null}
+        {collection.finished_at ? <div><dt>回执时间</dt><dd><time dateTime={collection.finished_at}>{formatDisplayTime(collection.finished_at)}</time></dd></div> : null}
       </dl>
     </section>;
 }
 
 function CheckCard({ check, historical = false }: { check: NonNullable<View["latest_check"]>; historical?: boolean }) {
+  const unprovenCutoff = check.evaluation_version === "accepted_cutoff_v1"
+    && check.coverage === "partial" && check.accepted_complete_through_at == null
+    && (check.result === "true" || check.reason === "accepted_cutoff_unproven");
+  const summary = unprovenCutoff && check.result === "unknown"
+    ? "本次索引中没有可确认的新增公告"
+    : results[check.result];
   const staleOriginals = check.reason === "source_stale";
   const invalidRows = check.coverage_details?.invalid_rows ?? 0;
   const rowIssue = staleOriginals
@@ -142,18 +149,20 @@ function CheckCard({ check, historical = false }: { check: NonNullable<View["lat
       {!check.evaluation_version && check.coverage === "complete" ? <>
         <p>{check.result === "false" ? "历史记录（按旧口径）· 当时保存为完整覆盖、未发现新公告" : "历史记录（按旧口径）· 当时保存为完整覆盖"}</p>
         <p>{historical ? "本桶完整受理覆盖仍未知。" : "当前受理区间完整性未知，等待按新口径完成下一次常规检查。"}</p>
-      </> : <p>{results[check.result]} · {coverage[check.coverage]}</p>}
-      {check.source_received_at ? <p>SEC 原件收到时间：{formatDisplayTime(check.source_received_at)}。</p> : null}
+      </> : <p>{summary} · {coverage[check.coverage]}</p>}
       {!check.evaluation_version && check.interval_start && check.interval_end ? <p>历史记录区间：{formatDisplayTime(check.interval_start)} 至 {formatDisplayTime(check.interval_end)}。</p> : null}
       <dl className="decision-card__versions">
         <div><dt>计划检查时间</dt><dd><time dateTime={check.scheduled_at}>{formatDisplayTime(check.scheduled_at)}</time></dd></div>
+        {check.source_received_at ? <div><dt>SEC 原件收到时间</dt><dd><time dateTime={check.source_received_at}>{formatDisplayTime(check.source_received_at)}</time></dd></div> : null}
         <div><dt>实际检查时间</dt><dd><time dateTime={check.checked_at}>{formatDisplayTime(check.checked_at)}</time></dd></div>
+        {unprovenCutoff ? <div><dt>受理覆盖截止</dt><dd>未证实</dd></div> : null}
       </dl>
       <p>这是当时的保存结果，不代表当前资料仍然新鲜。</p>
-      {check.result === "true" && check.coverage !== "complete" ? <p>已独立确认的新增公告仍成立；未覆盖部分保持未知。</p> : null}
+      {check.result === "true" && check.coverage !== "complete" ? <p>已独立确认的新增公告仍成立。未覆盖部分保持未知。</p> : null}
+      {unprovenCutoff && check.result === "true" ? <p>{reasons.accepted_cutoff_unproven}</p> : null}
       {check.result === "unknown" ? <p>{reasons[check.reason ?? "evidence_unverified"]}不按“没有公告”处理。</p> : null}
       {check.coverage_details ? <div>
-        {check.coverage_details.unread_history_files ? <p>另有 {check.coverage_details.unread_history_files} 份历史分片未纳入本次核验，不能据此给出完整范围的无新增结论。</p> : null}
+        {check.coverage_details.unread_history_files ? <p>另有 {check.coverage_details.unread_history_files} 份历史分片未纳入本次核验。历史分片只影响可查的历史范围。</p> : null}
         <p>{invalidRows ? `${rowIssue}，受影响记录保持未知。` : staleOriginals
           ? "此前留存的原件核验时未发现坏行。"
           : "已核验原件没有发现坏行。"}</p>

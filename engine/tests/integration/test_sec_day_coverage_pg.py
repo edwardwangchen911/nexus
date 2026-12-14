@@ -36,7 +36,10 @@ async def test_elapsed_only_audited_windows_and_runs(migrated_database_url):
                 '2025-12-01 14:41'::timestamptz checked_at,
                 '2025-12-01 14:41'::timestamptz created_at,
                 'partial' coverage, 'unknown' result,
-                'DURABLE_SEC_ACCEPTED_CUTOFF_UNPROVEN' reason FROM sec_monitor_rules;
+                'DURABLE_SEC_ACCEPTED_CUTOFF_UNPROVEN' reason, id capture_id,
+                jsonb_build_object('evaluation_version','accepted_cutoff_v1',
+                    'interval_end','2025-12-01T14:40:35Z',
+                    'accepted_complete_through_at',null) observation FROM sec_monitor_rules;
             CREATE TEMP TABLE worker_heartbeats AS
                 SELECT queue, '2025-12-01 14:20'::timestamptz started_at,
                        '2025-12-01 14:20'::timestamptz created_at,
@@ -70,6 +73,7 @@ async def test_elapsed_only_audited_windows_and_runs(migrated_database_url):
             assert first.missing_intervals[0]["next_recorded_utc"] is None
             row = await assess("14:54")
             assert row.recorded_rule_slots == row.cutoff_unproven_rule_slots == 2
+            assert row.received_without_cutoff_rule_slots == 2
             assert row.unknown_rule_slots == 2 and row.unknown_other_rule_slots == 0
             assert row.missing_rule_slots == 6 and row.missing_distinct_slots == 3
             assert row.missing_runs == row.longest_missing_slots == 2
@@ -110,10 +114,51 @@ async def test_elapsed_only_audited_windows_and_runs(migrated_database_url):
             mixed = await assess("15:00")
             assert mixed.unknown_rule_slots == 2
             assert mixed.unknown_other_rule_slots == mixed.cutoff_unproven_rule_slots == 1
+            assert mixed.received_without_cutoff_rule_slots == 2
+            # A positive detection still cannot certify completeness. A failed source,
+            # a legacy record or an absent field cannot establish receipt under v1.
+            async with db.begin_nested() as sample:
+                await db.exec_driver_sql("""
+                    UPDATE sec_discovery_checks SET result='true',reason=NULL WHERE id=1
+                """)
+                evidence = {
+                    "evaluation_version": "accepted_cutoff_v1",
+                    "interval_end": "2025-12-01T14:40:35Z",
+                    "accepted_complete_through_at": None,
+                }
+                for capture_id, observation, expected in (
+                    (2, evidence, 2),
+                    (None, evidence, 1),
+                    (2, {**evidence, "evaluation_version": None}, 1),
+                    (
+                        2,
+                        {k: v for k, v in evidence.items() if k != "accepted_complete_through_at"},
+                        1,
+                    ),
+                    (2, {**evidence, "interval_end": None}, 1),
+                ):
+                    await db.exec_driver_sql(
+                        "UPDATE sec_discovery_checks SET capture_id=$1,observation=$2::jsonb "
+                        "WHERE id=2",
+                        (capture_id, json.dumps(observation)),
+                    )
+                    await db.exec_driver_sql("""
+                        UPDATE audit_events a
+                        SET payload=jsonb_set(a.payload,'{binding}',to_jsonb(c)-'created_at')
+                        FROM sec_discovery_checks c
+                        WHERE a.payload->>'table'='sec_discovery_checks'
+                          AND a.payload->>'row_id'=c.id::text
+                    """)
+                    positive = await assess("15:00")
+                    assert positive.positive_rule_slots == 1
+                    assert positive.cutoff_unproven_rule_slots == 0
+                    assert positive.received_without_cutoff_rule_slots == expected
+                await sample.rollback()
             await db.exec_driver_sql("UPDATE sec_discovery_checks SET result='true' WHERE id=1")
             tampered = await assess("15:00")
             assert tampered.assessment == "uncertain" and tampered.uncertain_rule_slots == 1
             assert tampered.positive_rule_slots == 0
+            assert tampered.received_without_cutoff_rule_slots == 1
             # One recorded rule beside an uncertain peer cannot certify a recovery.
             before, after = tampered.missing_intervals
             assert before["next_recorded_utc"] is after["previous_recorded_utc"] is None

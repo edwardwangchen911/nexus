@@ -106,6 +106,7 @@ describe("durable SEC discovery facts", () => {
     const collection = within(screen.getByRole("region", { name: "最近 SEC 采集回执" }));
     const check = within(screen.getByRole("region", { name: "最近公告发现检查" }));
     expect(collection.getByText("采集失败")).toBeVisible();
+    expect(collection.queryByText(/回执只确认此次归档/)).not.toBeInTheDocument();
     expect(check.getByText(/此前留存的原件已超过新鲜度要求/)).toBeVisible();
     expect(check.getByText(coverageCopy)).toBeVisible();
     expect(check.getByText(/无法确认是否有新公告 · 覆盖范围未知/)).toBeVisible();
@@ -144,15 +145,61 @@ describe("durable SEC discovery facts", () => {
     expect(screen.getByText(/独立可证的新增仍会单独核验/)).toBeVisible();
     expect(screen.queryByText(/完整覆盖区间未发现新公告/)).not.toBeInTheDocument();
   });
-  it("shows a verified capture and a missing acceptance cutoff separately", () => {
-    render(<DurableSecDiscovery discovery={{ ...view, latest_check: {
-      ...view.latest_check!, result: "unknown", reason: "accepted_cutoff_unproven",
-      evaluation_version: "accepted_cutoff_v1", source_received_at: at,
-      accepted_complete_through_at: null,
-    } }} />);
-    expect(screen.getByText(/SEC 原件收到时间/)).toBeVisible();
-    expect(screen.getByText(/尚无完整受理截止证明/)).toBeVisible();
+  it("keeps the receipt, source arrival and unproven acceptance cutoff distinct", () => {
+    const received = "2026-11-17T03:00:06Z";
+    const finished = "2026-11-17T03:00:09Z";
+    render(<DurableSecDiscovery discovery={{ ...view, observed_at: "2026-11-17T03:00:12Z",
+      latest_collection: { status: "archived", scheduled_at: at, claimed_at: at, finished_at: finished },
+      latest_check: {
+        ...view.latest_check!, result: "unknown", reason: "accepted_cutoff_unproven",
+        evaluation_version: "accepted_cutoff_v1", accepted_complete_through_at: null,
+        interval_end: received, source_received_at: received, checked_at: "2026-11-17T03:00:11Z",
+        coverage_details: { unread_history_files: 0, invalid_rows: 0, coverage_start_known: true },
+      },
+    }} />);
+    expect(screen.getByText(/回执只确认此次归档/)).toBeVisible();
+    expect(screen.getByText("回执时间").nextElementSibling?.querySelector("time")).toHaveAttribute("datetime", finished);
+    expect(screen.getByText("本次索引中没有可确认的新增公告 · 部分覆盖")).toBeVisible();
+    expect(screen.getByText("SEC 原件收到时间").nextElementSibling?.querySelector("time")).toHaveAttribute("datetime", received);
+    expect(screen.getByText("受理覆盖截止").nextElementSibling).toHaveTextContent("未证实");
+    expect(screen.getByText(/SEC 索引未标明截至何时受理的公告已全部列出/)).toHaveTextContent("后续检查仍可发现补列的公告");
+    expect(screen.getByText(/不按“没有公告”处理/)).toBeVisible();
     expect(screen.queryByText(/完整覆盖区间未发现新公告/)).not.toBeInTheDocument();
+  });
+  it("keeps the cutoff unknown for a positive historical check without a collection receipt", async () => {
+    const bucket: components["schemas"]["SavedSecBucketView"] = {
+      scheduled_at: at, observed_at: "2026-11-17T03:05:00Z", rule_id: view.rule_id,
+      check: { ...view.latest_check!, evaluation_version: "accepted_cutoff_v1", source_received_at: at,
+        accepted_complete_through_at: null,
+        coverage_details: { unread_history_files: 1, invalid_rows: 2, coverage_start_known: true } },
+      check_origin: "restricted", check_status: "recorded", collection: null, collection_unconfirmed: true,
+      window_verified: true, execution_locked: true,
+    };
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ data: bucket }));
+    try {
+      render(<DurableSecDiscovery discovery={{ ...view, latest_check: null }} runId="00000000-0000-4000-8000-000000000003" />);
+      const history = within(screen.getByRole("region", { name: "历史 SEC 检查" }));
+      fireEvent.change(history.getByLabelText("五分钟时段（北京时间）"), { target: { value: "2026-11-17T11:00" } });
+      fireEvent.click(history.getByRole("button", { name: "查看该时段" }));
+      expect(await history.findByText("本桶采集回执待核验。")).toBeVisible();
+      expect(history.getByText(/受理的新公告 · 部分覆盖/)).toBeVisible();
+      expect(history.getByText("受理覆盖截止").nextElementSibling).toHaveTextContent("未证实");
+      expect(history.getByText(/后续检查仍可发现补列的公告/)).toBeVisible();
+      expect(history.getByText(/2 行原件存在问题/)).toBeVisible();
+      expect(history.getByText(/另有 1 份历史分片/)).toBeVisible();
+      expect(history.queryByText(/已归档|不按“没有公告”处理|没有发现坏行/)).not.toBeInTheDocument();
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+  it.each(["coverage_conflict", "collection_failed"] as const)("does not recast %s as a missing cutoff", (reason) => {
+    render(<DurableSecDiscovery discovery={{ ...view, latest_check: {
+      ...view.latest_check!, result: "unknown", reason, evaluation_version: "accepted_cutoff_v1",
+      coverage: reason === "collection_failed" ? "unknown" : "partial", accepted_complete_through_at: null,
+    } }} />);
+    expect(screen.getByText(reason === "collection_failed" ? /原件采集失败/ : /公告元数据存在矛盾/)).toBeVisible();
+    expect(screen.queryByText(/后续检查仍可发现补列的公告|受理覆盖截止/)).not.toBeInTheDocument();
   });
   it("labels a historical negative without presenting it as current coverage", () => {
     render(<DurableSecDiscovery discovery={{ ...view, latest_check: {
@@ -160,6 +207,7 @@ describe("durable SEC discovery facts", () => {
     } }} />);
     expect(screen.getByText(/历史记录（按旧口径）/)).toBeVisible();
     expect(screen.getByText(/当前受理区间完整性未知/)).toBeVisible();
+    expect(screen.queryByText("受理覆盖截止")).not.toBeInTheDocument();
   });
   it("mounts active discovery beside an expired research plan without granting admission", () => {
     render(<ResearchPanel state="partial" admission={null} submitting={false} notice={null} replay={true} onRefresh={vi.fn()} onRun={vi.fn()}
