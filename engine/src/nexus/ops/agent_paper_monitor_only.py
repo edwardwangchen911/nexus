@@ -6,6 +6,7 @@ import subprocess
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from time import monotonic_ns
 from typing import TYPE_CHECKING
@@ -36,13 +37,39 @@ if TYPE_CHECKING:
     from nexus.ops.agent_paper_loop import AgentPaperLoopAction
 
 
+def report_monitor_diagnostic(
+    bucket: datetime, code: str, sources: tuple[str, ...], *, sec_only: bool = False
+) -> None:
+    """Report fixed codes at completion, even if the next heartbeat never arrives."""
+    try:
+        print(
+            json.dumps(
+                {
+                    "event": "research.monitor.scan_failed",
+                    "error_code": code,
+                    "scheduled_at": bucket.isoformat(),
+                    **({"incomplete_sources": sources} if sources else {}),
+                    **({"scope": "sec_only"} if sec_only else {}),
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception:
+        # A broken diagnostic sink must never change the outcome of a scan.
+        return
+
+
 def sec_only_coordinator(
     capture: Callable[[datetime], Awaitable[object]],
 ) -> PriceMonitorCoordinator:
     async def no_scan() -> object:
         return {"status": "disabled", "model_requests": 0, "provider_requests": 0}
 
-    return PriceMonitorCoordinator(no_scan, prepare=capture)
+    return PriceMonitorCoordinator(
+        no_scan, prepare=capture, on_diagnostic=partial(report_monitor_diagnostic, sec_only=True)
+    )
 
 
 def _report_pulse_failure(phase: str, started: int, error: Exception) -> None:

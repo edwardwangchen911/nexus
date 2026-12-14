@@ -765,6 +765,7 @@ async def test_recovery_reinspects_new_day_before_one_dispatch(monkeypatch, caps
         wake_for_pending_work=lambda: host.manual_work_pending(settings, account_id=account),
         kick_monitor=lambda _: logs.append("kick"),
         monitor_busy=monitor_busy,
+        note_busy_monitor=lambda _: logs.append("noted"),
         monitor_confirmed=lambda: finish != "monitor_unknown"
         and not (finish == "resume_monitor_unknown" and attempts > 2),
         record_probe=None if finish == "callbacks_missing" else record,
@@ -772,7 +773,7 @@ async def test_recovery_reinspects_new_day_before_one_dispatch(monkeypatch, caps
         clock=lambda: base + timedelta(seconds=elapsed) + clock_shift,
         monotonic=lambda: elapsed,
     )
-    assert logs.index("busy") < logs.index("peek")
+    assert logs.index("busy") < logs.index("noted") < logs.index("peek")
     assert "kick" not in logs[logs.index("busy") + 1 : logs.index("peek")]
     assert max(b - a for a, b in zip(heartbeats, heartbeats[1:], strict=False)) <= 15
     if finish == "queued":

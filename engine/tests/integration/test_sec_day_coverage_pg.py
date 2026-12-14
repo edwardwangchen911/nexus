@@ -1,11 +1,13 @@
 """Exercise the exact runbook query with a fixed clock and session-local fixtures."""
 
+import json
 from datetime import date
+from pathlib import Path
 
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from scripts.monitor_coverage import coverage_query, read
+from scripts.monitor_coverage import coverage_query, local_scan_log, read
 
 
 @pytest.mark.asyncio
@@ -35,6 +37,12 @@ async def test_elapsed_only_audited_windows_and_runs(migrated_database_url):
                 '2025-12-01 14:41'::timestamptz created_at,
                 'partial' coverage, 'unknown' result,
                 'DURABLE_SEC_ACCEPTED_CUTOFF_UNPROVEN' reason FROM sec_monitor_rules;
+            CREATE TEMP TABLE worker_heartbeats AS
+                SELECT queue, '2025-12-01 14:20'::timestamptz started_at,
+                       '2025-12-01 14:20'::timestamptz created_at,
+                       ('2025-12-01 ' || seen)::timestamptz seen_at
+                FROM (VALUES ('agent_paper','14:30'), ('agent_paper','14:40'),
+                             ('general','14:47'), ('agent_paper','14:50')) w(queue,seen);
             CREATE TEMP TABLE audit_events(actor_id text,action text,schema_version text,
                 occurred_at timestamptz,created_at timestamptz,payload jsonb)
             """.split(";"):
@@ -59,18 +67,61 @@ async def test_elapsed_only_audited_windows_and_runs(migrated_database_url):
             first = await assess("14:35")
             assert first.assessment == "elapsed_only"
             assert first.missing_distinct_slots == first.trailing_missing_slots == 1
+            assert first.missing_intervals[0]["next_recorded_utc"] is None
             row = await assess("14:54")
             assert row.recorded_rule_slots == row.cutoff_unproven_rule_slots == 2
+            assert row.unknown_rule_slots == 2 and row.unknown_other_rule_slots == 0
             assert row.missing_rule_slots == 6 and row.missing_distinct_slots == 3
             assert row.missing_runs == row.longest_missing_slots == 2
             assert row.trailing_missing_slots == 1
+            opening, trailing = row.missing_intervals
+            assert opening == {
+                "start_utc": "2025-12-01T14:30:00+00:00",
+                "end_exclusive_utc": "2025-12-01T14:40:00+00:00",
+                "slots": 2,
+                "missing_rule_slots": 4,
+                "recorded_rule_slots": 0,
+                "previous_recorded_utc": None,
+                "previous_last_checked_utc": None,
+                "next_recorded_utc": "2025-12-01T14:40:00+00:00",
+                "next_first_checked_utc": "2025-12-01T14:41:00+00:00",
+                "next_last_checked_utc": "2025-12-01T14:41:00+00:00",
+                "agent_paper_last_seen_in_gap_utc": "2025-12-01T14:30:00+00:00",
+            }
+            assert trailing["previous_recorded_utc"] == opening["next_recorded_utc"]
+            assert trailing["previous_last_checked_utc"] == opening["next_last_checked_utc"]
+            assert trailing["next_recorded_utc"] is None
+            assert trailing["end_exclusive_utc"] == "2025-12-01T14:50:00+00:00"
+            assert trailing["agent_paper_last_seen_in_gap_utc"] is None
             closed = await assess("15:00", False)
             assert closed.assessment == "assessed"
             assert closed.trailing_missing_slots == closed.longest_missing_slots == 3
+            assert closed.missing_intervals[1]["agent_paper_last_seen_in_gap_utc"] == (
+                "2025-12-01T14:50:00+00:00"
+            )
+            await db.exec_driver_sql("""
+                UPDATE sec_discovery_checks SET reason='DURABLE_SEC_COVERAGE_CONFLICT' WHERE id=2
+            """)
+            await db.exec_driver_sql("""
+                UPDATE audit_events SET payload=jsonb_set(payload,'{binding,reason}',
+                    to_jsonb('DURABLE_SEC_COVERAGE_CONFLICT'::text))
+                WHERE payload->>'table'='sec_discovery_checks' AND payload->>'row_id'='2'
+            """)
+            mixed = await assess("15:00")
+            assert mixed.unknown_rule_slots == 2
+            assert mixed.unknown_other_rule_slots == mixed.cutoff_unproven_rule_slots == 1
             await db.exec_driver_sql("UPDATE sec_discovery_checks SET result='true' WHERE id=1")
             tampered = await assess("15:00")
             assert tampered.assessment == "uncertain" and tampered.uncertain_rule_slots == 1
             assert tampered.positive_rule_slots == 0
+            # One recorded rule beside an uncertain peer cannot certify a recovery.
+            before, after = tampered.missing_intervals
+            assert before["next_recorded_utc"] is after["previous_recorded_utc"] is None
+            await db.exec_driver_sql("DELETE FROM sec_discovery_checks WHERE id=1")
+            partial = await assess("15:00")
+            assert partial.missing_runs == 1 and partial.missing_distinct_slots == 6
+            (run,) = partial.missing_intervals
+            assert run["recorded_rule_slots"] == 1 and run["missing_rule_slots"] == 11
     finally:
         await engine.dispose()
 
@@ -78,9 +129,50 @@ async def test_elapsed_only_audited_windows_and_runs(migrated_database_url):
 @pytest.mark.asyncio
 async def test_local_readback_uses_migrated_schema(migrated_database_url):
     result = await read(
-        migrated_database_url, date(2025, 12, 1), elapsed=False, history_capacity=True
+        migrated_database_url,
+        date(2025, 12, 1),
+        elapsed=False,
+        history_capacity=True,
+        scan_log=True,
     )
     assert result["checks"]["assessment"] == "session_unverified"
+    assert result["checks"]["missing_intervals"] is None
+    assert result["local_scan_log"] == {"status": "not_applicable", "signals": []}
     assert not any(result["discoveries_by_first_seen_day"].values())
     assert result["history_capacity"]["layout_supported"]
     assert not result["history_capacity"]["over_limit"]
+
+
+def test_scan_log_deduplicates_only_allowed_codes_at_exact_missing_slots(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    directory = tmp_path / "Library/Logs/nexus-agent-paper"
+    directory.mkdir(mode=0o700, parents=True)
+    path = directory / "service.stderr.log"
+    at = "2025-12-01T14:35:00+00:00"
+    event = {
+        "event": "research.monitor.scan_failed",
+        "scheduled_at": at,
+        "error_code": "MONITOR_SCAN_TIMEOUT",
+        "extra": "do not print",
+    }
+    path.write_bytes(
+        b"invalid\n"
+        + b"".join(
+            json.dumps(dict(event, **override)).encode() + b"\n"
+            for override in (
+                {},
+                {},
+                {"scheduled_at": "2025-12-01T14:40:00+00:00"},
+                {"event": "wrong"},
+                {"error_code": "not allowed"},
+                {"scheduled_at": []},
+            )
+        )
+    )
+    path.chmod(0o600)
+    assert local_scan_log({at}) == {
+        "status": "read",
+        "signals": [{"scheduled_utc": at, "error_code": "MONITOR_SCAN_TIMEOUT"}],
+    }
+    path.chmod(0o644)
+    assert local_scan_log({at}) == {"status": "unavailable", "signals": []}

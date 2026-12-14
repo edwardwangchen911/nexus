@@ -56,7 +56,11 @@ from nexus.ops.agent_paper_formal import (
     resolve_formal_host_cycle_profile,
 )
 from nexus.ops.agent_paper_identity import prepare_agent_paper_identity_once
-from nexus.ops.agent_paper_monitor_only import run_monitor_only, sec_only_coordinator
+from nexus.ops.agent_paper_monitor_only import (
+    report_monitor_diagnostic,
+    run_monitor_only,
+    sec_only_coordinator,
+)
 from nexus.ops.agent_paper_once import (
     AgentPaperCollectWindowRequest,
     AgentPaperMarketSettings,
@@ -2530,6 +2534,7 @@ async def run_foreground_loop(
     wait_sleep: Callable[[float], Awaitable[None]] | None = None,
     wake_for_pending_work: Callable[[], Awaitable[bool]] | None = None,
     monitor_busy: Callable[[], bool] = lambda: False,
+    note_busy_monitor: Callable[[datetime], None] = lambda _: None,
     kick_monitor: Callable[[datetime], None] = lambda _: None,
     kick_restricted_monitor: Callable[[datetime], None] = lambda _: None,
     record_probe: Callable[[ReadProbeDeadline | None], Awaitable[bool | None]] | None = None,
@@ -2663,6 +2668,7 @@ async def run_foreground_loop(
                 # Already-started monitoring retains its original bounds. A deferred
                 # inspection cannot establish that no work is pending.
                 if monitor_busy():
+                    note_busy_monitor(seen_at)
                     must_probe = True
                     continue
                 probe_step = None
@@ -3481,43 +3487,9 @@ async def run_local_agent_paper_loop(
                 scan_monitor,
                 prepare=prepare_monitor,
                 after_scan=prepare_first_bucket,
+                on_diagnostic=report_monitor_diagnostic,
                 scan_turn=lambda: account_transaction_turn(settings, account_id=account_id),
             )
-            reported_monitor_bucket: datetime | None = None
-
-            def report_monitor_diagnostic() -> None:
-                nonlocal reported_monitor_bucket
-                if (
-                    monitor.busy
-                    or monitor.last_diagnostic is None
-                    or monitor.diagnostic_bucket is None
-                    or monitor.diagnostic_bucket == reported_monitor_bucket
-                ):
-                    return
-                reported_monitor_bucket = monitor.diagnostic_bucket
-                # Fixed monitor diagnostics are distinct from research unknowns.
-                # Never print the scan result, configuration or exception text.
-                try:
-                    diagnostic_sources = monitor.diagnostic_sources
-                    print(
-                        json.dumps(
-                            {
-                                "event": "research.monitor.scan_failed",
-                                "error_code": monitor.last_diagnostic,
-                                "scheduled_at": monitor.diagnostic_bucket.isoformat(),
-                                **(
-                                    {"incomplete_sources": diagnostic_sources}
-                                    if diagnostic_sources
-                                    else {}
-                                ),
-                            },
-                            sort_keys=True,
-                        ),
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                except OSError:
-                    pass
 
             async def inspect() -> AgentPaperLoopSnapshot:
                 nonlocal account_id, calendar_authority_id, settings, monitor_host_scope
@@ -3717,11 +3689,16 @@ async def run_local_agent_paper_loop(
                     seen_at=seen_at,
                     **({"expected_hold": confirmed_hold} if confirmed_hold is not None else {}),
                 )
-                report_monitor_diagnostic()
 
             def kick_monitor(seen_at: datetime) -> None:
                 if settings.agent_paper_cycle_enabled and not shutdown.is_set():
                     monitor.kick(seen_at, dispatched_at=clock())
+
+            def note_busy_monitor(seen_at: datetime) -> None:
+                # Keep the first observed bounds even when the pending-work
+                # probe must wait. No task can start before that probe.
+                if monitor.busy:
+                    kick_monitor(seen_at)
 
             observed_monitor_bucket: datetime | None = None
 
@@ -3941,6 +3918,7 @@ async def run_local_agent_paper_loop(
                 return await run_foreground_loop(
                     inspect=inspect,
                     monitor_busy=lambda: settings.agent_paper_manual_enabled and monitor.busy,
+                    note_busy_monitor=note_busy_monitor,
                     kick_monitor=kick_monitor,
                     kick_restricted_monitor=kick_restricted_monitor,
                     record_probe=record_probe,
@@ -3981,12 +3959,9 @@ async def run_local_agent_paper_loop(
                 raise
             finally:
                 try:
-                    try:
-                        await monitor.close()
-                    finally:
-                        await restricted_monitor.close()
+                    await monitor.close()
                 finally:
-                    report_monitor_diagnostic()
+                    await restricted_monitor.close()
         finally:
             for installed_signal in installed_signals:
                 event_loop.remove_signal_handler(installed_signal)

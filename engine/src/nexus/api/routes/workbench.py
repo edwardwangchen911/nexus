@@ -16,6 +16,7 @@ from nexus.api.schemas.integrations import NexusErrorEnvelope, SuccessMetaRespon
 from nexus.api.schemas.workbench import WorkbenchEnvelope
 from nexus.paper.history_seal import terminal_proof_read_scope
 from nexus.settings import EngineSettings
+from nexus.workbench.history_versions import history_inputs
 from nexus.workbench.read_service import WorkbenchReadService
 from nexus.workbench.snapshot_rows import snapshot_rows
 from sqlalchemy import text
@@ -35,7 +36,7 @@ async def workbench_read_session(
     # separate consistent snapshot and cannot write any business state.
     async with factory() as session, session.begin():
         await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
-        async with snapshot_rows(session):
+        async with history_inputs(session), snapshot_rows(session):
             with terminal_proof_read_scope(session):
                 yield session
 

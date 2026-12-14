@@ -115,3 +115,141 @@ async def test_historical_candidate_price_window_is_live_even_without_new_rows(
             assert not seen.unchanged(seen, horizon)
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_history_prices_follow_single_session_authority_and_all_revisions(
+    migrated_database_url,
+):
+    from nexus.workbench.history_versions import _versions_query
+    from sqlalchemy import text
+
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    try:
+        async with factory.begin() as s:
+            for query in (
+                """CREATE TEMP TABLE price_bar_set_authorities
+                   (price_series_manifest_id int, first_session int, last_session int)
+                   ON COMMIT DROP""",
+                """CREATE TEMP TABLE price_bar_records
+                   (price_series_manifest_id int, instrument int, revision int) ON COMMIT DROP""",
+                "INSERT INTO price_bar_set_authorities VALUES (1,1,1),(1,1,1),(2,1,2),(3,2,2)",
+                "INSERT INTO price_bar_records VALUES (1,7,1),(2,7,1)",
+            ):
+                await s.execute(text(query))
+            stamp = text(_versions_query(["price_bar_records"]).replace("public.", "pg_temp."))
+
+            async def read():
+                row = (await s.execute(stamp)).one()
+                return row.total, row.digest
+
+            original = await read()
+            assert original[0] == 1
+            await s.execute(
+                text("UPDATE price_bar_records SET revision=2 WHERE price_series_manifest_id=2")
+            )
+            assert await read() == original
+            await s.execute(text("INSERT INTO price_bar_records VALUES (3,9,1),(1,7,2),(1,8,2)"))
+            assert (await read())[0] == 4
+            await s.execute(
+                text(
+                    "DELETE FROM price_bar_records WHERE instrument<>7 "
+                    "OR (revision=2 AND price_series_manifest_id=1)"
+                )
+            )
+            assert await read() == original
+            await s.execute(
+                text("UPDATE price_bar_records SET revision=2 WHERE price_series_manifest_id=1")
+            )
+            changed = await read()
+            assert changed[0] == 1 and changed != original
+            await s.execute(
+                text(
+                    "UPDATE price_bar_set_authorities SET last_session=1 "
+                    "WHERE price_series_manifest_id=2"
+                )
+            )
+            assert (await read())[0] == 2
+            await s.execute(
+                text("DELETE FROM price_bar_set_authorities WHERE price_series_manifest_id=1")
+            )
+            assert (await read())[0] == 1
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_history_scope_rejects_untracked_reads_and_resets_after_close(migrated_database_url):
+    from nexus.paper.agent_cycle_authority import _prior_bar_query
+    from nexus.persistence.models.data import PriceBarSetAuthority
+    from nexus.workbench.history_versions import inputs_supported
+    from sqlalchemy import text
+
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    account = uuid4()
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    authority = PriceBarSetAuthority(
+        price_series_manifest_id=uuid4(), first_session=now.date(), last_session=now.date()
+    )
+    hidden = text("SELECT 1 FROM portfolio_diagnostic_evidence_refs LIMIT 1").execution_options(
+        nexus_history_versions=True
+    )
+    try:
+        for query in (
+            text("SELECT 1 FROM price_bar_records LIMIT 1"),
+            text("SELECT 1 FROM portfolio_diagnostic_evidence_refs LIMIT 1"),
+            _prior_bar_query(
+                PriceBarSetAuthority(
+                    price_series_manifest_id=uuid4(),
+                    first_session=now.date(),
+                    last_session=now.date() - timedelta(days=1),
+                ),
+                uuid4(),
+            ),
+        ):
+            async with reader(factory) as s:
+                delta = await history_delta(s, account, now)
+                assert delta and delta.active(s)
+                await s.execute(_prior_bar_query(authority, uuid4()))
+                assert delta.active(s)
+                delta.released.add(uuid4())
+                await s.execute(query)
+                assert not inputs_supported(s)
+                await delta.remember(s)
+            assert not inputs_supported(s)
+            async with reader(factory) as s:
+                fresh = await history_delta(s, account, now)
+                assert fresh and not fresh.released
+        async with reader(factory) as s:
+            delta = await history_delta(s, account, now)
+            assert delta
+            async with s.begin_nested() as nested:
+                await s.execute(hidden)
+                await nested.rollback()
+            assert not inputs_supported(s)
+            delta.released.add(uuid4())
+            await delta.remember(s)
+        key = uuid4()
+        async with reader(factory) as s:
+            fresh = await history_delta(s, account, now)
+            assert fresh and not fresh.released
+            fresh.released.add(key)
+            await fresh.remember(s)
+        # Simulate a server-side view. Even without a client signal the
+        # relation lock prevents both initial and subsequent warm use.
+        async with reader(factory) as s:
+            await s.execute(hidden)
+            fresh = await history_delta(s, account, now)
+            assert fresh and not fresh.released
+        async with reader(factory) as s:
+            fresh = await history_delta(s, account, now)
+            assert fresh and fresh.released == {key}
+            await s.execute(hidden)
+            assert not await fresh.within_window(s)
+            fresh.released.add(uuid4())
+            await fresh.remember(s)
+        async with reader(factory) as s:
+            fresh = await history_delta(s, account, now)
+            assert fresh and fresh.released == {key}
+    finally:
+        await factory.kw["bind"].dispose()

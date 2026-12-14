@@ -90,7 +90,7 @@ validity AS (
     FROM history h JOIN rules r ON r.id=h.rule_id GROUP BY h.rule_id
 ),
 grid AS (
-    SELECT t,c.coverage,c.result,c.reason,
+    SELECT t,c.coverage,c.result,c.reason,c.checked_at,
        CASE WHEN NOT window_ok OR rp.seen IS NULL OR r.created_at<>r.effective_at
                       OR v.ok IS NOT TRUE THEN 'uncertain'
             WHEN until_at<=r.effective_at THEN 'inactive'
@@ -107,20 +107,56 @@ grid AS (
     LEFT JOIN checks c ON c.rule_id=r.id AND c.scheduled_at=t
     LEFT JOIN proof cp ON cp.kind='sec_discovery_checks' AND cp.id=c.id
 ),
--- Merge only truly consecutive five-minute buckets, never bridge uncertainty.
+-- Runs start inclusively and end exclusively. Adjacent slots require at least one
+-- audited record and no missing or uncertain rule. This does not prove source quality.
+slot_counts AS (
+    SELECT t,count(*) FILTER (WHERE grade='missing') AS absent,
+           count(*) FILTER (WHERE grade='recorded') AS recorded,
+           bool_or(grade='uncertain') AS uncertain,
+           min(checked_at) FILTER (WHERE grade='recorded') AS first_checked,
+           max(checked_at) FILTER (WHERE grade='recorded') AS last_checked
+    FROM grid GROUP BY t
+),
+adjacent AS (
+    SELECT * FROM slot_counts WHERE recorded>0 AND absent=0 AND NOT uncertain
+),
 missing AS (
-    SELECT t,t-row_number() OVER (ORDER BY t)*interval '5 minutes' AS segment
-    FROM (SELECT DISTINCT t FROM grid WHERE grade='missing') m
+    SELECT t,absent,recorded,t-row_number() OVER (ORDER BY t)*step AS segment
+    FROM slot_counts CROSS JOIN request WHERE absent>0
 ),
 runs AS (
-    SELECT min(t) AS start_at,max(t) AS last_at,count(*) AS length
+    SELECT min(t) AS start_at,max(t) AS last_at,count(*) AS length,
+           sum(absent) AS missing_rule_slots,sum(recorded) AS recorded_rule_slots
     FROM missing GROUP BY segment
+),
+-- A heartbeat row retains only its latest observation. Never interpolate uptime
+-- or infer downtime from absence. A heartbeat cannot count as a saved check.
+intervals AS (
+    SELECT jsonb_agg(jsonb_build_object(
+        'start_utc',r.start_at,'end_exclusive_utc',r.last_at+step,'slots',r.length,
+        'missing_rule_slots',r.missing_rule_slots,'recorded_rule_slots',r.recorded_rule_slots,
+        'previous_recorded_utc',prev.t,'previous_last_checked_utc',prev.last_checked,
+        'next_recorded_utc',nxt.t,'next_first_checked_utc',nxt.first_checked,
+        'next_last_checked_utc',nxt.last_checked,
+        'agent_paper_last_seen_in_gap_utc',(
+            SELECT max(w.seen_at) FROM worker_heartbeats w
+            WHERE w.queue='agent_paper' AND w.started_at<=w.seen_at
+              AND w.seen_at>=r.start_at AND w.seen_at<r.last_at+step
+              AND w.created_at<=current_timestamp
+        )
+    ) ORDER BY r.start_at) AS items
+    FROM runs r CROSS JOIN request
+    LEFT JOIN adjacent prev ON prev.t=r.start_at-step
+    LEFT JOIN adjacent nxt ON nxt.t=r.last_at+step
 ),
 summary AS (
     SELECT count(*) FILTER (WHERE grade='uncertain') AS uncertain_rule_slots,
            count(*) FILTER (WHERE grade='recorded') AS recorded_rule_slots,
            count(*) FILTER (WHERE grade='recorded' AND coverage='partial') AS partial_rule_slots,
            count(*) FILTER (WHERE grade='recorded' AND result='unknown') AS unknown_rule_slots,
+           count(*) FILTER (WHERE grade='recorded' AND result='unknown'
+               AND reason IS DISTINCT FROM 'DURABLE_SEC_ACCEPTED_CUTOFF_UNPROVEN')
+               AS unknown_other_rule_slots,
            count(*) FILTER (WHERE grade='missing') AS missing_rule_slots,
            count(DISTINCT t) FILTER (WHERE grade='missing') AS missing_distinct_slots,
            count(*) FILTER (WHERE grade='recorded' AND result='true') AS positive_rule_slots,
@@ -146,6 +182,8 @@ SELECT CASE WHEN b.end_at IS NULL THEN 'session_unverified'
            AS longest_missing_slots,
        CASE WHEN s.missing_rule_slots IS NOT NULL THEN coalesce((
            SELECT length FROM runs WHERE last_at=(SELECT max(t) FROM slots)),0) END
-           AS trailing_missing_slots
+           AS trailing_missing_slots,
+       CASE WHEN s.missing_rule_slots IS NOT NULL THEN
+           coalesce((SELECT items FROM intervals),'[]'::jsonb) END AS missing_intervals
 FROM bounds b CROSS JOIN request LEFT JOIN summary s ON true;
 ROLLBACK;

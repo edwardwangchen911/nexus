@@ -15,6 +15,25 @@ from nexus.settings import EngineSettings
 
 
 @pytest.mark.asyncio
+async def test_sec_only_missed_bucket_reports_once_without_authorizing_pause(capsys):
+    bucket = datetime(2026, 12, 11, 14, 30, tzinfo=UTC)
+    capture = AsyncMock(return_value={"status": "missed_bucket", "reason": "private"})
+    coordinator = monitor.sec_only_coordinator(capture)
+    assert coordinator.kick(bucket)
+    await asyncio.sleep(0)
+    assert not coordinator.pause_confirmed
+    assert not coordinator.kick(bucket)
+    await coordinator.close()
+    capture.assert_awaited_once_with(bucket)
+    assert json.loads(capsys.readouterr().err) == {
+        "event": "research.monitor.scan_failed",
+        "scope": "sec_only",
+        "error_code": "MONITOR_SCAN_MISSED_BUCKET",
+        "scheduled_at": bucket.isoformat(),
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "phase,error,code",
     [

@@ -12,6 +12,7 @@ from asyncio import (
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
 from math import isfinite
 
@@ -54,12 +55,20 @@ def confirm_scan_rollback() -> None:
         _scan_rollback.set((value[0], True))
 
 
+@dataclass(frozen=True, slots=True)
+class _DeferredBucket:
+    bucket: datetime
+    last_dispatch: datetime
+    preparation_deadline: float
+    work_deadline: float
+
+
 class PriceMonitorCoordinator:
     """Coordinate scans on one host event loop, without blocking its heartbeat.
 
-    A new bucket is consumed even when a prior scan is still busy. There is no
-    catch-up, same-bucket retry, or wall-clock rollback replay. The callback must
-    cooperate with asyncio cancellation, including cleaning up its own resources.
+    Only a newer heartbeat in the same bucket can admit a never-started scan
+    after a busy turn. There is no queue, catch-up, retry, or rollback replay.
+    Callbacks must cooperate with cancellation and clean up their own resources.
     """
 
     def __init__(
@@ -71,6 +80,7 @@ class PriceMonitorCoordinator:
         after_scan: Callable[[datetime, object], Awaitable[None]] | None = None,
         preparation_timeout_seconds: float = _MAX_PREPARATION_SECONDS,
         scan_turn: Callable[[], AbstractAsyncContextManager[None]] | None = None,
+        on_diagnostic: Callable[[datetime, str, tuple[str, ...]], None] | None = None,
     ) -> None:
         if (
             isinstance(timeout_seconds, bool)
@@ -86,6 +96,8 @@ class PriceMonitorCoordinator:
             or preparation_timeout_seconds <= 0
         ):
             raise ValueError("MONITOR_OBSERVATION_TIMEOUT_INVALID")
+        self._on_diagnostic = on_diagnostic
+        self._deferred: _DeferredBucket | None = None
         self._scan_turn = scan_turn
         self._prepare = prepare
         self._after_scan = after_scan
@@ -97,6 +109,7 @@ class PriceMonitorCoordinator:
         self._task: Task[None] | None = None
         self._closed = False
         self._scan_rollback_confirmed = False
+        self._preparation_unconfirmed = False
         self._last_bucket: datetime | None = None
         self._scan_bucket: datetime | None = None
         self._last_diagnostic: str | None = None
@@ -138,30 +151,55 @@ class PriceMonitorCoordinator:
             return ()
         return self._incomplete_sources
 
+    def _report(self, bucket: datetime, code: str, sources: tuple[str, ...] = ()) -> None:
+        if self._on_diagnostic is not None:
+            self._on_diagnostic(bucket, code, sources)
+
     def kick(self, now: datetime, *, dispatched_at: datetime | None = None) -> bool:
         """Synchronously start at most one scan, returning whether one started."""
         if self._closed:
             return False
         utc = require_utc(now)
         bucket = utc.replace(minute=(utc.minute // 5) * 5, second=0, microsecond=0)
-        if self._last_bucket is not None and bucket <= self._last_bucket:
+        if self._last_bucket is not None and bucket < self._last_bucket:
             return False
-        self._last_bucket = bucket
-        if self.busy:
+        deferred = self._deferred
+        if bucket == self._last_bucket and (deferred is None or utc <= deferred.last_dispatch):
             return False
-        self._last_diagnostic = None
-        self._scan_rollback_confirmed = False
-        self._diagnostic_bucket = None
-        self._incomplete_sources = ()
-        # Anchor both limits before scheduling. Neither queueing nor waiting for
-        # the account turn can move the end of the observed UTC bucket.
+        # Charge heartbeat persistence to the original bucket. A later pulse
+        # may shorten either limit, but must never replenish the first budget.
         started = get_running_loop().time()
-        # A heartbeat is timestamped before its database write. Charge that
-        # delay to the original bucket, without dispatching the following one.
         sent = utc if dispatched_at is None else max(utc, require_utc(dispatched_at))
         bucket_left = 300.0 - (sent - bucket).total_seconds()
         work_deadline = started + min(MONITOR_WORK_BUDGET_SECONDS, bucket_left)
         deadline_at = min(started + self._preparation_timeout_seconds, work_deadline)
+        self._last_bucket = bucket
+        self._deferred = None
+        if deferred is not None:
+            if bucket != deferred.bucket:
+                self._report(deferred.bucket, "MONITOR_SCAN_SKIPPED_BUSY")
+            else:
+                if not self.busy and (not self.pause_confirmed or self._preparation_unconfirmed):
+                    # Keep the preceding task's diagnostic and rollback proof intact.
+                    self._report(bucket, "MONITOR_SCAN_SKIPPED_UNCONFIRMED")
+                    return False
+                deadline_at = min(deadline_at, deferred.preparation_deadline)
+                work_deadline = min(work_deadline, deferred.work_deadline)
+        if self.busy or (deferred is not None and bucket == deferred.bucket):
+            if started >= work_deadline:
+                self._report(bucket, "MONITOR_SCAN_MISSED_BUCKET")
+                return False
+            if self._prepare is not None and started >= deadline_at:
+                self._report(bucket, "MONITOR_OBSERVATIONS_TIMEOUT")
+                return False
+            if self.busy:
+                self._deferred = _DeferredBucket(bucket, sent, deadline_at, work_deadline)
+                return False
+        self._last_diagnostic = None
+        self._scan_rollback_confirmed = False
+        self._preparation_unconfirmed = False
+        self._diagnostic_bucket = None
+        self._incomplete_sources = ()
         self._task = create_task(
             self._run_scan(bucket, deadline_at, work_deadline), name="nexus-price-monitor"
         )
@@ -187,6 +225,9 @@ class PriceMonitorCoordinator:
                             prepared = await self._prepare(bucket)
                         finally:
                             preparation_deadline.reset(token)
+                    if isinstance(prepared, dict) and prepared.get("status") == "missed_bucket":
+                        self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
+                        return
                     if isinstance(prepared, dict) and prepared.get("status") in {
                         "partial",
                         "unknown",
@@ -260,6 +301,8 @@ class PriceMonitorCoordinator:
                 finally:
                     preparation_deadline.reset(token)
         except TimeoutError:
+            # A scan rollback says nothing about an earlier incomplete capture.
+            self._preparation_unconfirmed = self._last_diagnostic is not None
             self._last_diagnostic = "MONITOR_SCAN_TIMEOUT"
         except CancelledError:
             self._last_diagnostic = (
@@ -274,10 +317,14 @@ class PriceMonitorCoordinator:
             self._scan_bucket = None
             if self._last_diagnostic is not None:
                 self._diagnostic_bucket = bucket
+                self._report(bucket, self._last_diagnostic, self.diagnostic_sources)
 
     async def close(self) -> None:
         """Stop admissions and collect the owned scan, including on cancellation."""
         self._closed = True
+        if self._deferred is not None:
+            self._report(self._deferred.bucket, "MONITOR_SCAN_SKIPPED_SHUTDOWN")
+            self._deferred = None
         task = self._task
         if task is None:
             return

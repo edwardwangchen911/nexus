@@ -13,7 +13,7 @@ from threading import Lock
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
-from sqlalchemy import func, select
+from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,7 +25,17 @@ from nexus.workbench.evidence_read_scope import (
     evidence_manifest,
     verify_evidence_manifest,
 )
-from nexus.workbench.history_versions import Versions, read_versions
+from nexus.workbench.history_versions import Versions, inputs_supported, read_versions
+
+# Views and functions can read diagnostic references without mentioning them
+# in client SQL. Verify held relation locks before, during and after warm reuse.
+_WINDOW_CLOCK = text("""
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_locks
+        WHERE pid=pg_backend_pid() AND granted AND locktype='relation'
+          AND relation='public.portfolio_diagnostic_evidence_refs'::regclass
+    ) THEN clock_timestamp() END
+""").execution_options(nexus_history_versions=True)
 
 
 @dataclass(frozen=True, repr=False)
@@ -77,10 +87,11 @@ class HistoryDelta:
             current_daily_sec_parses(session) is self.owner
             and terminal_proof_read_session.get() is session
             and session.get_bind() is self.engine
+            and inputs_supported(session)
         )
 
     async def within_window(self, session: AsyncSession) -> bool:
-        clock = await session.scalar(select(func.clock_timestamp()))
+        clock = await session.scalar(_WINDOW_CLOCK)
         if (
             not isinstance(clock, datetime)
             or self.versions.clock.date() != clock.date()
@@ -125,6 +136,7 @@ async def history_delta(session: AsyncSession, account: UUID, now: datetime) -> 
     engine = session.get_bind()
     if (
         owner is None
+        or not inputs_supported(session)
         or not isinstance(settings, EngineSettings)
         or not isinstance(engine, Engine)
         or engine.dialect.name != "postgresql"
