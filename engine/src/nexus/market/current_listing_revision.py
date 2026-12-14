@@ -270,8 +270,19 @@ async def read_listing_revision(
     snapshot_id: UUID,
     as_of: datetime | None = None,
 ) -> CurrentListingRevision:
+    from nexus.workbench.history_delta import historical_display
+
     try:
-        now = await session.scalar(select(func.clock_timestamp()))
+        # The historical cutoff is explicit. The only other use of the clock
+        # is the current UTC day and created_at lower bounds in _base_identity.
+        # The workbench brackets all such reads with two database clocks and
+        # discards the entire affected display on a date change or regression.
+        history = historical_display(session, as_of) if as_of is not None else None
+        now = (
+            history.delta.versions.clock
+            if history is not None and history.delta is not None
+            else await session.scalar(select(func.clock_timestamp()))
+        )
         assert isinstance(now, datetime)
         cutoff = require_utc(as_of or now)
         snapshot = await session.get(DataSnapshot, snapshot_id)

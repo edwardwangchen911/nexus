@@ -5,11 +5,15 @@ the monitor, a request writer, or cost accounting. A fresh request still selects
 cycles, reads events, members, jobs and live leases, and verifies object bytes.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
+from typing import TYPE_CHECKING
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
@@ -26,6 +30,10 @@ from nexus.workbench.evidence_read_scope import (
     verify_evidence_manifest,
 )
 from nexus.workbench.history_versions import Versions, inputs_supported, read_versions
+
+if TYPE_CHECKING:
+    from nexus.monitoring.source_qualification import QualifiedSource
+
 
 # Views and functions can read diagnostic references without mentioning them
 # in client SQL. Verify held relation locks before, during and after warm reuse.
@@ -182,6 +190,11 @@ async def history_delta(session: AsyncSession, account: UUID, now: datetime) -> 
     return state
 
 
+_display: ContextVar[tuple["HistoryRead", str] | None] = ContextVar(
+    "historical_display", default=None
+)
+
+
 @dataclass
 class HistoryRead:
     """Open at most once, and only if at least one historical candidate exists."""
@@ -190,6 +203,20 @@ class HistoryRead:
     started: bool = False
     initial: int = 0
     used: set[str] = field(default_factory=set)
+
+    # Only during this read. In particular, neither ORM instances nor a model
+    # or price decision can enter the cross-request witness.
+    parents: dict[tuple[UUID, UUID, UUID, datetime], tuple[bytes, "QualifiedSource"]] = field(
+        default_factory=dict, repr=False
+    )
+
+    @contextmanager
+    def display(self, mode: str, *, eligible: bool = True) -> Iterator[None]:
+        token = _display.set((self, mode) if eligible and self.delta is not None else None)
+        try:
+            yield
+        finally:
+            _display.reset(token)
 
     async def open(
         self, session: AsyncSession, account: UUID, now: datetime
@@ -206,6 +233,7 @@ class HistoryRead:
     async def finish(self, session: AsyncSession) -> bool:
         # A price or cleanup boundary can fall between two modes even when the
         # snapshot is unchanged. Check after the last use, including warm reads.
+        self.parents.clear()
         if self.delta is None:
             return not self.used
         if self.used and not await self.delta.within_window(session):
@@ -213,3 +241,25 @@ class HistoryRead:
         if self.delta.size > self.initial:
             await self.delta.remember(session)
         return True
+
+
+def historical_display(session: AsyncSession, cutoff: datetime) -> HistoryRead | None:
+    """Only a historical activity display whose clock is checked again on exit."""
+    active = _display.get()
+    if active is None:
+        return None
+    history, mode = active
+    state = history.delta
+    if (
+        state is None
+        or not state.active(session)
+        or not isinstance(cutoff, datetime)
+        or cutoff.utcoffset() is None
+        or cutoff > state.at
+        or state.at > state.versions.clock
+    ):
+        return None
+    # finish() must reject this display on clock regression, a day or price
+    # boundary, a savepoint, a changed owner or an unsupported reader.
+    history.used.add(mode)
+    return history

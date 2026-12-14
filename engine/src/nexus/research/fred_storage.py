@@ -9,7 +9,7 @@ from typing import Any, cast
 from uuid import UUID
 
 import exchange_calendars as xcals  # type: ignore[import-untyped]
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.diagnostics.calendar_policy import load_xnys_calendar_adoption
@@ -269,6 +269,42 @@ async def import_fred_vintage(
     return tuple(ids)
 
 
+async def _vintage_registrations(
+    session: AsyncSession, snapshots: list[DataSnapshot]
+) -> dict[str, DataArtifact]:
+    """Warm the identity map only for the bounded workbench history read."""
+    from nexus.agents.paper_context import current_daily_sec_parses
+    from nexus.paper.history_seal import terminal_proof_read_session
+
+    if terminal_proof_read_session.get() is not session:
+        return {}
+    owner = current_daily_sec_parses(session)
+    if owner is None or not snapshots:
+        return {}
+    identifiers: set[UUID] = set()
+    digests = set()
+    for snapshot in snapshots:
+        try:
+            entries = snapshot.payload["captures"]
+            if not isinstance(entries, list) or not 2 <= len(entries) <= 5:
+                continue
+            ids = {UUID(item["artifact_id"]) for item in entries}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        identifiers.update(ids)
+        digests.add(snapshot.revision)
+    if not identifiers or len(identifiers) + len(digests) > 512:
+        return {}
+    rows = await session.scalars(
+        select(DataArtifact).where(
+            or_(DataArtifact.id.in_(identifiers), DataArtifact.sha256.in_(digests))
+        )
+    )
+    # Keep strong references through the validation loop. session.get still
+    # handles missing IDs. The digest lookup is backed by its unique constraint.
+    return {a.sha256: a for a in rows} if current_daily_sec_parses(session) is owner else {}
+
+
 async def _read_one(
     session: AsyncSession,
     row: MacroObservation,
@@ -277,6 +313,7 @@ async def _read_one(
     as_of: datetime,
     *,
     require_visible: bool = True,
+    registrations: dict[str, DataArtifact] | None = None,
 ) -> FredResearchObservation:
     canonical: dict[str, Any] = snapshot.payload
     content = json_bytes(canonical)
@@ -350,7 +387,9 @@ async def _read_one(
         or row.calendar_revision != calendar_hash
     ):
         raise ValueError("FRED_CALENDAR_INVALID")
-    artifact = await session.scalar(select(DataArtifact).where(DataArtifact.sha256 == digest))
+    artifact = registrations.get(digest) if registrations else None
+    if artifact is None or artifact.sha256 != digest:
+        artifact = await session.scalar(select(DataArtifact).where(DataArtifact.sha256 == digest))
     observed = row.observed_at.date()
     revision = f"local-{request.vintage}:{observed}:{digest}"
     if (
@@ -485,10 +524,13 @@ async def read_fred_observations(
             await stream.close()
         return {key: value for group in groups.values() for key, value in group.items()}
     rows = (await session.execute(query.limit(512))).all()
+    registrations = await _vintage_registrations(session, [s for _, _, s in rows])
     result = {}
     for row, ref, snapshot in rows:
         try:
-            result[ref.id] = await _read_one(session, row, ref, snapshot, as_of)
+            result[ref.id] = await _read_one(
+                session, row, ref, snapshot, as_of, registrations=registrations
+            )
         except (ValueError, TypeError, KeyError, AttributeError, StopIteration, OverflowError):
             continue
     return result

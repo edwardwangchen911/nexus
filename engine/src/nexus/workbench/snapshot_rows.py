@@ -16,8 +16,8 @@ from uuid import UUID
 from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapper, ORMExecuteState
-from sqlalchemy.sql import Select, visitors
-from sqlalchemy.sql.elements import ColumnClause, TextClause
+from sqlalchemy.sql import Select, operators, visitors
+from sqlalchemy.sql.elements import BinaryExpression, BindParameter, ColumnClause, TextClause
 from sqlalchemy.sql.functions import FunctionElement
 
 from nexus.market.current_listing_revision import _BASE_IDENTITY_ROWS
@@ -27,6 +27,7 @@ from nexus.persistence.models.data import DataArtifact, DataSnapshot
 from nexus.persistence.models.economic import EconomicEvaluationRecord
 from nexus.persistence.models.market import InstrumentAlias, LatestQuote
 from nexus.persistence.models.paper import PaperFillRecord, PaperPositionSnapshotRecord
+from nexus.persistence.models.research import ResearchEvidenceRef
 
 # Direct, immutable columns only. Neither ORM objects nor evaluated expressions
 # (even a count or an existence check) are valid scalar projections here.
@@ -37,6 +38,16 @@ _COLUMNS = (
     (ExchangeCalendarSessionRecord.session,),
     (PaperPositionSnapshotRecord.as_of,),
     (PaperFillRecord.payload_hash,),
+    (AgentResearchRunRecord.id,),
+    (
+        ResearchEvidenceRef.id,
+        ResearchEvidenceRef.source,
+        ResearchEvidenceRef.provider_object_id,
+        ResearchEvidenceRef.revision,
+        ResearchEvidenceRef.available_at,
+        ResearchEvidenceRef.location,
+        ResearchEvidenceRef.content_hash,
+    ),
     (
         AgentResearchRunRecord.id,
         AgentResearchRunRecord.data_snapshot_id,
@@ -76,6 +87,44 @@ class _Rows:
 
 def _objects(value: Any, width: int) -> tuple[Any, ...]:
     return tuple(item for item in ((value,) if width == 1 else value[:width]) if item is not None)
+
+
+def _refresh_id(state: ORMExecuteState, mapper: Mapper[Any]) -> UUID | None:
+    """Recognize only a single mapped UUID primary-key equality (Session.get)."""
+    query = state.statement
+    if not isinstance(query, Select) or len(mapper.primary_key) != 1:
+        return None
+    col = mapper.primary_key[0]
+    clause = query.whereclause
+    params = state.parameters
+    if (
+        len(query.column_descriptions) != 1
+        or query.column_descriptions[0]["expr"] is not mapper.class_
+        or not isinstance(clause, BinaryExpression)
+        or clause.operator is not operators.eq
+        or not isinstance(clause.left, ColumnClause)
+        or clause.left.table is not mapper.local_table
+        or not clause.left.shares_lineage(col)
+        or not isinstance(clause.right, BindParameter)
+        or clause.right.callable is not None
+        or not isinstance(params, dict)
+        or params.keys() != {clause.right.key}
+    ):
+        return None
+    value = params[clause.right.key]
+    return value if isinstance(value, UUID) else None
+
+
+def _other_entities(entry: _Rows, mapper: Mapper[Any], key: UUID) -> bool:
+    # A column or aggregate can depend on an entity outside its projection.
+    # Keep only positive single-entity reads whose identities are all distinct.
+    if entry.width != 1 or not entry.result.data:
+        return False
+    for row in entry.result.data:
+        entity = inspect(row)
+        if entity.mapper is not mapper or not entity.identity or entity.identity == (key,):
+            return False
+    return True
 
 
 def _read_rows(result: Any, listing: bool) -> Any:
@@ -240,7 +289,15 @@ async def snapshot_rows(
                 else:
                     for mapper in refreshed:
                         if mapper in dependents:
-                            discard(list(dependents[mapper]))
+                            identifier = _refresh_id(state, mapper) if same_reader else None
+                            discard(
+                                [
+                                    k
+                                    for k in dependents[mapper]
+                                    if identifier is None
+                                    or not _other_entities(cache[k], mapper, identifier)
+                                ]
+                            )
             return None
         # Only this exact, fixed query joins two entities with two existence
         # flags and two JSON aggregates. Its day and issuer are bound parameters.
@@ -271,7 +328,7 @@ async def snapshot_rows(
         # even when they occur inside a predicate of an entity SELECT.
         if any(
             isinstance(node, TextClause)
-            or (columns and isinstance(node, ColumnClause) and node.is_literal)
+            or (not listing and isinstance(node, ColumnClause) and node.is_literal)
             or (
                 isinstance(node, FunctionElement)
                 and not (listing and node.name in ("jsonb_agg", "jsonb_build_array"))

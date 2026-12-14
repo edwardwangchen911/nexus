@@ -397,7 +397,8 @@ async def _scope(
             and not closed
         )
         if view.cycle_id is not None:
-            unresolved = unresolved or not await _cycle_settled(session, view.cycle_id, now)
+            with history.display(mode, eligible=manual is not None):
+                unresolved = unresolved or not await _cycle_settled(session, view.cycle_id, now)
         # The display proof already checks the full manifest and native closure.
         # A changed proof remains unresolved. Neither presentation result may
         # enter the READ COMMITTED/locking admission exception from this snapshot.
@@ -600,12 +601,13 @@ async def _scope(
                 display = displays.get(cycle_row.id) or await _cycle_display(paper, cycle_row.id)
                 if reused and (delta is None or not delta.active(session)):
                     raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
-                unresolved = display.status not in _CLOSED or (
-                    cycle_row.id not in reused
-                    and not await _cycle_settled(
-                        session, cycle_row.id, now, groups.get(cycle_row.id)
+                with history.display(mode, eligible=cycle_row.id in eligible):
+                    unresolved = display.status not in _CLOSED or (
+                        cycle_row.id not in reused
+                        and not await _cycle_settled(
+                            session, cycle_row.id, now, groups.get(cycle_row.id)
+                        )
                     )
-                )
                 if not unresolved and delta is not None and cycle_row.id in eligible:
                     delta.released.add(cycle_row.id)
                 if overflow is not None and (
@@ -698,7 +700,10 @@ async def _scope(
         ):
             if delta.bindings:
                 history.used.add(mode)
-            result.candidates = await cycle_candidates(session, cycle, read_at=now, history=delta)
+            with history.display(mode):
+                result.candidates = await cycle_candidates(
+                    session, cycle, read_at=now, history=delta
+                )
         else:
             result.candidates = await cycle_candidates(session, cycle, read_at=now)
         if mode == "research_and_paper":

@@ -261,3 +261,83 @@ async def test_daily_shared_mixed_source_rechecks_ancestor_pricing_before_each_m
             assert context.decision_time < expiry
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_historical_parent_is_shared_only_in_a_verified_display(
+    migrated_database_url, monkeypatch, tmp_path
+):
+    from contextlib import aclosing
+
+    from nexus.agents.paper_context import verified_paper_context_scope
+    from nexus.api.routes.workbench import workbench_read_session
+    from nexus.paper.manual_request import account_history_evidence_scope
+    from nexus.workbench import history_delta as delta
+    from sqlalchemy import event
+
+    factory, _, _, captured, _, _, material_id = await prepared_materials(
+        migrated_database_url, monkeypatch, tmp_path
+    )
+    original = source_qualification.load_qualified_source
+    approved = []
+    seen = []
+
+    async def counted(session, **kwargs):
+        result = await original(session, **kwargs)
+        approved.append(result)
+        return result
+
+    def count(_, __, statement, *args):
+        if "nexus_monitor_validate_batch_readonly" in statement:
+            seen.append(1)
+
+    monkeypatch.setattr(source_qualification, "load_qualified_source", counted)
+    at = captured["clock"][0]
+    try:
+        async with aclosing(workbench_read_session(factory)) as sessions:
+            session = await anext(sessions)
+            with account_history_evidence_scope(session):
+                async with verified_paper_context_scope(session, reuse_daily_sec_parses=True):
+                    material = await session.get(DataSnapshot, material_id)
+                    account = UUID(material.payload["account_id"])
+                    owner = delta.current_daily_sec_parses(session)
+                    assert owner is not None
+                    state = delta.HistoryDelta(
+                        session.get_bind(),
+                        owner,
+                        account,
+                        b"test",
+                        at,
+                        delta.Versions(b"test", at, 1, None, None),
+                    )
+                    history = delta.HistoryRead(delta=state, started=True)
+                    connection = (await session.connection()).sync_connection
+                    event.listen(connection, "before_cursor_execute", count)
+
+                    async def read():
+                        return await read_batch_inputs(session, snapshot_id=material_id, as_of=at)
+
+                    with history.display("research_only"):
+                        before = await read()
+                        assert before is not None and len(approved) == 1
+                        assert await read() == before and len(approved) == 1
+                        assert len(seen) == 2
+                        assert history.used == {"research_only"}
+                        assert delta.historical_display(session, at + timedelta(seconds=1)) is None
+                        # Bare JSON mutation doesn't mark the session dirty.
+                        payload = approved[0].output.payload
+                        payload["tampered_in_memory"] = True
+                        assert not session.dirty
+                        assert await read() is None
+                        assert not history.parents
+                        del payload["tampered_in_memory"]
+                        assert await read() == before and len(approved) == 2
+                    assert delta.historical_display(session, at) is None
+                    assert await read() == before and len(approved) == 3
+                    assert len(seen) == 5
+                    assert history.parents
+                    state.versions = delta.Versions(b"test", at, 1, None, at)
+                    assert not await history.finish(session)
+                    assert not history.parents
+    finally:
+        await factory.kw["bind"].dispose()

@@ -6,12 +6,13 @@ A material package grants no budget, lease, model, accounting or execution autho
 import json
 from datetime import datetime
 from hashlib import sha256
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import func, select, text
+from sqlalchemy import func, inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstanceState
 
 from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.audit.service import append_audit_event
@@ -30,6 +31,10 @@ from nexus.persistence.models.monitoring import (
 )
 from nexus.research.artifact_read_scope import artifact_read_scope
 from nexus.workbench.evidence_read_scope import evidence_read_scope
+
+if TYPE_CHECKING:
+    from nexus.monitoring.source_qualification import QualifiedSource
+
 
 SOURCE = "nexus_monitor_batch_inputs"
 SCHEMA: Literal["monitor_batch_inputs_v1"] = "monitor_batch_inputs_v1"
@@ -61,6 +66,25 @@ class MaterialGap(ValueError):
         self.event_ids = event_ids
 
 
+def _parent_state(session: AsyncSession, source: "QualifiedSource") -> bytes | None:
+    # A plain JSON attribute can be edited in place without marking the
+    # session dirty. Never treat a detached, expired or edited row as frozen.
+    digest = sha256()
+    for entity in (source.run, source.output):
+        state = inspect(entity)
+        if (
+            not isinstance(state, InstanceState)
+            or state.session is not session.sync_session
+            or not state.persistent
+            or state.unloaded
+            or state.expired_attributes
+        ):
+            return None
+        values = tuple(getattr(entity, col.key) for col in state.mapper.column_attrs)
+        digest.update(repr(values).encode())
+    return digest.digest()
+
+
 async def _inputs(
     session: AsyncSession,
     batch: MonitorObservationBatch,
@@ -78,6 +102,7 @@ async def _inputs(
     from nexus.monitoring.source_qualification import QualifiedSource, load_qualified_source
     from nexus.research.sec_disclosure_index import SecIndexEntry
     from nexus.research.sec_listed_history import SecMetadataEntry
+    from nexus.workbench.history_delta import historical_display
 
     # The verified snapshot already established READ ONLY. Keep the database
     # validator itself on every call, including repeated historical checks.
@@ -91,7 +116,21 @@ async def _inputs(
         if readonly == "on"
         else "nexus_monitor_validate_batch"
     )
-    await session.execute(text(f"SELECT {validator}(:id)"), {"id": batch.id})
+    display = historical_display(session, now) if not current_eligibility else None
+    if display is not None and (display.delta is None or display.delta.account != batch.account_id):
+        display = None
+    batch_clock = None
+    if display is not None and readonly == "on":
+        # A formal Sol leaf needs only a fresh lower bound for the historical
+        # cutoff. Take it with the mandatory validator, never for live pricing.
+        batch_clock = (
+            await session.execute(
+                text("SELECT nexus_monitor_validate_batch_readonly(:id), clock_timestamp()"),
+                {"id": batch.id},
+            )
+        ).one()[1]
+    else:
+        await session.execute(text(f"SELECT {validator}(:id)"), {"id": batch.id})
     if not 1 <= len(batch.trigger_ids) <= 32:
         raise MaterialGap("MONITOR_PENDING_OVERFLOW")
     if max(batch.created_at, batch.sealed_at, batch.checked_at) > now:
@@ -144,6 +183,13 @@ async def _inputs(
                 raise MaterialGap("MONITOR_AWAITING_RECONCILIATION")
         if plan.id not in parents:
             qualified = qualified_sources.get(plan.source_output_id)
+            if display is not None and historical_display(session, now) is not display:
+                display = None
+            parent_key = (batch.account_id, batch.id, plan.source_output_id, now)
+            if display is not None and qualified is None:
+                prior = display.parents.get(parent_key)
+                if prior is not None and _parent_state(session, prior[1]) == prior[0]:
+                    qualified = prior[1]
             if qualified is None:
                 qualified = await load_qualified_source(
                     session, account_id=batch.account_id, output_id=plan.source_output_id, now=now
@@ -160,20 +206,41 @@ async def _inputs(
                     )
                 ):
                     qualified_sources[plan.source_output_id] = qualified
+                    # Extend the existing formal-leaf optimization across
+                    # repeated displays of this exact frozen batch. Each use
+                    # still checks the validator, clock, model and plan below.
+                    if (
+                        display is not None
+                        and len(display.parents) < 16
+                        and historical_display(session, now) is display
+                        and (state := _parent_state(session, qualified)) is not None
+                    ):
+                        display.parents[parent_key] = (state, qualified)
             else:
                 # Sol reuses its frozen price proof. Other routes still
                 # require the existing live-price check on each use.
-                checked_at = await session.scalar(select(func.clock_timestamp()))
+                checked_at = (
+                    await session.scalar(select(func.clock_timestamp()))
+                    if display is None
+                    else None
+                )
+                model = await session.get(AgentModelConfigRecord, qualified.run.model_config_id)
+                if model is None:
+                    raise MaterialGap("MONITOR_SOURCE_INVALID")
+                frozen = sol_business_model_matches(model)
+                if display is not None:
+                    checked_at = (
+                        batch_clock
+                        if frozen and historical_display(session, now) is display
+                        else await session.scalar(select(func.clock_timestamp()))
+                    )
                 if (
                     not isinstance(checked_at, datetime)
                     or checked_at.utcoffset() is None
                     or now > checked_at
                 ):
                     raise MaterialGap("MONITOR_SOURCE_INVALID")
-                model = await session.get(AgentModelConfigRecord, qualified.run.model_config_id)
-                if model is None:
-                    raise MaterialGap("MONITOR_SOURCE_INVALID")
-                if not sol_business_model_matches(model):
+                if not frozen:
                     try:
                         model = await require_formal_stage_model_profile(
                             session, model_config_id=model.id, now=checked_at
@@ -514,9 +581,18 @@ async def read_batch_inputs(
             or batch.instrument_id != original.instrument_id
         ):
             return None
-        rebuilt = await _inputs_with_original_reuse(
-            session, batch, original.prepared_at, current_eligibility=False
-        )
-        return original if rebuilt == original else None
+        from nexus.workbench.history_delta import historical_display
+
+        display = historical_display(session, original.prepared_at)
+        matched = False
+        try:
+            rebuilt = await _inputs_with_original_reuse(
+                session, batch, original.prepared_at, current_eligibility=False
+            )
+            matched = rebuilt == original
+            return original if matched else None
+        finally:
+            if display is not None and not matched:
+                display.parents.clear()
     except (MaterialGap, ValidationError, ValueError, TypeError, KeyError):
         return None

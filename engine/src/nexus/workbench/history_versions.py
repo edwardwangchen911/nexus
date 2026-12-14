@@ -196,9 +196,11 @@ def _versions_query(tables: list[str]) -> str:
     # independent full scan budget, and never compare a truncated witness.
     return f"""
         SELECT relation, count(*) AS total,
-               -- Fixed-width binary tid + xid, in physical order, for every visible row.
+               -- Hash the complete sequence of fixed-width tid + xid pairs. An
+               -- executor order change can only force a fresh proof. Avoid a
+               -- global sort/spill for a detector that never trusts a mismatch.
                sha256(string_agg(pg_catalog.tidsend(pos) || pg_catalog.xidsend(tx),
-                                 ''::bytea ORDER BY pos)) AS digest,
+                                 ''::bytea)) AS digest,
                min(next_read) AS next_read, min(next_clock) AS next_clock
         FROM ({" UNION ALL ".join(map(_stamp, tables))}
               LIMIT {_MAX_ROWS + 1}) AS visible

@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from uuid import UUID, uuid4
 
 import pytest
 from nexus.workbench.snapshot_rows import snapshot_rows
@@ -577,3 +578,49 @@ async def test_detached_entity_attached_to_another_session_is_never_reused(tempo
                 await session.get(Row, 1, populate_existing=True)
                 await session.scalar(query)
                 assert len(reads) == 4
+
+
+@pytest.mark.asyncio
+async def test_entity_with_literal_clock_predicate_always_executes(temporary_database_url):
+    from sqlalchemy import literal_column
+
+    async with database(temporary_database_url) as (factory, reads):
+        async with factory.begin() as session:
+            await readonly(session)
+            query = select(Row).where(literal_column("clock_timestamp() IS NOT NULL"))
+            async with snapshot_rows(session):
+                assert await session.scalar(query) is not None
+                assert await session.scalar(query) is not None
+                assert len(reads) == 2
+
+
+class SnapshotKeyRow(Base):
+    __tablename__ = "snapshot_key_scope_rows"
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    payload: Mapped[dict] = mapped_column(JSON)
+
+
+@pytest.mark.asyncio
+async def test_refresh_uuid_keeps_only_other_positive_identities(temporary_database_url):
+    async with database(temporary_database_url) as (factory, reads):
+        first, other = uuid4(), uuid4()
+        async with factory.begin() as writer:
+            writer.add_all([SnapshotKeyRow(id=k, payload={"v": 1}) for k in (first, other)])
+        async with factory.begin() as session:
+            await readonly(session)
+            async with snapshot_rows(session):
+                a = select(SnapshotKeyRow).where(SnapshotKeyRow.id == first)
+                b = select(SnapshotKeyRow).where(SnapshotKeyRow.id == other)
+                row = await session.scalar(a)
+                await session.scalar(b)
+                row.payload["v"] = 2
+                assert not session.dirty
+                assert await session.get(SnapshotKeyRow, first, populate_existing=True) is row
+                assert row.payload["v"] == 1
+                assert (await session.scalar(b)).id == other
+                assert len(reads) == 3
+                assert (await session.scalar(a)).id == first
+                assert len(reads) == 4
+                await session.execute(a.execution_options(populate_existing=True))
+                await session.scalar(b)
+                assert len(reads) == 6
