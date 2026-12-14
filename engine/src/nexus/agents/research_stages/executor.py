@@ -592,7 +592,18 @@ async def execute_staged_claim(
             if isinstance(error, HttpStageFailure) and isinstance(
                 error.primary, ResponseUsageRejected
             ):
+                from dataclasses import asdict
+
+                stage_failure["failure_code"] = "RESPONSES_USAGE_UNKNOWN"
+                stage_failure["exception_kind"] = "protocol_rejected"
                 stage_failure["response_usage_rejection"] = error.primary.reason
+                observed = error.observation.stage
+                if (
+                    observed is not None
+                    and observed.error is error.primary
+                    and observed.rejected_terminal is not None
+                ):
+                    stage_failure["response_terminal"] = asdict(observed.rejected_terminal)
             break
     assert committee._deadline == original_deadline
     frozen = FrozenCommittee(committee, outputs, request, refs)

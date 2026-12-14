@@ -24,6 +24,9 @@ from nexus.workbench.research_summary import _project, canonical_hash
         "different_deadline",
         "terminal_seen",
         "unproven_terminal",
+        "usage_rejected",
+        "usage_without_terminal",
+        "usage_wrong_kind",
         "wrong_phase",
         "different_kind",
         "unbound_hash",
@@ -31,7 +34,7 @@ from nexus.workbench.research_summary import _project, canonical_hash
         "duplicate",
     ],
 )
-async def test_usage_summary_only_names_a_verified_stream_deadline(case):
+async def test_usage_summary_distinguishes_verified_terminal_and_deadline(case):
     at = datetime(2026, 12, 11, 15, tzinfo=UTC)
     run = SimpleNamespace(
         id=UUID(int=1),
@@ -73,6 +76,12 @@ async def test_usage_summary_only_names_a_verified_stream_deadline(case):
             "wrong_phase": {"phase": "headers"},
         }.get(case, {})
     )
+    if case.startswith("usage_"):
+        http.update(
+            terminal_seen=case != "usage_without_terminal",
+            error_kind="timeout" if case == "usage_wrong_kind" else "stream_protocol",
+            protocol_code="RESPONSES_USAGE_UNKNOWN",
+        )
     diagnostic = {
         "stage": case if case in labels else "critique",
         "boundary": "invocation",
@@ -115,6 +124,11 @@ async def test_usage_summary_only_names_a_verified_stream_deadline(case):
     if case in labels:
         assert labels[case] in message and "超时" in message
         assert "费用未知" in message and "预算预留" in message
+    elif case == "usage_rejected":
+        assert "交叉审查阶段已收到响应结束标记" in message
+        assert "无法核实本次用量" in message and "预算预留不变" in message
+        assert "超时" not in message
     else:
+        assert "已收到响应结束标记" not in message
         assert "超时" not in message
         assert "未知费用" in message

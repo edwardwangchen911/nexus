@@ -6400,7 +6400,12 @@ def test_trigger_failure_snapshot_requires_complete_known_identity(changes):
 
 
 @pytest.mark.parametrize(
-    "failure_code", ["AGENT_PAPER_PROVIDER_CAPACITY_EXCEEDED", "RISK_INPUT_REQUIRED"]
+    "failure_code",
+    [
+        "AGENT_PAPER_PROVIDER_CAPACITY_EXCEEDED",
+        "RISK_INPUT_REQUIRED",
+        "AGENT_PAPER_SCHEDULED_SLOT_MISSED",
+    ],
 )
 def test_persisted_trigger_failure_is_terminal_for_current_slot_and_allows_future_slot(
     failure_code: str,
@@ -6463,7 +6468,10 @@ def test_policy_wait_publishes_close_once_then_keeps_waiting(status, close_hour)
         )
 
 
-@pytest.mark.parametrize("failure_code", ["SCHWAB_L1_INCOMPLETE", "RISK_INPUT_REQUIRED"])
+@pytest.mark.parametrize(
+    "failure_code",
+    ["SCHWAB_L1_INCOMPLETE", "RISK_INPUT_REQUIRED", "AGENT_PAPER_SCHEDULED_SLOT_MISSED"],
+)
 @pytest.mark.parametrize("persisted", [None, "SCHWAB_L1_FRESHNESS_UNPROVEN"])
 def test_trigger_failure_without_matching_persistence_stops_unknown(
     monkeypatch, persisted, failure_code
@@ -6716,7 +6724,12 @@ def test_evaluation_closes_exactly_when_prior_daily_preparation_is_unavailable(
 
 @pytest.mark.parametrize(
     "failure_code",
-    ["SCHWAB_L1_INCOMPLETE", "AGENT_PAPER_PROVIDER_CAPACITY_EXCEEDED", "RISK_INPUT_REQUIRED"],
+    [
+        "SCHWAB_L1_INCOMPLETE",
+        "AGENT_PAPER_PROVIDER_CAPACITY_EXCEEDED",
+        "RISK_INPUT_REQUIRED",
+        "AGENT_PAPER_SCHEDULED_SLOT_MISSED",
+    ],
 )
 def test_executor_reinspects_persisted_slot_after_known_schwab_trigger_failure(
     monkeypatch: pytest.MonkeyPatch,

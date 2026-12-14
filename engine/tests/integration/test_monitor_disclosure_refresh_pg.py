@@ -894,12 +894,27 @@ async def test_reuse_keeps_full_host_preparation_and_scan_freshness_budget(
         migrated_database_url, monkeypatch, tmp_path
     )
     try:
+        # Installation advances with actual worker time. Date a new synthetic receipt
+        # after installation, away from the bucket edge, then age that exact receipt.
+        received = refresh._bucket(captured["clock"][0]) + timedelta(minutes=6)
+        await append_capture(
+            settings_for_import(factory),
+            store,
+            captured,
+            factory,
+            tmp_path,
+            "freshness-boundary",
+            received=received,
+            imported_at=received,
+            added=3,
+        )
         async with factory() as session:
             plan = await session.scalar(select(MonitorPlan).where(MonitorPlan.kind == "disclosure"))
             original = await read_disclosure_observation(
                 session, plan=plan, now=captured["clock"][0]
             )
-            assert original.received_at is not None
+            assert original.received_at == received
+            assert plan.effective_at <= received < plan.valid_until
         now = original.received_at + timedelta(seconds=age_seconds)
         captured["clock"][0] = now
         await _set_test_insert_clock(factory, now)

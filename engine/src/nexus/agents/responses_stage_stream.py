@@ -18,6 +18,7 @@ from nexus.agents.research_timing import mark
 from nexus.agents.responses_stream import (
     HttpCleanupResult,
     ResponsesStreamFacts,
+    ResponseUsageRejected,
     StreamProtocolError,
     close_owned_stream,
 )
@@ -71,12 +72,63 @@ async def _sse_lines(stream: httpx.AsyncByteStream, deadline: float) -> AsyncIte
         raise StreamProtocolError("RESPONSES_STREAM_TRUNCATED")
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Reject ambiguous wire evidence before a last-wins decoder can replace usage.
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise StreamProtocolError("RESPONSES_EVENT_INVALID")
+        result[key] = value
+    return result
+
+
+@dataclass(frozen=True)
+class RejectedTerminal:
+    """Only fixed transport diagnostics. Never an output or a billing receipt."""
+
+    status: str
+    usage_field: str
+    event_usage_present: bool
+    error_code: str | None
+    incomplete_reason: str | None
+
+    @classmethod
+    def from_event(cls, event: dict[str, Any]) -> "RejectedTerminal":
+        # Called only after observe has checked the event type, identity and status.
+        response = event["response"]
+        status = response["status"]
+        field = (
+            "absent"
+            if "usage" not in response
+            else "null"
+            if response["usage"] is None
+            else "present"
+        )
+        error = response.get("error")
+        code = error.get("code") if status == "failed" and isinstance(error, dict) else None
+        details = response.get("incomplete_details")
+        reason = (
+            details.get("reason") if status == "incomplete" and isinstance(details, dict) else None
+        )
+        return cls(
+            status=status,
+            usage_field=field,
+            event_usage_present="usage" in event,
+            error_code=code
+            if isinstance(code, str)
+            and (code == "invalid_prompt" or code in get_args(ProviderErrorCode.__value__))
+            else None,
+            incomplete_reason=reason if reason in ("max_output_tokens", "content_filter") else None,
+        )
+
+
 @dataclass(frozen=True)
 class HttpStageObservation:
     facts: ResponsesStreamFacts
     terminal: dict[str, Any] | None
     error: BaseException | None
     cleanup: HttpCleanupResult
+    rejected_terminal: RejectedTerminal | None = None
 
 
 async def _read_rejection_code(
@@ -136,9 +188,10 @@ async def collect_response_stage(
     loop = asyncio.get_running_loop()
     facts, terminal = ResponsesStreamFacts(), None
     rejection: HttpResponseRejected | None = None
+    rejected_terminal: RejectedTerminal | None = None
 
     async def receive() -> object:
-        nonlocal terminal, rejection
+        nonlocal terminal, rejection, rejected_terminal
         if loop.time() >= work_deadline:
             raise TimeoutError("RESPONSES_WORK_DEADLINE")
         if work_deadline >= cleanup_deadline:
@@ -176,7 +229,7 @@ async def collect_response_stage(
                     continue
                 if ended:
                     raise StreamProtocolError("RESPONSES_EVENT_AFTER_TERMINAL")
-                event = json.loads(value)
+                event = json.loads(value, object_pairs_hook=_unique_fields)
                 if not isinstance(event, dict) or (
                     event_name is not None and event.get("type") != event_name
                 ):
@@ -185,7 +238,14 @@ async def collect_response_stage(
                     raise StreamProtocolError("RESPONSES_EVENT_AFTER_TERMINAL")
                 if loop.time() >= work_deadline:
                     raise TimeoutError("RESPONSES_WORK_DEADLINE")
-                facts.observe(event)
+                try:
+                    facts.observe(event)
+                except ResponseUsageRejected:
+                    # A terminal was seen, but it cannot enter the publication callback.
+                    mark("first_event")
+                    mark("terminal_seen")
+                    rejected_terminal = RejectedTerminal.from_event(event)
+                    raise
                 mark("first_event")
                 if facts.terminal_status is not None:
                     mark("terminal_seen")
@@ -228,4 +288,4 @@ async def collect_response_stage(
     cleanup = await close_owned_stream(response, task, deadline=cleanup_deadline)
     if cleanup.confirmed:
         facts.confirm_local_cleanup(stream_closed=response.is_closed, request_task_done=task.done())
-    return HttpStageObservation(facts, terminal, primary, cleanup)
+    return HttpStageObservation(facts, terminal, primary, cleanup, rejected_terminal)

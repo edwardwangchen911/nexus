@@ -101,10 +101,10 @@ async def test_native_trigger_prepares_after_claim_once_and_preserves_failure(
     real_turn = turns.account_transaction_turn
 
     @asynccontextmanager
-    async def observed_turn(settings, *, account_id=None):
+    async def observed_turn(settings, *, account_id=None, after_disclosure=False):
         nonlocal active
         assert account_id == UUID(int=1)
-        async with real_turn(settings):
+        async with real_turn(settings, account_id=account_id, after_disclosure=after_disclosure):
             assert not active
             active = True
             try:
