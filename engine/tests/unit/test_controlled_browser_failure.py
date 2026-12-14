@@ -136,6 +136,7 @@ async def test_failure_archives_pre_cleanup_process_state(
             cycle_id=UUID(int=1),
             order_ids=(),
         )
+    assert browser.uvicorn.Config.call_args.kwargs["headers"] == [("Connection", "close")]
     assert web.terminated is (web_exit is None)
     assert server.should_exit is True
     if archive_blocked:
