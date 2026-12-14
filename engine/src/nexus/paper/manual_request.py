@@ -6,7 +6,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 from typing import Literal, cast
@@ -34,7 +34,7 @@ from nexus.persistence.models.agents import (
 )
 from nexus.persistence.models.manual_paper import ManualPaperRequest, ManualPaperRequestEvent
 from nexus.persistence.models.paper import AgentPaperCycleEventRecord, AgentPaperCycleRecord
-from nexus.persistence.models.runtime import Job, JobLease
+from nexus.persistence.models.runtime import Job, JobLease, WorkerHeartbeat
 from nexus.settings import EngineSettings
 
 ManualMode = Literal["research_only", "research_and_paper", "research_and_monitor"]
@@ -950,6 +950,22 @@ async def inspect_recovery_terminal_holds(
     """Classify only a stopped natural execution. This grants no paid permission."""
     from nexus.paper.preparation_unknown_ack import require_acknowledged_native_claims
 
+    if read_only:
+        from nexus.paper.manual_host_exit import valid_host_exit
+
+        # READ ONLY still permits the exclusive account lock used by heartbeats.
+        # Match recovery admission, using DB transaction time, not the as-of cutoff.
+        live = await session.scalar(
+            select(WorkerHeartbeat.id)
+            .where(
+                WorkerHeartbeat.queue == "agent_paper",
+                WorkerHeartbeat.seen_at >= func.now() - timedelta(seconds=30),
+                ~valid_host_exit(),
+            )
+            .limit(1)
+        )
+        if live is not None:
+            raise ValueError("AGENT_PAPER_RECOVERY_HOST_PRESENT")
     await lock_portfolio_account(session, account_id)
     holds: list[UUID] = []
     with account_history_evidence_scope(session):
