@@ -299,6 +299,8 @@ it.each([
   ["absent", undefined], ["null", null], ["empty symbol", { ...preview, symbols: ["  "] }],
   ["duplicate symbol", { ...preview, symbols: ["AAA", "AAA"] }], ["empty model", { ...preview, model: "  " }],
   ["invalid cap", { ...preview, daily_limit_usd: "-1" }], ["zero fee", { ...preview, research_max_usd: "0.00" }],
+  ["native zeroes", { ...preview, research_max_usd: "0", with_synthesis_max_usd: "0" }],
+  ["subscription with native fees", { ...preview, model: "gpt-5.6-terra" }],
   ["missing synthesis", { ...preview, with_synthesis_max_usd: "" }],
   ["inverted fees", { ...preview, with_synthesis_max_usd: "6.299999999999999999" }],
   ["invalid balance", { ...preview, ledger_remaining_usd: "unavailable" }],
@@ -373,4 +375,16 @@ it.each(["timeout", "replacement", "unmount"])("ignores a late refusal after %s"
   expect(screen.queryByRole("button", { name: "开始新的请求" })).toBeNull();
   expect(sessionStorage.getItem(storageKey)).toBe(stored);
   expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+it("shows the SDK quota separately from a proven zero dollar reservation", async () => {
+  const sdk = { ...preview, model: "gpt-5.6-terra", research_max_usd: "0", with_synthesis_max_usd: "0" };
+  render(<ManualPaperStart canStart asOf={asOf} preview={sdk} />);
+  const button = screen.getByRole("button", { name: "研究并内部模拟" });
+  await waitFor(() => expect(button).toBeEnabled());
+  expect(screen.getByRole("button", { name: "仅研究" })).toBeEnabled();
+  fireEvent.click(button);
+  expect(await screen.findByRole("dialog")).toHaveTextContent("使用 Codex SDK 套餐额度");
+  expect(screen.getByRole("dialog")).toHaveTextContent("未核对套餐剩余额度");
+  expect(fetchMock).not.toHaveBeenCalled();
 });

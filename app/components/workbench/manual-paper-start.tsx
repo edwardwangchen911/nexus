@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isManualReceipt, manualEntryErrors, type ManualMode, type ManualReceipt } from "../../lib/paper/manual-receipt";
 
 import { ConfirmDialog } from "../ui/confirm-dialog";
-import { modeLabels, previewRestriction, ResearchPreview, type Preview } from "./research-preview";
+import { isSubscriptionPreview, modeLabels, previewRestriction, ResearchPreview, type Preview } from "./research-preview";
 import "./interaction.css";
 
 const STORAGE_KEY = "nexus-manual-paper-attempt-v1";
@@ -130,8 +130,7 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview,
   const restriction = canStart ? previewRestriction(preview, asOf)
     : invalidated?.asOf === asOf ? invalidated?.reason : null;
   const start = (mode: ManualMode) => {
-    // Current previews only cover the native batch. Old research-only receipts remain readable.
-    if (mode === "research_only" || !canStart || !restored || attempt || inFlight.current) return;
+    if ((mode === "research_only" && !isSubscriptionPreview(preview)) || !canStart || !restored || attempt || inFlight.current) return;
     const blocked = previewRestriction(preview, asOf);
     if (blocked) {
       onInvalidate?.();
@@ -172,14 +171,14 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview,
             description={<ResearchPreview mode={mode} preview={preview} asOf={asOf} />}
             confirmLabel="确认提交研究" onConfirm={() => start(mode)}>
             <button type="button" className="button button--quiet"
-              disabled={!canStart || !restored || !!attempt || busy || !!restriction || mode === "research_only"}>
+              disabled={!canStart || !restored || !!attempt || busy || !!restriction || (mode === "research_only" && !isSubscriptionPreview(preview))}>
               {modeLabels[mode]}
             </button>
           </ConfirmDialog>
         ))}
       </div>
       {restriction && !attempt && <p role="status">{restriction}</p>}
-      {!restriction && canStart ? <p>当前模型不支持批量“仅研究”。持续监控和内部模拟需要分别确认。</p> : null}
+      {!restriction && canStart && !isSubscriptionPreview(preview) ? <p>当前模型不支持批量“仅研究”。持续监控和内部模拟需要分别确认。</p> : null}
       <p>实盘执行保持锁定。浏览和刷新不会开始新请求。</p>
       {receipt && <div><p>{receipt.mode === "research_only" ? "仅研究" : receipt.mode === "research_and_monitor" ? "研究并持续监控" : "研究并内部模拟"} · <strong>{receipt.code === "MANUAL_PREPARATION_CANCELLED" ? "准备已安全取消" : (receipt.research_contract ? researchLabels : labels)[receipt.status]}</strong></p>
         <p>请求时间：<time dateTime={receipt.requested_at}>{receipt.requested_at}</time></p>

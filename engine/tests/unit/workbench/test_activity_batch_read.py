@@ -481,3 +481,56 @@ async def test_manual_receipt_rechecks_manifest_and_event_horizon_before_reuse(
     view.code = "MANUAL_UNKNOWN"
     assert (await p.run()).occupancy == "unresolved"
     assert receipt.await_count == 2 and not delta.manual
+
+
+@pytest.mark.asyncio
+async def test_sdk_preview_requires_verified_subscription_without_native_prices(monkeypatch):
+    from decimal import Decimal
+
+    from nexus.settings import AgentRuntimeMode, EngineSettings
+    from nexus.workbench import saved_requests as saved
+
+    account = uuid4()
+    settings = EngineSettings.for_test().model_copy(
+        update={
+            "agent_runtime_mode": AgentRuntimeMode.CODEX_SDK,
+            "agent_paper_account_id": account,
+            "agent_paper_formal_model_config_id": uuid4(),
+            "agent_paper_candidate_batch_id": uuid4(),
+            "agent_daily_budget_usd": Decimal("3"),
+        }
+    )
+    session = SimpleNamespace(info={"engine_settings": settings})
+    members = tuple(SimpleNamespace(symbol=s) for s in ("AAA", "BBB", "CCC"))
+    model = SimpleNamespace(
+        model_id=saved.SDK_MODEL, worst_case_cost_usd=Decimal(0), platform_profile=None
+    )
+    monkeypatch.setattr(
+        saved, "validate_agent_paper_candidate_batch", AsyncMock(return_value=(None, members))
+    )
+    authority = AsyncMock(return_value=model)
+    monkeypatch.setattr(saved, "require_formal_stage_model_profile", authority)
+    ledger = AsyncMock(side_effect=ValueError("unknown"))
+    monkeypatch.setattr(saved, "_shared_daily_budget_used", ledger)
+    preview = await saved.research_preview(session, account, NOW)
+    assert preview is not None and preview.symbols == ("AAA", "BBB", "CCC")
+    assert preview.research_max_usd == preview.with_synthesis_max_usd == "0"
+    assert preview.ledger_remaining_usd is None
+    assert preview.model == saved.SDK_MODEL and preview.budget_day == NOW.date()
+    for key, value in (
+        ("platform_profile", {}),
+        ("worst_case_cost_usd", Decimal("0.001")),
+        ("model_id", "other"),
+    ):
+        original = getattr(model, key)
+        setattr(model, key, value)
+        assert await saved.research_preview(session, account, NOW) is None
+        setattr(model, key, original)
+    session.info["engine_settings"] = settings.model_copy(
+        update={"openai_reasoning_model": "other"}
+    )
+    assert await saved.research_preview(session, account, NOW) is None
+    session.info["engine_settings"] = settings
+    authority.side_effect = ValueError("expired")
+    assert await saved.research_preview(session, account, NOW) is None
+    ledger.assert_awaited_once()

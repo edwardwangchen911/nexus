@@ -45,6 +45,13 @@ function positiveAmount(value: unknown): value is string {
   return amount(value) && /[1-9]/.test(value);
 }
 
+// Only the established SDK profile has no per-token USD reservation.
+// Missing amounts, unknown models with zero prices and native zeroes stay blocked.
+export function isSubscriptionPreview(preview?: Preview | null): boolean {
+  return preview?.model === "gpt-5.6-terra"
+    && preview.research_max_usd === "0" && preview.with_synthesis_max_usd === "0";
+}
+
 // The API can establish a ceiling without being able to reconcile today's usage.
 // Only explicit null represents an unknown balance, never a missing or malformed field.
 export function previewRestriction(preview?: Preview | null, asOf?: string): string | null {
@@ -52,9 +59,10 @@ export function previewRestriction(preview?: Preview | null, asOf?: string): str
     || !preview.symbols.every(s => typeof s === "string" && s.trim())
     || new Set(preview.symbols.map(s => s.trim().toUpperCase())).size !== preview.symbols.length
     || typeof preview.model !== "string" || !preview.model.trim() || preview.model.length > 80
-    || !positiveAmount(preview.daily_limit_usd) || !positiveAmount(preview.research_max_usd)
-    || !positiveAmount(preview.with_synthesis_max_usd)
-    || decimalDifference(preview.with_synthesis_max_usd, preview.research_max_usd).startsWith("-")
+    || !positiveAmount(preview.daily_limit_usd)
+    || (!isSubscriptionPreview(preview) && (preview.model === "gpt-5.6-terra"
+      || !positiveAmount(preview.research_max_usd) || !positiveAmount(preview.with_synthesis_max_usd)
+      || decimalDifference(preview.with_synthesis_max_usd, preview.research_max_usd).startsWith("-")))
     || (preview.ledger_remaining_usd !== null && (!amount(preview.ledger_remaining_usd)
       || decimalDifference(preview.daily_limit_usd, preview.ledger_remaining_usd).startsWith("-")))
     || typeof asOf !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$/.test(asOf)
@@ -81,7 +89,9 @@ export function ResearchPreview({ preview, mode, asOf }: {
       <div><dt>账面剩余</dt><dd>{amount(preview.ledger_remaining_usd) ? `USD ${preview.ledger_remaining_usd}` : "待核对"}</dd></div>
       <div><dt>UTC 账日</dt><dd>{preview.budget_day}</dd></div>
     </dl> : <p className="research-estimate__notice">{restriction}</p>}
-    <p>可能产生模型费用。预留按上限计算，账面剩余未扣未来任务保护额度。服务端提交时重新核验，实盘保持锁定。</p>
+    {isSubscriptionPreview(preview)
+      ? <p>使用 Codex SDK 套餐额度。此处仅显示美元预留，未核对套餐剩余额度。服务端提交时重新核验，实盘保持锁定。</p>
+      : <p>可能产生模型费用。预留按上限计算，账面剩余未扣未来任务保护额度。服务端提交时重新核验，实盘保持锁定。</p>}
     {asOf ? <small>核验快照 · {formatDisplayTime(asOf)}</small> : null}
   </>;
 }

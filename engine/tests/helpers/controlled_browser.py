@@ -332,6 +332,7 @@ async def verify_controlled_browser(
             CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV="false",
             CLOUDFLARE_INCLUDE_PROCESS_ENV="false",
             NEXUS_CONTROLLED_WEB_URL=f"http://127.0.0.1:{web_port}",
+            NEXUS_CONTROLLED_API_NOW=api_now.isoformat(),
             NEXUS_CONTROLLED_CYCLE_ID="" if cycle_id is None else str(cycle_id),
             NEXUS_CONTROLLED_ORDER_IDS=",".join(str(order_id) for order_id in order_ids),
             NEXUS_CONTROLLED_CANDIDATE_COUNT=str(candidate_count),
