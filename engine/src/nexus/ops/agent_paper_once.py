@@ -54,7 +54,7 @@ from nexus.paper.agent_cycle_authority import (
     load_quasi_realtime_cycle_authority,
     select_agent_paper_service_calendar_authority,
 )
-from nexus.paper.agent_cycle_models import AgentPaperTriggerReservation
+from nexus.paper.agent_cycle_models import AgentPaperTriggerReservation, floor_decision_slot
 from nexus.paper.agent_market import (
     PaperMarketWindowResult,
     collect_agent_paper_window,
@@ -664,6 +664,11 @@ def _raise_schwab_l1_incomplete(error: Exception, *, diagnostic_path: Path) -> N
     raise ValueError("SCHWAB_L1_INCOMPLETE") from error
 
 
+def _require_scheduled_slot(now: datetime, slot: datetime) -> None:
+    if floor_decision_slot(now) != slot:
+        raise ValueError("AGENT_PAPER_SCHEDULED_SLOT_MISSED")
+
+
 async def prepare_schwab_decision_authority(
     session: AsyncSession,
     store: S3ProviderEvidenceStore,
@@ -830,6 +835,13 @@ async def prepare_schwab_decision_authority(
     output_parent = repo_root / ".secrets" / "nexus-agent-paper"
     output_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     attempt_directory = output_parent / f"{decision_slot_at.strftime('%Y%m%dT%H%MZ')}-{digest}"
+    if formal_stage_capacity and not manual_market_window:
+        # Local validation may also cross the boundary. Check only before
+        # starting the provider pass, not while an admitted pass is running.
+        started_at = await session.scalar(select(func.clock_timestamp()))
+        if not isinstance(started_at, datetime):
+            raise ValueError("AGENT_PAPER_RESULT_UNKNOWN")
+        _require_scheduled_slot(started_at, decision_slot_at)
     try:
         proofs = await collect_source_proofs_batch(
             candidates=tuple(
@@ -954,6 +966,8 @@ async def trigger_in_session(
     if request.formal_stage_capacity:
         from nexus.agents.codex_formal_stage import require_formal_stage_model_profile
 
+        if request.trigger_mode == "scheduled":
+            _require_scheduled_slot(now, reservation.decision_slot_at)
         assert request.formal_model_config_id is not None
         model = await require_formal_stage_model_profile(
             session, model_config_id=request.formal_model_config_id, now=now
@@ -1107,7 +1121,9 @@ async def trigger_once(
                 )
             store = S3ProviderEvidenceStore(settings, disable_environment_proxies=True)
             async with (
-                account_transaction_turn(settings, account_id=request.account_id),
+                account_transaction_turn(
+                    settings, account_id=request.account_id, after_disclosure=True
+                ),
                 factory() as session,
                 session.begin(),
                 schwab_http_client(timeout=30) as client,
@@ -1877,6 +1893,7 @@ def main(argv: list[str] | None = None) -> int:
             "AGENT_PAPER_TIME_IN_FUTURE",
             "AGENT_PAPER_MARKET_CONFIG_INVALID",
             "AGENT_PAPER_OUTSIDE_WINDOW",
+            "AGENT_PAPER_SCHEDULED_SLOT_MISSED",
             "AGENT_PAPER_PROVIDER_CAPACITY_EXCEEDED",
             "AGENT_PAPER_PROVIDER_CAPACITY_INVALID",
             "RISK_INPUT_REQUIRED",

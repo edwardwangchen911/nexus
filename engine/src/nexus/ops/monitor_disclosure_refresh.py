@@ -34,7 +34,7 @@ from nexus.ops.monitor_content_local import _contact
 from nexus.ops.preparation_diagnostics import exception_code
 from nexus.ops.research_identity_local import IdentityCollectionFailure, SecDirectoryInBucket
 from nexus.ops.sec_index_local import collect_index
-from nexus.paper.account_transaction_turn import account_transaction_turn
+from nexus.paper.account_transaction_turn import account_transaction_turn, begin_disclosure_receipt
 from nexus.paper.agent_cycle_authority import load_agent_paper_service_calendar_authority
 from nexus.paper.candidate_batch import validate_agent_paper_candidate_batch
 from nexus.paper.target_service import lock_portfolio_account, try_lock_portfolio_account
@@ -569,6 +569,8 @@ async def refresh_disclosure_observations(
                 result_ready = False
                 point = "collect"
                 collection = _CollectionTiming() if claim.get("durable_sec") is True else None
+                # No suspension between the committed claim and registration.
+                finish_receipt = begin_disclosure_receipt(settings)
                 try:
                     async with _client() as client:
                         if collection is not None:
@@ -715,6 +717,8 @@ async def refresh_disclosure_observations(
                             acquired_at_ns,
                             committed_at_ns,
                         )
+                finally:
+                    finish_receipt()
                 observed_count = item["provider_requests"]
                 requests = (
                     requests + observed_count

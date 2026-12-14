@@ -104,3 +104,91 @@ async def test_eof_close_failure_cannot_be_hidden_by_second_httpx_close():
     assert result.error is None
     assert stream.is_closed and not result.cleanup.confirmed
     assert result.cleanup.error is close_error and body.closes == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,field,code,reason",
+    [
+        ("failed", "absent", "server_error", None),
+        ("failed", "null", "invalid_prompt", None),
+        ("failed", "null", "unsupported_parameter", None),
+        ("incomplete", "null", None, "max_output_tokens"),
+        ("incomplete", "absent", None, "content_filter"),
+        ("completed", "absent", None, None),
+        ("completed", "null", None, None),
+        ("completed", "present", None, None),
+    ],
+)
+async def test_rejected_terminal_is_diagnosed_without_publishing_usage(status, field, code, reason):
+    from dataclasses import asdict
+
+    from nexus.agents.research_timing import native_timeline, observe_claim, observe_stage
+    from nexus.agents.responses_stream import ResponseUsageRejected
+
+    item = event("response." + status, usage=False)
+    item["response"].update(
+        error={"code": code or "PRIVATE", "message": "PRIVATE"},
+        incomplete_details={"reason": reason or "PRIVATE"},
+    )
+    if field != "absent":
+        item["response"]["usage"] = None if field == "null" else "PRIVATE"
+    # An unrelated envelope counter and a second terminal are not usage receipts.
+    item["usage"] = event()["response"]["usage"]
+    wire = "event: response." + status + "\r\ndata: " + json.dumps(item) + "\r\n\r\n"
+    body = Body((wire + "data: " + json.dumps(event()) + "\n\n").encode())
+    now = asyncio.get_running_loop().time()
+    published = []
+    with observe_claim(now):
+        with observe_stage(1):
+            result = await collect_response_stage(
+                response(body),
+                work_deadline=now + 5,
+                cleanup_deadline=now + 10,
+                on_terminal=lambda *args: published.append(args),
+            )
+        timeline = native_timeline().root["research"]
+    assert isinstance(result.error, ResponseUsageRejected)
+    assert result.error.reason == ("shape" if field == "present" else "missing")
+    assert result.terminal is None and result.facts.usage is None and not published
+    assert result.cleanup.confirmed and body.closes == 1
+    assert timeline["first_event"] <= timeline["terminal_seen"] <= timeline["stream_wait_ended"]
+    assert asdict(result.rejected_terminal) == {
+        "status": status,
+        "usage_field": field,
+        "event_usage_present": True,
+        "error_code": code,
+        "incomplete_reason": reason,
+    }
+    assert "PRIVATE" not in repr(result.rejected_terminal)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["failed", "incomplete"])
+async def test_rejected_terminal_omits_untrusted_values(status):
+    item = event("response." + status, usage=False)
+    item["response"].update(error={"code": ["PRIVATE"]}, incomplete_details={"reason": "PRIVATE"})
+    body = Body(("data: " + json.dumps(item) + "\n\n").encode())
+    now = asyncio.get_running_loop().time()
+    result = await collect_response_stage(
+        response(body), work_deadline=now + 5, cleanup_deadline=now + 10
+    )
+    assert result.rejected_terminal.status == status
+    assert result.rejected_terminal.error_code is result.rejected_terminal.incomplete_reason is None
+    assert result.rejected_terminal.event_usage_present is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "last", [b"null", b'{"input_tokens":7,"output_tokens":3,"total_tokens":10}']
+)
+async def test_duplicate_usage_cannot_silently_replace_the_original_field(last):
+    wire = json.dumps(event()).encode()[:-2] + b',"usage":' + last + b"}}"
+    body = Body(b"data: " + wire + b"\n\n")
+    now = asyncio.get_running_loop().time()
+    result = await collect_response_stage(
+        response(body), work_deadline=now + 5, cleanup_deadline=now + 10
+    )
+    assert str(result.error) == "RESPONSES_EVENT_INVALID"
+    assert result.terminal is result.facts.usage is result.rejected_terminal is None
+    assert result.cleanup.confirmed and body.closes == 1

@@ -184,6 +184,12 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
         if payload["stage"] == "synthesis":
             if mode == "usage_missing":
                 del event["response"]["usage"]
+            elif mode == "usage_failed_null":
+                event = terminal("failed", usage=False)
+                event["response"].update(
+                    usage=None,
+                    error={"code": "server_error", "message": "PRIVATE_USAGE_SENTINEL"},
+                )
             elif mode == "usage_shape":
                 event["response"]["usage"] = "PRIVATE_USAGE_SENTINEL"
             elif mode == "usage_counters":
@@ -327,7 +333,25 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
                         ).scalar_one()
                         assert failure["stage"] == 3
                         assert failure["failure_phase"] == "transport"
-                        assert failure["response_usage_rejection"] == mode.removeprefix("usage_")
+                        assert failure["failure_code"] == "RESPONSES_USAGE_UNKNOWN"
+                        assert failure["exception_kind"] == "protocol_rejected"
+                        if mode == "usage_failed_null":
+                            assert failure["response_usage_rejection"] == "missing"
+                            assert failure["response_terminal"] == {
+                                "status": "failed",
+                                "usage_field": "null",
+                                "error_code": "server_error",
+                                "incomplete_reason": None,
+                                "event_usage_present": False,
+                            }
+                        else:
+                            assert failure["response_usage_rejection"] == mode.removeprefix(
+                                "usage_"
+                            )
+                            assert failure["response_terminal"]["status"] == "completed"
+                            assert failure["response_terminal"]["usage_field"] == (
+                                "absent" if mode == "usage_missing" else "present"
+                            )
                         assert "PRIVATE_USAGE_SENTINEL" not in json.dumps(failure)
                     assert (
                         await s.scalar(
@@ -437,7 +461,9 @@ async def test_http_failure_survives_real_worker_output_and_normal_inspection(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["usage_missing", "usage_shape", "usage_counters", "usage_total"])
+@pytest.mark.parametrize(
+    "mode", ["usage_missing", "usage_failed_null", "usage_shape", "usage_counters", "usage_total"]
+)
 async def test_rejected_terminal_usage_preserves_the_specific_audit_without_settling(
     migrated_database_url, monkeypatch, tmp_path, mode
 ):

@@ -242,8 +242,8 @@ async def _validated_intent(
     return intent
 
 
-def _usage_timeout_detail(payload: dict[str, object]) -> str | None:
-    """Describe the recorded timeout without inferring billing or dispatch state."""
+def _usage_failure_detail(payload: dict[str, object]) -> str | None:
+    """Distinguish a missing terminal from a terminal without verifiable usage."""
     from nexus.agents.committee import StageFailureDiagnostic
 
     try:
@@ -257,16 +257,25 @@ def _usage_timeout_detail(payload: dict[str, object]) -> str | None:
         or diagnostic.invocation_kind != "response_incomplete"
         or facts is None
         or facts.phase != "stream"
-        or facts.error_kind != "timeout"
         or facts.http_status != 200
-        or facts.protocol_code != "RESPONSES_WORK_DEADLINE"
-        or facts.terminal_seen is not False
     ):
         return None
     stage = {"research": "初步研究", "critique": "交叉审查", "synthesis": "综合研判"}[
         diagnostic.stage
     ]
-    return f"{stage}阶段已收到服务响应，但在收到结束标记前超时。费用未知，原预算预留不变。"
+    if (
+        facts.error_kind == "timeout"
+        and facts.protocol_code == "RESPONSES_WORK_DEADLINE"
+        and facts.terminal_seen is False
+    ):
+        return f"{stage}阶段已收到服务响应，但在收到结束标记前超时。费用未知，原预算预留不变。"
+    if (
+        facts.error_kind == "stream_protocol"
+        and facts.protocol_code == "RESPONSES_USAGE_UNKNOWN"
+        and facts.terminal_seen is True
+    ):
+        return f"{stage}阶段已收到响应结束标记，但无法核实本次用量。费用未知，原预算预留不变。"
+    return None
 
 
 async def _project(
@@ -361,7 +370,7 @@ async def _project(
         if reason is None:
             return base.model_copy(update={"reason_code": "RESEARCH_FAILURE_DETAIL_UNVERIFIED"})
         if reason == "model_usage_uncertain" and run.status == "failed":
-            if detail := _usage_timeout_detail(output.payload):
+            if detail := _usage_failure_detail(output.payload):
                 safe_reasons[reason] = detail
         if reason == "model_research_stopped":
             from nexus.agents.research_stages.proof import read_terminal_proof
