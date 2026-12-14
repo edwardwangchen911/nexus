@@ -93,13 +93,16 @@ async def test_same_today_archive_replays_before_conservative_availability(migra
         )
         assert len(projected) == 1
         assert next(iter(projected.values())).available_at == available_at
-        assert await fred_storage.inspect_persisted_fred_vintage_for_slot(
-            db,
-            now=now,
-            decision_at=available_at - timedelta(microseconds=1),
-            series=frozenset({"DGS10"}),
-            vintage=sample.request.vintage,
-        ) == {}
+        assert (
+            await fred_storage.inspect_persisted_fred_vintage_for_slot(
+                db,
+                now=now,
+                decision_at=available_at - timedelta(microseconds=1),
+                series=frozenset({"DGS10"}),
+                vintage=sample.request.vintage,
+            )
+            == {}
+        )
         assert await import_fred_vintage(db, collection=sample, store=MemoryStore()) == ids
         assert await read_fred_observations(db, as_of=datetime.now(UTC)) == {}
 
@@ -310,3 +313,51 @@ async def test_same_vintage_changed_content_creates_local_revision_without_rewri
         assert old_ref.content_hash == old_hash
         assert old_ref.revision.startswith("local-2026-08-28:2026-08-24:")
         assert len(await read_fred_observations(db, as_of=datetime.now(UTC))) == 4
+
+
+@pytest.mark.asyncio
+async def test_workbench_fetches_vintage_originals_once_and_revalidates_them(migrated_database_url):
+    from contextlib import aclosing
+
+    from nexus.agents.paper_context import verified_paper_context_scope
+    from nexus.api.routes.workbench import workbench_read_session
+    from nexus.persistence.models.data import DataArtifact
+    from sqlalchemy import event
+
+    factory = session_factory(settings(migrated_database_url))
+    sample = parse()
+    queries = []
+
+    def log_artifacts(_conn, _cursor, statement, *_):
+        if "FROM data_artifacts" in statement:
+            queries.append(1)
+
+    try:
+        async with factory.begin() as db:
+            await import_fred_vintage(db, collection=sample, store=MemoryStore())
+        at = datetime.now(UTC)
+        async with factory() as session:
+            ordinary = await read_fred_observations(session, as_of=at)
+            assert len(ordinary) == 2
+        async with aclosing(workbench_read_session(factory)) as rows:
+            session = await anext(rows)
+            async with verified_paper_context_scope(session, reuse_daily_sec_parses=True):
+                event.listen(
+                    (await session.connection()).sync_connection,
+                    "before_cursor_execute",
+                    log_artifacts,
+                )
+                assert await read_fred_observations(session, as_of=at) == ordinary
+                assert queries == [1]
+                # Preserve the per-original check, even with a warm identity map.
+                raw = await session.scalar(
+                    select(DataArtifact)
+                    .where(DataArtifact.schema_version == "fred_http_json_v1")
+                    .limit(1)
+                )
+                assert raw is not None
+                with session.no_autoflush:
+                    raw.byte_size += 1
+                    assert await read_fred_observations(session, as_of=at) == {}
+    finally:
+        await factory.kw["bind"].dispose()
