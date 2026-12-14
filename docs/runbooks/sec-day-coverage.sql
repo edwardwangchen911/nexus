@@ -91,6 +91,13 @@ validity AS (
 ),
 grid AS (
     SELECT t,c.coverage,c.result,c.reason,c.checked_at,
+       -- A verified v1 check can both detect a filing and lack a completeness cutoff.
+       -- Count the saved observation, never infer collection success from its timestamp.
+       c.capture_id IS NOT NULL AND c.coverage='partial'
+         AND c.observation->>'evaluation_version'='accepted_cutoff_v1'
+         AND jsonb_typeof(c.observation->'interval_end')='string'
+         AND c.observation->'accepted_complete_through_at'='null'::jsonb
+         AS received_without_cutoff,
        CASE WHEN NOT window_ok OR rp.seen IS NULL OR r.created_at<>r.effective_at
                       OR v.ok IS NOT TRUE THEN 'uncertain'
             WHEN until_at<=r.effective_at THEN 'inactive'
@@ -162,6 +169,8 @@ summary AS (
            count(*) FILTER (WHERE grade='recorded' AND result='true') AS positive_rule_slots,
            count(*) FILTER (WHERE grade='recorded'
                AND reason='DURABLE_SEC_ACCEPTED_CUTOFF_UNPROVEN') AS cutoff_unproven_rule_slots,
+           count(*) FILTER (WHERE grade='recorded' AND received_without_cutoff)
+               AS received_without_cutoff_rule_slots,
            max(t) FILTER (WHERE grade='recorded') AS last_recorded_utc,
            min(t) FILTER (WHERE grade='missing') AS first_missing_utc,
            max(t) FILTER (WHERE grade='missing') AS last_missing_utc

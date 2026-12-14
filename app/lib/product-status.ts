@@ -119,7 +119,7 @@ export function loopPresentation(loop: Loop, session: Session): ProductPresentat
   const sessionLabel = sessionStatusLabel(session.status);
   if (loop.status === "degraded") {
     if (loop.reason_code === "RESEARCH_SETTLEMENT_HOLD") {
-      return presentation("degraded", "只读 SEC 监控", "宿主在线，按有效时段检查 SEC。付费研究和通知当前关闭。", "warning", loop.reason_code);
+      return presentation("degraded", "只读 SEC 监控", "宿主在线，按有效时段检查 SEC。付费研究暂停。新公告能否推送取决于单独的通知许可。", "warning", loop.reason_code);
     }
     if (loop.reason_code === "SYNTHESIS_TIMEOUT_WAITING") {
       return presentation("degraded", "存活，暂停接单", "组合请求已超时，费用仍未知。宿主保持心跳，暂停研究、通知和 SEC 检查，等待原任务租约到期及采集收尾核验。", "warning", loop.reason_code);
