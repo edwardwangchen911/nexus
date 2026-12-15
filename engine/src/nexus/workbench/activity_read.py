@@ -1,6 +1,6 @@
 """Bounded request-aware selection, using persisted facts and no admission locks."""
 
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -56,6 +56,26 @@ _LIMIT = 20
 _SCHEDULED_SCAN_LIMIT = 40
 _NY = ZoneInfo("America/New_York")
 _CLOSED = frozenset({"completed", "unavailable", "failed"})
+
+
+def _previous_budget_day(
+    cycle: AgentPaperCycleRecord,
+    group: _TerminalCycleRuns,
+    status: str,
+    now: datetime,
+    day: date,
+) -> bool:
+    # The UTC budget day can close before New York midnight. A failed research
+    # cycle in that gap still needs a positive settlement/closure proof on the
+    # first read. Keep the local day for selection and all manual requests.
+    if cycle.decision_time.astimezone(UTC).date() >= now.astimezone(UTC).date():
+        return False
+    return cycle.decision_session < day or (
+        cycle.decision_session == day
+        and status in {"failed", "unavailable"}
+        and not group.synthesis
+        and any(run.status == "failed" and run.settled_cost_usd is None for run in group.research)
+    )
 
 
 def _job_unsettled(run_id: InstrumentedAttribute[UUID], now: datetime) -> ColumnElement[bool]:
@@ -564,8 +584,7 @@ async def _scope(
             key
             for key, group in groups.items()
             if isinstance(group, _TerminalCycleRuns)
-            and cycle_rows[key].decision_time.date() < now.date()
-            and cycle_rows[key].decision_session < day
+            and _previous_budget_day(cycle_rows[key], group, displays[key].status, now, day)
             and not group.live_leases
             and (
                 any(run.settled_cost_usd is None for run in group.research)
@@ -690,7 +709,10 @@ async def _scope(
             and not selected.unresolved
             and selected_display.status in _CLOSED
             and cycle.decision_time.date() < now.date()
-            and cycle.decision_session < day
+            and (
+                cycle.decision_session < day
+                or (result.trigger == "scheduled" and cycle.id in delta.released)
+            )
             and (
                 cycle.id in delta.released
                 or result.request_id in delta.manual

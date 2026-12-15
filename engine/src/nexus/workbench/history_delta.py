@@ -22,6 +22,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.paper_context import current_daily_sec_parses
+from nexus.backtest.universe import _SEED
 from nexus.paper.history_seal import terminal_proof_read_session
 from nexus.settings import EngineSettings
 from nexus.workbench.evidence_read_scope import (
@@ -161,9 +162,10 @@ async def history_delta(session: AsyncSession, account: UUID, now: datetime) -> 
         )
         if not schemas:
             return None
-        for schema in schemas:
-            sources.update(schema.name.encode())
-            sources.update(sha256(schema.read_bytes()).digest())
+        # Listing identity checks also read the packaged instrument universe.
+        for source in (*schemas, _SEED):
+            sources.update(source.name.encode())
+            sources.update(sha256(source.read_bytes()).digest())
     except OSError:
         return None
     config = sources.digest()

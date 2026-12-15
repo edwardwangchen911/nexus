@@ -124,3 +124,40 @@ async def test_only_exact_positive_historical_context_bindings_can_skip_expansio
     history.active = lambda _: False
     assert not await bound()
     assert len(history.bindings) == 1
+
+
+@pytest.mark.parametrize("closed_status", ["unavailable", "failed"])
+def test_prior_utc_budget_day_for_sealed_research_before_ny_midnight(closed_status):
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    from nexus.workbench.activity_read import _previous_budget_day
+
+    ny = ZoneInfo("America/New_York")
+    decision = datetime(2026, 12, 14, 15, tzinfo=UTC)
+    rollover = datetime(2026, 12, 15, tzinfo=UTC)
+    cycle = SimpleNamespace(decision_time=decision, decision_session=decision.date())
+    failed = SimpleNamespace(status="failed", settled_cost_usd=None)
+    group = SimpleNamespace(research=[failed], synthesis=[])
+
+    def eligible(now=rollover, status=closed_status):
+        return _previous_budget_day(cycle, group, status, now, now.astimezone(ny).date())
+
+    assert not eligible(rollover - timedelta(microseconds=1))
+    assert eligible()
+    assert eligible(rollover + timedelta(hours=4, minutes=59))
+    assert not eligible(status="completed")
+    assert not eligible(status="running")
+    group.synthesis.append(object())
+    assert not eligible()
+    group.synthesis.clear()
+    failed.status = "running"
+    assert not eligible()
+    failed.status = "failed"
+    failed.settled_cost_usd = 0
+    assert not eligible()
+    failed.settled_cost_usd = None
+    cycle.decision_session = rollover.date()
+    assert not eligible()
+    cycle.decision_session = decision.date()
+    assert eligible(rollover + timedelta(hours=5))

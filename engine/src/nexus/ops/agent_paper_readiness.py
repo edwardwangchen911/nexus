@@ -16,11 +16,7 @@ from nexus.ops.local_stack import LocalStackConfigurationError, _validate_local_
 from nexus.ops.schwab_market_stream import TOKEN_REFRESH_WINDOW
 from nexus.paper.candidate_batch import inspect_agent_paper_candidate_static_readiness
 from nexus.persistence.session import session_factory
-from nexus.providers.market.schwab_oauth import (
-    REFRESH_ATTEMPT_STORE_INVALID,
-    REFRESH_OUTCOME_UNKNOWN,
-    inspect_schwab_token_readiness,
-)
+from nexus.providers.market.schwab_oauth import inspect_schwab_token_readiness
 from nexus.settings import EngineSettings
 
 
@@ -118,13 +114,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "blocked", "error_code": "AGENT_PAPER_READINESS_UNAVAILABLE"}))
         return 1
     print(json.dumps(result, sort_keys=True))
+    # Routine expiry can be handled at capture. A broken store or unresolved
+    # refresh must remain visible even when the static research inputs are ready.
     return (
         0
         if (
             result["status"] == "ready_static"
-            and authentication["remote_authentication"] != "known_rejected"
-            and authentication["reason_code"]
-            not in {REFRESH_OUTCOME_UNKNOWN, REFRESH_ATTEMPT_STORE_INVALID}
+            and authentication["local_access_token"] in {"current", "refresh_required"}
+            and authentication["remote_authentication"] == "not_checked"
         )
         else 1
     )

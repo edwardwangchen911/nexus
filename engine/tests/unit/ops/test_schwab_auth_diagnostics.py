@@ -100,9 +100,19 @@ def test_local_readiness_never_claims_remote_authentication(tmp_path, current):
     ("runtime", "ambient_key"),
     [(None, False), ("codex_sdk", False), ("responses", False), ("responses", True)],
 )
-@pytest.mark.parametrize("known_rejected", [False, True])
-def test_readiness_cli_separates_static_success_from_expired_local_auth(
-    tmp_path, monkeypatch, capsys, runtime, ambient_key, known_rejected
+@pytest.mark.parametrize(
+    ("case", "exit_code", "remote", "reason"),
+    [
+        ("current", 0, "not_checked", None),
+        ("expired", 0, "not_checked", "SCHWAB_OAUTH_ACCESS_TOKEN_EXPIRED"),
+        ("rejected", 1, "known_rejected", "SCHWAB_OAUTH_REFRESH_PREVIOUSLY_REJECTED"),
+        ("invalid_token", 1, "not_checked", "SCHWAB_OAUTH_TOKEN_STORE_INVALID"),
+        ("invalid_rejection", 1, "unknown", "SCHWAB_OAUTH_REFRESH_REJECTION_STORE_INVALID"),
+        ("invalid_attempt", 1, "unknown", "SCHWAB_OAUTH_REFRESH_ATTEMPT_STORE_INVALID"),
+    ],
+)
+def test_readiness_cli_separates_static_success_from_local_auth(
+    tmp_path, monkeypatch, capsys, runtime, ambient_key, case, exit_code, remote, reason
 ):
     from nexus.ops import agent_paper_readiness as readiness
 
@@ -114,17 +124,29 @@ def test_readiness_cli_separates_static_success_from_expired_local_auth(
     monkeypatch.setattr(readiness, "datetime", Clock)
     (tmp_path / "infra").mkdir()
     (tmp_path / "infra/compose.yaml").touch()
-    oauth.save_schwab_token(tmp_path, TOKEN)
-    token_file = tmp_path / ".secrets/nexus-schwab-local/tokens.json"
-    before = token_file.read_bytes()
-    if known_rejected:
+    token = (
+        oauth.SchwabOAuthToken("fake-access", "fake-refresh", NOW, NOW + timedelta(minutes=30))
+        if case == "current"
+        else TOKEN
+    )
+    token_file = oauth.save_schwab_token(tmp_path, token)
+    if case in {"rejected", "invalid_rejection"}:
         oauth._save_refresh_rejection(
             tmp_path,
-            TOKEN,
+            token,
             CONFIG,
             oauth.SchwabOAuthError("SCHWAB_OAUTH_REFRESH_HTTP_400"),
             now=NOW,
         )
+        if case == "invalid_rejection":
+            next((token_file.parent / ".refresh-rejections").iterdir()).write_text("{")
+    elif case == "invalid_token":
+        token_file.write_text("{")
+    elif case == "invalid_attempt":
+        attempt = oauth._refresh_attempt_path(tmp_path)
+        attempt.touch(mode=0o600)
+        attempt.write_text("{")
+    before = token_file.read_bytes()
     if ambient_key:
         monkeypatch.setenv("OPENAI_API_KEY", "unused-fixture-key")
     else:
@@ -156,23 +178,24 @@ def test_readiness_cli_separates_static_success_from_expired_local_auth(
         }
 
     monkeypatch.setattr(readiness, "_inspect", inspect)
-    assert readiness.main(["--repo-root", str(tmp_path)]) == int(known_rejected)
+    assert readiness.main(["--repo-root", str(tmp_path)]) == exit_code
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "ready_static"
     assert result["window_evidence_status"] == "not_evaluated"
     assert result["external_requests"] == 0
     authentication = result["authentication"]
-    assert authentication["local_access_token"] == "refresh_required"
+    assert authentication["local_access_token"] == {
+        "current": "current",
+        "invalid_token": "invalid",
+    }.get(case, "refresh_required")
     assert authentication["market_window_evidence"] == "not_evaluated"
-    assert authentication["opening_access_token"] == "refresh_required"
-    assert authentication["scheduled_decision_access_token"] == "refresh_required"
-    if known_rejected:
-        assert authentication["remote_authentication"] == "known_rejected"
-        assert authentication["reason_code"] == "SCHWAB_OAUTH_REFRESH_PREVIOUSLY_REJECTED"
+    projected = "unknown" if case == "invalid_token" else "refresh_required"
+    assert authentication["opening_access_token"] == projected
+    assert authentication["scheduled_decision_access_token"] == projected
+    assert authentication["remote_authentication"] == remote
+    assert authentication["reason_code"] == reason
+    if case == "rejected":
         assert authentication["oauth_error_code"] == "unknown"
-    else:
-        assert authentication["remote_authentication"] == "not_checked"
-        assert authentication["reason_code"] == "SCHWAB_OAUTH_ACCESS_TOKEN_EXPIRED"
     assert token_file.read_bytes() == before
 
 
