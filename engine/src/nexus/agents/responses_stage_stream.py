@@ -14,7 +14,12 @@ from typing import Any, cast, get_args
 
 import httpx
 
-from nexus.agents.http_failure import HttpResponseRejected, ProviderErrorCode
+from nexus.agents.http_failure import (
+    BILLING_CODES,
+    HttpResponseRejected,
+    ProviderErrorCode,
+    quota_type,
+)
 from nexus.agents.research_timing import mark
 from nexus.agents.responses_stream import (
     HttpCleanupResult,
@@ -31,27 +36,31 @@ _MAX_STREAM_WIRE_BYTES = 16 * _MAX_EVENT_WIRE_BYTES
 
 # Responses error.code has a wider vocabulary than HTTP rejection bodies.
 # Never persist the message, param, unknown code, or the response envelope.
-_RESPONSE_CODES = frozenset(get_args(ProviderErrorCode.__value__)) | {
-    "invalid_prompt",
-    "data_residency_mismatch",
-    "bio_policy",
-    "misalignment_policy_violation",
-    "vector_store_timeout",
-    "invalid_image",
-    "invalid_image_format",
-    "invalid_base64_image",
-    "invalid_image_url",
-    "image_too_large",
-    "image_too_small",
-    "image_parse_error",
-    "image_content_policy_violation",
-    "invalid_image_mode",
-    "image_file_too_large",
-    "unsupported_image_media_type",
-    "empty_image_file",
-    "failed_to_download_image",
-    "image_file_not_found",
-}
+_RESPONSE_CODES = (
+    frozenset(get_args(ProviderErrorCode.__value__))
+    | BILLING_CODES
+    | {
+        "invalid_prompt",
+        "data_residency_mismatch",
+        "bio_policy",
+        "misalignment_policy_violation",
+        "vector_store_timeout",
+        "invalid_image",
+        "invalid_image_format",
+        "invalid_base64_image",
+        "invalid_image_url",
+        "image_too_large",
+        "image_too_small",
+        "image_parse_error",
+        "image_content_policy_violation",
+        "invalid_image_mode",
+        "image_file_too_large",
+        "unsupported_image_media_type",
+        "empty_image_file",
+        "failed_to_download_image",
+        "image_file_not_found",
+    }
+)
 
 
 def _error_detail(value: object) -> tuple[str, str | None]:
@@ -144,10 +153,12 @@ class RejectedTerminal:
     error_state: str
     stream_error_state: str | None
     stream_error_code: str | None
+    error_type: str | None
+    stream_error_type: str | None
 
     @classmethod
     def from_event(
-        cls, event: dict[str, Any], stream_error: tuple[str, str | None] | None = None
+        cls, event: dict[str, Any], stream_error: tuple[str, str | None, str | None] | None = None
     ) -> "RejectedTerminal":
         # Called only after observe has checked the event type, identity and status.
         response = event["response"]
@@ -173,9 +184,11 @@ class RejectedTerminal:
             usage_field=field,
             event_usage_present="usage" in event,
             error_code=code,
+            error_type=quota_type(response.get("error")) if status == "failed" else None,
             error_state=state,
             stream_error_state=stream_error[0] if stream_error else None,
             stream_error_code=stream_error[1] if stream_error else None,
+            stream_error_type=stream_error[2] if stream_error else None,
             incomplete_reason=reason if reason in ("max_output_tokens", "content_filter") else None,
         )
 
@@ -223,6 +236,11 @@ async def _read_rejection_code(
             code = error.get("code")
             if isinstance(code, str) and code in get_args(ProviderErrorCode.__value__):
                 rejection.provider_error_code = cast(ProviderErrorCode, code)
+            elif isinstance(code, str) and code in BILLING_CODES:
+                rejection.provider_error_code = "insufficient_quota"
+                rejection.billing_code = code
+            elif quota_type(error):
+                rejection.provider_error_code = "insufficient_quota"
             rejection.body_state = "parsed"
     except (ValueError, UnicodeError):
         rejection.body_state = "malformed"
@@ -270,7 +288,7 @@ async def collect_response_stage(
         response.is_stream_consumed = True
 
         data: list[str] = []
-        stream_error: tuple[str, str | None] | None = None
+        stream_error: tuple[str, str | None, str | None] | None = None
         event_name: str | None = None
         ended = False
         async for line in _sse_lines(response.stream, work_deadline):
@@ -300,9 +318,8 @@ async def collect_response_stage(
                 if event.get("type") == "error" and stream_error is None:
                     # A separate SSE error is diagnostic only. It cannot supply a
                     # response identity, a terminal status, or usage counters.
-                    stream_error = _error_detail(
-                        event if "code" in event else event.get("error", event)
-                    )
+                    separate = event if "code" in event else event.get("error", event)
+                    stream_error = (*_error_detail(separate), quota_type(event.get("error")))
                 try:
                     facts.observe(event)
                 except ResponseUsageRejected:

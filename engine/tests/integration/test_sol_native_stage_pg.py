@@ -737,6 +737,8 @@ async def test_verified_sol_overrun_fences_scope_and_preserves_original_hold(
         "stream_timeout",
         "failed_null",
         "incomplete_null",
+        "quota_stream",
+        "quota_http",
         "cache_unknown",
         "incomplete_known",
         "output_limit",
@@ -770,9 +772,34 @@ async def test_native_worker_failure_never_retries_or_falls_back_and_preserves_a
                 headers={"content-type": "text/event-stream"},
                 stream=Body(b": private-canary\n\n", after=TimeoutError("RESPONSES_WORK_DEADLINE")),
             )
+        if fault == "quota_http":
+            return httpx.Response(
+                429,
+                headers={"content-type": "application/json"},
+                stream=Body(
+                    b'{"error":{"code":"project_spend_limit_exceeded","type":"insufficient_quota"}}'
+                ),
+            )
         value = terminal(
             "incomplete" if fault in {"incomplete_known", "output_limit"} else "completed"
         )
+        if fault == "quota_stream":
+            value = terminal("failed", usage=False)
+            value["response"].update(
+                usage=None,
+                output=[],
+                model="gpt-6.1-sol",
+                error={
+                    "type": "insufficient_quota",
+                    "code": "private-canary",
+                    "message": "private-canary",
+                },
+            )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=Body(("data: " + json.dumps(value) + "\n\n").encode()),
+            )
         value["response"].update(model="gpt-6.1-sol", service_tier="default", usage=usage())
         if fault in {"failed_null", "incomplete_null"}:
             value = terminal(fault.removesuffix("_null"), usage=False)
@@ -872,7 +899,7 @@ async def test_native_worker_failure_never_retries_or_falls_back_and_preserves_a
                     now=await session.scalar(text("SELECT clock_timestamp()")),
                 )
                 assert proof is not None and proof.known is known
-                if fault in {"failed_null", "incomplete_null"}:
+                if fault in {"failed_null", "incomplete_null", "quota_stream", "quota_http"}:
                     from nexus.persistence.models.runtime import Job
                     from nexus.workbench.research_summary import _project
                     from nexus.workbench.research_terminal import terminal_description
@@ -896,7 +923,14 @@ async def test_native_worker_failure_never_retries_or_falls_back_and_preserves_a
                         if fault == "failed_null"
                         else "模型响应未完成（达到输出上限）"
                     )
-                    assert message == f"初步研究阶段{reason}，用量为空。费用未知，原预算预留不变。"
+                    if fault == "quota_stream":
+                        assert "服务商余额和限额" in message and "费用未知" in message
+                    elif fault == "quota_http":
+                        assert "项目支出已达上限" in message and "费用未知" in message
+                    else:
+                        assert (
+                            message == f"初步研究阶段{reason}，用量为空。费用未知，原预算预留不变。"
+                        )
                     assert "private-canary" not in summary.model_dump_json()
                     for wrong in (
                         {"run_id": uuid4()},

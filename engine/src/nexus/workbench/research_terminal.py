@@ -32,7 +32,27 @@ _FAILURE = text("""
 """)
 
 
-def _description(payload: dict[str, object]) -> str | None:
+_BILLING = {
+    "credit_balance_exhausted": "模型服务预付余额已用完",
+    "organization_usage_limit_exceeded": "模型服务组织月度用量已达获批上限",
+    "organization_spend_limit_exceeded": "模型服务组织支出已达上限",
+    "project_spend_limit_exceeded": "模型服务项目支出已达上限",
+    "api_key_spend_limit_exceeded": "模型服务密钥支出已达上限",
+    "billing_hard_limit_reached": "模型服务支出已达上限",
+    "insufficient_quota": "模型服务额度不足，请核对服务商余额和限额",
+}
+
+
+def _description(payload: dict[str, object], *, http_rejection: bool = False) -> str | None:
+    if http_rejection:
+        code = payload.get("billing_code")
+        if (
+            payload.get("failure_code") == "RESPONSES_BILLING_REJECTED"
+            and isinstance(code, str)
+            and code in _BILLING
+        ):
+            return f"{_BILLING[code]}。费用未知，原预算预留不变。"
+        return None
     terminal = payload.get("response_terminal")
     if not isinstance(terminal, dict):
         return None
@@ -70,7 +90,9 @@ def _description(payload: dict[str, object]) -> str | None:
         if code is not None:
             if not isinstance(code, str) or state not in (None, "known"):
                 return None
-            if code == "server_error":
+            if code in _BILLING:
+                cause = _BILLING[code]
+            elif code == "server_error":
                 cause += "（服务端错误）"
             elif code == "rate_limit_exceeded":
                 cause += "（请求限流）"
@@ -80,6 +102,8 @@ def _description(payload: dict[str, object]) -> str | None:
                 cause += "（数据驻留要求不匹配）"
             elif code in ("bio_policy", "misalignment_policy_violation"):
                 cause += "（服务策略限制）"
+        elif terminal.get("error_type") == "insufficient_quota":
+            cause = _BILLING["insufficient_quota"]
         elif state == "unknown_code":
             cause += "（错误码未收录）"
         elif state in ("absent", "null", "code_absent", "code_null"):
@@ -96,7 +120,13 @@ def _description(payload: dict[str, object]) -> str | None:
 
 
 async def terminal_description(
-    session: AsyncSession, *, run_id: UUID, job: Job, stage: int, read_at: datetime
+    session: AsyncSession,
+    *,
+    run_id: UUID,
+    job: Job,
+    stage: int,
+    read_at: datetime,
+    http_rejection: bool = False,
 ) -> str | None:
     if not isinstance(job.id, UUID) or job.finished_at is None or job.finished_at > read_at:
         return None
@@ -136,4 +166,4 @@ async def terminal_description(
             return None
     except (ValueError, TypeError):
         return None
-    return _description(event.payload)
+    return _description(event.payload, http_rejection=http_rejection)

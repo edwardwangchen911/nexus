@@ -549,6 +549,7 @@ async def execute_staged_claim(
             await stop_preserving_error(protocol, scope, error)
             raise
         except Exception as error:
+            from nexus.agents.http_failure import HttpResponseRejected
             from nexus.agents.research_stages.http_lifecycle import HttpStageFailure
             from nexus.agents.responses_stream import ResponseUsageRejected
             from nexus.paper.research_failure import PRECLAIM_CODES
@@ -589,6 +590,17 @@ async def execute_staged_claim(
                 if type(error) is ValueError
                 else "unexpected_exception",
             }
+            if (
+                isinstance(error, HttpStageFailure)
+                and isinstance(error.primary, HttpResponseRejected)
+                and error.primary.provider_error_code
+                in ("insufficient_quota", "billing_hard_limit_reached")
+            ):
+                stage_failure["exception_kind"] = "protocol_rejected"
+                stage_failure["failure_code"] = "RESPONSES_BILLING_REJECTED"
+                stage_failure["billing_code"] = (
+                    error.primary.billing_code or error.primary.provider_error_code
+                )
             if isinstance(error, HttpStageFailure) and isinstance(
                 error.primary, ResponseUsageRejected
             ):

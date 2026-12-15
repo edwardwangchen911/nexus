@@ -347,6 +347,8 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
                                 "status": "failed",
                                 "usage_field": "null",
                                 "error_code": None if first else "server_error",
+                                "error_type": None,
+                                "stream_error_type": None,
                                 "error_state": "unknown_code" if first else "known",
                                 "stream_error_state": None,
                                 "stream_error_code": None,
