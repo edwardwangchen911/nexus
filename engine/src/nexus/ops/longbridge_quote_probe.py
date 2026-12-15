@@ -26,6 +26,7 @@ from nexus.ops import _longbridge_oauth as oauth
 from nexus.ops._longbridge_keychain import Keychain, Store
 from nexus.ops.futu_quote_probe import checked_scope, save, scope
 from nexus.ops.longbridge_compare import Window, reference, target
+from nexus.ops.longbridge_stream import StreamFailure, capture
 
 
 @contextmanager
@@ -84,8 +85,6 @@ def execute(
 
         result = snapshot(symbols, api.send)
     else:
-        from nexus.ops.longbridge_stream import capture
-
         result = capture(symbols, api.ticket(), api.region, window=window)
     return {**result, "http_call": api.count, "renewed": renewed, "production_eligible": False}
 
@@ -141,7 +140,15 @@ def read(directory: Path) -> dict[str, Any]:
         elif key == "http_operation":
             if value not in {"token", "quotes", "depth", "candlesticks"}:
                 raise oauth.Rejected("receipt_invalid")
-        elif key in {"action", "state", "stage", "error"}:
+        elif key in {
+            "action",
+            "state",
+            "stage",
+            "error",
+            "ws_stage",
+            "ws_reason",
+            "ws_cleanup_reason",
+        }:
             if not isinstance(value, str) or not re.fullmatch("[A-Za-z_]{1,40}", value):
                 raise oauth.Rejected("receipt_invalid")
         elif key in {"coverage", "pushes"}:
@@ -153,6 +160,9 @@ def read(directory: Path) -> dict[str, Any]:
                 raise oauth.Rejected("receipt_invalid")
         elif key not in {
             "http_call",
+            "ws_elapsed_ms",
+            "ws_code",
+            "ws_cleanup_failed",
             "http_elapsed_ms",
             "http_status",
             "window_frames",
@@ -277,6 +287,8 @@ def main() -> int:
     except Exception as exc:
         if isinstance(exc, oauth.MarketFailure):
             result.update(exc.details)
+        if isinstance(exc, StreamFailure):
+            result.update(exc.details, http_call=1, http_operation="token")
         result.update(
             ok=False,
             stage=stage,

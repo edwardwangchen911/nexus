@@ -216,6 +216,31 @@ def test_scope_conflict_in_issuer_reply() -> None:
         auth.exchange(client, "digest", "client", "test", None)
 
 
+@pytest.mark.parametrize(
+    ("online", "limit", "otp", "error"),
+    [
+        (None, 3, "test", "invalid_connection_count"),
+        (False, 3, "test", "invalid_connection_count"),
+        ("provider-private", 3, "test", "invalid_connection_count"),
+        (2, "2", "test", "connection_limit"),
+        ("0", "1", "not valid", "invalid_ticket"),
+    ],
+)
+def test_ticket_shape_errors_are_redacted(
+    online: object, limit: object, otp: str, error: str
+) -> None:
+    def handle(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"code": 0, "data": {"online": online, "limit": limit, "otp": otp}}
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as c:
+        api = auth.Quotes(c, due())
+        with pytest.raises(auth.Rejected, match="^" + error + "$"):
+            api.ticket()
+        assert api.count == 1
+
+
 @pytest.mark.parametrize(("method", "phase"), [("CONNECT", "proxy_connect"), ("POST", "headers")])
 def test_market_read_timeout_is_localized_without_disclosure_or_retry(
     method: str,

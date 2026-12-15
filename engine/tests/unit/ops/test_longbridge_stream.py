@@ -141,6 +141,9 @@ def test_only_post_ack_pre_unsubscribe_depth_is_matched(ws: _Socket) -> None:
     w = Window()
     stream.capture(SYMBOLS, "fake", "ap", window=w)
     report = w.compare(None)
+    assert b"need_over_night_quote" not in ws.sent[0]
+    assert ws.sent[1].endswith(b"\x12\x01\x02\x18\x01")
+    assert ws.sent[2].endswith(b"\x12\x01\x02\x18\x00")
     assert report["window_frames"] == 6
     assert report["window_updates"] == 2 and report["window_update_symbols"] == 2
     assert report["window_one_sided"] == 1
@@ -213,6 +216,68 @@ def test_fail_closed(ws: _Socket, responses: list[bytes | Exception], commands: 
     with pytest.raises(ValueError, match="^STREAM_FAILED$"):
         stream.capture(SYMBOLS, "fake", "ap")
     assert ws.calls == 1 and ws.closed and [f[1] for f in ws.sent] == commands
+
+
+@pytest.mark.parametrize(
+    ("events", "stage", "reason", "code"),
+    [
+        ([TimeoutError("provider-private")], "auth_ack", "timeout", None),
+        ([_reply(2, 1, AUTH), _reply(6, 2, status=9)], "subscribe_ack", "WS_REJECTED", 9),
+        (
+            [_reply(2, 1, AUTH), _reply(6, 2), TimeoutError(), TimeoutError()],
+            "unsubscribe_ack",
+            "timeout",
+            None,
+        ),
+        (
+            [_reply(2, 1, AUTH), _reply(6, 2), _push("DDD.US", 5), _reply(7, 3)],
+            "sample",
+            "BAD_SYMBOL",
+            None,
+        ),
+        (
+            [_reply(2, 1, AUTH), _reply(6, 2), ValueError("provider-private"), _reply(7, 3)],
+            "sample",
+            "other",
+            None,
+        ),
+    ],
+)
+def test_stream_error_is_localized(
+    ws: _Socket, events: list[bytes | Exception], stage: str, reason: str, code: int | None
+) -> None:
+    ws.incoming.extend(events)
+    with pytest.raises(stream.StreamFailure) as exc:
+        stream.capture(SYMBOLS, "fake-secret", "ap")
+    details = exc.value.details
+    assert details["ws_stage"] == stage and details["ws_reason"] == reason
+    assert details.get("ws_code") == code and details["production_eligible"] is False
+    assert "provider-private" not in json.dumps(details) and "fake-secret" not in json.dumps(
+        details
+    )
+    assert ws.calls == 1 and ws.closed
+
+
+def test_server_close_and_cleanup_failure_leave_original_reason(ws: _Socket) -> None:
+    control = b"\x08\x04" + stream._blob(2, b"provider-private")
+    close = b"\x03\x00" + len(control).to_bytes(3) + control
+    ws.incoming.extend(
+        [
+            _reply(2, 1, AUTH),
+            _reply(6, 2),
+            _push(SYMBOLS[0], 1),
+            close,
+            TimeoutError("provider-private"),
+        ]
+    )
+    with pytest.raises(stream.StreamFailure) as exc:
+        stream.capture(SYMBOLS, "fake-secret", "ap")
+    info = exc.value.details
+    assert info["ws_stage"] == "sample" and info["ws_reason"] == "SERVER_CLOSE"
+    assert info["ws_code"] == 4 and info["ws_cleanup_failed"] is True
+    assert info["unsubscribed"] is False and info["ws_cleanup_reason"] == "timeout"
+    assert info["pushes"] == {"depth": 1, "quote": 0, "trade": 0}
+    assert "provider-private" not in json.dumps(info)
 
 
 def test_untrusted_inputs_and_redirects(ws: _Socket, monkeypatch: pytest.MonkeyPatch) -> None:

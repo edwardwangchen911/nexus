@@ -338,7 +338,18 @@ class Quotes:
 
     def ticket(self) -> str:
         data = self._request("/v1/socket/token", None)
-        _require(0 <= int(data["online"]) < int(data["limit"]), "connection_limit")
-        result = data["otp"]
-        _require(isinstance(result, str) and 0 < len(result) < 16384, "invalid_ticket")
+
+        def count(key: str) -> int:
+            value = data.get(key)
+            _require(
+                type(value) in (int, str) and re.fullmatch("[0-9]{1,10}", str(value)),
+                "invalid_connection_count",
+            )
+            return int(str(value))
+
+        _require(count("online") < count("limit"), "connection_limit")
+        result = data.get("otp")
+        _require(
+            isinstance(result, str) and re.fullmatch(r"[!-~]{1,8192}", result), "invalid_ticket"
+        )
         return str(result)

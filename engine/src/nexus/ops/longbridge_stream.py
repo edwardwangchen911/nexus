@@ -13,7 +13,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from websockets.datastructures import HeadersLike
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import ClientConnection, connect
 
 if TYPE_CHECKING:
@@ -23,6 +23,55 @@ _URL = "wss://openapi-quote.longbridge.com/v2?version=1&codec=1&platform=9"
 _MAX = 1 << 20
 _CHANNELS = {101: "quote", 102: "depth", 104: "trade"}
 type _Fields = dict[int, list[int | bytes]]
+
+_PROTOCOL_ERRORS = frozenset(
+    {
+        "BAD_VARINT",
+        "BAD_PROTO",
+        "BAD_LENGTH",
+        "DUPLICATE_FIELD",
+        "BAD_BOOK",
+        "BAD_SYMBOL",
+        "BAD_FRAME",
+        "BAD_HEADER",
+        "BAD_FRAME_LENGTH",
+        "BAD_GZIP",
+        "WRONG_RESPONSE",
+        "AUTH_FAILED",
+        "WRONG_PUSH",
+        "TIMEOUT",
+        "window_not_started",
+    }
+)
+
+
+class StreamFailure(ValueError):
+    def __init__(self, details: dict[str, object]) -> None:
+        super().__init__("STREAM_FAILED")
+        self.details = details
+
+
+class _WireError(ValueError):
+    def __init__(self, reason: str, code: int | None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.code = code
+
+
+def _failure(exc: Exception) -> dict[str, object]:
+    # Network exceptions and Close.reason may contain credentials or a server message.
+    if isinstance(exc, _WireError):
+        return {"ws_reason": exc.reason, "ws_code": exc.code}
+    if isinstance(exc, ConnectionClosed):
+        code = int(exc.rcvd.code) if exc.rcvd else None
+        return {"ws_reason": "closed", "ws_code": code}
+    if isinstance(exc, TimeoutError):
+        return {"ws_reason": "timeout"}
+    if isinstance(exc, OSError):
+        return {"ws_reason": "network"}
+    if isinstance(exc, ValueError) and str(exc) in _PROTOCOL_ERRORS:
+        return {"ws_reason": str(exc)}
+    return {"ws_reason": "other"}
 
 
 class _FixedConnection(ClientConnection):
@@ -34,9 +83,9 @@ class _FixedConnection(ClientConnection):
     ) -> None:
         try:
             super().handshake(additional_headers, user_agent_header, timeout)
-        except InvalidStatus:
+        except InvalidStatus as exc:
             # connect follows redirects on InvalidStatus, including across origins.
-            raise ValueError("UPGRADE_REJECTED") from None
+            raise _WireError("UPGRADE_REJECTED", exc.response.status_code) from None
 
 
 def _uint(value: int) -> bytes:
@@ -201,7 +250,10 @@ def _packet(raw: str | bytes) -> tuple[int, int, int, bytes]:
         if len(body) > _MAX or not decoder.eof or decoder.unused_data:
             raise ValueError("BAD_GZIP")
     if kind == 2 and raw[6]:
-        raise ValueError("WS_REJECTED")
+        raise _WireError("WS_REJECTED", raw[6])
+    if kind == 3 and cmd == 0:
+        code = _one(_fields(body), 1)
+        raise _WireError("SERVER_CLOSE", code if isinstance(code, int) and 0 <= code <= 6 else None)
     return kind, cmd, int.from_bytes(raw[2:6]) if kind == 2 else 0, body
 
 
@@ -257,13 +309,20 @@ def capture(
         raise ValueError("INVALID_INPUT")
     stats = _Stats(tuple(s.encode("ascii") for s in symbols))
     auth = _blob(1, otp.encode("ascii"))
-    for key, value in [
-        (b"accept-language", b"en"),
-        (b"need_over_night_quote", b"true"),
-    ]:
+    options = [(b"accept-language", b"en")]
+    if window is None:
+        options.append((b"need_over_night_quote", b"true"))
+    for key, value in options:
         auth += _blob(2, _blob(1, key) + _blob(2, value))
-    subscriptions = b"".join(_blob(1, s) for s in stats.symbols) + _blob(2, bytes((1, 2, 4)))
+    # A regular-session comparison needs no trades, last-price or overnight feed.
+    channels = bytes((2,)) if window is not None else bytes((1, 2, 4))
+    subscriptions = b"".join(_blob(1, s) for s in stats.symbols) + _blob(2, channels)
     # Default TLS verification and system proxy, no keepalive thread or reconnect iterator.
+    phase = "connect"
+    started = time.monotonic()
+    primary: Exception | None = None
+    cleanup: Exception | None = None
+    unsubscribed = False
     try:
         with connect(
             _URL,
@@ -278,19 +337,48 @@ def capture(
             max_queue=16,
             logger=logging.Logger("private", logging.CRITICAL + 1),
         ) as ws:
+            phase = "auth_send"
             _send(ws, 2, 1, auth)
+            phase = "auth_ack"
             _receive(ws, stats, 2, 1, 5)
+            phase = "subscribe_send"
             _send(ws, 6, 2, subscriptions + b"\x18\x01")
+            phase = "subscribe_ack"
             _receive(ws, stats, 6, 2, 5)
+            phase = "sample"
             try:
                 if window is not None:
                     window.start()
                 _receive(ws, stats, 0, 0, 60, window)
                 if window is not None:
                     window.finish()
-            finally:
+            except Exception as exc:
+                primary = exc
+            try:
+                if primary is None:
+                    phase = "unsubscribe_send"
                 _send(ws, 7, 3, subscriptions + b"\x18\x00")
+                if primary is None:
+                    phase = "unsubscribe_ack"
                 _receive(ws, stats, 7, 3, 5)
+                unsubscribed = True
+            except Exception as exc:
+                cleanup = exc
+            if primary is None and cleanup is None:
+                phase = "close"
+        if primary is not None:
+            raise primary
+        if cleanup is not None:
+            raise cleanup
         return stats.report()
-    except Exception:
-        raise ValueError("STREAM_FAILED") from None
+    except Exception as exc:
+        details = stats.report() | _failure(primary or cleanup or exc)
+        details.update(
+            ws_stage=phase,
+            ws_elapsed_ms=round((time.monotonic() - started) * 1000),
+            unsubscribed=unsubscribed,
+            ws_cleanup_failed=cleanup is not None,
+        )
+        if primary is not None and cleanup is not None:
+            details["ws_cleanup_reason"] = _failure(cleanup)["ws_reason"]
+        raise StreamFailure(details) from None
