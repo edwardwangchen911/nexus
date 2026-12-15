@@ -118,6 +118,57 @@ def test_one_connection_no_replay_or_disclosure(ws: _Socket) -> None:
     )
 
 
+def test_only_post_ack_pre_unsubscribe_depth_is_matched(ws: _Socket) -> None:
+    from nexus.ops.longbridge_compare import Window
+
+    a, b, c = SYMBOLS
+    ws.incoming.extend(
+        [
+            _reply(2, 1, AUTH),
+            _push(a, None),
+            _reply(6, 2),
+            _push(a, 2),
+            _push(b, 3),
+            _push(b, 4, ask=b""),
+            _push(c, None),
+            _push(c, 9),
+            _push(c, 9),
+            TimeoutError(),
+            _push(b, 5),
+            _reply(7, 3),
+        ]
+    )
+    w = Window()
+    stream.capture(SYMBOLS, "fake", "ap", window=w)
+    report = w.compare(None)
+    assert report["window_frames"] == 6
+    assert report["window_updates"] == 2 and report["window_update_symbols"] == 2
+    assert report["window_one_sided"] == 1
+    assert report["state"] == "reference_missing"
+
+
+def test_regressing_depth_never_lowers_the_high_water_mark(ws: _Socket) -> None:
+    from nexus.ops.longbridge_compare import Window
+
+    a = SYMBOLS[0]
+    ws.incoming.extend(
+        [
+            _reply(2, 1, AUTH),
+            _push(a, None),
+            _reply(6, 2),
+            _push(a, 100),
+            _push(a, 80),
+            _push(a, 90),
+            TimeoutError(),
+            _reply(7, 3),
+        ]
+    )
+    w = Window()
+    report = stream.capture(SYMBOLS, "fake", "ap", window=w)
+    assert report["sequence_non_increasing"] == 2
+    assert w.compare(None)["window_updates"] == 1
+
+
 def test_missing_or_crossed_sides_and_repeated_sequence(ws: _Socket) -> None:
     a, b, c = SYMBOLS
     ws.incoming.extend(

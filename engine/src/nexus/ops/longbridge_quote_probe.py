@@ -20,10 +20,12 @@ from typing import Any
 from uuid import UUID
 
 import httpx
+from sqlalchemy.exc import OperationalError
 
 from nexus.ops import _longbridge_oauth as oauth
 from nexus.ops._longbridge_keychain import Keychain, Store
 from nexus.ops.futu_quote_probe import checked_scope, save, scope
+from nexus.ops.longbridge_compare import Window, reference, target
 
 
 @contextmanager
@@ -58,14 +60,20 @@ def status(g: oauth.Grant | None) -> dict[str, object]:
 
 
 def execute(
-    action: str, store: Store, client: httpx.Client, bindings: dict[str, UUID]
+    action: str,
+    store: Store,
+    client: httpx.Client,
+    bindings: dict[str, UUID],
+    window: Window | None = None,
 ) -> dict[str, object]:
     symbols, digest = identity(bindings)
     if action == "check":
         return status(oauth.load(store, digest))
     if action == "bind":
         return status(oauth.bind(store, client, digest))
-    if action not in ("snapshot", "stream"):
+    if action not in ("snapshot", "stream", "compare") or (action == "compare") != (
+        window is not None
+    ):
         raise oauth.Rejected("action")
     grant, renewed = oauth.active(store, client, digest)
     api = oauth.Quotes(client, grant)
@@ -78,7 +86,7 @@ def execute(
     else:
         from nexus.ops.longbridge_stream import capture
 
-        result = capture(symbols, api.ticket(), api.region)
+        result = capture(symbols, api.ticket(), api.region, window=window)
     return {**result, "http_call": api.count, "renewed": renewed, "production_eligible": False}
 
 
@@ -113,6 +121,9 @@ def read(directory: Path) -> dict[str, Any]:
             "latest_minute_utc",
             "expires_utc",
             "finished_utc",
+            "window_start_utc",
+            "window_end_utc",
+            "schwab_cutoff_utc",
         }:
             if value is not None and datetime.fromisoformat(value).tzinfo is None:
                 raise oauth.Rejected("receipt_invalid")
@@ -144,6 +155,25 @@ def read(directory: Path) -> dict[str, Any]:
             "http_call",
             "http_elapsed_ms",
             "http_status",
+            "window_frames",
+            "window_updates",
+            "window_update_symbols",
+            "window_one_sided",
+            "window_overflow",
+            "reference_reads",
+            "reference_errors",
+            "clock_consistent",
+            "schwab_age_ms",
+            "matched_symbols",
+            "no_prior_frame",
+            "unusable_last_frame",
+            "outside_gap",
+            "identical_books",
+            "within_one_second",
+            "max_gap_ms",
+            "max_mid_ppm",
+            "max_bid_ppm",
+            "max_ask_ppm",
             "quote_count",
             "depth_count",
             "two_sided_count",
@@ -169,7 +199,9 @@ def read(directory: Path) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("bind", "check", "snapshot", "stream", "read"))
+    parser.add_argument(
+        "action", choices=("bind", "check", "snapshot", "stream", "compare", "read")
+    )
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--run")
     args = parser.parse_args()
@@ -195,6 +227,13 @@ def main() -> int:
             raise oauth.Rejected("tls_logging_enabled")
         stage = "candidates"
         bindings = asyncio.run(scope(root))
+        task = None
+        window = None
+        if args.action == "compare":
+            stage = "compare_slot"
+            task = asyncio.run(target(root))
+            task.check(args.run, datetime.now(UTC))
+            window = Window()
         stage = "keychain"
         with (
             exclusive(),
@@ -209,7 +248,31 @@ def main() -> int:
                 reserved = directory
                 save(directory, "started", args.action.encode())
             stage = args.action
-            result.update(execute(args.action, store, client, bindings))
+            if task is not None:
+                task.check(args.run, datetime.now(UTC))
+            result.update(execute(args.action, store, client, bindings, window))
+        if task is not None and window is not None:
+            # No socket, database transaction or keychain lock held during this wait.
+            stage = "reference"
+            result.update(window.compare(None))
+            result["state"] = "reference_unchecked"
+            errors = 0
+            for attempt, offset in enumerate((125, 165, 230, 305), 1):
+                time.sleep(max(0, min(80, task.slot.timestamp() + offset - time.time())))
+                result["reference_reads"] = attempt
+                try:
+                    ref = asyncio.run(reference(root, task, bindings))
+                except (OperationalError, OSError, TimeoutError):
+                    errors += 1
+                    result["reference_errors"] = errors
+                    if offset == 305:
+                        raise
+                    continue
+                result.update(window.compare(ref))
+                if ref is not None:
+                    break
+            result["ok"] = result["state"] == "paired"
+        else:
             result["ok"] = True
     except Exception as exc:
         if isinstance(exc, oauth.MarketFailure):

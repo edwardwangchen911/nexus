@@ -8,11 +8,16 @@ import struct
 import time
 import zlib
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from websockets.datastructures import HeadersLike
 from websockets.exceptions import InvalidStatus
 from websockets.sync.client import ClientConnection, connect
+
+if TYPE_CHECKING:
+    from nexus.ops.longbridge_compare import Window
 
 _URL = "wss://openapi-quote.longbridge.com/v2?version=1&codec=1&platform=9"
 _MAX = 1 << 20
@@ -124,7 +129,9 @@ class _Stats:
     initial_unnumbered: int = 0
     non_increasing: int = 0
 
-    def push(self, cmd: int, body: bytes) -> None:
+    def push(
+        self, cmd: int, body: bytes, window: Window | None = None, at: datetime | None = None
+    ) -> None:
         channel = _CHANNELS[cmd]
         data = _fields(body)
         symbol = _one(data, 1)
@@ -132,6 +139,8 @@ class _Stats:
             raise ValueError("BAD_SYMBOL")
         self.counts[channel] += 1
         if cmd == 102:
+            initial = symbol not in self.seen[channel]
+            previous = self.previous.get(symbol)
             if symbol in self.seen[channel]:
                 self.updates.add(symbol)
             # Sequence is an opaque protobuf int64, never a source clock.
@@ -139,10 +148,11 @@ class _Stats:
             if isinstance(seq, int):
                 if seq >= 2**63:
                     seq -= 2**64
-                if symbol in self.previous:
+                if previous is not None:
                     self.compared.add(symbol)
-                    self.non_increasing += int(seq <= self.previous[symbol])
-                self.previous[symbol] = seq
+                    self.non_increasing += int(seq <= previous)
+                if previous is None or seq > previous:
+                    self.previous[symbol] = seq
             elif symbol not in self.seen[channel] and seq is None:
                 self.initial_unnumbered += 1
             else:
@@ -152,6 +162,9 @@ class _Stats:
             self.valid.discard(symbol)
             if bid is not None and ask is not None and bid <= ask:
                 self.valid.add(symbol)
+            if window is not None and at is not None:
+                ordered = isinstance(seq, int) and (previous is None or seq > previous)
+                window.add(symbol, at, bid, ask, initial=initial, ordered=ordered)
         self.seen[channel].add(symbol)
 
     def report(self) -> dict[str, object]:
@@ -192,7 +205,14 @@ def _packet(raw: str | bytes) -> tuple[int, int, int, bytes]:
     return kind, cmd, int.from_bytes(raw[2:6]) if kind == 2 else 0, body
 
 
-def _receive(ws: ClientConnection, stats: _Stats, cmd: int, idx: int, seconds: int) -> None:
+def _receive(
+    ws: ClientConnection,
+    stats: _Stats,
+    cmd: int,
+    idx: int,
+    seconds: int,
+    window: Window | None = None,
+) -> None:
     end = time.monotonic() + seconds
     while (left := end - time.monotonic()) > 0:
         try:
@@ -201,6 +221,7 @@ def _receive(ws: ClientConnection, stats: _Stats, cmd: int, idx: int, seconds: i
             if cmd:
                 raise
             return
+        at = datetime.now(UTC) if window is not None else None
         kind, code, request_id, body = _packet(raw)
         if kind == 2:
             if code != cmd or request_id != idx or not cmd:
@@ -213,7 +234,7 @@ def _receive(ws: ClientConnection, stats: _Stats, cmd: int, idx: int, seconds: i
         if cmd == 2 or code not in _CHANNELS:
             raise ValueError("WRONG_PUSH")
         if cmd != 7:
-            stats.push(code, body)
+            stats.push(code, body, window, at)
     if cmd:
         raise ValueError("TIMEOUT")
 
@@ -222,7 +243,9 @@ def _send(ws: ClientConnection, cmd: int, idx: int, body: bytes) -> None:
     ws.send(struct.pack(">BBIH", 1, cmd, idx, 5000) + len(body).to_bytes(3) + body)
 
 
-def capture(symbols: tuple[str, ...], otp: str, region: str) -> dict[str, object]:
+def capture(
+    symbols: tuple[str, ...], otp: str, region: str, *, window: Window | None = None
+) -> dict[str, object]:
     """Return aggregate diagnostics only. Never retry, reconnect or replay."""
     if (
         region not in ("ap", "us")
@@ -260,7 +283,11 @@ def capture(symbols: tuple[str, ...], otp: str, region: str) -> dict[str, object
             _send(ws, 6, 2, subscriptions + b"\x18\x01")
             _receive(ws, stats, 6, 2, 5)
             try:
-                _receive(ws, stats, 0, 0, 60)
+                if window is not None:
+                    window.start()
+                _receive(ws, stats, 0, 0, 60, window)
+                if window is not None:
+                    window.finish()
             finally:
                 _send(ws, 7, 3, subscriptions + b"\x18\x00")
                 _receive(ws, stats, 7, 3, 5)
