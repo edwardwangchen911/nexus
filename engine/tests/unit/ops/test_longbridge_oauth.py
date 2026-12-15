@@ -214,3 +214,36 @@ def test_scope_conflict_in_issuer_reply() -> None:
         pytest.raises(auth.Rejected, match="scope_conflict"),
     ):
         auth.exchange(client, "digest", "client", "test", None)
+
+
+@pytest.mark.parametrize(("method", "phase"), [("CONNECT", "proxy_connect"), ("POST", "headers")])
+def test_market_read_timeout_is_localized_without_disclosure_or_retry(
+    method: str,
+    phase: str,
+) -> None:
+    from types import SimpleNamespace
+
+    calls = []
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        calls.append(req.url.path)
+        if len(calls) == 1:
+            return httpx.Response(200, json={"code": 0, "data": {}})
+        trace = req.extensions["trace"]
+        trace(
+            "http11.receive_response_headers.started",
+            {"request": SimpleNamespace(method=method.encode(), private="not-for-log")},
+        )
+        raise httpx.ReadTimeout("not-for-log")
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as c:
+        api = auth.Quotes(c, due())
+        api.send("/v1/quote/quotes", {})
+        with pytest.raises(auth.MarketFailure) as error:
+            api.send("/v1/quote/depth", {})
+    assert len(calls) == 2
+    assert str(error.value) == "ReadTimeout"
+    details = error.value.details
+    assert details["http_operation"] == "depth" and details["http_call"] == 2
+    assert details["http_stage"] == phase and details["http_status"] is None
+    assert "not-for-log" not in repr(details)

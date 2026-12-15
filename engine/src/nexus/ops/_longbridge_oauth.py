@@ -240,11 +240,44 @@ def active(store: Store, client: httpx.Client, binding: str) -> tuple[Grant, boo
     return new, True
 
 
+class MarketFailure(Rejected):
+    def __init__(self, reason: str, details: dict[str, object]):
+        super().__init__(reason)
+        self.details = details
+
+
+@dataclass
+class _HTTPStage:
+    phase: str = "connect"
+
+    def trace(self, event: str, info: dict[str, Any]) -> None:
+        # httpcore supplies the request object, which may hold credentials.
+        # Keep only the fixed operation name and distinguish proxy CONNECT.
+        if not event.endswith(".started"):
+            return
+        name = event.split(".")[-2]
+        if name == "start_tls":
+            self.phase = "tls"
+        elif name in {
+            "send_request_headers",
+            "send_request_body",
+            "receive_response_headers",
+            "receive_response_body",
+        }:
+            if getattr(info.get("request"), "method", None) == b"CONNECT":
+                self.phase = "proxy_connect"
+            elif name.startswith("send"):
+                self.phase = "send"
+            else:
+                self.phase = "headers" if name.endswith("headers") else "body"
+
+
 class Quotes:
     def __init__(self, client: httpx.Client, grant: Grant) -> None:
         self.client = client
         self.grant = grant
         self.region = _region(grant.access)
+        self.count = 0
 
     def _request(self, path: str, body: dict[str, object] | None) -> dict[str, Any]:
         if body is None:
@@ -263,17 +296,42 @@ class Quotes:
             "Accept-Language": "en",
             "Content-Type": "application/json; charset=utf-8",
         }
-        r = self.client.request(
-            "GET" if body is None else "POST",
-            HOST + path,
-            headers=headers,
-            json=body,
-            follow_redirects=False,
-        )
-        _require(r.status_code == 200, "market_http_failure")
-        obj = r.json()
-        _require(obj.get("code") == 0 and isinstance(obj.get("data"), dict), "market_denied")
-        return dict(obj["data"])
+        self.count += 1
+        stage = _HTTPStage()
+        started = time.monotonic()
+        status = None
+        try:
+            r = self.client.request(
+                "GET" if body is None else "POST",
+                HOST + path,
+                headers=headers,
+                json=body,
+                extensions={"trace": stage.trace},
+                follow_redirects=False,
+            )
+            status = r.status_code
+            stage.phase = "response"
+            _require(status == 200, "market_http_failure")
+            obj = r.json()
+            _require(
+                isinstance(obj, dict)
+                and obj.get("code") == 0
+                and isinstance(obj.get("data"), dict),
+                "market_denied",
+            )
+            return dict(obj["data"])
+        except (httpx.HTTPError, ValueError, Rejected) as exc:
+            reason = str(exc) if isinstance(exc, Rejected) else type(exc).__name__
+            raise MarketFailure(
+                reason,
+                {
+                    "http_call": self.count,
+                    "http_operation": path.rsplit("/", 1)[1],
+                    "http_stage": stage.phase,
+                    "http_status": status,
+                    "http_elapsed_ms": round((time.monotonic() - started) * 1000),
+                },
+            ) from None
 
     def send(self, path: str, body: dict[str, object]) -> dict[str, Any]:
         return self._request(path, body)

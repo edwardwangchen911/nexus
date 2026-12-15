@@ -79,7 +79,7 @@ def execute(
         from nexus.ops.longbridge_stream import capture
 
         result = capture(symbols, api.ticket(), api.region)
-    return {**result, "renewed": renewed, "production_eligible": False}
+    return {**result, "http_call": api.count, "renewed": renewed, "production_eligible": False}
 
 
 def read(directory: Path) -> dict[str, Any]:
@@ -116,6 +116,20 @@ def read(directory: Path) -> dict[str, Any]:
         }:
             if value is not None and datetime.fromisoformat(value).tzinfo is None:
                 raise oauth.Rejected("receipt_invalid")
+        elif key == "http_stage":
+            if value not in {
+                "connect",
+                "tls",
+                "proxy_connect",
+                "send",
+                "headers",
+                "body",
+                "response",
+            }:
+                raise oauth.Rejected("receipt_invalid")
+        elif key == "http_operation":
+            if value not in {"token", "quotes", "depth", "candlesticks"}:
+                raise oauth.Rejected("receipt_invalid")
         elif key in {"action", "state", "stage", "error"}:
             if not isinstance(value, str) or not re.fullmatch("[A-Za-z_]{1,40}", value):
                 raise oauth.Rejected("receipt_invalid")
@@ -127,6 +141,9 @@ def read(directory: Path) -> dict[str, Any]:
             ):
                 raise oauth.Rejected("receipt_invalid")
         elif key not in {
+            "http_call",
+            "http_elapsed_ms",
+            "http_status",
             "quote_count",
             "depth_count",
             "two_sided_count",
@@ -195,6 +212,8 @@ def main() -> int:
             result.update(execute(args.action, store, client, bindings))
             result["ok"] = True
     except Exception as exc:
+        if isinstance(exc, oauth.MarketFailure):
+            result.update(exc.details)
         result.update(
             ok=False,
             stage=stage,
