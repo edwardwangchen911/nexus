@@ -62,6 +62,9 @@ _OBJECT_STORE_DEPENDENCY_NAMESPACES = (
     "s3transfer",
     "urllib3",
 )
+_OBJECT_STORE_DEPENDENCY_PREFIXES = tuple(
+    f"{namespace}." for namespace in _OBJECT_STORE_DEPENDENCY_NAMESPACES
+)
 _OBJECT_STORE_DEPENDENCY_FILTER = _DropObjectStoreDependencyRecord()
 _OBJECT_STORE_DEPENDENCY_LOG_LOCK = threading.RLock()
 
@@ -290,11 +293,7 @@ def _enforce_object_store_dependency_log_boundary() -> None:
         names.update(
             name
             for name in logging.Logger.manager.loggerDict
-            if isinstance(name, str)
-            and any(
-                name.startswith(f"{namespace}.")
-                for namespace in _OBJECT_STORE_DEPENDENCY_NAMESPACES
-            )
+            if isinstance(name, str) and name.startswith(_OBJECT_STORE_DEPENDENCY_PREFIXES)
         )
         for name in names:
             dependency_logger = logging.getLogger(name)

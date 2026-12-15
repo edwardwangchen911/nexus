@@ -534,3 +534,40 @@ async def test_sdk_preview_requires_verified_subscription_without_native_prices(
     authority.side_effect = ValueError("expired")
     assert await saved.research_preview(session, account, NOW) is None
     ledger.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_closed_utc_day_reuses_only_positive_proof_before_ny_midnight(
+    projection, monkeypatch
+):
+    import sys
+
+    p = projection
+    scheduled(p, 3, unknown=3, kind="research")
+    released, leased, unsealed = p.rows
+    for row in p.rows:
+        p.statuses[row.id] = "unavailable"
+        (run,) = p.inputs[row.id].research
+        run.status = "failed"
+        p.inputs[row.id] = read._TerminalCycleRuns(
+            {run.id}, (run,), (), (), [object()] if row is leased else [], None
+        )
+    # UTC has crossed the accounting boundary. The local session is still today.
+    monkeypatch.setattr(sys.modules[__name__], "NOW", NOW + timedelta(hours=9))
+    p.busy.update((leased.id, unsealed.id))
+    delta = SimpleNamespace(released=set(), active=lambda _: True)
+    monkeypatch.setattr(read.HistoryRead, "open", AsyncMock(return_value=delta))
+    first = await p.run()
+    assert [key for key, _ in p.checked] == [row.id for row in p.rows]
+    assert delta.released == {released.id}
+    p.checked.clear()
+    second = await p.run()
+    assert first == second
+    assert [key for key, _ in p.checked] == [leased.id, unsealed.id]
+    assert delta.released == {released.id}
+    p.checked.clear()
+    # A new lease prevents reuse even with an earlier positive disposition.
+    p.inputs[released.id].live_leases.append(object())
+    p.busy.add(released.id)
+    await p.run()
+    assert [key for key, _ in p.checked] == [row.id for row in p.rows]

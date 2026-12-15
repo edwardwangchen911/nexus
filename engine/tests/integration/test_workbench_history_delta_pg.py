@@ -253,3 +253,37 @@ async def test_history_scope_rejects_untracked_reads_and_resets_after_close(migr
             assert fresh and fresh.released == {key}
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_universe_file_change_invalidates_positive_witness(
+    migrated_database_url, tmp_path, monkeypatch
+):
+    from importlib import import_module
+
+    module = import_module("nexus.workbench.history_delta")
+    source = tmp_path / "us_liquid_v1.csv"
+    source.write_bytes(module._SEED.read_bytes())
+    monkeypatch.setattr(module, "_SEED", source)
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    key, account = uuid4(), uuid4()
+    at = datetime.now(UTC) - timedelta(minutes=1)
+    try:
+        async with reader(factory) as session:
+            delta = await history_delta(session, account, at)
+            assert delta is not None
+            delta.released.add(key)
+            await delta.remember(session)
+        async with reader(factory) as session:
+            same = await history_delta(session, account, at)
+            assert same is not None and same.released == {key}
+        raw = source.read_bytes()
+        source.write_bytes(b"!" + raw[1:])
+        async with reader(factory) as session:
+            changed = await history_delta(session, account, at)
+            assert changed is not None and not changed.released
+        source.unlink()
+        async with reader(factory) as session:
+            assert await history_delta(session, account, at) is None
+    finally:
+        await factory.kw["bind"].dispose()
