@@ -25,9 +25,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("astra", [False, True])
+@pytest.mark.parametrize("astra,failed_first", [(False, False), (True, False), (True, True)])
 async def test_normal_scheduled_cycle_initializes_protection_and_funds_three_tasks(
-    migrated_database_url, monkeypatch, astra
+    migrated_database_url, monkeypatch, astra, failed_first
 ):
     from nexus.paper import research_admission_diagnostics
 
@@ -204,6 +204,30 @@ async def test_normal_scheduled_cycle_initializes_protection_and_funds_three_tas
         monkeypatch.setattr(worker, "datetime", TradingClock)
         monkeypatch.setattr(worker, "_ONCE_STARTED_AT", clock.now())
         requests, _ = install_sol_http(monkeypatch, None, wire_model=selected)
+        if failed_first:
+            import json
+
+            import httpx
+            from nexus.agents import platform_native
+            from unit.agents.test_http_stage_lifecycle import Body, terminal
+
+            def fail(request):
+                wire = json.loads(request.content)
+                assert wire["model"] == ASTRA_MODEL and wire["stream"] and not wire["store"]
+                requests.append(json.loads(wire["input"][1]["content"])["stage"])
+                event = terminal("failed", usage=False)
+                event["response"].update(model=ASTRA_MODEL, output=[], usage=None, error=None)
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=Body(("data: " + json.dumps(event) + "\n\n").encode()),
+                )
+
+            monkeypatch.setattr(
+                platform_native,
+                "native_http_client",
+                lambda: httpx.AsyncClient(transport=httpx.MockTransport(fail)),
+            )
         for rid, jid in routes:
             assert await worker.run_agent_worker_once(
                 settings, job_ids=(jid,), formal_stage_capacity=True
@@ -211,6 +235,25 @@ async def test_normal_scheduled_cycle_initializes_protection_and_funds_three_tas
             async with factory() as session:
                 run = await session.get(AgentResearchRunRecord, rid)
                 assert run.model_config_id == settings.agent_paper_formal_model_config_id
+                if failed_first:
+                    assert requests == ["research"] and run.status == "failed"
+                    assert run.settled_cost_usd is None and run.reserved_cost_usd == Decimal(
+                        "8.48768"
+                    )
+                    failure = (
+                        await session.execute(
+                            text(
+                                "SELECT payload FROM audit_events "
+                                "WHERE action='research.stage_failure' AND payload->>'run_id'=:run"
+                            ),
+                            {"run": str(rid)},
+                        )
+                    ).scalar_one()
+                    assert failure["failure_code"] == "RESPONSES_PROVIDER_FAILED"
+                    assert failure["response_terminal"]["error_state"] == "null"
+                    assert failure["response_terminal"]["usage_field"] == "null"
+                    assert failure["usage_failure_code"] == "RESPONSES_USAGE_UNKNOWN"
+                    return
                 assert run.status == "completed"
                 assert run.settled_cost_usd == Decimal("0.3588")
         assert len(requests) == 9

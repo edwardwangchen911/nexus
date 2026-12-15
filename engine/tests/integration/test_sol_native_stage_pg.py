@@ -735,6 +735,8 @@ async def test_verified_sol_overrun_fences_scope_and_preserves_original_hold(
     [
         "timeout",
         "stream_timeout",
+        "failed_null",
+        "incomplete_null",
         "cache_unknown",
         "incomplete_known",
         "output_limit",
@@ -772,6 +774,13 @@ async def test_native_worker_failure_never_retries_or_falls_back_and_preserves_a
             "incomplete" if fault in {"incomplete_known", "output_limit"} else "completed"
         )
         value["response"].update(model="gpt-6.1-sol", service_tier="default", usage=usage())
+        if fault in {"failed_null", "incomplete_null"}:
+            value = terminal(fault.removesuffix("_null"), usage=False)
+            value["response"].update(usage=None, output=[], model="gpt-6.1-sol")
+            if fault == "failed_null":
+                value["response"]["error"] = {"code": "server_error", "message": "private-canary"}
+            else:
+                value["response"]["incomplete_details"] = {"reason": "max_output_tokens"}
         if fault == "output_limit":
             value["response"]["incomplete_details"] = {"reason": "max_output_tokens"}
         if fault == "cache_unknown":
@@ -863,6 +872,39 @@ async def test_native_worker_failure_never_retries_or_falls_back_and_preserves_a
                     now=await session.scalar(text("SELECT clock_timestamp()")),
                 )
                 assert proof is not None and proof.known is known
+                if fault in {"failed_null", "incomplete_null"}:
+                    from nexus.persistence.models.runtime import Job
+                    from nexus.workbench.research_summary import _project
+                    from nexus.workbench.research_terminal import terminal_description
+
+                    run = await session.get(AgentResearchRunRecord, member.run_id)
+                    job = await session.get(Job, member.job_id)
+                    now = await session.scalar(text("SELECT clock_timestamp()"))
+                    summary = await _project(
+                        session,
+                        instrument_id=run.instrument_id,
+                        symbol="TEST",
+                        run=run,
+                        jobs=(job,),
+                        reader=None,
+                        read_at=now,
+                    )
+                    assert summary.reason_code == "model_usage_uncertain"
+                    message = summary.limitations[0].text
+                    reason = (
+                        "模型服务返回失败（服务端错误）"
+                        if fault == "failed_null"
+                        else "模型响应未完成（达到输出上限）"
+                    )
+                    assert message == f"初步研究阶段{reason}，用量为空。费用未知，原预算预留不变。"
+                    assert "private-canary" not in summary.model_dump_json()
+                    for wrong in (
+                        {"run_id": uuid4()},
+                        {"stage": 2},
+                        {"read_at": job.finished_at - timedelta(microseconds=1)},
+                    ):
+                        args = {"run_id": member.run_id, "job": job, "stage": 1, "read_at": now}
+                        assert await terminal_description(session, **(args | wrong)) is None
                 if fault in {"timeout", "stream_timeout"}:
                     from nexus.ops.research_budget_diagnostic import timing_metadata
                     from nexus.ops.research_workload_inspection import inspect_native_timing

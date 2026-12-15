@@ -44,6 +44,7 @@ async def test_usage_summary_distinguishes_verified_terminal_and_deadline(case):
         status="failed",
     )
     job = SimpleNamespace(
+        id=None,
         payload={"run_id": str(run.id)},
         scope_id=str(run.instrument_id),
         effective_at=at,
@@ -132,3 +133,64 @@ async def test_usage_summary_distinguishes_verified_terminal_and_deadline(case):
         assert "已收到响应结束标记" not in message
         assert "超时" not in message
         assert "未知费用" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["legacy", "duplicate", "hash", "canonical", "contradiction", "absent", "redacted"]
+)
+async def test_failed_terminal_requires_one_canonical_event_and_fixed_text(case):
+    from nexus.audit.canonical import AuditChainInput, audit_event_hash, canonical_audit_event
+    from nexus.workbench.research_terminal import terminal_description
+
+    at = datetime(2026, 12, 15, 15, tzinfo=UTC)
+    terminal = {
+        "status": "failed",
+        "usage_field": "null",
+        "error_code": None,
+        "event_usage_present": False,
+    }
+    payload = {
+        "failure_code": "RESPONSES_USAGE_UNKNOWN",
+        "response_terminal": terminal,
+        "response_usage_rejection": "missing",
+    }
+    if case in ("absent", "redacted", "contradiction"):
+        payload.update(
+            failure_code="RESPONSES_PROVIDER_FAILED", usage_failure_code="RESPONSES_USAGE_UNKNOWN"
+        )
+        terminal["error_state"] = {
+            "absent": "code_absent",
+            "redacted": "unknown_code",
+            "contradiction": "known",
+        }[case]
+    chain = AuditChainInput(
+        event_seq=1,
+        occurred_at=at,
+        actor_id="research-stage-worker",
+        action="research.stage_failure",
+        schema_version="research_stage_failure_v1",
+        payload=payload,
+    )
+    body = canonical_audit_event(chain)
+    event = SimpleNamespace(
+        **chain.model_dump(),
+        previous_hash="0" * 64,
+        canonical_event="PRIVATE" if case == "canonical" else body,
+        event_hash="0" * 64 if case == "hash" else audit_event_hash("0" * 64, body),
+    )
+    session = SimpleNamespace(
+        scalars=AsyncMock(return_value=[event] * (2 if case == "duplicate" else 1))
+    )
+    result = await terminal_description(
+        session,
+        run_id=UUID(int=1),
+        job=SimpleNamespace(id=UUID(int=2), finished_at=at),
+        stage=1,
+        read_at=at,
+    )
+    expected = {"legacy": "具体原因无法确认", "absent": "未提供错误码", "redacted": "错误码未收录"}
+    if case in expected:
+        assert expected[case] in result and "费用未知" in result
+    else:
+        assert result is None

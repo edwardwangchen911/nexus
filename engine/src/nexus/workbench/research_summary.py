@@ -242,7 +242,9 @@ async def _validated_intent(
     return intent
 
 
-def _usage_failure_detail(payload: dict[str, object]) -> str | None:
+async def _usage_failure_detail(
+    session: AsyncSession, payload: dict[str, object], *, run_id: UUID, job: Job, read_at: datetime
+) -> str | None:
     """Distinguish a missing terminal from a terminal without verifiable usage."""
     from nexus.agents.committee import StageFailureDiagnostic
 
@@ -274,6 +276,17 @@ def _usage_failure_detail(payload: dict[str, object]) -> str | None:
         and facts.protocol_code == "RESPONSES_USAGE_UNKNOWN"
         and facts.terminal_seen is True
     ):
+        from nexus.workbench.research_terminal import terminal_description
+
+        detail = await terminal_description(
+            session,
+            run_id=run_id,
+            job=job,
+            read_at=read_at,
+            stage={"research": 1, "critique": 2, "synthesis": 3}[diagnostic.stage],
+        )
+        if detail:
+            return f"{stage}阶段{detail}"
         return f"{stage}阶段已收到响应结束标记，但无法核实本次用量。费用未知，原预算预留不变。"
     return None
 
@@ -370,7 +383,9 @@ async def _project(
         if reason is None:
             return base.model_copy(update={"reason_code": "RESEARCH_FAILURE_DETAIL_UNVERIFIED"})
         if reason == "model_usage_uncertain" and run.status == "failed":
-            if detail := _usage_failure_detail(output.payload):
+            if detail := await _usage_failure_detail(
+                session, output.payload, run_id=run.id, job=job, read_at=read_at
+            ):
                 safe_reasons[reason] = detail
         if reason == "model_research_stopped":
             from nexus.agents.research_stages.proof import read_terminal_proof
