@@ -66,3 +66,9 @@ def test_process_lock(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     (tmp_path / "Library/Application Support").mkdir(parents=True)
     with probe.exclusive(), pytest.raises(BlockingIOError), probe.exclusive():
         pytest.fail("concurrent credential writer")
+
+
+def test_non_macos_has_no_fallback_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(OSError, match="macos_required"):
+        probe.Keychain()

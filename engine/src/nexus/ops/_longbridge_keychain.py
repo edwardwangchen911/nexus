@@ -17,6 +17,10 @@ class Store(Protocol):
 
 
 class Keychain:
+    sec: ct.CDLL
+    cf: ct.CDLL
+    identity: tuple[None, int, bytes, int, bytes]
+
     def __init__(self) -> None:
         if sys.platform != "darwin":
             raise OSError("macos_required")
