@@ -181,6 +181,9 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
             (tmp_path / PLATFORM_KEY_PATH).write_text("synthetic-changed-key")
         if mode == "missing_cache":
             del event["response"]["usage"]["input_tokens_details"]["cache_write_tokens"]
+        if mode == "usage_first_failed" and payload["stage"] == "research":
+            event = terminal("failed", usage=False)
+            event["response"].update(usage=None, error={"code": "PRIVATE_USAGE_SENTINEL"})
         if payload["stage"] == "synthesis":
             if mode == "usage_missing":
                 del event["response"]["usage"]
@@ -198,7 +201,7 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
                 event["response"]["usage"]["total_tokens"] = 379
         return httpx.Response(
             200,
-            headers={"content-type": "text/event-stream"},
+            headers={"content-type": "text/event-stream", "x-request-id": "req_" + "f" * 32},
             stream=Body(("data: " + json.dumps(event) + "\n\n").encode()),
         )
 
@@ -331,20 +334,29 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
                                 {"run": admitted["run_id"]},
                             )
                         ).scalar_one()
-                        assert failure["stage"] == 3
+                        first = mode == "usage_first_failed"
+                        assert failure["stage"] == (1 if first else 3)
                         assert failure["failure_phase"] == "transport"
-                        assert failure["failure_code"] == "RESPONSES_USAGE_UNKNOWN"
+                        assert failure["provider_request_id"] == "req_" + "f" * 32
                         assert failure["exception_kind"] == "protocol_rejected"
-                        if mode == "usage_failed_null":
+                        if mode in ("usage_failed_null", "usage_first_failed"):
+                            assert failure["failure_code"] == "RESPONSES_PROVIDER_FAILED"
+                            assert failure["usage_failure_code"] == "RESPONSES_USAGE_UNKNOWN"
                             assert failure["response_usage_rejection"] == "missing"
                             assert failure["response_terminal"] == {
                                 "status": "failed",
                                 "usage_field": "null",
-                                "error_code": "server_error",
+                                "error_code": None if first else "server_error",
+                                "error_type": None,
+                                "stream_error_type": None,
+                                "error_state": "unknown_code" if first else "known",
+                                "stream_error_state": None,
+                                "stream_error_code": None,
                                 "incomplete_reason": None,
                                 "event_usage_present": False,
                             }
                         else:
+                            assert failure["failure_code"] == "RESPONSES_USAGE_UNKNOWN"
                             assert failure["response_usage_rejection"] == mode.removeprefix(
                                 "usage_"
                             )
@@ -364,7 +376,7 @@ async def test_three_full_native_chains_share_actual_cache_fees_and_no_sdk(
                         == protected
                     )
                     expected = [] if mode.startswith("wait_") else [("platform", "research")]
-                    if mode.startswith("usage_"):
+                    if mode.startswith("usage_") and mode != "usage_first_failed":
                         expected.extend([("platform", "critique"), ("platform", "synthesis")])
                     assert seen == expected
                     assert all(c.is_closed for c in clients)
@@ -462,7 +474,15 @@ async def test_http_failure_survives_real_worker_output_and_normal_inspection(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode", ["usage_missing", "usage_failed_null", "usage_shape", "usage_counters", "usage_total"]
+    "mode",
+    [
+        "usage_missing",
+        "usage_first_failed",
+        "usage_failed_null",
+        "usage_shape",
+        "usage_counters",
+        "usage_total",
+    ],
 )
 async def test_rejected_terminal_usage_preserves_the_specific_audit_without_settling(
     migrated_database_url, monkeypatch, tmp_path, mode

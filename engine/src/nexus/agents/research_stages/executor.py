@@ -549,6 +549,7 @@ async def execute_staged_claim(
             await stop_preserving_error(protocol, scope, error)
             raise
         except Exception as error:
+            from nexus.agents.http_failure import HttpResponseRejected
             from nexus.agents.research_stages.http_lifecycle import HttpStageFailure
             from nexus.agents.responses_stream import ResponseUsageRejected
             from nexus.paper.research_failure import PRECLAIM_CODES
@@ -589,6 +590,17 @@ async def execute_staged_claim(
                 if type(error) is ValueError
                 else "unexpected_exception",
             }
+            if (
+                isinstance(error, HttpStageFailure)
+                and isinstance(error.primary, HttpResponseRejected)
+                and error.primary.provider_error_code
+                in ("insufficient_quota", "billing_hard_limit_reached")
+            ):
+                stage_failure["exception_kind"] = "protocol_rejected"
+                stage_failure["failure_code"] = "RESPONSES_BILLING_REJECTED"
+                stage_failure["billing_code"] = (
+                    error.primary.billing_code or error.primary.provider_error_code
+                )
             if isinstance(error, HttpStageFailure) and isinstance(
                 error.primary, ResponseUsageRejected
             ):
@@ -603,7 +615,20 @@ async def execute_staged_claim(
                     and observed.error is error.primary
                     and observed.rejected_terminal is not None
                 ):
-                    stage_failure["response_terminal"] = asdict(observed.rejected_terminal)
+                    from nexus.agents.responses_stage_stream import provider_request_id
+
+                    rejected = observed.rejected_terminal
+                    stage_failure["response_terminal"] = asdict(rejected)
+                    if rejected.status in ("failed", "incomplete"):
+                        stage_failure["failure_code"] = (
+                            "RESPONSES_PROVIDER_FAILED"
+                            if rejected.status == "failed"
+                            else "RESPONSES_PROVIDER_INCOMPLETE"
+                        )
+                        stage_failure["usage_failure_code"] = "RESPONSES_USAGE_UNKNOWN"
+                    trace = provider_request_id(error.observation.owner.response)
+                    if trace is not None:
+                        stage_failure["provider_request_id"] = trace
             break
     assert committee._deadline == original_deadline
     frozen = FrozenCommittee(committee, outputs, request, refs)

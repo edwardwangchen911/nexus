@@ -43,6 +43,26 @@ type ProviderErrorCode = Literal[
     "server_error",
     "internal_server_error",
 ]
+
+# Keep the persisted HttpFailureFacts enum readable by older hosts. The local
+# failure audit can carry the precise code even on an HTTP 429 rejection.
+BILLING_CODES = frozenset(
+    {
+        "credit_balance_exhausted",
+        "organization_usage_limit_exceeded",
+        "organization_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "api_key_spend_limit_exceeded",
+    }
+)
+
+
+def quota_type(error: object) -> str | None:
+    if isinstance(error, dict) and error.get("type") == "insufficient_quota":
+        return "insufficient_quota"
+    return None
+
+
 type HttpProtocolCode = Literal[
     "RESPONSES_STREAM_UNAVAILABLE",
     "RESPONSES_EVENT_INVALID",
@@ -68,6 +88,7 @@ class HttpResponseRejected(StreamProtocolError):
         # Preserve the public protocol code; typed facts carry the HTTP distinction.
         super().__init__("RESPONSES_STREAM_UNAVAILABLE")
         self.provider_error_code: ProviderErrorCode | None = None
+        self.billing_code: str | None = None
         self.body_state: Literal["not_read", "parsed", "too_large", "malformed", "unavailable"] = (
             "not_read"
         )

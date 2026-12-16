@@ -242,7 +242,9 @@ async def _validated_intent(
     return intent
 
 
-def _usage_failure_detail(payload: dict[str, object]) -> str | None:
+async def _usage_failure_detail(
+    session: AsyncSession, payload: dict[str, object], *, run_id: UUID, job: Job, read_at: datetime
+) -> str | None:
     """Distinguish a missing terminal from a terminal without verifiable usage."""
     from nexus.agents.committee import StageFailureDiagnostic
 
@@ -256,24 +258,47 @@ def _usage_failure_detail(payload: dict[str, object]) -> str | None:
         or diagnostic.invocation_phase != "response_check"
         or diagnostic.invocation_kind != "response_incomplete"
         or facts is None
-        or facts.phase != "stream"
-        or facts.http_status != 200
     ):
         return None
     stage = {"research": "初步研究", "critique": "交叉审查", "synthesis": "综合研判"}[
         diagnostic.stage
     ]
+    billing_rejection = (
+        facts.phase == "headers"
+        and facts.error_kind == "http_status"
+        and facts.http_status == 429
+        and facts.terminal_seen is False
+        and facts.provider_error_code in ("insufficient_quota", "billing_hard_limit_reached")
+    )
+    if not billing_rejection and (facts.phase != "stream" or facts.http_status != 200):
+        return None
     if (
         facts.error_kind == "timeout"
         and facts.protocol_code == "RESPONSES_WORK_DEADLINE"
         and facts.terminal_seen is False
     ):
         return f"{stage}阶段已收到服务响应，但在收到结束标记前超时。费用未知，原预算预留不变。"
-    if (
+    if billing_rejection or (
         facts.error_kind == "stream_protocol"
         and facts.protocol_code == "RESPONSES_USAGE_UNKNOWN"
         and facts.terminal_seen is True
     ):
+        from nexus.workbench.research_terminal import terminal_description
+
+        detail = await terminal_description(
+            session,
+            run_id=run_id,
+            job=job,
+            read_at=read_at,
+            stage={"research": 1, "critique": 2, "synthesis": 3}[diagnostic.stage],
+            http_rejection=billing_rejection,
+        )
+        if detail:
+            return f"{stage}阶段{detail}"
+        if billing_rejection:
+            return (
+                f"{stage}阶段模型服务额度不足，请核对服务商余额和限额。费用未知，原预算预留不变。"
+            )
         return f"{stage}阶段已收到响应结束标记，但无法核实本次用量。费用未知，原预算预留不变。"
     return None
 
@@ -370,7 +395,9 @@ async def _project(
         if reason is None:
             return base.model_copy(update={"reason_code": "RESEARCH_FAILURE_DETAIL_UNVERIFIED"})
         if reason == "model_usage_uncertain" and run.status == "failed":
-            if detail := _usage_failure_detail(output.payload):
+            if detail := await _usage_failure_detail(
+                session, output.payload, run_id=run.id, job=job, read_at=read_at
+            ):
                 safe_reasons[reason] = detail
         if reason == "model_research_stopped":
             from nexus.agents.research_stages.proof import read_terminal_proof

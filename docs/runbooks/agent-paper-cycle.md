@@ -1508,6 +1508,27 @@ completed仅表示原生研究已终结。逐事件双审/采纳、按kind消费
 
 ## Astra 研究与旧账日接续
 
+### 响应失败与用量核对
+
+HTTP 200 只证明收到了响应。先按原 Run、Job、阶段和尝试核对 `research.stage_failure`。
+若上游返回 `failed` 或 `incomplete` 且用量无法核实，`failure_code` 记录响应状态，
+`usage_failure_code` 保留 `RESPONSES_USAGE_UNKNOWN`。费用仍未知，保留预算，禁止重放。
+旧审计只有用量错误时，可核对 `response_terminal.status`，缺少这一项就无法推断当时的响应状态。
+
+`response_terminal.error_state` 区分未提供错误码、格式无效和未收录。`stream_error_code`
+仅代表先前独立的错误事件。旧记录的空错误码无法区分上述原因。仅在受保护的本地审计中
+按需核对 `provider_request_id`，不把标识、原文或请求头复制到页面、聊天或日志。
+工作台仅在审计与失败输出一致时细化说明，旧版仍可使用原用量诊断。回退保留新增审计。
+
+对流内失败和 HTTP 429，分别核对 `error.type` 和 `error.code`。只有
+`insufficient_quota` 时只能确认计费额度受限，不能推断余额为零。若有明确子码，
+按[官方计费排查说明](https://help.openai.com/en/articles/6614457-troubleshooting-api-usage-and-spend-limits)
+区分预付余额、组织获批用量、组织支出、项目支出和密钥支出。模型在列表可见和本机
+预算有余量均不能证明服务商会接受生成请求。恢复前不重复请求或切换凭据试探。
+核实额度恢复后，先在原预算内用新合成输入验证流式终态、结构和用量，不重发旧研究。
+
+### 模型与预算接续
+
 原三股任务可选择 `gpt-6.3-astra`，沿用 Responses、medium 与 compact v3。提取和推理必须同名。每次请求最多 272,000 输入，三阶段合计至多 816,000 输入并共享 8,192 输出。每份最高预留 8.48768 美元。三份研究、一次组合和一次增量的上界为 42.43840 美元。新 Astra 账日上限为 43 美元，原 Sol 账日仍为 13 美元，统一以 UTC 划日。既有预留、未知费用和一次性授权保持原样。剩余额度不足即拒绝。
 
 - 用 `nexus-platform-local register-astra-profile` 从当天存档的[官方 Standard 表](https://developers.openai.com/api/docs/pricing.md)生成独立价档。注册前核对最近一次成功原文、时间和哈希。该命令不会调用模型或切换宿主。原任务协议保留 `platform-sol-business-v1` 名称。判定型号时要同时核对模型标识、配置哈希、冻结价格及请求中的型号。

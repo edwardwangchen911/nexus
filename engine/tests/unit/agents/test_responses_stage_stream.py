@@ -3,7 +3,7 @@ import json
 
 import httpx
 import pytest
-from nexus.agents.responses_stage_stream import collect_response_stage
+from nexus.agents.responses_stage_stream import collect_response_stage, provider_request_id
 from unit.agents.test_responses_stream import event
 
 
@@ -113,6 +113,10 @@ async def test_eof_close_failure_cannot_be_hidden_by_second_httpx_close():
         ("failed", "absent", "server_error", None),
         ("failed", "null", "invalid_prompt", None),
         ("failed", "null", "unsupported_parameter", None),
+        ("failed", "null", "data_residency_mismatch", None),
+        ("failed", "null", "bio_policy", None),
+        ("failed", "null", "misalignment_policy_violation", None),
+        ("failed", "null", "vector_store_timeout", None),
         ("incomplete", "null", None, "max_output_tokens"),
         ("incomplete", "absent", None, "content_filter"),
         ("completed", "absent", None, None),
@@ -158,6 +162,11 @@ async def test_rejected_terminal_is_diagnosed_without_publishing_usage(status, f
         "usage_field": field,
         "event_usage_present": True,
         "error_code": code,
+        "error_type": None,
+        "stream_error_type": None,
+        "error_state": "known" if status == "failed" else "not_applicable",
+        "stream_error_state": None,
+        "stream_error_code": None,
         "incomplete_reason": reason,
     }
     assert "PRIVATE" not in repr(result.rejected_terminal)
@@ -176,6 +185,90 @@ async def test_rejected_terminal_omits_untrusted_values(status):
     assert result.rejected_terminal.status == status
     assert result.rejected_terminal.error_code is result.rejected_terminal.incomplete_reason is None
     assert result.rejected_terminal.event_usage_present is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields, state",
+    [
+        ({}, "absent"),
+        ({"error": None}, "null"),
+        ({"error": "PRIVATE"}, "invalid_object"),
+        ({"error": {"message": "PRIVATE"}}, "code_absent"),
+        ({"error": {"code": None}}, "code_null"),
+        ({"error": {"code": ["PRIVATE"]}}, "invalid_code"),
+        ({"error": {"code": "PRIVATE"}}, "unknown_code"),
+    ],
+)
+async def test_failed_null_does_not_conflate_missing_and_redacted_codes(fields, state):
+    item = event("response.failed", usage=False)
+    item["response"].update(usage=None, **fields)
+    earlier = {"type": "error", "code": "server_error", "message": "PRIVATE"}
+    body = Body("".join(f"data: {json.dumps(e)}\n\n" for e in (earlier, item)).encode())
+    now = asyncio.get_running_loop().time()
+    result = await collect_response_stage(
+        response(body), work_deadline=now + 5, cleanup_deadline=now + 10
+    )
+    rejected = result.rejected_terminal
+    assert rejected.error_state == state and rejected.error_code is None
+    assert rejected.stream_error_state == "known" and rejected.stream_error_code == "server_error"
+    assert "PRIVATE" not in repr(rejected)
+    assert result.terminal is result.facts.usage is None and result.cleanup.confirmed
+
+
+def test_provider_trace_never_copies_arbitrary_headers():
+    token = "req_" + "a" * 32
+    assert provider_request_id(None) is None
+    for value in (token, token[4:], "PRIVATE", "req_PRIVATE", token + ", " + token, token + "00"):
+        received = httpx.Response(200, headers={"X-Request-Id": value})
+        assert provider_request_id(received) == (value if value in (token, token[4:]) else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code,label",
+    [
+        ("credit_balance_exhausted", "预付余额"),
+        ("organization_usage_limit_exceeded", "获批上限"),
+        ("organization_spend_limit_exceeded", "组织支出"),
+        ("project_spend_limit_exceeded", "项目支出"),
+        ("api_key_spend_limit_exceeded", "密钥支出"),
+        ("PRIVATE", "服务商余额和限额"),
+    ],
+)
+async def test_streamed_quota_error_preserves_cause_without_disclosing_text(code, label):
+    from dataclasses import asdict
+
+    from nexus.workbench.research_terminal import _description
+
+    billing = {"type": "insufficient_quota", "code": code, "message": "PRIVATE"}
+    item = event("response.failed", usage=False)
+    item["response"].update(usage=None, error=billing)
+    events = [
+        event("response.created", usage=False),
+        event("response.in_progress", usage=False),
+        {"type": "error", "error": billing},
+        item,
+    ]
+    body = Body("".join(f"data: {json.dumps(e)}\n\n" for e in events).encode())
+    now = asyncio.get_running_loop().time()
+    result = await collect_response_stage(
+        response(body), work_deadline=now + 5, cleanup_deadline=now + 10
+    )
+    r = result.rejected_terminal
+    assert r.error_type == r.stream_error_type == "insufficient_quota"
+    assert r.error_code == r.stream_error_code == (None if code == "PRIVATE" else code)
+    assert result.cleanup.confirmed and result.facts.usage is None and result.terminal is None
+    assert "PRIVATE" not in repr(r)
+    detail = _description(
+        {
+            "failure_code": "RESPONSES_PROVIDER_FAILED",
+            "usage_failure_code": "RESPONSES_USAGE_UNKNOWN",
+            "response_usage_rejection": "missing",
+            "response_terminal": asdict(r),
+        }
+    )
+    assert label in detail and "费用未知" in detail and "PRIVATE" not in detail
 
 
 @pytest.mark.asyncio
