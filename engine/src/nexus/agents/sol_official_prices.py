@@ -13,7 +13,17 @@ from nexus.agents.platform_pricing import OFFICIAL_PRICE_URL as OFFICIAL_PRICE_U
 
 _MAX_DOCUMENT_BYTES = 64 * 1024
 _STANDARD = "### Standard pricing data"
-_CONTEXTS = "Short context: ≤272K input tokens. Long context: >272K input tokens."
+_LEGACY_CONTEXTS = "Short context: ≤272K input tokens. Long context: >272K input tokens."
+_FLAGSHIP_CONTEXTS = (
+    "Use **Short** for up to 272,000 input tokens. Above that, use **Long** where available. "
+    "For [GPT‑6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra), "
+    "Long rates apply to the entire request."
+)
+# Identify even conflicting declarations, then require one exact, complete line.
+# Keep in sync with the paid-price predicate in migration 0159.
+_CONTEXT_HINT = re.compile(
+    r"(short|long) context\s*:|use\s+[*]*(short|long)\b|long rates apply", re.I | re.ASCII
+)
 _COLUMNS = (
     "input",
     "output",
@@ -55,9 +65,14 @@ def parse_standard_prices(document: str, *, model_id: str = SOL_MODEL) -> SolSta
     if model_id not in NATIVE_MODELS:
         raise ValueError(_INVALID)
     lines = [line.strip() for line in document.splitlines()]
-    if lines.count(_STANDARD) != 1 or lines.count(_CONTEXTS) != 1:
+    if lines.count(_STANDARD) != 1:
         raise ValueError(_INVALID)
     start = lines.index(_STANDARD)
+    contexts = [line for line in lines if _CONTEXT_HINT.search(line)]
+    if contexts != [_LEGACY_CONTEXTS] and not (
+        contexts == [_FLAGSHIP_CONTEXTS] and _FLAGSHIP_CONTEXTS in lines[:start]
+    ):
+        raise ValueError(_INVALID)
     if "Prices per 1M tokens." not in lines[:start]:
         raise ValueError(_INVALID)
     end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("#")), len(lines))

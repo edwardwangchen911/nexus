@@ -1196,6 +1196,7 @@ def _archived_monitor_proof(root, state, attempt, current_boot):
         ("0154_sec_daily_filing_transport", "0158_astra_budget"),
         ("0155_sec_manual_unknown_hold", "0158_astra_budget"),
         ("0156_bark_standing_permits", "0158_astra_budget"),
+        ("0158_astra_budget", "0159_pricing_context"),
     ):
         original_state["schema"] = producer["schema"]
     _validate_original(root, original_state, pointer)
