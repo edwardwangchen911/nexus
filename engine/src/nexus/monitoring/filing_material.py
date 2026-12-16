@@ -40,6 +40,7 @@ REVIEW_MATERIAL_SCHEMA_REVISIONS = frozenset(
         "0156_bark_standing_permits",
         "0157_astra_profile",
         "0158_astra_budget",
+        "0159_pricing_context",
     }
 )
 

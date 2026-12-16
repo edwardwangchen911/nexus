@@ -68,6 +68,133 @@ def test_exact_standard_model_and_cache_columns():
 
 
 @pytest.mark.asyncio
+async def test_astra_context_change_preserves_archive_and_original_expiry(
+    migrated_database_url, monkeypatch
+):
+    from nexus.agents.astra_profile import register_astra_profile
+    from nexus.ops.astra_pricing_status import read_astra_pricing_status
+    from nexus.persistence.models.agents import AgentModelConfigRecord
+    from unit.agents.test_pricing_context import CURRENT, ORIGINAL
+
+    url = DisposableClock.uncached_url(migrated_database_url)
+    factory = session_factory(EngineSettings(database_url=url))
+    clock = DisposableClock(url)
+    document = ORIGINAL
+
+    async def fetch():
+        return document
+
+    monkeypatch.setattr(pricing, "_read_official_document", fetch)
+    try:
+        async with factory.begin() as session:
+            base = await session.scalar(text("SELECT clock_timestamp()"))
+            await clock.set(session, base, running=False)
+        assert (await pricing.refresh_sol_prices(factory))["status"] == "verified"
+        async with factory.begin() as session:
+            profile = await register_astra_profile(session)
+            model_id, expiry = profile.id, profile.pricing_expires_at
+        async with factory.begin() as session:
+            await clock.set(session, base + timedelta(days=1), running=False)
+        document = CURRENT.replace("272,000", "128,000")
+        rejected = await pricing.refresh_sol_prices(factory)
+        assert rejected["failure_code"] == "SOL_PRICE_SOURCE_UNRECOGNIZED"
+        document = CURRENT
+        assert (await pricing.refresh_sol_prices(factory))["public_source_requests"] == 0
+        async with factory.begin() as session:
+            model = await session.get(AgentModelConfigRecord, model_id)
+            blocked = await read_astra_pricing_status(session, model, now=clock.now())
+            assert blocked.configured_price_status == "unconfirmed"
+            assert blocked.last_check_failed
+            await clock.set(session, base + timedelta(days=2), running=False)
+        assert (await pricing.refresh_sol_prices(factory))["status"] == "verified"
+        assert (await pricing.refresh_sol_prices(factory))["public_source_requests"] == 0
+        async with factory() as session:
+            model = await session.get(AgentModelConfigRecord, model_id)
+            result = await read_astra_pricing_status(session, model, now=clock.now())
+            assert result.configured_price_status == "valid"
+            assert result.configured_price_expires_at == expiry
+            assert result.prices.short_context.input == "8"
+            archived = (
+                await session.scalars(
+                    text(
+                        "SELECT payload FROM audit_events "
+                        "WHERE action='platform.sol_standard_price_checked' ORDER BY event_seq"
+                    )
+                )
+            ).all()
+            assert len(archived) == 3
+            assert archived[1]["failure_code"] == "SOL_PRICE_SOURCE_UNRECOGNIZED"
+            assert [(a["source_document"], a["source_sha256"]) for a in archived[::2]] == [
+                (d, hashlib.sha256(d.encode()).hexdigest()) for d in (ORIGINAL, CURRENT)
+            ]
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_paid_astra_context_validates_raw_documents_across_migration(
+    migrated_database_url, monkeypatch
+):
+    from alembic import command
+    from alembic.config import Config
+    from nexus.agents.astra_profile import register_astra_profile
+    from nexus.audit.service import append_audit_event
+    from unit.agents.test_pricing_context import ASTRA_ROW, BAD_SCOPE, CURRENT, ORIGINAL
+
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+
+    async def fetch():
+        return CURRENT
+
+    async def paid(session):
+        return await session.scalar(
+            text("SELECT public.nexus_sol_paid_price_status(:id,clock_timestamp(),NULL)"),
+            {"id": model_id},
+        )
+
+    monkeypatch.setattr(pricing, "_read_official_document", fetch)
+    try:
+        assert (await pricing.refresh_sol_prices(factory))["status"] == "verified"
+        async with factory.begin() as session:
+            model_id = (await register_astra_profile(session)).id
+        # A rollback retains the evidence but the old reader must reject the new wording.
+        cfg = Config("engine/alembic.ini")
+        await asyncio.to_thread(command.downgrade, cfg, "0158_astra_budget")
+        async with factory() as session:
+            assert await paid(session) == "PLATFORM_PRICE_SCOPE_UNCONFIRMED"
+        await asyncio.to_thread(command.upgrade, cfg, "0159_pricing_context")
+        async with factory() as session:
+            assert await paid(session) == "ok"
+        # Challenge the SQL authority independently of the Python publication parser.
+        cases = [(d, "PLATFORM_PRICE_SCOPE_UNCONFIRMED") for d in BAD_SCOPE.values()]
+        cases.extend(
+            [
+                (ORIGINAL, "ok"),
+                (CURRENT + ASTRA_ROW, "PLATFORM_PRICE_SCOPE_UNCONFIRMED"),
+                (CURRENT.replace("$8.00", "$9.00"), "PLATFORM_PRICE_CHANGED"),
+            ]
+        )
+        for doc, expected in cases:
+            async with factory() as session:
+                await append_audit_event(
+                    session,
+                    actor_id="local:platform-profile",
+                    action="platform.sol_standard_price_checked",
+                    schema_version="sol_official_prices_v1",
+                    occurred_at=await session.scalar(text("SELECT clock_timestamp()")),
+                    payload={
+                        "source_document": doc,
+                        "source_sha256": hashlib.sha256(doc.encode()).hexdigest(),
+                        "source_url": source.OFFICIAL_PRICE_URL,
+                        "failure_code": None,
+                    },
+                )
+                assert await paid(session) == expected
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status, content_range", [(206, None), (200, "bytes 0-100/200")])
 async def test_even_parseable_partial_http_document_is_rejected(monkeypatch, status, content_range):
     client = httpx.AsyncClient
