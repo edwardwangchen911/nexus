@@ -15,6 +15,7 @@ from sqlalchemy.sql.selectable import Exists
 from nexus.audit.canonical import AuditChainInput, audit_event_hash, canonical_audit_event
 from nexus.audit.service import append_audit_event
 from nexus.jobs.models import job_input_hash
+from nexus.ops.heartbeat_diagnostics import FirstPulsePhase, FirstPulseTrace
 from nexus.ops.pending_probe import (
     STAGES,
     PauseCheck,
@@ -1000,6 +1001,7 @@ async def publish_probe_state(
 async def publish_monitor_only_start(
     session: AsyncSession,
     *,
+    trace: FirstPulseTrace | None = None,
     account_id: UUID,
     worker: str,
     started: datetime,
@@ -1010,6 +1012,8 @@ async def publish_monitor_only_start(
 ) -> MonitorOnlyState:
     """Record the capability ceiling in the same transaction as the first heartbeat."""
     from nexus.agents.research_usage import require_research_accounting_clear
+    from nexus.market.current_identity import identity_parse_scope
+    from nexus.monitoring.filing_content import filing_text_parse_scope
     from nexus.ops.monitor_probe_idle import require_held_disclosure_closed
     from nexus.paper.history_seal import read_aapl_monitor_seal, terminal_proof_read_scope
     from nexus.paper.manual_request import (
@@ -1017,6 +1021,7 @@ async def publish_monitor_only_start(
         inspect_recovery_terminal_holds,
     )
 
+    trace = trace or FirstPulseTrace()
     await lock_portfolio_account(session, account_id)
     now = await _verified_host(session, worker=worker, started=started, version=version)
     await require_held_disclosure_closed(session, account_id)
@@ -1065,6 +1070,7 @@ async def publish_monitor_only_start(
             if verify_synthesis_ancestry is None:
                 raise ValueError(INVALID)
             await verify_synthesis_ancestry()
+    trace.mark(FirstPulsePhase.ORIGIN)
     if replacement is not None:
         origin = await monitor_only_origin_hash(
             session,
@@ -1122,7 +1128,14 @@ async def publish_monitor_only_start(
         or (prior.consecutive and not isinstance(prior, MonitorOnlyState | ResearchOnlyState))
     ):
         raise ValueError(INVALID)
-    with terminal_proof_read_scope(session), account_history_evidence_scope(session):
+    trace.mark(FirstPulsePhase.HISTORY)
+    # Share only digest-keyed cover parses across proofs. Recheck originals and holds.
+    with (
+        terminal_proof_read_scope(session),
+        account_history_evidence_scope(session),
+        identity_parse_scope(reuse_cover_parses=True),
+        filing_text_parse_scope(),
+    ):
         holds = await inspect_recovery_terminal_holds(
             session,
             account_id=account_id,
@@ -1131,6 +1144,7 @@ async def publish_monitor_only_start(
             _monitor_synthesis_run=synthesis.run_id if synthesis is not None else None,
         )
         if replacement is not None and replacement.sealed_history is not None:
+            trace.mark(FirstPulsePhase.SEAL)
             seal = await read_aapl_monitor_seal(
                 session, account_id=account_id, now=now, read_only=False
             )
@@ -1138,11 +1152,13 @@ async def publish_monitor_only_start(
                 raise ValueError(INVALID)
         elif not holds:
             raise ValueError(INVALID)
+    trace.mark(FirstPulsePhase.ACCOUNTING)
     if synthesis is not None:
         from nexus.paper.synthesis_usage_acceptance import require_synthesis_execution_quiescent
 
         await require_synthesis_execution_quiescent(session, now=now)
     await require_research_accounting_clear(session)
+    trace.mark(FirstPulsePhase.STATE)
     state = MonitorOnlyState(
         **_identity(worker, started, version),
         consecutive=1,
