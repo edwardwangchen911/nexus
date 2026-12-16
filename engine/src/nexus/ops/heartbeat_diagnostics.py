@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
-from time import monotonic_ns
+from time import monotonic_ns, process_time_ns
 
 
 class HeartbeatPhase(StrEnum):
@@ -15,6 +15,49 @@ class HeartbeatPhase(StrEnum):
     WRITE = "heartbeat_write"
     TRANSACTION = "database_transaction"
     CLEANUP = "database_cleanup"
+
+
+class FirstPulsePhase(StrEnum):
+    ACTIVATION = "activation"
+    CONFIGURATION = "configuration"
+    SETUP = "setup"
+    TRANSACTION = "database_transaction"
+    SCHEMA = "schema"
+    ACCOUNT_LOCK = "account_lock"
+    WRITE = "heartbeat_write"
+    PUBLICATION = "publication"
+    ORIGIN = "replacement_origin"
+    HISTORY = "account_history"
+    SEAL = "history_seal"
+    ACCOUNTING = "research_accounting"
+    STATE = "state_publication"
+    COMMIT = "commit"
+    READBACK = "readback"
+    CLEANUP = "cleanup"
+
+
+class FirstPulseTrace:
+    """One startup only. CPU measures the process, not PostgreSQL or object storage."""
+
+    def __init__(self) -> None:
+        self.started = monotonic_ns()
+        self.cpu_started = process_time_ns()
+        self.mark(FirstPulsePhase.ACTIVATION)
+
+    def mark(self, phase: FirstPulsePhase) -> None:
+        self.phase = phase
+        self.since = monotonic_ns()
+        self.cpu_since = process_time_ns()
+
+    def fields(self) -> dict[str, str | int]:
+        now, cpu = monotonic_ns(), process_time_ns()
+        return {
+            "phase": self.phase.value,
+            "phase_elapsed_ms": (now - self.since) // 1_000_000,
+            "phase_cpu_ms": (cpu - self.cpu_since) // 1_000_000,
+            "elapsed_ms": (now - self.started) // 1_000_000,
+            "cpu_ms": (cpu - self.cpu_started) // 1_000_000,
+        }
 
 
 @dataclass(frozen=True)
