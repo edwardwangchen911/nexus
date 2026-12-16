@@ -3,12 +3,14 @@
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from nexus.ops.local_stack import (
     LocalStackAction,
     LocalStackConfigurationError,
     LocalStackStepResult,
+    _disk_space_advisory,
     _verified_local_engine_base_image,
     build_local_stack_commands,
     main,
@@ -1216,6 +1218,62 @@ def test_main_prints_only_safe_codes(
     assert exit_code == 0
     assert captured.out == "status step=1 code=LOCAL_STACK_STEP_OK exit=0\n"
     assert captured.err == ""
+
+
+@pytest.mark.parametrize(
+    ("free_bytes", "expected"),
+    [
+        (None, "status=unknown"),
+        (0, "status=critical free_mib=0"),
+        (2 * 1024**3 - 1, "status=critical free_mib=2047"),
+        (2 * 1024**3, "status=low free_mib=2048"),
+        (8 * 1024**3 - 1, "status=low free_mib=8191"),
+        (8 * 1024**3, "status=ok free_mib=8192"),
+    ],
+)
+def test_disk_space_advisory_boundaries(free_bytes: int | None, expected: str) -> None:
+    assert _disk_space_advisory(free_bytes) == expected
+
+
+@pytest.mark.parametrize("service_exit", [0, 1])
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_verify_disk_advisory_is_independent_of_deployment_result(
+    repo_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    service_exit: int,
+    platform: str,
+) -> None:
+    def inspect_disk(path: Path) -> SimpleNamespace:
+        if platform == "darwin":
+            assert path == Path("/System/Volumes/Data")
+            return SimpleNamespace(free=1024**3)
+        assert path == repo_root.resolve()
+        raise OSError("sensitive filesystem error")
+
+    result = LocalStackStepResult(
+        LocalStackAction.VERIFY_DEPLOYMENT, 1, service_exit, "TEST_RESULT"
+    )
+    monkeypatch.setattr("nexus.ops.local_stack.sys.platform", platform)
+    monkeypatch.setattr("nexus.ops.local_stack.disk_usage", inspect_disk)
+    monkeypatch.setattr("nexus.ops.local_stack.run_local_stack", lambda *a, **kw: (result,))
+
+    assert main(["verify-deployment", "--repo-root", str(repo_root)]) == service_exit
+    captured = capsys.readouterr()
+    assert captured.out == f"verify-deployment step=1 code=TEST_RESULT exit={service_exit}\n"
+    expected = "status=critical free_mib=1024" if platform == "darwin" else "status=unknown"
+    assert captured.err == f"verify-deployment advisory=host_disk {expected}\n"
+
+
+def test_verify_continues_if_advisory_log_is_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    def full_log(_: str) -> None:
+        raise OSError("no space left on device")
+
+    result = LocalStackStepResult(LocalStackAction.VERIFY_DEPLOYMENT, 1, 1, "TEST_FAILURE")
+    monkeypatch.setattr("nexus.ops.local_stack.sys.stderr", SimpleNamespace(write=full_log))
+    monkeypatch.setattr("nexus.ops.local_stack.disk_usage", lambda _: SimpleNamespace(free=0))
+    monkeypatch.setattr("nexus.ops.local_stack.run_local_stack", lambda *a, **kw: (result,))
+    assert main(["verify-deployment"]) == 1
 
 
 @pytest.mark.parametrize(
