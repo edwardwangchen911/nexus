@@ -10,9 +10,11 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
+from shutil import disk_usage
 
 from dotenv import dotenv_values
 
@@ -464,6 +466,20 @@ def run_local_stack(
     return tuple(results)
 
 
+def _disk_space_advisory(free_bytes: int | None) -> str:
+    """Report host pressure only, independently of recovery and deployment gates."""
+    if free_bytes is None:
+        return "status=unknown"
+    free_mib = max(0, free_bytes) // 1024**2
+    if free_mib < 2 * 1024:
+        status = "critical"
+    elif free_mib < 8 * 1024:
+        status = "low"
+    else:
+        status = "ok"
+    return f"status={status} free_mib={free_mib}"
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse one action and emit safe result metadata only."""
     parser = argparse.ArgumentParser(prog="nexus-local-stack")
@@ -478,6 +494,18 @@ def main(argv: list[str] | None = None) -> int:
         env_file = repo_root / env_file
     try:
         action = LocalStackAction(arguments.action)
+        if action is LocalStackAction.VERIFY_DEPLOYMENT:
+            # Docker Desktop writes to the macOS data volume even for an external checkout.
+            volume = Path("/System/Volumes/Data") if sys.platform == "darwin" else repo_root
+            try:
+                free_bytes = disk_usage(volume).free
+            except OSError:
+                free_bytes = None
+            # A log file on the full volume must not stop the actual checks.
+            with suppress(OSError):
+                sys.stderr.write(
+                    f"{action.value} advisory=host_disk {_disk_space_advisory(free_bytes)}\n"
+                )
         base_image = _PINNED_ENGINE_BASE_IMAGE
         if action is LocalStackAction.UP:
             base_image = _verified_local_engine_base_image() or _PINNED_ENGINE_BASE_IMAGE
