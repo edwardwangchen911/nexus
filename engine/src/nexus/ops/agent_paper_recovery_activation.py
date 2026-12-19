@@ -8,8 +8,9 @@ import os
 import re
 import stat
 import subprocess
+import sys
 from contextlib import AbstractContextManager
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -56,14 +57,58 @@ def _service_control_lock(root: Path) -> AbstractContextManager[None]:
     return cast(AbstractContextManager[None], module._service_control_lock())
 
 
-def _boot_id() -> str:
+def _boot_id(timeout: float = 5) -> str:
     return str(
         UUID(
             subprocess.check_output(
-                ["sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=5
+                ["sysctl", "-n", "kern.bootsessionuuid"], text=True, timeout=timeout
             ).strip()
         )
     )
+
+
+class _RuntimeProbe:
+    """One local identity proof. Never memoize authority across pulses or dispatches."""
+
+    def __init__(self) -> None:
+        self.started = monotonic_ns()
+        self.step = "boot"
+        self.rechecking = False
+
+    def remaining(self) -> float:
+        # Leave time for configuration and heartbeat inside the original 15 s pulse.
+        return 12.0 - (monotonic_ns() - self.started) / 1_000_000_000
+
+    def timeout(self, step: str) -> float:
+        self.step = step
+        if not self.rechecking:
+            return 5.0
+        left = self.remaining()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(step, 0)
+        return min(5.0, left)
+
+    def boot(self) -> str:
+        return _boot_id(self.timeout("boot")) if self.rechecking else _boot_id()
+
+    def report(self, mode: str, event: str) -> None:
+        try:
+            print(
+                json.dumps(
+                    {
+                        "event": f"agent_paper.activation.{event}",
+                        "observed_at": datetime.now(UTC).isoformat(),
+                        "mode": mode,
+                        "dependency": self.step,
+                        "rechecking": self.rechecking,
+                        "elapsed_ms": (monotonic_ns() - self.started) // 1_000_000,
+                    }
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+        except OSError:
+            pass
 
 
 class RecoveryActivation:
@@ -111,6 +156,26 @@ class RecoveryActivation:
         self._verify_runtime("research_only")
 
     def _verify_runtime(self, mode: str) -> None:
+        # An OS child timeout is indeterminate. Re-read the full proof once,
+        # without issuing a heartbeat, scheduling work or replaying a request.
+        probe = _RuntimeProbe()
+        while True:
+            try:
+                self._verify_runtime_once(mode, probe)
+            except subprocess.TimeoutExpired:
+                probe.report(mode, "dependency_timeout")
+                if probe.rechecking or probe.remaining() <= 0:
+                    raise
+                probe.rechecking = True
+                continue
+            if probe.rechecking:
+                if probe.remaining() <= 0:
+                    probe.report(mode, "recheck_late")
+                    raise subprocess.TimeoutExpired(probe.step, 0)
+                probe.report(mode, "reverified")
+            return
+
+    def _verify_runtime_once(self, mode: str, probe: _RuntimeProbe) -> None:
         from nexus.agents.research_maintenance import require_research_open
 
         require_research_open()
@@ -134,14 +199,14 @@ class RecoveryActivation:
             or attempt.get("id") != self.attempt_id
             or attempt.get("runtime_mode") != mode
             or attempt.get("generation") != self.generation
-            or attempt.get("boot") != _boot_id()
+            or attempt.get("boot") != probe.boot()
             or receipt != self.receipt
             or receipt.get("phase") != "activated"
             or receipt.get("pid") != os.getpid()
             or subprocess.check_output(
                 ("git", "-C", str(self.root), "rev-parse", "--verify", "HEAD"),
                 text=True,
-                timeout=5,
+                timeout=probe.timeout("revision"),
             ).strip()
             != self.settings.release_revision
         ):
@@ -161,7 +226,7 @@ class RecoveryActivation:
                 "scripts/macos/agent-paper-reconciliation.py",
             ),
             capture_output=True,
-            timeout=5,
+            timeout=probe.timeout("checkout"),
             check=False,
         )
         if checkout.returncode != 0:
