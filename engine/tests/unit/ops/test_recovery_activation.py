@@ -902,3 +902,91 @@ async def test_clean_stop_process_policy_cannot_activate_paid_or_changed_origin(
             await guard(settings)
         assert checked == [mode]
         assert json.loads(guard.receipt_path.read_text())["phase"] != "activated"
+
+
+def runtime_guard(tmp_path, mode):
+    import os
+
+    from nexus.ops import agent_paper_recovery_activation as activation
+
+    env, generation, attempt, target = state(tmp_path)
+    doc = json.loads(target.read_text())
+    doc["attempt"]["runtime_mode"] = mode
+    target.write_text(json.dumps(doc))
+    guard = activation.RecoveryActivation(
+        EngineSettings(release_revision=doc["revision"]),
+        repo_root=tmp_path,
+        env_file=env,
+        generation=generation,
+        attempt_id=attempt,
+    )
+    guard.receipt = {"phase": "activated", "pid": os.getpid()}
+    guard.receipt_path.write_text(json.dumps(guard.receipt))
+    guard.receipt_path.chmod(0o600)
+    guard._monitor_config_hash = doc["config_hash"]
+    return guard, target
+
+
+@pytest.mark.parametrize("mode", ["monitor_only", "research_only"])
+@pytest.mark.parametrize("fault", ["boot", "revision", "checkout"])
+@pytest.mark.parametrize("outcome", ["transient", "persistent", "revoked", "changed", "late"])
+def test_activation_rechecks_only_transient_local_timeout(
+    tmp_path, monkeypatch, capsys, mode, fault, outcome
+):
+    import subprocess
+
+    from nexus.ops import agent_paper_recovery_activation as activation
+
+    guard, target = runtime_guard(tmp_path, mode)
+    calls = []
+    now = [0]
+    monkeypatch.setattr(activation, "monotonic_ns", lambda: now[0])
+
+    def probe(step, timeout):
+        assert 0 < timeout <= 5
+        calls.append(step)
+        if step != fault or (calls.count(step) > 1 and outcome != "persistent"):
+            return
+        now[0] += 15_000_000_000 if outcome == "late" else 5_000_000_000
+        if outcome == "revoked":
+            target.write_text(json.dumps({**json.loads(target.read_text()), "desired": "disabled"}))
+        raise subprocess.TimeoutExpired(["private-command", "private-argument"], timeout)
+
+    def boot(timeout=5):
+        probe("boot", timeout)
+        return "11111111-1111-1111-1111-111111111111"
+
+    def revision(cmd, *, text, timeout):
+        probe("revision", timeout)
+        return "a" * 40
+
+    def checkout(cmd, *, capture_output, check, timeout):
+        probe("checkout", timeout)
+        return subprocess.CompletedProcess(cmd, int(outcome == "changed"))
+
+    monkeypatch.setattr(activation, "_boot_id", boot)
+    monkeypatch.setattr(activation.subprocess, "check_output", revision)
+    monkeypatch.setattr(activation.subprocess, "run", checkout)
+    verify = (
+        guard.verify_monitor_runtime if mode == "monitor_only" else guard.verify_research_runtime
+    )
+    if outcome == "transient":
+        verify()
+        assert calls[-3:] == ["boot", "revision", "checkout"]
+        assert calls.count("boot") == 2
+    elif outcome in {"persistent", "late"}:
+        with pytest.raises(subprocess.TimeoutExpired):
+            verify()
+        assert calls.count(fault) == (1 if outcome == "late" else 2)
+    else:
+        with pytest.raises(ValueError, match="AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED"):
+            verify()
+        if outcome == "revoked":
+            assert calls.count("boot") == 1
+    err = capsys.readouterr().err
+    assert "private-" not in err
+    assert str(tmp_path) not in err
+    event = json.loads(err.splitlines()[0])
+    assert event["dependency"] == fault
+    assert event["mode"] == mode
+    assert event["event"] == "agent_paper.activation.dependency_timeout"
