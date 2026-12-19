@@ -168,6 +168,7 @@ export function policyScopeLabel(value: string): string {
 
 export function integrationNextActionLabel(value: string | null): string {
   const labels: Record<string, string> = {
+    "Provider is disabled.": "此集成未启用",
     "A successful read-only connectivity check is required.": "需先通过只读连接检查",
     "A valid capability admission is required.": "需先完成有效的能力准入核验",
     "Read-only admission is required.": "需先完成只读准入核验",

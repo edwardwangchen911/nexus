@@ -239,9 +239,16 @@ function ModelPricing({ integration }: { integration: IntegrationStatus }): Reac
   if (!status) return null;
   const title = astra ? "GPT-6.3 Astra 官方费率" : "Sol 官方费率";
   const short = status.prices?.short_context;
+  // The API always includes its bound expiry for a usable paid quote.
+  // A missing profile alone (e.g. a failed lookup) cannot identify SDK use.
+  const sdkQuote = astra?.configured_price_expires_at === null
+    && astra.configured_price_status === "unconfirmed"
+    && (astra.status === "verified" || astra.status === "stale")
+    && astra.verified_at && short;
   return (
     <section aria-label={title}>
       <h3>{title}</h3>
+      {sdkQuote ? <p>研究配置采用 SDK 订阅。下方为 API 公开费率，订阅额度和 API 调用资格需另行核验。</p> : null}
       {status.verified_at ? <p>最近核验 {formatDate(status.verified_at)}</p> : null}
       {astra?.last_check_failed || sol?.failure_code || status.status === "unavailable" ? (
         <p>{short ? "本次核验失败，显示最近成功核验的费率。" : "暂时无法核验官方费率。"}</p>
@@ -253,7 +260,7 @@ function ModelPricing({ integration }: { integration: IntegrationStatus }): Reac
       {astra?.configured_price_expires_at ? <p>已选价档到期时间 {formatDate(astra.configured_price_expires_at)}</p> : null}
       {astra?.configured_price_status === "expired" ? <p>已选价档已到期。</p> : null}
       {astra?.configured_price_status === "changed" ? <p>官方费率与已选价档不符，需重新核对。</p> : null}
-      {astra?.configured_price_status === "unconfirmed" ? <p>暂时无法确认已选价档。</p> : null}
+      {astra?.configured_price_status === "unconfirmed" && !sdkQuote ? <p>暂时无法确认已选价档。</p> : null}
       {sol?.rate_change === "changed" ? <p>官网费率与上次不同，付费配置需单独核对。</p> : null}
       {sol?.configured_price_age_warning ? <p>已选价档已超过原核验期限。付费准入仍会检查适用费率和剩余预算。</p> : null}
       {short ? (
