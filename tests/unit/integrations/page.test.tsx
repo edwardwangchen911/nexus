@@ -52,6 +52,7 @@ describe("Astra pricing", () => {
       ...fosunFixture,
       provider: "openai",
       mode: "disabled",
+      next_action: "Provider is disabled.",
       sol_pricing: { status: "verified", prices: { short_context: sol, long_context: sol } },
       astra_pricing: astra,
     };
@@ -68,7 +69,20 @@ describe("Astra pricing", () => {
     expect(card.queryByText("$16")).not.toBeInTheDocument();
     expect(card.getByText("最近核验 2026-12-13 08:01:29 北京时间")).toBeVisible();
     expect(card.getByText("已选价档到期时间 2026-12-20 08:01:29 北京时间")).toBeVisible();
+    expect(card.queryByText(/SDK/)).not.toBeInTheDocument();
     expect(card.queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it.each(["verified", "stale"] as const)("separates a %s public quote from SDK billing", (status) => {
+    const card = renderQuote({
+      ...quote, status, configured_price_status: "unconfirmed", configured_price_expires_at: null,
+    });
+    expect(card.getByText(/SDK 订阅/)).toBeVisible();
+    expect(card.getByText(/API 公开费率/)).toBeVisible();
+    expect(card.getByText("$8")).toBeVisible();
+    expect(card.queryByText(/已选价档|准入通过|可用额度/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Provider is disabled/)).not.toBeInTheDocument();
+    if (status === "stale") expect(card.getByText(/超过 24 小时/)).toBeVisible();
   });
 
   it.each([
@@ -88,6 +102,7 @@ describe("Astra pricing", () => {
       configured_price_status: "unconfirmed", configured_price_expires_at: null,
     });
     expect(card.getByText("暂时无法核验官方费率。")).toBeVisible();
+    expect(card.queryByText(/SDK 订阅/)).not.toBeInTheDocument();
     expect(card.queryByText(/美元／百万 token/)).not.toBeInTheDocument();
     expect(card.queryByText(/最近核验/)).not.toBeInTheDocument();
   });
