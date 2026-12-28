@@ -206,6 +206,197 @@ async def test_native_formal_unknown_public_acceptance_preserves_paid_hold(
 
 
 @pytest.mark.asyncio
+async def test_stopped_scheduled_zero_authorizations_only_allow_monitor_holds(
+    migrated_database_url, monkeypatch
+):
+    import asyncio
+
+    from integration import test_candidate_multistock_path as candidates
+    from nexus.agents.research_dispatch import ResearchDispatch
+    from nexus.agents.research_stages.proof import read_terminal_proof
+    from nexus.agents.research_stages.protocol import (
+        ProtocolRejected,
+        StagedProtocol,
+        stage_evidence,
+    )
+    from nexus.ops.agent_paper_loop import _read_portfolio_security_job
+    from nexus.ops.manual_paper_host import dispatch_research_members
+    from nexus.paper.manual_request import inspect_recovery_terminal_holds
+
+    start = candidates.start_schwab_agent_paper_cycle
+    blocked = "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"
+
+    async def scheduled(db, **kwargs):
+        ticket = await agent_cycle.reserve_schwab_agent_paper_trigger(
+            db,
+            account_id=kwargs["authority"].account_id,
+            client_idempotency_key=kwargs["idempotency_key"],
+            now=kwargs["decision_slot_at"],
+            candidate_batch_id=kwargs["candidate_batch_id"],
+            formal_stage_capacity=True,
+            formal_model_config_id=kwargs["formal_model_config_id"],
+        )
+        result = await start(db, **kwargs)
+        await agent_cycle.finish_schwab_agent_paper_trigger(db, reservation=ticket, result=result)
+        return result
+
+    async def validate(factory, settings, cycle_id):
+        async with factory() as db:
+            cycle = await db.get(AgentPaperCycleRecord, cycle_id)
+            _, manifest, by_count = await _read_portfolio_security_job(db, cycle)
+        runs = tuple(m.run_id for m in manifest.members)
+        assert by_count and len(runs) == 3
+
+        # All three workers have installed their stages. Only one reaches the mock transport.
+        wave = asyncio.Barrier(3)
+        authorize = StagedProtocol.authorize
+
+        async def first_only(protocol, claim, **kwargs):
+            if claim.job_id == manifest.members[0].job_id:
+                return await authorize(protocol, claim, **kwargs)
+            await asyncio.wait_for(wave.wait(), timeout=10)
+            raise ProtocolRejected("STAGED_SCOPE_STOPPED")
+
+        async def unknown(payload):
+            await asyncio.wait_for(wave.wait(), timeout=10)
+            raise httpx.ReadTimeout("synthetic transport unknown")
+
+        calls, clients = install_sol_http(monkeypatch, None, on_request=unknown)
+        state = ResearchDispatch(
+            cycle_id, manifest, by_manifest=True, formal=True, formal_by_count=by_count
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(StagedProtocol, "authorize", first_only)
+            with pytest.raises(ExceptionGroup, match="RESEARCH_DISPATCH_FAILED") as failure:
+                await dispatch_research_members(settings, state)
+        assert [str(error) for error in failure.value.exceptions] == [blocked] * 3
+        assert calls == ["research"] and all(client.is_closed for client in clients)
+
+        async with factory.begin() as db:
+            now = await db.scalar(select(func.clock_timestamp()))
+            result = await agent_cycle.resume_schwab_agent_paper_cycle(
+                db,
+                cycle_id=cycle_id,
+                idempotency_key="scheduled-failure-close",
+                now=now,
+                formal_stage_capacity=True,
+                daily_limit_usd=settings.agent_daily_budget_usd,
+            )
+            assert result.status in {"failed", "unavailable"}
+
+        async with factory() as db:
+            failed = await db.scalars(
+                text("""
+                SELECT m.run_id FROM research_stage_member m
+                JOIN jobs j ON j.id=m.job_id
+                JOIN agent_research_runs r ON r.id=m.run_id
+                JOIN research_stage_terminal t ON t.run_id=m.run_id
+                JOIN agent_daily_budget_reservations b ON b.run_id=m.run_id
+                WHERE m.scope_id=:cycle AND j.status='failed' AND r.status='failed'
+                  AND NOT t.known AND r.settled_cost_usd IS NULL
+                  AND b.state='reserved' AND b.settled_usd IS NULL
+                  AND b.reserved_usd=r.reserved_cost_usd AND b.reserved_usd>0
+            """),
+                {"cycle": cycle_id},
+            )
+            assert set(failed) == set(runs)
+            evidence = [await stage_evidence(db, run) for run in runs]
+            assert [len(rows) for rows in evidence] == [1, 0, 0]
+            assert evidence[0][0]["confirmed"] is True
+            before = [await accounting_facts(db, run) for run in runs]
+            expiry = await db.scalar(select(func.max(JobLease.expires_at)))
+            assert now < expiry
+            with pytest.raises(ValueError, match=blocked):
+                await inspect_recovery_terminal_holds(
+                    db,
+                    account_id=cycle.account_id,
+                    now=now,
+                    read_only=False,
+                    _monitor_stopped_manual_execution=True,
+                )
+            checked = expiry + timedelta(seconds=1)
+
+        for snapshot in (True, False):
+            async with factory.begin() as db:
+                if snapshot:
+                    await db.execute(
+                        text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    )
+                args = dict(
+                    account_id=cycle.account_id,
+                    now=checked,
+                    read_only=snapshot,
+                    _snapshot_observation=snapshot,
+                    _batch_research_history=True,
+                )
+                with pytest.raises(ValueError, match=blocked):
+                    await inspect_recovery_terminal_holds(db, **args)
+                holds = await inspect_recovery_terminal_holds(
+                    db,
+                    **args,
+                    _monitor_stopped_manual_execution=True,
+                )
+                assert len(holds) == 3 and set(holds) == set(runs)
+
+        # A late stage row conflicts with the empty chain even if the host has stopped.
+        async with factory() as db:
+            async with db.begin_nested() as point:
+                await db.execute(
+                    text("ALTER TABLE research_stage_authorization DISABLE TRIGGER USER")
+                )
+                await db.execute(
+                    text("""INSERT INTO research_stage_authorization
+                    (run_id,stage,job_id,attempt_no,worker_id,lease_token,fence_token,reserved_id,
+                     wire_hash,schema_hash,prior_hash,authorized_at)
+                    SELECT r.id,1,j.id,a.attempt_no,a.worker_id,a.lease_token,a.fence_token,b.id,
+                      repeat('0',64),r.schema_hash,NULL,j.started_at
+                    FROM agent_research_runs r JOIN jobs j ON j.payload->>'run_id'=r.id::text
+                    JOIN job_attempts a ON a.job_id=j.id
+                    JOIN agent_daily_budget_reservations b ON b.run_id=r.id WHERE r.id=:run"""),
+                    {"run": runs[1]},
+                )
+                with pytest.raises(ValueError, match=blocked):
+                    await inspect_recovery_terminal_holds(
+                        db,
+                        account_id=cycle.account_id,
+                        now=checked,
+                        read_only=True,
+                        _monitor_stopped_manual_execution=True,
+                    )
+                await point.rollback()
+
+        monkeypatch.setattr(history_seal, "require_research_processes_quiescent", lambda: None)
+        async with factory() as db:
+            with pytest.raises(ValueError, match=blocked):
+                await require_manual_account_available(db, account_id=cycle.account_id, now=checked)
+            for close_empty in (False, True):
+                with pytest.raises(ProtocolRejected, match="STAGED_TERMINAL_PROOF_INVALID"):
+                    await read_terminal_proof(
+                        db, run_id=runs[1], now=checked, close_empty_unknown=close_empty
+                    )
+            with pytest.raises(ValueError, match=blocked):
+                await history_seal.seal_failed_research(
+                    db,
+                    account_id=cycle.account_id,
+                    cycle_id=cycle_id,
+                    run_ids=(runs[1],),
+                    now=checked,
+                    same_day=cycle.decision_time.date() == checked.date(),
+                    accept_unknown_usage=True,
+                )
+            assert [await accounting_facts(db, run) for run in runs] == before
+
+    monkeypatch.setattr(candidates, "start_schwab_agent_paper_cycle", scheduled)
+    await prepare_formal(
+        migrated_database_url,
+        monkeypatch,
+        after_prepared=validate,
+        monitoring=True,
+        natural_time=True,
+    )
+
+
+@pytest.mark.asyncio
 async def test_verified_terminal_seal_preserves_old_day_and_admits_new_single_sol(
     migrated_database_url, monkeypatch, tmp_path
 ):
@@ -236,7 +427,8 @@ async def test_verified_terminal_seal_preserves_old_day_and_admits_new_single_so
         async def same_account(_url):
             return SimpleNamespace(account_id=cycle.account_id)
 
-        async def new_members(*args, **kwargs):
+        async def new_members(*args, symbols, **kwargs):
+            assert symbols == ("AAPL", "NVDA", "AVGO")
             return await research_fixture.prepare_scope(
                 *args, **kwargs, symbols=("TXN", "MSFT", "ORCL")
             )

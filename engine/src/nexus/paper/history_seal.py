@@ -1193,6 +1193,7 @@ async def _legacy_proof(
     same_day: bool = False,
     expired_attempt: bool = False,
     read_only: bool = False,
+    _empty_monitor_account: UUID | None = None,
 ) -> tuple[dict[str, object], TerminalProof | None]:
     cycle = await session.get(AgentPaperCycleRecord, cycle_id)
     if (
@@ -1412,7 +1413,21 @@ async def _legacy_proof(
     from nexus.agents.research_stages.protocol import ProtocolRejected
 
     try:
-        stage_proof = await read_terminal_proof(session, run_id=run.id, now=now)
+        if _empty_monitor_account is None:
+            stage_proof = await read_terminal_proof(session, run_id=run.id, now=now)
+        else:
+            from nexus.agents.research_stages.proof import _read_empty_formal_hold
+
+            if not platform or cycle.account_id != _empty_monitor_account:
+                raise ValueError(_BLOCKED)
+            stage_proof = await _read_empty_formal_hold(
+                session,
+                run_id=run.id,
+                now=now,
+                cycle_id=cycle_id,
+                job_id=job.id,
+                account_id=_empty_monitor_account,
+            )
     except ProtocolRejected:
         raise ValueError(_BLOCKED) from None
     if platform and stage_proof is None:
@@ -1420,7 +1435,9 @@ async def _legacy_proof(
     if stage_proof is not None:
         # Selected identities prove their frozen lower bound from stage facts;
         # stopped publication need not have emitted legacy per-role outputs.
-        if stage_proof.known or not stage_proof.cleanup_confirmed:
+        if stage_proof.known or (
+            _empty_monitor_account is None and not stage_proof.cleanup_confirmed
+        ):
             raise ValueError(_BLOCKED)
         if (expired_attempt and not stage_proof.orphan) or (
             same_day and not expired_attempt and stage_proof.orphan
@@ -1914,6 +1931,22 @@ async def _proof(
     )
 
 
+async def _empty_stopped_terminal(session: AsyncSession, *, cycle_id: UUID, run_id: UUID) -> bool:
+    return bool(
+        await session.scalar(
+            text("""
+                SELECT 1 FROM research_stage_terminal t
+                JOIN research_stage_member m USING (run_id)
+                JOIN research_stage_scope s ON s.id=m.scope_id
+                WHERE t.run_id=:run AND NOT t.known AND t.evidence='[]'::jsonb
+                  AND s.id=:cycle AND s.cycle_id=s.id AND s.stopped
+                  AND research_stage_inflight(s.id)=0
+            """),
+            {"run": run_id, "cycle": cycle_id},
+        )
+    )
+
+
 async def prove_recovery_terminal_hold(
     session: AsyncSession,
     *,
@@ -1944,6 +1977,27 @@ async def prove_recovery_terminal_hold(
         await _require_stopped_native_cycle_scope(
             session, cycle_id=cycle_id, run_id=run_id, read_only=read_only
         )
+        # The original failed terminal selects this shape before proof validation.
+        # Never mint a seal or treat an empty authorization set as cleanup.
+        if _sdk_monitor_account == cycle.account_id and await _empty_stopped_terminal(
+            session, cycle_id=cycle_id, run_id=run_id
+        ):
+            from nexus.paper.synthesis_usage_acceptance import _require_original_scheduled_claim
+
+            try:
+                await _require_original_scheduled_claim(session, cycle, until=now)
+            except ValueError:
+                raise ValueError(_BLOCKED) from None
+            await _legacy_proof(
+                session,
+                cycle_id=cycle_id,
+                run_id=run_id,
+                now=now,
+                same_day=cycle.decision_time.date() == now.date(),
+                read_only=read_only,
+                _empty_monitor_account=cycle.account_id,
+            )
+            return
     proof = await _proof(
         session,
         cycle_id=cycle_id,

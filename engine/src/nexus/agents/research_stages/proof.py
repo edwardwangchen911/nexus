@@ -153,6 +153,36 @@ async def read_terminal_proof(
     )
 
 
+async def _read_empty_formal_hold(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    cycle_id: UUID,
+    run_id: UUID,
+    job_id: UUID,
+    now: datetime,
+) -> TerminalProof:
+    """Recheck a stopped monitor hold without granting a settlement or a seal."""
+    proof = await _read_terminal_proof(
+        session,
+        run_id=run_id,
+        now=now,
+        expected_owner=(cycle_id, "formal"),
+        expected_job_id=job_id,
+        monitor_execution_account=account_id,
+        close_empty_unknown=True,
+    )
+    if (
+        proof is None
+        or not proof.empty_authorizations
+        or proof.budget_settled
+        or proof.cleanup_confirmed
+        or proof.orphan
+    ):
+        raise ProtocolRejected("STAGED_TERMINAL_PROOF_INVALID")
+    return proof
+
+
 async def _read_terminal_proof(
     session: AsyncSession,
     *,
@@ -167,8 +197,8 @@ async def _read_terminal_proof(
 ) -> TerminalProof | None:
     """Same frozen membership for accounting, closeout, seal inspection and admission.
 
-    close_empty_unknown is exclusively for root-status aggregation under the
-    original scope lock. It never proves cleanup or grants acceptance.
+    Empty stages can close an independent request or classify a stopped
+    formal hold for monitoring. They never prove cleanup or grant acceptance.
     A result is neither host-exit evidence nor permission to accept unknown effects.
     Late diagnostic rows cannot retroactively enlarge the terminal's proof.
     """
@@ -285,7 +315,11 @@ async def _read_terminal_proof(
     else:
         # Only the private SEC-only recovery reader uses this branch. It
         # validates execution ownership, not historical investment usability.
-        from nexus.agents.research_stages.routes import _selected_route_row, stage_send_account
+        from nexus.agents.research_stages.routes import (
+            VERSION,
+            _selected_route_row,
+            stage_send_account,
+        )
 
         route = await _selected_route_row(session, job.id)
         if (
@@ -299,6 +333,15 @@ async def _read_terminal_proof(
         ):
             raise ProtocolRejected(invalid)
         scope, kind = route["scope_id"], "formal"
+        # An empty formal hold still requires the full original owner and job.
+        if close_empty_unknown and (
+            not current
+            or route["version"] != VERSION
+            or not route["platform_binding"]
+            or expected_job_id != job.id
+            or await owner(session, run, job) != (scope, kind)
+        ):
+            raise ProtocolRejected(invalid)
     if expected_owner is not None and (scope, kind) != expected_owner:
         raise ProtocolRejected(invalid)
     if scope != terminal["scope_id"]:
@@ -475,7 +518,7 @@ async def _read_terminal_proof(
         auths = tuple((await session.execute(_AUTHORIZATIONS, {"run": run.id})).mappings().all())
     if not auths and not (
         close_empty_unknown
-        and kind == "independent"
+        and (kind == "independent" or (kind == "formal" and monitor_execution_account is not None))
         and not orphan
         and terminal["stopped"]
         and run.status == "failed"

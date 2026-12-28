@@ -1223,7 +1223,10 @@ def test_consumed_monitor_archive_retains_producer_schema(
             archive(tmp_path, state, attempt, original["boot"])
 
 
-def test_research_exit_proof_binds_original_timestamp_and_forbids_paid_start(tmp_path, monkeypatch):
+@pytest.mark.parametrize("upgraded", [False, True])
+def test_research_exit_proof_binds_original_timestamp_and_forbids_paid_start(
+    tmp_path, monkeypatch, upgraded
+):
     import copy
     import os
     from uuid import uuid4
@@ -1247,11 +1250,31 @@ def test_research_exit_proof_binds_original_timestamp_and_forbids_paid_start(tmp
     receipt.update(phase="exited", reason="unclassified")
     receipt_path.write_text(json.dumps(receipt))
     original_receipt = receipt_path.read_bytes()
+    if upgraded:
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "upgrade",
+            ],
+            check=True,
+            capture_output=True,
+        )
     service = _load_service(root)
     manager = service._recovery_module()
     helper = service._reconciliation_module()
     env_file = root / "infra/.env.test"
     capture = helper.capture_exit(service, manager, root, env_file, "nexus-test")
+    assert capture["producer"]["active_attempt"]["revision"] == old["revision"]
+    assert (capture["reconciliation_revision"] != old["revision"]) is upgraded
     with pytest.raises(ValueError, match="BINDING_CHANGED"):
         helper.monitor_replacement_exited_at(root, capture)
     exited_at = helper.monitor_replacement_exited_at(root, capture, research_exit=True)
