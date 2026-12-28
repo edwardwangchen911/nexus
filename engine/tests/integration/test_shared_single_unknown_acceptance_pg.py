@@ -1,4 +1,4 @@
-"""V5 normal acceptance retains money and blocks original execution permanently."""
+"""An existing V5 receipt retains money and blocks original execution permanently."""
 
 from contextlib import nullcontext
 from datetime import timedelta
@@ -34,7 +34,7 @@ from sqlalchemy import text
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("routine", "symbols"), [(False, 3), (True, 3), (False, 2)])
-async def test_shared_single_unknown_normal_acceptance_keeps_reserve_and_new_queue(
+async def test_shared_single_unknown_original_acceptance_keeps_reserve_and_new_queue(
     migrated_database_url, tmp_path, monkeypatch, routine, symbols
 ):
     if symbols == 2:
@@ -84,25 +84,10 @@ async def test_shared_single_unknown_normal_acceptance_keeps_reserve_and_new_que
     monkeypatch.setattr(
         manual_preparation_close, "require_preparation_host_stopped", lambda *_a, **_kw: None
     )
-    identity_checks = []
-    reject_identity_at = [None]
-
-    def check_identity(actual):
-        identity_checks.append(actual)
-        if len(identity_checks) == reject_identity_at[0]:
-            from nexus.paper.history_seal import ResearchProcessDiagnosticError
-
-            raise ResearchProcessDiagnosticError("HOST_IDENTITY_UNCONFIRMED")
-
     monkeypatch.setattr(
         manual_preparation_close,
-        "require_research_intake_processes_quiescent",
-        check_identity,
-    )
-    monkeypatch.setattr(
-        manual_preparation_close,
-        "require_research_processes_quiescent",
-        lambda: pytest.fail("v5 must use the existing native identity guard"),
+        "require_preparation_producers_stopped",
+        lambda *a, **kw: pytest.fail("v5 must never reach a new acceptance"),
     )
     try:
         assert await worker.run_agent_worker_once(
@@ -133,29 +118,31 @@ async def test_shared_single_unknown_normal_acceptance_keeps_reserve_and_new_que
                     account_id=settings.agent_paper_account_id,
                     now=await db.scalar(text("SELECT clock_timestamp()")),
                 )
-        checked = await call("check-independent-acceptance", "--request-id", str(request_id))
+        from integration.test_budgeted_unknown_readback_pg import _append_frozen_receipt
+        from nexus.paper.independent_unknown_acceptance import _audits
+
+        inspect = ("check-independent-acceptance", "--request-id", str(request_id))
         args = (
             "accept-independent-unknown",
             "--request-id",
             str(request_id),
             "--accept-unknown-effects",
             "--expected-proof-hash",
-            checked.proof_hash,
         )
-        # The second pre-commit identity check must roll back the whole acceptance.
-        reject_identity_at[0] = 4
-        with pytest.raises(ValueError, match="MANUAL_PREPARATION_CLOSE_BLOCKED"):
-            await call(*args)
-        from nexus.paper.independent_unknown_acceptance import _audits
-
+        for command in (inspect, (*args, "a" * 64)):
+            with pytest.raises(ValueError, match="INDEPENDENT_UNKNOWN_ACCEPTANCE_BLOCKED"):
+                await call(*command)
         async with factory.begin() as db:
             assert not await _audits(db, request_id)
             assert await hold(db, member.run_id) == original
-        reject_identity_at[0] = None
-        receipt = await call(*args)
-        assert not receipt.replayed
-        assert (await call(*args)).replayed
-        assert identity_checks == [settings] * 6
+            row = await db.get(ManualPaperRequest, request_id)
+            await _append_frozen_receipt(db, row, member)
+        checked = await call(*inspect)
+        assert checked.status == "already_acknowledged"
+        receipt = await call(*args, checked.proof_hash)
+        assert receipt.replayed and receipt.proof_hash == checked.proof_hash
+        async with factory.begin() as db:
+            assert len(await _audits(db, request_id)) == 1
         from nexus.monitoring.durable_sec_permission import SecRequestFence
 
         fence = SecRequestFence(factory, member.run_id, native_research=True)

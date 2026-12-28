@@ -684,7 +684,7 @@ async def test_keyless_http_admits_same_sol_profile_as_the_host(
 ):
     from helpers.hmac import TEST_HMAC_KEY_ID, TEST_HMAC_SECRET
     from integration.test_sol_native_preparation_pg import scope
-    from nexus.agents.research_dispatch import two_flight_policy
+    from nexus.agents.research_dispatch import manifest_policy
     from nexus.paper.manual_entry import manual_host_scope
     from nexus.persistence.models.runtime import Job
     from sqlalchemy import func, select
@@ -779,7 +779,7 @@ async def test_keyless_http_admits_same_sol_profile_as_the_host(
             assert (
                 Decimal(request.research_profile["daily_limit_usd"]) == host.agent_daily_budget_usd
             )
-            assert request.research_profile["execution_policy"] == two_flight_policy()
+            assert request.research_profile["execution_policy"] == manifest_policy()
             assert await session.scalar(select(func.count()).select_from(Job)) == initial_jobs
     finally:
         await app.state.session_factory.kw["bind"].dispose()

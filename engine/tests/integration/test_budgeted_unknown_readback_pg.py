@@ -124,7 +124,17 @@ async def test_v5_observes_only_original_execution_disposition(
             await _append_frozen_receipt(db, row, member)
         assert await read() == ("released", "unknown_acknowledged")
         fence = SecRequestFence(factory, member.run_id, native_research=True)
-        with pytest.raises(ValueError, match="INDEPENDENT_UNKNOWN_ACCEPTANCE_BLOCKED"):
+        async with factory.begin() as db:
+            assert (
+                await db.scalar(
+                    text("SELECT stopped FROM research_stage_scope WHERE id=:id"),
+                    {"id": request_id},
+                )
+                is True
+            )
+            with pytest.raises(ValueError, match="INDEPENDENT_UNKNOWN_ACCEPTANCE_BLOCKED"):
+                await require_independent_execution_open(db, request_id=request_id)
+        with pytest.raises(ValueError, match="PLATFORM_NATIVE_ROUTE_INVALID"):
             await fence.acquire(httpx.Request("POST", "http://127.0.0.1/responses"))
         assert fence.session is None
         # Admission cannot rely on the earlier presentation snapshot or wait on a writer.

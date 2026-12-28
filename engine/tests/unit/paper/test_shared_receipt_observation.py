@@ -111,7 +111,9 @@ async def test_writable_receipt_matches_single_read_observation_and_rejects_late
 ):
     obs = observation
     obs.read_only = False
-    original = await historical.independent_unknown_proof(obs.session, row=obs.row, now=NOW)
+    original = await historical.independent_unknown_proof(
+        obs.session, row=obs.row, now=NOW, shared_receipt=True
+    )
     payload = {**original, "proof_hash": job_input_hash(original)}
     event = acceptance.AuditChainInput(
         event_seq=1,
@@ -202,7 +204,9 @@ async def test_single_read_preserves_both_guard_sets(observation, fault):
     else:
         setattr(obs.terminal, fault, not getattr(obs.terminal, fault))
     with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
-        await historical.independent_unknown_proof(obs.session, row=obs.row, now=NOW)
+        await historical.independent_unknown_proof(
+            obs.session, row=obs.row, now=NOW, shared_receipt=True
+        )
     assert obs.proof_read.await_count <= 1
     obs.history.assert_not_awaited()
 

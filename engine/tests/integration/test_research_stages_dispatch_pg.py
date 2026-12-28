@@ -408,10 +408,10 @@ async def test_verified_overrun_stops_authorized_peer_before_scope_write(
 async def test_authorization_busy_stops_authorized_peer_before_rollback_returns(
     migrated_database_url, monkeypatch, tmp_path
 ):
-    from nexus.agents import persistence
     from nexus.agents.budget import ResearchAccountingBusy
     from nexus.agents.research_stages.protocol import StagedProtocol
     from nexus.ops.manual_paper_host import _dispatch_research_members
+    from nexus.paper import routine_budget
 
     calls = controlled_sdk(monkeypatch)
 
@@ -439,7 +439,7 @@ async def test_authorization_busy_stops_authorized_peer_before_rollback_returns(
         state = {}
         create = codex_sdk.AsyncCodex
         patched = []
-        authorize, locking = StagedProtocol.authorize, persistence._lock_budget_day
+        authorize, locking = StagedProtocol.authorize, routine_budget._lock_budget_day
 
         def sdk(config):
             client = create(config)
@@ -518,7 +518,7 @@ async def test_authorization_busy_stops_authorized_peer_before_rollback_returns(
 
         monkeypatch.setattr(codex_sdk, "AsyncCodex", sdk)
         monkeypatch.setattr(StagedProtocol, "authorize", authorized)
-        monkeypatch.setattr(persistence, "_lock_budget_day", lock_day)
+        monkeypatch.setattr(routine_budget, "_lock_budget_day", lock_day)
         task = asyncio.create_task(_dispatch_research_members(settings, view=view))
         try:
             async with asyncio.timeout(90):

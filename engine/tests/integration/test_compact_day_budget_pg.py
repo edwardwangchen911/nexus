@@ -31,10 +31,8 @@ from sqlalchemy.exc import DBAPIError
 _BUDGET_LOCK = "LOCK TABLE single_sol_budget_credits IN SHARE ROW EXCLUSIVE MODE NOWAIT"
 
 
-def _downgrade_budget_revision(connection):
-    revision = ScriptDirectory.from_config(Config("engine/alembic.ini")).get_revision(
-        "0119_compact_budget_obligations"
-    )
+def _downgrade_budget_revision(connection, revision_id="0119_compact_budget_obligations"):
+    revision = ScriptDirectory.from_config(Config("engine/alembic.ini")).get_revision(revision_id)
     with Operations.context(MigrationContext.configure(connection)):
         revision.module.downgrade()
 
@@ -111,17 +109,24 @@ async def test_compact_natural_cycle_consumes_existing_legacy_day_protection(
             assert getattr(credit.value.orig, "sqlstate", None) == "55P03"
             assert credit.value.statement == _BUDGET_LOCK
 
-            # 0158 takes the same accounting lock before any older migration
-            # runs. Verify the exact holder before testing the full rollback.
+            # 0168 now fences the full rollback before it can reach the 0158 lock.
             owner = await session.scalar(text("SELECT pg_backend_pid()"))
             assert await accounting_locks(session, "agent-budget:accounting") == [(owner, True)]
+            async with session.bind.connect() as connection:
+                with pytest.raises(DBAPIError) as accounting:
+                    await connection.run_sync(_downgrade_budget_revision, "0158_astra_budget")
+            assert getattr(accounting.value.orig, "sqlstate", None) == "55P03"
+            assert accounting.value.statement == (
+                "SELECT pg_advisory_xact_lock(hashtext('agent-budget:accounting'))"
+            )
+
             with pytest.raises(DBAPIError) as blocked:
                 await asyncio.to_thread(
                     command.downgrade, Config("engine/alembic.ini"), "0118_compact_sol_profile"
                 )
             assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
             assert blocked.value.statement == (
-                "SELECT pg_advisory_xact_lock(hashtext('agent-budget:accounting'))"
+                "LOCK TABLE public.agent_paper_cycle_events IN SHARE MODE"
             )
             fenced.append(True)
 

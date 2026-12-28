@@ -153,14 +153,15 @@ async def _validate(
             raise ValueError(BLOCKED) from None
         raise
     schema = audit.schema_version
+    shared = schema == SHARED_SINGLE_SOL_SCHEMA
     if (
         schema not in {SCHEMA, SINGLE_SOL_SCHEMA, SHARED_SINGLE_SOL_SCHEMA, ZERO_STAGE_SCHEMA}
         or ((schema == SINGLE_SOL_SCHEMA) != (row.contract_version == 4))
-        or ((schema == SHARED_SINGLE_SOL_SCHEMA) != (row.contract_version == 5))
+        or shared != (row.contract_version == 5)
     ):
         raise ValueError(BLOCKED)
     proof = await independent_unknown_proof(
-        session, row=row, now=now, zero_stage=schema == ZERO_STAGE_SCHEMA
+        session, row=row, now=now, zero_stage=schema == ZERO_STAGE_SCHEMA, shared_receipt=shared
     )
     probe_independent_proof_step("audit_chain")
     digest = job_input_hash(proof)
@@ -379,18 +380,16 @@ async def inspect_or_accept_independent_unknown(
         return IndependentAcceptanceCheck(
             request_id=request_id, checked_at=now, proof_hash=digest, status="already_acknowledged"
         )
-    if row.contract_version in {4, 5} and accept:
+    if row.contract_version == 5:
+        # Only original approved receipts can be revalidated. Never mint a v5 exception.
+        raise ValueError(BLOCKED)
+    if row.contract_version == 4 and accept:
         # The compatibility image may read an existing disposition but cannot
         # create a new one, even when the source proof and consent match.
         from nexus.agents.research_maintenance import require_research_open
 
         require_research_open()
-    if row.contract_version == 5:
-        require_preparation_producers_stopped(
-            repo_root, env_file, native_synthesis_settings=settings
-        )
-    else:
-        require_preparation_producers_stopped(repo_root, env_file)
+    require_preparation_producers_stopped(repo_root, env_file)
     try:
         await session.execute(
             text("SELECT id FROM research_stage_scope WHERE id=:id FOR UPDATE NOWAIT"),
@@ -420,8 +419,6 @@ async def inspect_or_accept_independent_unknown(
         scope_tables = (
             ("single_sol_budget_scopes", "single_sol_budget_credits")
             if row.contract_version == 4
-            else ("single_sol_budget_scopes", "routine_budget_scopes")
-            if row.contract_version == 5
             else ()
         )
         tables = ", ".join(
@@ -479,12 +476,7 @@ async def inspect_or_accept_independent_unknown(
             raise ValueError(BLOCKED)
         require_designated_proof(repo_root, digest)
         await require_current_capacity(session, row, now)
-    if row.contract_version == 5:
-        require_preparation_producers_stopped(
-            repo_root, env_file, native_synthesis_settings=settings
-        )
-    else:
-        require_preparation_producers_stopped(repo_root, env_file)
+    require_preparation_producers_stopped(repo_root, env_file)
     if not accept:
         return IndependentAcceptanceCheck(
             request_id=request_id, checked_at=now, proof_hash=digest, status="eligible_at_check"
@@ -497,8 +489,6 @@ async def inspect_or_accept_independent_unknown(
         action=ACTION,
         schema_version=ZERO_STAGE_SCHEMA
         if zero_stage
-        else SHARED_SINGLE_SOL_SCHEMA
-        if row.contract_version == 5
         else (SINGLE_SOL_SCHEMA if row.contract_version == 4 else SCHEMA),
         payload={**proof, "proof_hash": digest},
         occurred_at=now,

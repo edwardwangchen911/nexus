@@ -4804,6 +4804,7 @@ async def test_bound_calendar_stays_fixed_across_close_weekend_and_all_cycle_con
             now=monday_at,
             expected_calendar_authority_id=bound_id,
         )
+        assert prerequisite_ids == [bound_id]
         macro = await agent_paper_loop.prepare_macro_once(
             agent_paper_loop.DailyOnceSettings(database_url=migrated_database_url),
             candidate=candidate,
@@ -4813,6 +4814,7 @@ async def test_bound_calendar_stays_fixed_across_close_weekend_and_all_cycle_con
             now=monday_at,
             expected_calendar_authority_id=bound_id,
         )
+        assert prerequisite_ids == [bound_id, bound_id]
         trends_attempt = (
             tmp_path
             / ".secrets"
@@ -4832,7 +4834,7 @@ async def test_bound_calendar_stays_fixed_across_close_weekend_and_all_cycle_con
         assert daily == "ready"
         assert macro == "unavailable"
         assert trends == "unavailable"
-        assert prerequisite_ids == [bound_id] * 5
+        assert prerequisite_ids == [bound_id] * 3
 
         monkeypatch.setattr(
             agent_paper_once,

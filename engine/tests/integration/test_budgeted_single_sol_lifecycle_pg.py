@@ -457,7 +457,19 @@ async def test_routine_dispatch_rechecks_original_owner_at_each_stage(
 
             with monkeypatch.context() as scoped:
                 if fault == "utc_rollover":
-                    scoped.setattr(single_sol_research, "database_now", next_utc_day)
+                    from nexus.paper import manual_entry
+
+                    # Cross midnight after validating the original market window,
+                    # before the final reservation-day check, even on a Friday.
+                    configured = manual_entry.require_configured_manual_host
+
+                    async def roll_after_host_check(*args, **kwargs):
+                        await configured(*args, **kwargs)
+                        scoped.setattr(single_sol_research, "database_now", next_utc_day)
+
+                    scoped.setattr(
+                        manual_entry, "require_configured_manual_host", roll_after_host_check
+                    )
                 try:
                     return await recheck(
                         db,
@@ -522,14 +534,15 @@ async def test_routine_v5_owner_migration_preserves_the_rest_of_the_manifest_gua
             )
 
     try:
-        await asyncio.to_thread(command.upgrade, config, "0152_sec_saved_bucket_index")
+        await asyncio.to_thread(command.upgrade, config, migration.down_revision)
         previous = await definition()
-        await asyncio.to_thread(command.upgrade, config, "head")
+        # 0166 separately extends the manifest guard. Isolate the 0153 owner change.
+        await asyncio.to_thread(command.upgrade, config, migration.revision)
         assert previous.count(migration._V5_OWNER) == 1
         assert await definition() == previous.replace(
             migration._V5_OWNER, migration._ROUTINE_OWNER, 1
         )
-        await asyncio.to_thread(command.downgrade, config, "0152_sec_saved_bucket_index")
+        await asyncio.to_thread(command.downgrade, config, migration.down_revision)
         assert await definition() == previous
     finally:
         await engine.dispose()
@@ -641,7 +654,7 @@ async def test_real_v5_admission_serializes_with_downgrade(
             assert (await writer).status == ("queued" if first == "admission" else "active")
             with pytest.raises(DBAPIError, match="ROUTINE_SHARED_SOL_DOWNGRADE_PENDING"):
                 await migration
-            expected_head, expected_keys = "0153_routine_shared_sol_owner", 1
+            expected_head, expected_keys = CURRENT_MIGRATION_HEAD, 1
         else:
             event.listen(Engine, "before_cursor_execute", before_sql)
             migration = asyncio.create_task(downgrade())

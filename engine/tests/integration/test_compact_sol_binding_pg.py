@@ -205,29 +205,34 @@ async def test_downgrade_fences_normal_registration_before_check_until_commit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("by_manifest", [False, True])
 async def test_nonempty_old_roots_survive_migration_and_new_profile_fences_destructive_downgrade(
-    migrated_database_url, tmp_path, monkeypatch
+    migrated_database_url, tmp_path, monkeypatch, by_manifest
 ):
     factory, settings, store, _ = await scope(migrated_database_url, tmp_path)
     try:
-        request_id = await admit(factory, settings, store)
+        request_id = await admit(factory, settings, store, two_flight=by_manifest)
         async with factory.begin() as db:
             db.info["sec_exhibit_store"] = store
             assert (
                 await prepare_research_request(db, settings, request_id=request_id)
             ).status == "active"
-        before = await frozen_facts(factory)
         monkeypatch.setenv("DATABASE_URL", migrated_database_url)
         config = Config("engine/alembic.ini")
-        await asyncio.to_thread(command.downgrade, config, "0117_budgeted_single_sol")
-        assert await frozen_facts(factory) == before
-        await asyncio.to_thread(command.upgrade, config, "head")
-        assert await frozen_facts(factory) == before
-        await compact_model(factory, settings)
+        if by_manifest:
+            rejection = "manifest dispatch already used"
+        else:
+            before = await frozen_facts(factory)
+            await asyncio.to_thread(command.downgrade, config, "0117_budgeted_single_sol")
+            assert await frozen_facts(factory) == before
+            await asyncio.to_thread(command.upgrade, config, "head")
+            assert await frozen_facts(factory) == before
+            await compact_model(factory, settings)
+            rejection = "COMPACT_SOL_DOWNGRADE_FORBIDDEN"
         protected = await frozen_facts(factory)
         async with factory() as db:
             schema_before = await db.scalar(text("SELECT version_num FROM alembic_version"))
-        with pytest.raises(DBAPIError, match="COMPACT_SOL_DOWNGRADE_FORBIDDEN"):
+        with pytest.raises(DBAPIError, match=rejection):
             await asyncio.to_thread(command.downgrade, config, "0117_budgeted_single_sol")
         assert await frozen_facts(factory) == protected
         async with factory() as db:
