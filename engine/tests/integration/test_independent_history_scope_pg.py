@@ -385,12 +385,16 @@ async def test_accepted_history_three_stock_preparation_worker_and_close(
                 minutes=2
             )
     await clock_factory.kw["bind"].dispose()
-    if images:
+    if images or zero_stage_check is not None:
         from nexus.persistence.models.backtest import ExchangeCalendarAuthorityRecord
         from sqlalchemy import event
 
         def complete_fixture_calendar(_mapper, _connection, row):
-            row.range_end = max(row.range_end, target.date() + timedelta(days=3))
+            if zero_stage_check is not None:
+                # Cover the normal trend lookup from the previous session.
+                row.range_start -= timedelta(days=366)
+            if images:
+                row.range_end = max(row.range_end, target.date() + timedelta(days=3))
 
         event.listen(ExchangeCalendarAuthorityRecord, "before_insert", complete_fixture_calendar)
         request.addfinalizer(

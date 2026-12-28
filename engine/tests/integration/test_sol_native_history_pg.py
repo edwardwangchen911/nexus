@@ -427,7 +427,8 @@ async def test_verified_terminal_seal_preserves_old_day_and_admits_new_single_so
         async def same_account(_url):
             return SimpleNamespace(account_id=cycle.account_id)
 
-        async def new_members(*args, **kwargs):
+        async def new_members(*args, symbols, **kwargs):
+            assert symbols == ("AAPL", "NVDA", "AVGO")
             return await research_fixture.prepare_scope(
                 *args, **kwargs, symbols=("TXN", "MSFT", "ORCL")
             )

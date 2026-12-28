@@ -79,11 +79,10 @@ async def main(root):
 
     fault_enabled = False
     authorization_refusals = []
-    second_authorization_ready = asyncio.Event()
-    first_critique_refused = asyncio.Event()
-    second_research_refused = asyncio.Event()
+    members = asyncio.Barrier(fixture["member_count"])
+    release_peers = asyncio.Event()
     first_authorization_job = None
-    if fixture["case"] == "policy_refusal":
+    if fixture["case"] in {"policy_refusal", "late_stage"}:
         from contextvars import ContextVar
 
         from nexus.agents.research_stages.protocol import StagedProtocol
@@ -113,23 +112,23 @@ async def main(root):
                 if first_authorization_job is None:
                     first_authorization_job = claim.job_id
                 elif claim.job_id != first_authorization_job:
-                    # Let both members pass preclaim before invalidating the predecessor.
-                    second_authorization_ready.set()
-                    await asyncio.wait_for(first_critique_refused.wait(), 30)
+                    # Inject the fault after exactly one transport, before any peer authorizes.
+                    await asyncio.wait_for(members.wait(), 30)
+                    await asyncio.wait_for(release_peers.wait(), 30)
             try:
                 return await original_authorize(self, claim, **kwargs)
             except Exception as error:
                 authorization_refusals.append([type(error).__name__, str(error), kwargs["stage"]])
-                if kwargs["stage"] == 2 and claim.job_id == first_authorization_job:
-                    # Exercise both authorization gates before either worker closes the scope.
-                    first_critique_refused.set()
-                    await asyncio.wait_for(second_research_refused.wait(), 30)
-                elif kwargs["stage"] == 1 and claim.job_id != first_authorization_job:
-                    second_research_refused.set()
+                if fixture["case"] == "policy_refusal":
+                    if kwargs["stage"] == 2 and claim.job_id == first_authorization_job:
+                        release_peers.set()
+                    # Observe every refusal before any member closes the scope.
+                    await asyncio.wait_for(members.wait(), 30)
                 raise
 
-        patch.setattr(priority, "capture_predecessor", capture)
-        patch.setattr(acceptance, "_validate", validate)
+        if fixture["case"] == "policy_refusal":
+            patch.setattr(priority, "capture_predecessor", capture)
+            patch.setattr(acceptance, "_validate", validate)
         patch.setattr(StagedProtocol, "authorize", authorize)
     stage_calls = {}
     first_transports = []
@@ -137,9 +136,13 @@ async def main(root):
 
     async def on_request(payload):
         nonlocal fault_enabled
-        if fixture["case"] == "policy_refusal":
-            await asyncio.wait_for(second_authorization_ready.wait(), 30)
-            fault_enabled = True
+        if fixture["case"] in {"policy_refusal", "late_stage"} and payload["stage"] == "research":
+            await asyncio.wait_for(members.wait(), 30)
+            if fixture["case"] == "policy_refusal":
+                fault_enabled = True
+            else:
+                await append_late_fact(factory, fixture["old_run"])
+                release_peers.set()
         stage_calls.setdefault(str(payload["request"]["instrument_id"]), []).append(
             payload["stage"]
         )
@@ -150,8 +153,6 @@ async def main(root):
             if len(first_transports) <= 2:
                 # Both real dispatch members must reach transport before either returns.
                 await asyncio.wait_for(overlap.wait(), 30)
-        if fixture["case"] == "late_stage" and payload["stage"] == "research":
-            await append_late_fact(factory, fixture["old_run"])
 
     calls, clients = install_sol_http(
         patch,
