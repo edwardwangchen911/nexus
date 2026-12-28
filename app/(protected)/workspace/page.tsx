@@ -1,13 +1,16 @@
 "use client";
 
+import { astraPause, astraPauseReasons, validAstraHeartbeat } from "../../lib/astra-research-pause";
 import { EconomicContextBoundary } from "../../components/paper/economic-context-boundary";
 
 import { RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { ActivityReviewSummary, reviewMessage } from "../../components/workbench/activity-review";
+import { type ActivityReview, atLeastAsRecent, validReview } from "../../lib/workbench-review";
 import { ActivitySummary, validActivity } from "../../components/workbench/activity-summary";
 import { ManualPaperStart } from "../../components/workbench/manual-paper-start";
-import { RecentRequests } from "../../components/workbench/research-preview";
+import { previewRestriction, RecentRequests } from "../../components/workbench/research-preview";
 import { CurrentCash } from "../../components/workbench/current-cash";
 import { AccountSummary } from "../../components/workbench/account-summary";
 import { ManagementSummaryCard } from "../../components/paper/management-summary";
@@ -40,14 +43,16 @@ export default function WorkspacePage(): React.ReactElement {
 }
 
 type ReadState = WorkbenchPageState | "snapshot_stale";
-type ActivityCheck = "unchecked" | "checking" | "failed" | "checked";
-type ReadKind = "overview" | "verify";
+type ActivityCheck = "unchecked" | "checking" | "failed" | "checked" | "reviewing" | "review_failed" | ActivityReview;
+type ReadKind = "overview" | "verify" | "review";
+const readPaths = { overview: "/api/v1/workbench/overview", verify: "/api/v1/workbench", review: "/api/v1/workbench/review" };
 
 function DefaultWorkspacePage(): React.ReactElement {
   const [state, setState] = useState<ReadState>("loading");
   const [payload, setPayload] = useState<WorkbenchPayload | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [activityCheck, setActivityCheck] = useState<ActivityCheck>("unchecked");
+  const lastReview = useRef<string | null>(null);
   const [cardVersion, setCardVersion] = useState<object>();
   const activeRead = useRef<{ kind: ReadKind; controller: AbortController } | null>(null);
 
@@ -56,6 +61,7 @@ function DefaultWorkspacePage(): React.ReactElement {
     activeRead.current = null;
     setRefreshing(false);
     setPayload(null);
+    lastReview.current = null;
     setCardVersion(undefined);
     setActivityCheck("unchecked");
     setState(nextState);
@@ -64,6 +70,7 @@ function DefaultWorkspacePage(): React.ReactElement {
 
   const read = useCallback(async (kind: ReadKind): Promise<void> => {
     const overview = kind === "overview";
+    const review = kind === "review";
     const previous = activeRead.current;
     if (previous && (!overview || previous.kind === "overview")) return;
     previous?.controller.abort();
@@ -71,28 +78,45 @@ function DefaultWorkspacePage(): React.ReactElement {
     activeRead.current = { kind, controller };
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(overview ? 3_000 : LOAD_TIMEOUT_MS)]);
     // Revoke the preceding check immediately, even if this refresh later fails.
-    setActivityCheck(overview ? "unchecked" : "checking");
+    setActivityCheck(overview ? "unchecked" : review ? "reviewing" : "checking");
+    if (payload?.data.activity || payload?.data.research_preview) {
+      setPayload({ ...payload, data: { ...payload.data, activity: null, research_preview: null } });
+    }
     if (overview) {
       if (payload) setRefreshing(true);
       else setState("loading");
     }
     try {
-      const response = await fetch(overview ? "/api/v1/workbench/overview" : "/api/v1/workbench", {
+      const response = await fetch(readPaths[kind], {
         cache: "no-store", signal,
       });
       signal.throwIfAborted();
       if (response.status === 401 || response.status === 403) return denyAccess();
       if (response.status === 404) return clear("empty");
       if (!response.ok) {
-        if (!overview) setActivityCheck("failed");
+        if (!overview) setActivityCheck(review ? "review_failed" : "failed");
         else setState(payload ? "stale" : response.status === 409 || response.status === 422 ? "partial" : "error");
         return;
       }
       const value: unknown = await response.json();
       signal.throwIfAborted();
+      if (review) {
+        if (response.status !== 200 || !validReview(value) || !payload
+          || value.data.portfolio_id !== payload.data.account?.portfolio_id
+          || !atLeastAsRecent(value.data.observed_at, lastReview.current ?? payload.meta.as_of)) {
+          throw new Error("invalid workbench review");
+        }
+        lastReview.current = value.data.observed_at;
+        setActivityCheck(value.data);
+        return;
+      }
       if (!isWorkbenchPayload(value) || (overview && value.data.activity != null)) throw new Error("invalid workbench response");
 
       const changedAccount = payload?.data.account?.portfolio_id !== value.data.account?.portfolio_id;
+      if (!changedAccount && lastReview.current && !atLeastAsRecent(value.meta.as_of, lastReview.current)) {
+        throw new Error("outdated workbench response");
+      }
+      lastReview.current = null;
       if (overview || changedAccount || payload?.data.session.decision_session !== value.data.session.decision_session
         || payload?.data.latest_cycle?.cycle_id !== value.data.latest_cycle?.cycle_id) {
         setCardVersion(value);
@@ -103,7 +127,7 @@ function DefaultWorkspacePage(): React.ReactElement {
     } catch {
       if (controller.signal.aborted) return;
       if (overview) setState(payload ? "stale" : "error");
-      else setActivityCheck("failed");
+      else setActivityCheck(review ? "review_failed" : "failed");
     } finally {
       if (activeRead.current?.controller === controller) {
         activeRead.current = null;
@@ -113,7 +137,7 @@ function DefaultWorkspacePage(): React.ReactElement {
   }, [payload, clear, denyAccess]);
 
   function invalidateCheck() {
-    if (activeRead.current?.kind === "verify") {
+    if (activeRead.current && activeRead.current.kind !== "overview") {
       activeRead.current.controller.abort();
       activeRead.current = null;
     }
@@ -131,12 +155,12 @@ function DefaultWorkspacePage(): React.ReactElement {
   }, []);
 
   return <WorkbenchPanel state={state} payload={payload} refreshing={refreshing} activityCheck={activityCheck}
-    cardVersion={cardVersion} onRefresh={() => void read("overview")} onVerify={() => void read("verify")}
+    cardVersion={cardVersion} onRefresh={() => void read("overview")} onVerify={() => void read("verify")} onReview={() => void read("review")}
     onInvalidate={invalidateCheck} onForbidden={denyAccess} />;
 }
 
 // Only gate the controls. The server rechecks admission for each actual submission.
-function startRestriction(data: WorkbenchPayload["data"]): string | null {
+function startRestriction(data: WorkbenchPayload["data"], asOf: string): string | null {
   const activity = data.activity;
   if (!validActivity(activity) || activity.read_status !== "complete" || activity.scopes.length !== 3
     || activity.scopes.some(scope => ["ambiguous", "unavailable"].includes(scope.selection)
@@ -147,38 +171,51 @@ function startRestriction(data: WorkbenchPayload["data"]): string | null {
     || scope.selection === "active" || scope.selection === "historical_unresolved")) {
     return "有进行中或尚未结清的活动，请先核对原请求。";
   }
+  const pause = astraPause(data.loop);
+  if (pause) return pause.restriction;
   if (data.loop.status !== "online" || data.compatibility?.status === "incompatible"
     || data.compatibility?.release_status === "mismatching") {
     return "研究服务当前不可用，请核对服务状态。";
   }
-  return null;
+  return previewRestriction(data.research_preview, asOf);
 }
 
-function ActivityCheckBar({ stage, restriction, disabled, onVerify }: {
-  stage: ActivityCheck; restriction: string | null; disabled: boolean; onVerify: () => void;
+function ActivityCheckBar({ stage, restriction, disabled, onVerify, onReview }: {
+  stage: ActivityCheck; restriction: string | null; disabled: boolean; onVerify: () => void; onReview?: () => void;
 }): React.ReactElement {
   const messages = {
-    unchecked: "活动与研究限制尚未核验。仅在准备新研究或检查执行占用时需要核验。",
+    unchecked: "活动与研究限制尚未核验。查看占用可选增量复核，开始新研究需完整核验。",
+    reviewing: "正在增量复核活动和执行占用。",
+    review_failed: "增量复核失败，当前活动和占用状态待核对。暂不能开始新研究。",
     checking: "正在核验本轮活动和研究限制。",
     failed: "本轮活动暂时无法核验，暂不能开始新研究。请稍后重新核验。",
     checked: restriction ?? "已核验本轮活动。开始研究时，服务端会再次检查准入条件。",
   };
+  const busy = disabled || stage === "checking" || stage === "reviewing";
   return <div id="workbench-prepare" className="workbench-panel workbench-check">
-    <div><h2>准备研究</h2><p role="status">{messages[stage]}</p></div>
-    <button type="button" className="button button--quiet" onClick={onVerify} disabled={disabled || stage === "checking"}>
-      {stage === "checked" ? "重新核验活动与研究限制" : "核验活动与研究限制"}
-    </button>
+    <div className="workbench-check__copy">
+      <h2>准备研究</h2>
+      <p role="status">{typeof stage === "object" ? reviewMessage(stage) : messages[stage]}</p>
+    </div>
+    <div className="workbench-check__actions">
+      {onReview && <button type="button" className="button button--primary" onClick={onReview} disabled={busy}>增量复核活动</button>}
+      <button type="button" className="button button--quiet" onClick={onVerify} disabled={busy}>
+        {stage === "checked" ? "重新核验活动与研究限制" : "核验活动与研究限制"}
+      </button>
+    </div>
+    {typeof stage === "object" && <ActivityReviewSummary result={stage} />}
   </div>;
 }
 
 export function WorkbenchPanel({
-  state: readState, payload, refreshing, onRefresh, activityCheck, cardVersion, onVerify, onInvalidate, onForbidden,
+  state: readState, payload, refreshing, onRefresh, activityCheck, cardVersion, onVerify, onReview, onInvalidate, onForbidden,
 }: {
   state: ReadState;
   payload: WorkbenchPayload | null;
   refreshing: boolean;
   activityCheck?: ActivityCheck;
   onVerify?: () => void;
+  onReview?: () => void;
   onInvalidate?: () => void;
   onForbidden?: () => void;
   cardVersion?: object;
@@ -191,8 +228,8 @@ export function WorkbenchPanel({
     ? { label: "账户快照已过期", title: "账户快照已过期", detail: "本次读取成功，账户估值仍来自上次快照。" }
     : stateCopy[state];
   const checked = activityCheck === "checked" && !refreshing;
-  const restriction = checked && payload ? startRestriction(payload.data) : null;
-  const label = refreshing ? "正在刷新" : activityCheck === "failed" ? "概览可用，活动核验失败"
+  const restriction = checked && payload ? startRestriction(payload.data, payload.meta.as_of) : null;
+  const label = refreshing ? "正在刷新" : activityCheck === "failed" || activityCheck === "review_failed" ? "概览可用，活动核验失败"
     : state === "ready" && activityCheck && !checked ? "概览已就绪" : copy.label;
   return (
     <section className="workbench-page" data-state={state} aria-label="交易工作台页面">
@@ -228,7 +265,7 @@ export function WorkbenchPanel({
       </>}
 
       {payload && activityCheck && onVerify && <ActivityCheckBar stage={activityCheck} restriction={restriction}
-        disabled={refreshing} onVerify={onVerify} />}
+        disabled={refreshing} onVerify={onVerify} onReview={onReview} />}
       {state !== "forbidden" && state !== "loading" && <ManualPaperStart key={payload?.data.account?.portfolio_id}
         preview={checked ? payload?.data.research_preview : null} asOf={payload?.meta.as_of}
         canStart={!!payload && checked && !restriction} onInvalidate={onInvalidate} onForbidden={onForbidden} />}
@@ -256,7 +293,7 @@ function deriveState(workbench: WorkbenchPayload["data"]): ReadState {
 function isWorkbenchPayload(value: unknown): value is WorkbenchPayload {
   if (!isPlain(value) || !isPlain(value.data) || !isPlain(value.meta)) return false;
   const data = value.data;
-  const degradedReasons = ["READ_PROBE_DEADLINE", "READ_PROBE_PAUSE_UNCONFIRMED", "READ_PROBE_OBJECT_SATURATED", "RESEARCH_SETTLEMENT_HOLD", "SYNTHESIS_TIMEOUT_WAITING", "SYNTHESIS_TIMEOUT_SEC_ONLY"];
+  const degradedReasons = [...astraPauseReasons, "READ_PROBE_DEADLINE", "READ_PROBE_PAUSE_UNCONFIRMED", "READ_PROBE_OBJECT_SATURATED", "RESEARCH_SETTLEMENT_HOLD", "SYNTHESIS_TIMEOUT_WAITING", "SYNTHESIS_TIMEOUT_SEC_ONLY"];
   const offlineReasons = ["HEARTBEAT_STALE", "HEARTBEAT_INCOMPATIBLE", "SYNTHESIS_TIMEOUT_STOPPED"];
   const loopReasons = [null, "HEARTBEAT_MISSING", "HEARTBEAT_INVALID", ...offlineReasons, ...degradedReasons];
   if (data.mode !== "internal_paper" || data.execution_locked !== true
@@ -266,6 +303,7 @@ function isWorkbenchPayload(value: unknown): value is WorkbenchPayload {
     || (data.loop.status === "online" && data.loop.reason_code !== null)
     || (data.loop.status === "unknown" && !["HEARTBEAT_MISSING", "HEARTBEAT_INVALID"].includes(String(data.loop.reason_code)))
     || (data.loop.status === "offline" && !offlineReasons.includes(String(data.loop.reason_code)))
+    || !validAstraHeartbeat(data.loop)
     || data.loop.stale_after_seconds !== 30
     || !isNullableString(data.loop.started_at) || !isNullableString(data.loop.last_seen_at)
     || !isPlain(data.session) || data.session.execution_locked !== true

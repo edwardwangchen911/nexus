@@ -14,6 +14,82 @@ from nexus.domain.evidence import EvidenceRef
 from nexus.strategy.intents import ResearchClaim
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        (dict(disclosure=False), "sec_not_proposed"),
+        (
+            dict(disclosure=True, disclosure_fault="missing_context"),
+            "sec_missing_baseline_citation",
+        ),
+        (dict(disclosure=True, disclosure_rejected="bear"), "sec_review_rejected"),
+        (
+            dict(disclosure=True, disclosure_rejected="evidence_audit", vote="oppose"),
+            "sec_review_rejected",
+        ),
+        (dict(disclosure=True, vote="oppose"), "sec_audit_veto"),
+        (dict(disclosure=True), "sec_not_installed"),
+    ],
+)
+async def test_disclosure_reason_preserves_specific_receipts(monkeypatch, kwargs, reason):
+    from nexus.api.research_disclosure_monitoring import explain_disclosure_gap
+    from nexus.api.schemas.research_monitoring import ResearchDisclosureMonitoringView
+    from unit.agents.test_monitoring_producer import produce
+
+    intent, outputs, _ = await produce(monkeypatch, **kwargs)
+    view = ResearchDisclosureMonitoringView(
+        observed_at=intent.decision_time, state="not_installed", coverage_reason="no_condition"
+    )
+    assert explain_disclosure_gap(view, outputs, intent).coverage_reason == reason
+    assert explain_disclosure_gap(view, (), intent) is view
+    for change in (
+        dict(plan_id=uuid4()),
+        dict(coverage_reason="events_unresolved"),
+        dict(coverage_reason="source_invalid"),
+    ):
+        other = view.model_copy(update=change)
+        assert explain_disclosure_gap(other, outputs, intent) is other
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        (dict(absent=True), "price_not_proposed"),
+        (dict(rejected="bear"), "price_rejected"),
+        (dict(vote="oppose"), "price_rejected"),
+        (dict(adoption="none"), "price_not_adopted"),
+        (dict(review_hash="foreign"), "no_condition"),
+        (dict(missing_review="bear"), "no_condition"),
+        (dict(expired=True), "price_rejected"),
+        ({}, "price_install_failed"),
+    ],
+)
+async def test_price_reason_uses_only_verified_matching_roles(monkeypatch, kwargs, reason):
+    from nexus.api.research_monitoring import explain_price_gap
+    from nexus.api.schemas.research_monitoring import ResearchMonitoringView
+    from unit.agents.test_monitoring_producer import produce
+
+    intent, outputs, _ = await produce(monkeypatch, **kwargs)
+    view = ResearchMonitoringView(
+        observed_at=intent.decision_time,
+        state="not_installed",
+        coverage_reason="audit_rejected"
+        if "rejected" in kwargs or "vote" in kwargs
+        else "no_condition",
+    )
+    assert explain_price_gap(view, outputs, intent).coverage_reason == reason
+    assert explain_price_gap(view, (), intent) is view
+    for change in (
+        dict(plan_id=uuid4()),
+        dict(coverage_reason=None),
+        dict(coverage_reason="replacement_rejected"),
+    ):
+        other = view.model_copy(update=change)
+        assert explain_price_gap(other, outputs, intent) is other
+
+
 def _case():
     run = SimpleNamespace(
         id=uuid4(), evidence_hash="a" * 64, pricing_version="codex-sdk-chatgpt-v2"

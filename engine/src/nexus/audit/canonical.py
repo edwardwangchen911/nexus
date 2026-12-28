@@ -20,7 +20,7 @@ _MAX_SAFE_INTEGER = 9_007_199_254_740_991
 
 
 def _strict_json_value(value: object) -> object:
-    if value is None or isinstance(value, str | bool):
+    if value is None or isinstance(value, str) or isinstance(value, bool):
         return value
     if isinstance(value, int):
         if not -_MAX_SAFE_INTEGER <= value <= _MAX_SAFE_INTEGER:
@@ -31,7 +31,8 @@ def _strict_json_value(value: object) -> object:
     if isinstance(value, dict):
         if any(not isinstance(key, str) for key in value):
             raise TypeError("audit canonical JSON requires string keys")
-        return {key: _strict_json_value(value[key]) for key in sorted(value)}
+        # canonical_json sorts the keys once, including nested objects.
+        return {key: _strict_json_value(value[key]) for key in value}
     if isinstance(value, tuple | list):
         return [_strict_json_value(item) for item in value]
     raise TypeError(f"audit canonical JSON rejects {type(value).__name__}")
@@ -70,7 +71,8 @@ class AuditChainInput(BaseModel):
     @field_validator("payload")
     @classmethod
     def _payload_is_strict_json(cls, value: dict[str, object]) -> dict[str, object]:
-        canonical_json(value)
+        # Validate here, but only serialize once as part of the complete event.
+        _strict_json_value(value)
         return value
 
 

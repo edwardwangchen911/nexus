@@ -6,6 +6,19 @@ from uuid import uuid4
 import pytest
 from nexus.paper import manual_request as history
 from nexus.persistence.models.runtime import Job, JobLease
+from sqlalchemy import inspect
+from sqlalchemy.orm import Session, make_transient_to_detached
+
+
+def _bound(session, row):
+    # Exercise the runtime's existing page fingerprint on fully loaded,
+    # persistent rows. No engine or database connection is attached.
+    for column in inspect(row).mapper.column_attrs:
+        if column.key not in vars(row):
+            setattr(row, column.key, None)
+    make_transient_to_detached(row)
+    session.add(row)
+    return row
 
 
 @pytest.mark.asyncio
@@ -17,6 +30,8 @@ from nexus.persistence.models.runtime import Job, JobLease
         "job",
         "earlier_page_event",
         "same_job_payload",
+        "stage_route",
+        "stage_only_payload",
         "transaction",
         "dirty",
         "duplicate_snapshot",
@@ -24,10 +39,14 @@ from nexus.persistence.models.runtime import Job, JobLease
 )
 async def test_publication_rechecks_all_captured_cycle_inputs(monkeypatch, drift):
     account, first, second, run = (uuid4() for _ in range(4))
-    job = Job(id=uuid4(), payload={"run_id": str(run)}, status="succeeded")
+    owner = Session()
+    job = _bound(owner, Job(id=uuid4(), payload={"run_id": str(run)}, status="succeeded"))
+    stage_job = _bound(owner, Job(id=uuid4(), payload={"run_id": str(run)}))
     source_facts = {first: [{"research_run_ids": [str(run)]}], second: [{}]}
     rows = {
-        first: history._TerminalCycleRuns({run}, [], [], [job], [], [(job, True)]),
+        first: history._TerminalCycleRuns(
+            {run}, [], [], [job], [], [(job, True), (stage_job, False)]
+        ),
         second: history._TerminalCycleRuns(set(), [], [], [], [], []),
     }
     now = datetime(2026, 12, 10, tzinfo=UTC)
@@ -49,12 +68,20 @@ async def test_publication_rechecks_all_captured_cycle_inputs(monkeypatch, drift
     observed.remember(now, {first: "completed"}, source_facts, {first: rows[first]})
     observed.remember(now, {second: "failed"}, source_facts, {second: rows[second]})
     if drift == "lease":
-        lease = JobLease(id=uuid4(), job_id=job.id, expires_at=now)
-        rows[first] = history._TerminalCycleRuns({run}, [], [], [job], [lease], [(job, True)])
-    elif drift == "job":
-        other = Job(id=uuid4(), payload={"run_id": str(run)})
+        lease = _bound(owner, JobLease(id=uuid4(), job_id=job.id, expires_at=now))
         rows[first] = history._TerminalCycleRuns(
-            {run}, [], [], [job], [], [(job, True), (other, False)]
+            {run}, [], [], [job], [lease], rows[first].stage_jobs
+        )
+    elif drift == "job":
+        other = _bound(owner, Job(id=uuid4(), payload={"run_id": str(run)}))
+        rows[first] = history._TerminalCycleRuns(
+            {run}, [], [], [job], [], [(job, True), (stage_job, False), (other, False)]
+        )
+    elif drift == "stage_only_payload":
+        stage_job.payload["unexpected"] = str(uuid4())
+    elif drift == "stage_route":
+        rows[first] = history._TerminalCycleRuns(
+            {run}, [], [], [job], [], [(job, False), (stage_job, False)]
         )
     elif drift == "earlier_page_event":
         source[0] = (first, "completed", {"research_run_ids": [str(uuid4())]})

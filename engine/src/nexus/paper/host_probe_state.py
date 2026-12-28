@@ -3,11 +3,12 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, true, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.selectable import Exists
@@ -30,14 +31,25 @@ from nexus.paper.target_service import lock_portfolio_account
 from nexus.persistence.models.runtime import AuditEvent, IdempotencyRecord, WorkerHeartbeat
 
 if TYPE_CHECKING:
+    from nexus.ops.split_process import Supervisor
     from nexus.paper.manual_request import RecoveryHistoryReadback
     from nexus.paper.synthesis_usage_acceptance import MonitorSynthesisHold
+
+
+class _MonitorHistoryOptions(TypedDict, total=False):
+    _sdk_exit: "MonitorReplacement"
+    _monitor_stopped_manual_execution: bool
+    _monitor_synthesis_run: UUID
+    _batch_research_history: bool
+    _recovery_history: "RecoveryHistoryReadback"
+
 
 ROUTE = "agent-paper-host-read-probe-v1"
 SCHEMA = "host_read_probe_v1"
 DENY_SCHEMA = "host_read_probe_deny_v1"
 MONITOR_SCHEMA = "host_monitor_only_v1"
 RESEARCH_SCHEMA = "host_research_only_v1"
+ASTRA_SCHEMA = "host_astra_admission_v1"
 MANUAL_UNKNOWN_SCHEMA = "host_manual_unknown_hold_v1"
 SYNTHESIS_TIMEOUT_SCHEMA = "host_research_synth_timeout_v1"
 SETTLED_SYNTHESIS_SCHEMA = "host_research_synth_settled_v1"
@@ -45,6 +57,7 @@ SETTLED_SYNTHESIS_REASON = "PORTFOLIO_SYNTHESIS_SETTLED_OUTPUT_FAILED"
 SETTLED_SYNTHESIS_RELEASED_STAGE = "settled_synthesis_released"
 BARK_HOLD_ROUTE = "agent-paper-bark-hold-v1"
 _SYNTHESIS_MONITOR_AUDIT = "paper.host.monitor_only_closed_synthesis"
+_CLEAN_SYNTHESIS_AUDIT = "paper.host.monitor_only_clean_synthesis"
 _SYNTHESIS_SUCCESSOR_AUDIT = "paper.host.monitor_only_synthesis_successor"
 MONITOR_REASON: Literal["RESEARCH_SETTLEMENT_HOLD"] = "RESEARCH_SETTLEMENT_HOLD"
 DENY_REASON: Literal["READ_PROBE_PAUSE_UNCONFIRMED"] = "READ_PROBE_PAUSE_UNCONFIRMED"
@@ -103,6 +116,10 @@ class MonitorOnlyState(ProbeState):
 class ResearchOnlyState(ProbeState):
     """An activation can admit native research while every Bark boundary remains closed."""
 
+    # Old readers forbid extra fields. Never omit this from a split activation.
+    split_identity: str | None = Field(
+        default=None, pattern=r"^[a-f0-9]{64}$", exclude_if=lambda v: v is None
+    )
     operation_id: str
     recorded_at: str
     clean_stop: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -110,6 +127,20 @@ class ResearchOnlyState(ProbeState):
     sealed_history: str = Field(pattern=r"^[a-f0-9]{64}$")
     notifications_allowed: Literal[False]
     pause_outcome: Literal["rejected", "commit_unknown"] | None = None
+
+
+class AstraIntakeHold(ResearchOnlyState):
+    """Block all research. A worker loss says nothing about an outstanding submission."""
+
+    stage: Literal["astra_admission"]
+    reason: Literal[
+        "ASTRA_NO_RELOAD_UNCONFIRMED",
+        "ASTRA_SUBSCRIPTION_UNCONFIRMED",
+        "RESEARCH_PROCESS_UNAVAILABLE",
+    ]
+    held_at: str
+    next_slot_only: bool
+    prior: ResearchOnlyState
 
 
 class SaturatedResearchOnlyState(ResearchOnlyState):
@@ -156,6 +187,14 @@ class MonitorSynthesisAncestry(NamedTuple):
     parent_digest: str
     parent_origin: str
     parent_source: UUID
+    root_exit_hash: str | None = None
+    clean_source: dict[str, object] | None = None
+
+
+class MonitorCleanSynthesis(NamedTuple):
+    ancestry: MonitorSynthesisAncestry
+    source: dict[str, object]
+    parent_hash: str | None = None
 
 
 class MonitorReplacement(NamedTuple):
@@ -171,7 +210,114 @@ class MonitorReplacement(NamedTuple):
     synthesis_hold: "MonitorSynthesisHold | None" = None
     synthesis_ancestry: MonitorSynthesisAncestry | None = None
     sealed_monitor_exit: bool = False
+    source_exit_hash: str | None = None
+    clean_synthesis: MonitorCleanSynthesis | None = None
+    unpublished_monitor: tuple[UUID, datetime] | None = None
+    sdk_parent: "MonitorReplacement | None" = None
+    unpublished_pair: tuple[tuple[UUID, datetime], tuple[UUID, datetime]] | None = None
+    idle_split: dict[str, object] | None = None
+    interrupted: MonitorSynthesisAncestry | None = None
+
+    idle_successor: dict[str, str] | None = None
+    idle_workers: str | None = None
     sealed_exit_lineage_digest: str | None = None
+
+    def sdk_loss_source(self, settings: object) -> "MonitorReplacement | None":
+        """Preserve the original SDK execution identity across one sealed monitor exit."""
+        if self.idle_successor is not None:
+            if (
+                self.sdk_parent is None
+                or self.sdk_parent.idle_split is None
+                or self.sdk_parent.idle_successor is not None
+                or self.idle_split is not None
+                or self.interrupted is not None
+                or self.unpublished_pair is not None
+                or not self.allows_proven_natural_monitor_holds
+                or not self.sdk_parent.sdk_research_exit(settings)
+            ):
+                raise ValueError(INVALID)
+            # The published monitor is the stopped source. Its parent was idle,
+            # so neither identity is eligible for an SDK execution-loss exception.
+            return self
+        if self.sdk_parent is None:
+            return self if self.sdk_research_exit(settings) else None
+        if self.sdk_parent.idle_split is not None:
+            raise ValueError(INVALID)
+        if not self.allows_proven_natural_monitor_holds or not self.sdk_parent.sdk_research_exit(
+            settings
+        ):
+            raise ValueError(INVALID)
+        return self.sdk_parent
+
+    def sdk_research_exit(self, settings: object) -> bool:
+        from nexus.ops.astra_subscription import sdk_configured
+        from nexus.settings import EngineSettings
+
+        return (
+            self.source_is_research
+            and self.sdk_parent is None
+            and self.allows_proven_natural_monitor_holds
+            and self.source_schema == "0162_sdk_astra_budget"
+            and self.unpublished_monitor is None
+            and not self.sealed_monitor_exit
+            and isinstance(settings, EngineSettings)
+            and sdk_configured(settings)
+        )
+
+    @property
+    def clean_research_return(self) -> bool:
+        """Select transaction-local input reuse only. Never confer admission or release a hold."""
+        from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+
+        return (
+            self.source_is_research is True
+            and self.source_schema == CURRENT_MIGRATION_HEAD
+            and self.clean_stop is not None
+            and self.exited_at is not None
+            and self.sealed_history is not None
+            and self.source_exit_hash is None
+            and not self.sealed_monitor_exit
+            and self.unpublished_monitor is None
+            and self.synthesis_hold is None
+            and self.synthesis_ancestry is None
+            and self.clean_synthesis is None
+        )
+
+    @property
+    def allows_proven_natural_monitor_holds(self) -> bool:
+        """Retain proven holds through research exit or verified monitor succession."""
+        if self.sdk_parent is not None:
+            parent = self.sdk_parent
+            return (
+                self.sealed_monitor_exit
+                and not self.source_is_research
+                and self.source_schema == parent.source_schema == "0162_sdk_astra_budget"
+                and self.clean_stop is self.source_exit_hash is self.unpublished_monitor is None
+                and self.synthesis_hold is self.synthesis_ancestry is self.clean_synthesis is None
+                and self.exited_at is not None
+                and parent.exited_at is not None
+                and parent.exited_at < self.exited_at
+                and self.attempt != parent.attempt
+                and parent.sdk_parent is None
+                and parent.source_is_research
+                and parent.sealed_history == self.sealed_history
+                and parent.allows_proven_natural_monitor_holds
+            )
+        return (
+            self.exited_at is not None
+            and self.sealed_history is not None
+            and self.synthesis_hold is None
+            and self.synthesis_ancestry is None
+            and self.clean_synthesis is None
+            and (
+                (
+                    self.source_is_research
+                    and self.clean_stop is None
+                    and self.source_exit_hash is not None
+                )
+                or (not self.source_is_research and self.clean_stop is not None)
+            )
+        )
 
 
 def _actor(account_id: UUID) -> str:
@@ -255,8 +401,48 @@ def _validated(record: IdempotencyRecord) -> ProbeState:
                 or not datetime.fromisoformat(state.started) <= recorded < expires
             ):
                 raise ValueError(INVALID)
-        elif record.schema_version == RESEARCH_SCHEMA:
-            if record.response_payload.get("reason") == SATURATION_REASON:
+        elif record.schema_version in (RESEARCH_SCHEMA, ASTRA_SCHEMA):
+            if record.schema_version == ASTRA_SCHEMA:
+                state = AstraIntakeHold.model_validate(record.response_payload)
+                parent = state.prior
+                held_at = datetime.fromisoformat(state.held_at)
+                if (
+                    state.consecutive != 1
+                    or (
+                        state.reason == "RESEARCH_PROCESS_UNAVAILABLE"
+                        and (state.split_identity is None or state.next_slot_only)
+                    )
+                    or parent.consecutive
+                    or parent.pause_outcome is not None
+                    or state.total != parent.total + 1
+                    or parent.stage == "astra_admission"
+                    or held_at.utcoffset() != timedelta()
+                    or held_at < datetime.fromisoformat(parent.recorded_at)
+                    or state.model_dump(
+                        exclude={
+                            "prior",
+                            "held_at",
+                            "next_slot_only",
+                            "stage",
+                            "reason",
+                            "total",
+                            "consecutive",
+                        }
+                    )
+                    != parent.model_dump(exclude={"stage", "reason", "total", "consecutive"})
+                    or _validated(
+                        IdempotencyRecord(
+                            actor_id=record.actor_id,
+                            idempotency_key=record.idempotency_key,
+                            request_hash=record.request_hash,
+                            schema_version=RESEARCH_SCHEMA,
+                            response_payload=parent.model_dump(),
+                        )
+                    )
+                    != parent
+                ):
+                    raise ValueError(INVALID)
+            elif record.response_payload.get("reason") == SATURATION_REASON:
                 state = SaturatedResearchOnlyState.model_validate(record.response_payload)
                 if (
                     state.consecutive != 1
@@ -317,8 +503,11 @@ def _validated(record: IdempotencyRecord) -> ProbeState:
             }
             and state.stage not in STAGES
             and not (
-                record.schema_version == RESEARCH_SCHEMA
-                and state.stage in {"research_only_startup", SETTLED_SYNTHESIS_RELEASED_STAGE}
+                (
+                    record.schema_version == RESEARCH_SCHEMA
+                    and state.stage in {"research_only_startup", SETTLED_SYNTHESIS_RELEASED_STAGE}
+                )
+                or (record.schema_version == ASTRA_SCHEMA and isinstance(state, AstraIntakeHold))
             )
         )
         or (record.schema_version == SCHEMA and state.reason != "READ_PROBE_DEADLINE")
@@ -356,6 +545,42 @@ async def monitor_only_origin_hash(
     source_is_research: bool = False,
     source_seal: str | None = None,
     source_bark_seal: str | None = None,
+    clean_stop_hash: str | None = None,
+    source_exit_hash: str | None = None,
+) -> str:
+    return await _monitor_only_origin_hash(
+        session,
+        account_id=account_id,
+        state=await latest_probe_state(session, account_id),
+        operation_id=operation_id,
+        worker=worker,
+        version=version,
+        exited_at=exited_at,
+        source_schema=source_schema,
+        source_is_research=source_is_research,
+        source_seal=source_seal,
+        source_bark_seal=source_bark_seal,
+        clean_stop_hash=clean_stop_hash,
+        source_exit_hash=source_exit_hash,
+    )
+
+
+async def _monitor_only_origin_hash(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    state: ProbeState | None,
+    operation_id: UUID,
+    worker: str,
+    version: str,
+    exited_at: datetime | None = None,
+    source_schema: str | None = None,
+    source_is_research: bool = False,
+    source_seal: str | None = None,
+    source_bark_seal: str | None = None,
+    clean_stop_hash: str | None = None,
+    source_exit_hash: str | None = None,
+    historical: bool = False,
 ) -> str:
     """Read the old monitoring denial and its last heartbeat without granting recovery."""
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -365,7 +590,15 @@ async def monitor_only_origin_hash(
         != CURRENT_MIGRATION_HEAD
     ):
         raise ValueError(INVALID)
-    state = await latest_probe_state(session, account_id)
+    if historical and exited_at is None:
+        raise ValueError(INVALID)
+    if historical:
+        from nexus.paper.sec_capture_quiescence import require_no_capture_after_owner_exits
+
+        assert exited_at is not None
+        await require_no_capture_after_owner_exits(
+            session, account_id, ((worker, operation_id, exited_at),)
+        )
     if (
         not isinstance(state, ResearchOnlyState | MonitorOnlyState)
         or isinstance(state, ResearchOnlyState) != source_is_research
@@ -388,7 +621,8 @@ async def monitor_only_origin_hash(
         from nexus.paper.settled_synthesis_hold import require_settled_synthesis_wait
 
         await require_settled_synthesis_wait(session, account_id, state)
-    if isinstance(state, ResearchOnlyState) and state.stage == SETTLED_SYNTHESIS_RELEASED_STAGE:
+    origin = state.prior if isinstance(state, AstraIntakeHold) else state
+    if isinstance(state, ResearchOnlyState) and origin.stage == SETTLED_SYNTHESIS_RELEASED_STAGE:
         from nexus.paper.settled_synthesis_hold import require_settled_synthesis_release
 
         await require_settled_synthesis_release(session, state)
@@ -421,27 +655,53 @@ async def monitor_only_origin_hash(
             or not heartbeat.started_at <= source_hold.created_at <= exited_at
         ):
             raise ValueError(INVALID)
-    outstanding_capture = await session.scalar(
-        text("""
-            SELECT EXISTS (
-                SELECT FROM audit_events claim
-                WHERE claim.action = 'research.monitor.disclosure_refresh_claimed'
-                  AND claim.payload->>'account_id' = :account
-                  AND claim.occurred_at >= :started
-                  AND NOT EXISTS (
-                      SELECT FROM audit_events result
-                      WHERE result.action = 'research.monitor.disclosure_refresh_result'
-                        AND result.payload->>'account_id' = :account
-                        AND result.payload->>'operation_id' = claim.payload->>'operation_id'
-                        AND result.occurred_at >= claim.occurred_at
-                  )
-            )
-            """),
-        {"account": str(account_id), "started": heartbeat.started_at},
+    from nexus.paper.sec_capture_close import exact_claim, has_pending_capture, read_capture_close
+    from nexus.paper.sec_capture_quiescence import quiescences_for_origin
+
+    claim = await exact_claim(session, account_id, heartbeat)
+    closed_capture = None
+    if claim is not None:
+        closed_capture = await read_capture_close(
+            session, claim, heartbeat, operation_id, exited_at, clean_stop_hash, now=now
+        )
+    capture_quiescences = (
+        await quiescences_for_origin(
+            session,
+            account_id,
+            started=heartbeat.started_at,
+            until=exited_at if historical else None,
+            worker=worker if historical else None,
+        )
+        if source_is_research and exited_at is not None and clean_stop_hash is None
+        else ()
+    )
+    for original, close in capture_quiescences:
+        evidence = close.payload.get("evidence")
+        if (
+            not isinstance(evidence, dict)
+            or exited_at is None
+            or original.occurred_at > exited_at
+            or close.occurred_at <= exited_at
+            or evidence.get("source_attempt") != str(operation_id)
+            or evidence.get("exit_at") != exited_at.astimezone(UTC).isoformat()
+            or evidence.get("source_seal") != source_seal
+            or source_exit_hash is None
+            or evidence.get("exit_hash") != source_exit_hash
+        ):
+            raise ValueError(INVALID)
+    outstanding_capture = await has_pending_capture(
+        session,
+        account_id,
+        heartbeat.started_at,
+        excluding=claim.event_hash if closed_capture is not None and claim else None,
+        quiesced=tuple(original.event_hash for original, _ in capture_quiescences),
+        until=exited_at if historical else None,
+        worker=worker if historical else None,
     )
     if (
         outstanding_capture is not False
-        or await session.scalar(
+        or not historical
+        and await session.scalar(
             text(
                 "SELECT EXISTS (SELECT FROM outbox_delivery_attempts WHERE outcome = 'delivering')"
             )
@@ -458,12 +718,34 @@ async def monitor_only_origin_hash(
                 if source_hold is not None
                 else {}
             ),
+            **(
+                {"capture_quiescences": [close.event_hash for _, close in capture_quiescences]}
+                if capture_quiescences
+                else {}
+            ),
+            **(
+                {
+                    "capture_close": {
+                        "id": str(closed_capture.id),
+                        "hash": closed_capture.event_hash,
+                        "claim": closed_capture.payload["claim_hash"],
+                        "clean_stop": clean_stop_hash,
+                    }
+                }
+                if closed_capture is not None
+                else {}
+            ),
         }
     )
 
 
 async def inspect_research_exit_synthesis_hold(
-    session: AsyncSession, *, account_id: UUID, worker: str, exited_at: datetime
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    worker: str,
+    exited_at: datetime,
+    proof_at: datetime | None = None,
 ) -> "MonitorSynthesisHold | None":
     from nexus.paper.synthesis_usage_acceptance import inspect_monitor_synthesis_hold
 
@@ -479,6 +761,10 @@ async def inspect_research_exit_synthesis_hold(
         or not source_started <= exited_at <= now
     ):
         raise ValueError(INVALID)
+    if proof_at is not None:
+        if not exited_at <= proof_at <= now:
+            raise ValueError(INVALID)
+        now = proof_at
     return await inspect_monitor_synthesis_hold(
         session, account_id=account_id, source_started=source_started, exited_at=exited_at, now=now
     )
@@ -622,7 +908,31 @@ async def inspect_monitor_synthesis_successor(
     ancestry: MonitorSynthesisAncestry,
     direct_origin: str,
     exited_at: datetime,
+    historical: bool = False,
+    proof_at: datetime | None = None,
 ) -> tuple[str, str, "MonitorSynthesisHold"]:
+    if ancestry.clean_source is not None:
+        from nexus.paper.clean_synthesis import inspect_clean_lineage
+
+        source = ancestry.clean_source
+        parent = source.get("next_parent")
+        if not isinstance(parent, dict):
+            raise ValueError(INVALID)
+        result = await inspect_clean_lineage(
+            session,
+            account_id=account_id,
+            lineage=MonitorCleanSynthesis(ancestry._replace(clean_source=None), source),
+            attempt=attempt,
+            worker=worker,
+            source_schema=source_schema,
+            exited_at=exited_at,
+            direct_origin=direct_origin,
+            clean_stop=None,
+            abnormal_exit_hash=str(parent["source_receipt"]),
+            historical=historical,
+            proof_at=proof_at,
+        )
+        return result[0], result[1], result[2]
     root_state = await _archived_probe_state(session, account_id, ancestry.root_worker)
     beat = await session.scalar(
         select(WorkerHeartbeat)
@@ -648,6 +958,7 @@ async def inspect_monitor_synthesis_successor(
         account_id=account_id,
         worker=ancestry.root_worker,
         exited_at=ancestry.root_exited_at,
+        proof_at=proof_at,
     )
     root_origin = job_input_hash(
         {
@@ -655,6 +966,21 @@ async def inspect_monitor_synthesis_successor(
             "last_heartbeat": beat.seen_at.astimezone(UTC).isoformat(),
         }
     )
+    if ancestry.root_exit_hash is not None:
+        root_origin = await _monitor_only_origin_hash(
+            session,
+            state=root_state,
+            account_id=account_id,
+            operation_id=ancestry.root_attempt,
+            worker=ancestry.root_worker,
+            version=ancestry.root_version,
+            exited_at=ancestry.root_exited_at,
+            source_schema=source_schema,
+            source_is_research=True,
+            source_seal=root_state.sealed_history,
+            source_exit_hash=ancestry.root_exit_hash,
+            historical=historical,
+        )
     if hold is None or bind_monitor_synthesis_origin(root_origin, hold) != ancestry.root_origin:
         raise ValueError(INVALID)
     seal = root_state.sealed_history
@@ -705,7 +1031,54 @@ async def inspect_monitor_synthesis_successor(
     return digest, seal, hold
 
 
-async def require_host_admitting(session: AsyncSession, account_id: UUID) -> None:
+async def inspect_clean_monitor_synthesis(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    lineage: MonitorCleanSynthesis,
+    attempt: UUID,
+    worker: str,
+    source_schema: str,
+    exited_at: datetime,
+    direct_origin: str,
+    clean_stop: str,
+    historical: bool = False,
+    proof_at: datetime | None = None,
+) -> tuple[str, str, "MonitorSynthesisHold", str]:
+    """Recheck the immutable root once, and every actually consumed clean edge."""
+    from nexus.paper.clean_synthesis import inspect_clean_lineage
+
+    return await inspect_clean_lineage(
+        session,
+        account_id=account_id,
+        lineage=lineage,
+        attempt=attempt,
+        worker=worker,
+        source_schema=source_schema,
+        exited_at=exited_at,
+        direct_origin=direct_origin,
+        clean_stop=clean_stop,
+        historical=historical,
+        proof_at=proof_at,
+    )
+
+
+async def require_host_admitting(session: AsyncSession, account_id: UUID) -> ProbeState | None:
+    from nexus.ops.split_process import check_child_intake
+
+    state = await _require_admitting(session, account_id, capture=False)
+    check_child_intake(state.split_identity if isinstance(state, ResearchOnlyState) else None)
+    return state
+
+
+async def require_observation_host(session: AsyncSession, account_id: UUID) -> ProbeState | None:
+    """Only for price, disclosure and existing plan scans. Never claim research here."""
+    return await _require_admitting(session, account_id, capture=True)
+
+
+async def _require_admitting(
+    session: AsyncSession, account_id: UUID, *, capture: bool
+) -> ProbeState | None:
     """Caller holds the same account lock as publication, or is a read-only projection."""
     isolation, readonly = (
         await session.execute(
@@ -720,10 +1093,15 @@ async def require_host_admitting(session: AsyncSession, account_id: UUID) -> Non
             raise ValueError(INVALID)
         await lock_portfolio_account(session, account_id)
     state = await latest_probe_state(session, account_id)
-    if state is not None and state.consecutive:
+    if (
+        state is not None
+        and state.consecutive
+        and not (capture and isinstance(state, AstraIntakeHold))
+    ):
         raise ValueError(PAUSED)
     if isinstance(state, ResearchOnlyState):
         await verify_research_only_binding(session, state)
+    return state
 
 
 async def require_host_send(
@@ -744,6 +1122,243 @@ async def _host_send_fence(session: AsyncSession, account_id: UUID) -> None:
         is not True
     ):
         raise HostSendBlocked(INVALID)
+
+
+def split_admission_paused(state: ProbeState) -> bool:
+    return (
+        type(state) is AstraIntakeHold
+        and state.split_identity is not None
+        and state.reason in {"ASTRA_NO_RELOAD_UNCONFIRMED", "ASTRA_SUBSCRIPTION_UNCONFIRMED"}
+    )
+
+
+def split_scanning_paused(state: ProbeState) -> bool:
+    # _validated ties each exact class to its marker schema. A wait, a
+    # commit of unknown outcome and an ordinary probe cannot use this path.
+    return (
+        isinstance(state, ResearchOnlyState)
+        and state.split_identity is not None
+        and state.consecutive > 0
+        and (
+            type(state) in (SaturatedResearchOnlyState, ManualUnknownResearchHold)
+            or (type(state) is SynthesisTimeoutResearchHold and state.phase == "sec_ready")
+            or (type(state) is ResearchOnlyState and state.pause_outcome == "rejected")
+        )
+    )
+
+
+async def _verify_scanning_pause(
+    session: AsyncSession, account_id: UUID, state: ResearchOnlyState
+) -> None:
+    # Each audit publisher calls _store_state before append, in the same
+    # transaction. The shared per-account fence thus protects the result set
+    # (including absence and uniqueness). Canonical chain edges are immutable.
+    await verify_research_only_binding(session, state)
+    now = await session.scalar(select(func.clock_timestamp()))
+    if not isinstance(now, datetime) or datetime.fromisoformat(state.recorded_at) > now:
+        raise ValueError(INVALID)
+    if type(state) is ManualUnknownResearchHold:
+        from nexus.paper.manual_unknown_hold import require_manual_hold_audit
+
+        await require_manual_hold_audit(session, account_id, state)
+    elif type(state) is SynthesisTimeoutResearchHold:
+        from nexus.paper.synthesis_live_hold import require_synthesis_hold_audit
+
+        await require_synthesis_hold_audit(session, account_id, state)
+    elif type(state) is SaturatedResearchOnlyState:
+        from nexus.paper.synthesis_usage_acceptance import _require_canonical_audit_event
+
+        # The capture check counts exact matches. Also reject conflicting
+        # receipts for this activation and verify the original chain edge.
+        events = tuple(
+            await session.scalars(
+                select(AuditEvent)
+                .where(
+                    AuditEvent.actor_id == _actor(account_id),
+                    AuditEvent.action == _SATURATION_AUDIT,
+                    AuditEvent.payload["state"]["operation_id"].astext == state.operation_id,
+                )
+                .limit(2)
+                .execution_options(populate_existing=True)
+            )
+        )
+        if (
+            len(events) != 1
+            or events[0].schema_version != RESEARCH_SCHEMA
+            or events[0].payload != {"state": state.model_dump(mode="json")}
+            or events[0].occurred_at != datetime.fromisoformat(state.recorded_at)
+        ):
+            raise ValueError(INVALID)
+        await _require_canonical_audit_event(session, events[0])
+    elif type(state) is not ResearchOnlyState or state.pause_outcome != "rejected":
+        raise ValueError(INVALID)
+
+
+async def pulse_held_monitor(
+    session: AsyncSession,
+    account_id: UUID,
+    expected: MonitorOnlyState | ResearchOnlyState,
+    started: datetime,
+    seen: datetime | None,
+    verify_activation: Callable[[], None],
+    *,
+    supervisor: "Supervisor | None" = None,
+) -> None:
+    """Only advance a published, non-admitting monitor. This never creates a host.
+
+    A disclosure scan may own the account lock longer than a pulse. Publication and
+    replacement of the marker use _store_state's exclusive send fence. Take its
+    nonblocking shared side, then pin only this host row, never the scan's lock.
+    """
+    from nexus.ops.heartbeat_diagnostics import (
+        HeartbeatPhase,
+        PulseDiagnostic,
+        PulseRefusal,
+        heartbeat_phase,
+    )
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+    from nexus.persistence.models.runtime import ManualHostExit
+
+    with heartbeat_phase(HeartbeatPhase.HOLD_VALIDATION):
+        if (
+            started.utcoffset() != timedelta()
+            or started != datetime.fromisoformat(expected.started)
+            or (seen is None and type(expected) is not MonitorOnlyState)
+            or (seen is not None and (seen.utcoffset() != timedelta() or seen < started))
+        ):
+            raise ValueError(INVALID)
+        await _host_send_fence(session, account_id)
+        if await latest_probe_state(session, account_id) != expected:
+            raise ValueError(INVALID)
+        identity = (
+            WorkerHeartbeat.queue == "agent_paper",
+            WorkerHeartbeat.worker_id == expected.worker,
+            WorkerHeartbeat.started_at == started,
+            WorkerHeartbeat.process_version == expected.version,
+            WorkerHeartbeat.migration_head == CURRENT_MIGRATION_HEAD,
+        )
+        # Timestamp an autonomous monitor observation in the database, before
+        # activation is rechecked. Never rewrite a caller's explicit timestamp.
+        clocks = (func.clock_timestamp().label("observed_at"),) if seen is None else ()
+        query = select(WorkerHeartbeat.id, WorkerHeartbeat.seen_at, *clocks).where(*identity)
+        before = datetime.now(UTC) if seen is None else None
+        bound = (await session.execute(query)).one_or_none()
+        if bound is None:
+            raise ValueError(INVALID)
+        after = datetime.now(UTC) if seen is None else None
+        if seen is None:
+            observed = bound.observed_at
+            if not isinstance(observed, datetime) or observed.utcoffset() != timedelta():
+                error = ValueError(INVALID)
+                vars(error)["_nexus_pulse_diagnostic"] = PulseDiagnostic(PulseRefusal.CLOCK_INVALID)
+                raise error
+            seen = observed
+
+        def refuse(reason: PulseRefusal, completed: datetime | None = None) -> ValueError:
+            error = ValueError(INVALID)
+            vars(error)["_nexus_pulse_diagnostic"] = PulseDiagnostic(
+                reason,
+                advance=seen - bound.seen_at,
+                completion=completed - seen if completed is not None else None,
+                host_before=before - seen if before is not None else None,
+                host_after=after - seen if after is not None else None,
+            )
+            return error
+
+        if seen < started:
+            raise refuse(PulseRefusal.BEFORE_START)
+        scanning = split_scanning_paused(expected)
+        if type(expected) is MonitorOnlyState:
+            await verify_monitor_only_binding(session, expected)
+        elif isinstance(expected, ResearchOnlyState) and scanning:
+            await _verify_scanning_pause(session, account_id, expected)
+        elif (
+            type(expected) is AstraIntakeHold
+            and expected.split_identity is not None
+            and (
+                (expected.reason == "RESEARCH_PROCESS_UNAVAILABLE" and not expected.next_slot_only)
+                or split_admission_paused(expected)
+            )
+        ):
+            await verify_research_only_binding(session, expected)
+        else:
+            raise ValueError(INVALID)
+    with heartbeat_phase(HeartbeatPhase.ACTIVATION):
+        if isinstance(expected, ResearchOnlyState) and (
+            scanning or split_admission_paused(expected)
+        ):
+            if scanning and supervisor is not None:
+                raise ValueError(INVALID)
+            from nexus.ops.split_pulse import verify_pause_writer
+
+            await asyncio.to_thread(
+                verify_pause_writer, expected, account_id, started, verify_activation, supervisor
+            )
+        else:
+            await asyncio.to_thread(verify_activation)
+    with heartbeat_phase(HeartbeatPhase.WRITE):
+        # record_host_exit locks this same row. Take a new snapshot *after*
+        # acquiring it to catch a close committed between read and lock.
+        pinned = await session.scalar(
+            select(WorkerHeartbeat.id)
+            .where(
+                *identity,
+                WorkerHeartbeat.id == bound.id,
+                WorkerHeartbeat.seen_at == bound.seen_at,
+            )
+            .with_for_update(nowait=True)
+        )
+        if pinned != bound.id:
+            raise refuse(PulseRefusal.ROW_CHANGED)
+        now = func.clock_timestamp()
+        fresh = WorkerHeartbeat.seen_at >= now - timedelta(seconds=30)
+        # Include peers of any revision. A competing publisher is not a reason
+        # to repair, insert or silently select the matching host.
+        sole = (
+            select(func.count())
+            .select_from(WorkerHeartbeat)
+            .where(WorkerHeartbeat.queue == "agent_paper", fresh, ~valid_host_exit())
+            .correlate(None)
+            .scalar_subquery()
+        )
+        updated = (
+            await session.execute(
+                update(WorkerHeartbeat)
+                .where(
+                    WorkerHeartbeat.id == bound.id,
+                    *identity,
+                    WorkerHeartbeat.seen_at == bound.seen_at,
+                    WorkerHeartbeat.seen_at < seen,
+                    now >= seen,
+                    fresh,
+                    ~select(ManualHostExit.heartbeat_id)
+                    .where(ManualHostExit.heartbeat_id == WorkerHeartbeat.id)
+                    .exists(),
+                    sole == 1,
+                )
+                .values(seen_at=seen)
+                .returning(WorkerHeartbeat.id, WorkerHeartbeat.seen_at)
+                .execution_options(synchronize_session=False)
+            )
+        ).one_or_none()
+        if updated is None:
+            raise refuse(
+                PulseRefusal.NOT_ADVANCING if seen <= bound.seen_at else PulseRefusal.UPDATE_GUARD
+            )
+        if updated.id != bound.id or updated.seen_at != seen:
+            raise refuse(PulseRefusal.RETURNING_MISMATCH)
+        # RETURNING is evaluated before AFTER triggers. Check the old pulse
+        # against a fresh database clock after the full UPDATE, while still
+        # holding both fences, so crossing the deadline rolls back the write.
+        completed = await session.scalar(select(func.clock_timestamp()))
+        if not isinstance(completed, datetime) or completed.utcoffset() is None:
+            raise refuse(PulseRefusal.COMPLETION_CLOCK_INVALID)
+        if bound.seen_at < completed - timedelta(seconds=30):
+            raise refuse(PulseRefusal.PREVIOUS_EXPIRED, completed)
+        if seen <= bound.seen_at:
+            raise refuse(PulseRefusal.NOT_ADVANCING, completed)
+        if seen > completed:
+            raise refuse(PulseRefusal.COMPLETED_BEFORE_SEEN, completed)
 
 
 async def require_bark_sec_host_send(
@@ -771,7 +1386,14 @@ async def require_bark_sec_host_send(
             if await monitor_activation_bark_hold(session, account_id, state) is not None:
                 raise ValueError(PAUSED)
             await verify_monitor_only_binding(session, state)
-        elif isinstance(state, ResearchOnlyState) and not state.consecutive:
+        elif isinstance(state, ResearchOnlyState) and (
+            not state.consecutive
+            or (
+                isinstance(state, AstraIntakeHold)
+                and research_operation_id is None
+                and monitor_operation_id is None
+            )
+        ):
             await verify_research_only_binding(session, state)
         elif type(state) is ProbeState and not state.consecutive:
             await _verified_host(
@@ -833,8 +1455,11 @@ async def check_host_send_state(
         raise HostSendBlocked(INVALID) from error
     if isinstance(state, ResearchOnlyState) and native_research and not state.consecutive:
         try:
+            from nexus.ops.split_process import require_executor
+
             await verify_research_only_binding(session, state)
-        except ValueError as error:
+            require_executor(state.split_identity)
+        except (ValueError, OSError, KeyError, TypeError) as error:
             raise HostSendBlocked(INVALID) from error
     elif isinstance(state, ResearchOnlyState) or (state is not None and state.consecutive):
         raise HostSendHeld(account_id, state)
@@ -847,7 +1472,7 @@ async def check_host_send_state(
         )
 
         now = await session.scalar(select(func.clock_timestamp()))
-        if not isinstance(now, datetime) or now.utcoffset() is None:
+        if not isinstance(now, datetime):
             raise HostSendBlocked(INVALID)
         try:
             await require_prepared_dispositions_for_send(session, account_id, now=now)
@@ -859,23 +1484,27 @@ async def check_host_send_state(
 async def _verified_host(
     session: AsyncSession, *, worker: str, started: datetime, version: str
 ) -> datetime:
-    now = await session.scalar(select(func.clock_timestamp()))
-    if not isinstance(now, datetime) or now.utcoffset() is None:
-        raise ValueError(INVALID)
+    # The marker fence need not serialize readers with a pulse. Use one
+    # statement snapshot, with DB time evaluated once after snapshot acquisition.
+    clock = select(func.clock_timestamp().label("now")).cte().prefix_with("MATERIALIZED")
     live = (
-        await session.scalars(
-            select(WorkerHeartbeat)
+        await session.execute(
+            select(WorkerHeartbeat, clock.c.now)
+            .join(clock, true())
             .where(
                 WorkerHeartbeat.queue == "agent_paper",
                 ~valid_host_exit(),
-                WorkerHeartbeat.seen_at >= now - timedelta(seconds=30),
+                WorkerHeartbeat.seen_at >= clock.c.now - timedelta(seconds=30),
             )
             .limit(2)
+            .execution_options(populate_existing=True)
         )
     ).all()
     if len(live) != 1:
         raise ValueError(INVALID)
-    heartbeat = live[0]
+    heartbeat, now = live[0]
+    if not isinstance(now, datetime) or now.utcoffset() is None:
+        raise ValueError(INVALID)
     if (
         heartbeat.worker_id != worker
         or heartbeat.started_at != started
@@ -902,7 +1531,8 @@ async def verify_research_only_binding(session: AsyncSession, state: ResearchOnl
         is not True
     ):
         raise ValueError(INVALID)
-    if state.stage == SETTLED_SYNTHESIS_RELEASED_STAGE:
+    origin = state.prior if isinstance(state, AstraIntakeHold) else state
+    if origin.stage == SETTLED_SYNTHESIS_RELEASED_STAGE:
         from nexus.paper.settled_synthesis_hold import require_settled_synthesis_release
 
         await require_settled_synthesis_release(session, state)
@@ -935,15 +1565,17 @@ async def publish_probe_state(
     started: datetime,
     version: str,
     deadline: ReadProbeDeadline | None,
+    repo_root: Path | None = None,
 ) -> ProbeState:
     from nexus.ops.monitor_probe_idle import require_monitor_probe_idle
 
     mark_pause_write(PauseWritePhase.ACCOUNT_LOCK)
     await lock_portfolio_account(session, account_id)
-    mark_pause_write(PauseWritePhase.VERIFY_IDLE)
-    await require_monitor_probe_idle(session, account_id)
-    mark_pause_write(PauseWritePhase.VERIFY_HOST)
-    await _verified_host(session, worker=worker, started=started, version=version)
+    if repo_root is None:
+        mark_pause_write(PauseWritePhase.VERIFY_IDLE)
+        await require_monitor_probe_idle(session, account_id)
+        mark_pause_write(PauseWritePhase.VERIFY_HOST)
+        await _verified_host(session, worker=worker, started=started, version=version)
     mark_pause_write(PauseWritePhase.CURRENT_STATE)
     old = await latest_probe_state(session, account_id)
     if isinstance(
@@ -951,6 +1583,7 @@ async def publish_probe_state(
         DeniedProbeState
         | MonitorOnlyState
         | SaturatedResearchOnlyState
+        | AstraIntakeHold
         | ManualUnknownResearchHold
         | SynthesisTimeoutResearchHold
         | SettledSynthesisResearchHold,
@@ -965,6 +1598,28 @@ async def publish_probe_state(
         raise ValueError(INVALID)
     if deadline is None and (old is None or not old.consecutive):
         raise ValueError(INVALID)
+    if repo_root is not None:
+        if type(old) is not ResearchOnlyState:
+            raise ValueError(INVALID)
+        mark_pause_write(PauseWritePhase.VERIFY_IDLE)
+        # Fence late SEC results and snapshots through publication even if
+        # the account has only quiesced captures and no pinned close.
+        if (
+            await session.scalar(
+                text("SELECT pg_try_advisory_xact_lock(hashtextextended('nexus:audit-chain',2020))")
+            )
+            is not True
+        ):
+            raise ValueError(INVALID)
+        await require_monitor_probe_idle(
+            session,
+            account_id,
+            continuation_repo_root=repo_root,
+            accept_historical_capture_close=True,
+            accept_quiesced_captures=True,
+        )
+        mark_pause_write(PauseWritePhase.VERIFY_HOST)
+        await verify_research_only_binding(session, old)
     if deadline is not None:
         diagnostic = {
             "reason": "READ_PROBE_DEADLINE",
@@ -1010,10 +1665,46 @@ async def publish_monitor_only_start(
     replacement: MonitorReplacement | None = None,
     verify_synthesis_ancestry: Callable[[], Awaitable[None]] | None = None,
 ) -> MonitorOnlyState:
-    """Record the capability ceiling in the same transaction as the first heartbeat."""
-    from nexus.agents.research_usage import require_research_accounting_clear
+    """Reuse immutable originals only within this locked publication transaction."""
     from nexus.market.current_identity import identity_parse_scope
     from nexus.monitoring.filing_content import filing_text_parse_scope
+    from nexus.paper.manual_request import account_history_evidence_scope
+
+    with (
+        identity_parse_scope(reuse_active=True, reuse_cover_parses=True),
+        account_history_evidence_scope(session, registration_limit=512)
+        if replacement is not None
+        and (replacement.clean_research_return or replacement.allows_proven_natural_monitor_holds)
+        else account_history_evidence_scope(session),
+        filing_text_parse_scope(),
+    ):
+        return await _publish_monitor_only_start(
+            session,
+            trace=trace or FirstPulseTrace(),
+            account_id=account_id,
+            worker=worker,
+            started=started,
+            version=version,
+            operation_id=operation_id,
+            replacement=replacement,
+            verify_synthesis_ancestry=verify_synthesis_ancestry,
+        )
+
+
+async def _publish_monitor_only_start(
+    session: AsyncSession,
+    *,
+    trace: FirstPulseTrace,
+    account_id: UUID,
+    worker: str,
+    started: datetime,
+    version: str,
+    operation_id: UUID,
+    replacement: MonitorReplacement | None = None,
+    verify_synthesis_ancestry: Callable[[], Awaitable[None]] | None = None,
+) -> MonitorOnlyState:
+    """Record the capability ceiling in the same transaction as the first heartbeat."""
+    from nexus.agents.research_usage import require_research_accounting_clear
     from nexus.ops.monitor_probe_idle import require_held_disclosure_closed
     from nexus.paper.history_seal import read_aapl_monitor_seal, terminal_proof_read_scope
     from nexus.paper.manual_request import (
@@ -1021,14 +1712,31 @@ async def publish_monitor_only_start(
         inspect_recovery_terminal_holds,
     )
 
-    trace = trace or FirstPulseTrace()
     await lock_portfolio_account(session, account_id)
     now = await _verified_host(session, worker=worker, started=started, version=version)
     await require_held_disclosure_closed(session, account_id)
+    sdk_loss = (
+        replacement.sdk_loss_source(session.info.get("engine_settings"))
+        if replacement is not None
+        else None
+    )
+    idle_split = replacement is not None and replacement.idle_split is not None
+    successor = replacement is not None and replacement.idle_successor is not None
+    if idle_split and (sdk_loss is None or sdk_loss is not replacement):
+        raise ValueError(INVALID)
+    if sdk_loss is not None:
+        if sdk_loss.attempt == operation_id:
+            raise ValueError(INVALID)
+        if replacement is sdk_loss:
+            await _require_bark_publication_fence(session)
     synthesis = replacement.synthesis_hold if replacement is not None else None
     ancestry = replacement.synthesis_ancestry if replacement is not None else None
-    lineage = replacement.sealed_exit_lineage_digest if replacement is not None else None
-    if lineage is not None and (replacement is None or not replacement.sealed_monitor_exit):
+    clean_lineage = replacement.clean_synthesis if replacement is not None else None
+    if (
+        replacement is not None
+        and replacement.sealed_exit_lineage_digest is not None
+        and (not replacement.sealed_monitor_exit or replacement.sdk_parent is not None)
+    ):
         raise ValueError(INVALID)
     if replacement is not None and replacement.sealed_monitor_exit:
         if (
@@ -1049,8 +1757,16 @@ async def publish_monitor_only_start(
     if synthesis is not None:
         if (
             replacement is None
-            or replacement.source_is_research == (ancestry is not None)
-            or replacement.clean_stop is not None
+            or (replacement.source_is_research == (ancestry is not None) and clean_lineage is None)
+            or (replacement.clean_stop is not None and clean_lineage is None)
+            or (
+                clean_lineage is not None
+                and (
+                    replacement.source_is_research
+                    or ancestry is not None
+                    or replacement.clean_stop is None
+                )
+            )
             or replacement.sealed_history is None
             or replacement.exited_at is None
             or replacement.attempt == operation_id
@@ -1066,62 +1782,13 @@ async def publish_monitor_only_start(
                 is not True
             ):
                 raise ValueError(INVALID)
-        if ancestry is not None:
+        if ancestry is not None or clean_lineage is not None:
             if verify_synthesis_ancestry is None:
                 raise ValueError(INVALID)
             await verify_synthesis_ancestry()
     trace.mark(FirstPulsePhase.ORIGIN)
     if replacement is not None:
-        origin = await monitor_only_origin_hash(
-            session,
-            account_id=account_id,
-            operation_id=replacement.attempt,
-            worker=replacement.worker,
-            version=replacement.version,
-            source_schema=replacement.source_schema,
-            exited_at=replacement.exited_at,
-            source_is_research=replacement.source_is_research,
-            source_seal=replacement.sealed_history,
-            **({"source_bark_seal": replacement.sealed_history} if lineage is not None else {}),
-        )
-        if ancestry is not None:
-            if replacement.exited_at is None or replacement.source_schema is None:
-                raise ValueError(INVALID)
-            origin, seal_hash, successor_hold = await inspect_monitor_synthesis_successor(
-                session,
-                account_id=account_id,
-                worker=replacement.worker,
-                attempt=replacement.attempt,
-                source_schema=replacement.source_schema,
-                ancestry=ancestry,
-                direct_origin=origin,
-                exited_at=replacement.exited_at,
-            )
-            if successor_hold != synthesis or seal_hash != replacement.sealed_history:
-                raise ValueError(INVALID)
-        elif replacement.source_is_research and replacement.clean_stop is None:
-            if replacement.exited_at is None:
-                raise ValueError(INVALID)
-            observed = await inspect_research_exit_synthesis_hold(
-                session,
-                account_id=account_id,
-                worker=replacement.worker,
-                exited_at=replacement.exited_at,
-            )
-            if observed != synthesis:
-                raise ValueError(INVALID)
-        if ancestry is None:
-            origin = bind_monitor_synthesis_origin(origin, synthesis)
-        if replacement is not None and replacement.sealed_monitor_exit:
-            assert replacement.sealed_history is not None and replacement.exited_at is not None
-            origin = sealed_monitor_exit_origin(
-                origin,
-                seal=replacement.sealed_history,
-                exited_at=replacement.exited_at,
-                lineage_digest=lineage,
-            )
-        if origin != replacement.digest:
-            raise ValueError(INVALID)
+        await _require_replacement_origin(session, account_id, replacement)
     prior = await latest_probe_state(session, account_id)
     if prior is not None and (
         datetime.fromisoformat(prior.started) >= started
@@ -1129,28 +1796,62 @@ async def publish_monitor_only_start(
     ):
         raise ValueError(INVALID)
     trace.mark(FirstPulsePhase.HISTORY)
-    # Share only digest-keyed cover parses across proofs. Recheck originals and holds.
-    with (
-        terminal_proof_read_scope(session),
-        account_history_evidence_scope(session),
-        identity_parse_scope(reuse_cover_parses=True),
-        filing_text_parse_scope(),
-    ):
-        holds = await inspect_recovery_terminal_holds(
-            session,
-            account_id=account_id,
-            now=now,
-            read_only=False,
-            _monitor_synthesis_run=synthesis.run_id if synthesis is not None else None,
+    with terminal_proof_read_scope(session), account_history_evidence_scope(session):
+        holds: tuple[UUID, ...] | None = None
+        sealed_research_exit = (
+            replacement is not None
+            and replacement.source_is_research
+            and replacement.clean_stop is None
+            and replacement.exited_at is not None
+            and replacement.sealed_history is not None
+            and synthesis is not None
+            and ancestry is None
         )
+        if sealed_research_exit or clean_lineage is not None:
+            from nexus.paper.monitor_recovery_idle import _require_sealed_monitor_recovery_idle
+
+            assert synthesis is not None
+            await _require_sealed_monitor_recovery_idle(
+                session, account_id=account_id, now=now, synthesis_run_id=synthesis.run_id
+            )
+        else:
+            monitor_options: _MonitorHistoryOptions = {}
+            if (
+                replacement is not None
+                and replacement.exited_at is not None
+                and replacement.sealed_history is not None
+            ):
+                monitor_options["_monitor_stopped_manual_execution"] = True
+                if sdk_loss is not None:
+                    if not idle_split and not successor:
+                        monitor_options["_sdk_exit"] = sdk_loss
+                    monitor_options["_batch_research_history"] = True
+                if replacement.clean_research_return:
+                    monitor_options["_batch_research_history"] = True
+            if synthesis is not None:
+                monitor_options["_monitor_synthesis_run"] = synthesis.run_id
+            holds = await inspect_recovery_terminal_holds(
+                session,
+                account_id=account_id,
+                now=now,
+                read_only=False,
+                **monitor_options,
+            )
+            if (
+                replacement is not None
+                and replacement.sealed_history is not None
+                and holds
+                and not replacement.allows_proven_natural_monitor_holds
+            ):
+                raise ValueError(INVALID)
         if replacement is not None and replacement.sealed_history is not None:
             trace.mark(FirstPulsePhase.SEAL)
             seal = await read_aapl_monitor_seal(
                 session, account_id=account_id, now=now, read_only=False
             )
-            if holds or seal is None or seal.event_hash != replacement.sealed_history:
+            if seal is None or seal.event_hash != replacement.sealed_history:
                 raise ValueError(INVALID)
-        elif not holds:
+        elif holds is None or not holds:
             raise ValueError(INVALID)
     trace.mark(FirstPulsePhase.ACCOUNTING)
     if synthesis is not None:
@@ -1174,8 +1875,32 @@ async def publish_monitor_only_start(
     if replacement is not None and replacement.sealed_monitor_exit:
         assert replacement.sealed_history is not None and verify_synthesis_ancestry is not None
         await verify_synthesis_ancestry()
+    if clean_lineage is not None or (ancestry is not None and ancestry.clean_source is not None):
+        if verify_synthesis_ancestry is None:
+            raise ValueError(INVALID)
+        await verify_synthesis_ancestry()
+    if idle_split or successor:
+        from nexus.paper.split_idle import require_idle_split, require_idle_successor
+
+        if replacement is None or not replacement.sealed_history:
+            raise ValueError(INVALID)
+        verify = require_idle_successor if successor else require_idle_split
+        await verify(session, account=account_id, source=replacement, read_only=False)
+        # Late changes to either the source or the signed snapshot must abort the
+        # publication. A prior denial is never removed or silently replaced.
+        await _require_replacement_origin(session, account_id, replacement)
+        if not await session.scalar(
+            select(bark_hold_exists(sealed_history=replacement.sealed_history))
+        ):
+            raise ValueError(INVALID)
     await _store_state(session, account_id, state, MONITOR_SCHEMA, same=False, expected=prior)
-    if replacement is not None and replacement.sealed_monitor_exit:
+    if successor and verify_synthesis_ancestry is not None:
+        await verify_synthesis_ancestry()
+    if (
+        replacement is not None
+        and not successor
+        and (replacement.sealed_monitor_exit or sdk_loss and not idle_split)
+    ):
         assert replacement.sealed_history is not None
         _append_bark_hold(session, account_id, operation_id, replacement.sealed_history)
     if synthesis is not None:
@@ -1184,10 +1909,15 @@ async def publish_monitor_only_start(
         await append_audit_event(
             session,
             actor_id=_actor(account_id),
-            action=_SYNTHESIS_SUCCESSOR_AUDIT if ancestry is not None else _SYNTHESIS_MONITOR_AUDIT,
+            action=_CLEAN_SYNTHESIS_AUDIT
+            if replacement.clean_synthesis is not None
+            else _SYNTHESIS_SUCCESSOR_AUDIT
+            if ancestry is not None
+            else _SYNTHESIS_MONITOR_AUDIT,
             schema_version=MONITOR_SCHEMA,
             occurred_at=now,
-            payload=_synthesis_monitor_payload(
+            payload=_activation_synthesis_payload(
+                replacement,
                 synthesis,
                 origin=replacement.digest,
                 source=replacement.attempt,
@@ -1197,6 +1927,36 @@ async def publish_monitor_only_start(
             ),
         )
     return state
+
+
+def _activation_synthesis_payload(
+    replacement: MonitorReplacement,
+    hold: "MonitorSynthesisHold",
+    *,
+    origin: str,
+    source: UUID,
+    activation: UUID,
+    seal: str,
+    root_digest: str | None = None,
+) -> dict[str, object]:
+    payload = _synthesis_monitor_payload(
+        hold,
+        origin=origin,
+        source=source,
+        activation=activation,
+        seal=seal,
+        root_digest=root_digest,
+    )
+    if replacement.clean_synthesis is not None:
+        from nexus.paper.clean_synthesis import clean_payload_fields
+
+        payload["parent_audit"] = replacement.clean_synthesis.parent_hash
+        payload.update(
+            clean_payload_fields(
+                replacement.clean_synthesis.source["next_parent"], replacement.clean_stop
+            )
+        )
+    return payload
 
 
 async def confirm_monitor_synthesis_activation(
@@ -1211,8 +1971,13 @@ async def confirm_monitor_synthesis_activation(
     await _monitor_synthesis_event(
         session,
         account_id=account_id,
-        action=_SYNTHESIS_SUCCESSOR_AUDIT if ancestry is not None else _SYNTHESIS_MONITOR_AUDIT,
-        payload=_synthesis_monitor_payload(
+        action=_CLEAN_SYNTHESIS_AUDIT
+        if replacement.clean_synthesis is not None
+        else _SYNTHESIS_SUCCESSOR_AUDIT
+        if ancestry is not None
+        else _SYNTHESIS_MONITOR_AUDIT,
+        payload=_activation_synthesis_payload(
+            replacement,
             replacement.synthesis_hold,
             origin=replacement.digest,
             source=replacement.attempt,
@@ -1279,6 +2044,235 @@ async def monitor_activation_bark_hold(
     return hold
 
 
+async def sdk_monitor_origin(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    parent: MonitorReplacement,
+    attempt: UUID,
+    worker: str,
+    exited_at: datetime,
+    direct_origin: str,
+    idle_successor: dict[str, str] | None = None,
+    idle_workers: str | None = None,
+) -> str:
+    """Rebuild the archived v6 denial and this monitor's immutable notification fence."""
+    state = await _archived_probe_state(session, account_id, worker)
+    if (
+        not parent.sdk_research_exit(session.info.get("engine_settings"))
+        or parent.exited_at is None
+        or not isinstance(state, MonitorOnlyState)
+        or state.operation_id != str(attempt)
+        or not parent.exited_at < datetime.fromisoformat(state.started) <= exited_at
+    ):
+        raise ValueError(INVALID)
+    hold = await monitor_activation_bark_hold(session, account_id, state)
+    if idle_successor is not None:
+        from nexus.paper.split_idle import validate_idle_parent
+        from nexus.paper.split_worker_history import worker_binding
+
+        if (
+            parent.idle_split is None
+            or hold is not None
+            or not parent.sealed_history
+            or not await session.scalar(
+                select(bark_hold_exists(sealed_history=parent.sealed_history))
+            )
+        ):
+            raise ValueError(INVALID)
+        if idle_workers is None or await worker_binding(session) != idle_workers:
+            raise ValueError(INVALID)
+        await validate_idle_parent(session, account_id, parent)
+        return job_input_hash(
+            {
+                "published_idle_monitor_exit_v10": direct_origin,
+                "research_idle_origin": parent.digest,
+                "research_receipt": parent.source_exit_hash,
+                "inherited_seal": parent.sealed_history,
+                "chain": idle_successor,
+                "workers": idle_workers,
+            }
+        )
+    if (
+        parent.idle_split is not None
+        or hold is None
+        or hold.response_payload.get("seal") != parent.sealed_history
+    ):
+        raise ValueError(INVALID)
+    previous = await _monitor_only_origin_hash(
+        session,
+        account_id=account_id,
+        state=await _archived_probe_state(session, account_id, parent.worker),
+        operation_id=parent.attempt,
+        worker=parent.worker,
+        version=parent.version,
+        source_schema=parent.source_schema,
+        exited_at=parent.exited_at,
+        source_is_research=True,
+        source_seal=parent.sealed_history,
+        source_exit_hash=parent.source_exit_hash,
+        historical=True,
+    )
+    if (
+        previous != parent.digest
+        or await inspect_research_exit_synthesis_hold(
+            session, account_id=account_id, worker=parent.worker, exited_at=parent.exited_at
+        )
+        is not None
+    ):
+        raise ValueError(INVALID)
+    return job_input_hash(
+        {
+            "monitor_exit": direct_origin,
+            "sdk_research_origin": previous,
+            "sdk_receipt": parent.source_exit_hash,
+            "bark_hold": hold.request_hash,
+        }
+    )
+
+
+async def _require_replacement_origin(
+    session: AsyncSession, account_id: UUID, replacement: MonitorReplacement
+) -> None:
+    """Rebuild the current stopped source with its complete immutable ancestry."""
+    synthesis = replacement.synthesis_hold
+    ancestry = replacement.synthesis_ancestry
+    clean_lineage = replacement.clean_synthesis
+    origin = await monitor_only_origin_hash(
+        session,
+        account_id=account_id,
+        operation_id=replacement.attempt,
+        worker=replacement.worker,
+        version=replacement.version,
+        source_schema=replacement.source_schema,
+        exited_at=replacement.exited_at,
+        source_is_research=replacement.source_is_research,
+        source_seal=replacement.sealed_history,
+        source_bark_seal=replacement.sealed_history
+        if replacement.sealed_exit_lineage_digest
+        else None,
+        clean_stop_hash=replacement.clean_stop,
+        source_exit_hash=replacement.source_exit_hash,
+    )
+    if clean_lineage is not None:
+        if (
+            replacement.exited_at is None
+            or replacement.source_schema is None
+            or replacement.clean_stop is None
+        ):
+            raise ValueError(INVALID)
+        origin, seal_hash, observed, parent_hash = await inspect_clean_monitor_synthesis(
+            session,
+            account_id=account_id,
+            lineage=clean_lineage,
+            attempt=replacement.attempt,
+            worker=replacement.worker,
+            source_schema=replacement.source_schema,
+            exited_at=replacement.exited_at,
+            direct_origin=origin,
+            clean_stop=replacement.clean_stop,
+        )
+        if (
+            observed != synthesis
+            or seal_hash != replacement.sealed_history
+            or parent_hash != clean_lineage.parent_hash
+        ):
+            raise ValueError(INVALID)
+    elif ancestry is not None:
+        if replacement.exited_at is None or replacement.source_schema is None:
+            raise ValueError(INVALID)
+        origin, seal_hash, successor_hold = await inspect_monitor_synthesis_successor(
+            session,
+            account_id=account_id,
+            worker=replacement.worker,
+            attempt=replacement.attempt,
+            source_schema=replacement.source_schema,
+            ancestry=ancestry,
+            direct_origin=origin,
+            exited_at=replacement.exited_at,
+        )
+        if successor_hold != synthesis or seal_hash != replacement.sealed_history:
+            raise ValueError(INVALID)
+    elif replacement.source_is_research and replacement.clean_stop is None:
+        if replacement.exited_at is None:
+            raise ValueError(INVALID)
+        original_hold = await inspect_research_exit_synthesis_hold(
+            session,
+            account_id=account_id,
+            worker=replacement.worker,
+            exited_at=replacement.exited_at,
+        )
+        if original_hold != synthesis:
+            raise ValueError(INVALID)
+    if ancestry is None and clean_lineage is None:
+        origin = bind_monitor_synthesis_origin(origin, synthesis)
+    if replacement is not None and replacement.sealed_monitor_exit:
+        assert replacement.sealed_history is not None and replacement.exited_at is not None
+        origin = sealed_monitor_exit_origin(
+            origin,
+            seal=replacement.sealed_history,
+            exited_at=replacement.exited_at,
+            lineage_digest=replacement.sealed_exit_lineage_digest,
+        )
+        if replacement.sdk_parent is not None:
+            origin = await sdk_monitor_origin(
+                session,
+                account_id=account_id,
+                parent=replacement.sdk_parent,
+                idle_successor=replacement.idle_successor,
+                idle_workers=replacement.idle_workers,
+                attempt=replacement.attempt,
+                worker=replacement.worker,
+                exited_at=replacement.exited_at,
+                direct_origin=origin,
+            )
+    if replacement.idle_split is not None:
+        from nexus.ops.split_exit_evidence import idle_origin, load_idle_exit
+
+        if (
+            replacement.exited_at is None
+            or replacement.clean_stop is not None
+            or synthesis is not None
+            or ancestry is not None
+            or replacement.sdk_parent is not None
+            or replacement.unpublished_monitor is not None
+            or not replacement.sdk_research_exit(session.info.get("engine_settings"))
+        ):
+            raise ValueError(INVALID)
+        evidence = load_idle_exit(
+            account=account_id,
+            attempt=replacement.attempt,
+            revision=replacement.version[-40:],
+            exit_hash=replacement.source_exit_hash,
+            binding_seal=replacement.sealed_history,
+            exited_at=replacement.exited_at,
+        )
+        if evidence is None or evidence != replacement.idle_split:
+            raise ValueError(INVALID)
+        origin = idle_origin(origin, evidence)
+    if replacement.interrupted is not None:
+        from nexus.paper.interrupted_origin import bind_interrupted_origin
+
+        if (
+            replacement.clean_stop is None
+            or replacement.source_is_research
+            or replacement.idle_split is not None
+        ):
+            raise ValueError(INVALID)
+        origin = await bind_interrupted_origin(
+            session,
+            account=account_id,
+            source=replacement.interrupted,
+            monitor=replacement.attempt,
+            stopped=replacement.exited_at,
+            schema=replacement.source_schema,
+            seal=replacement.sealed_history,
+            direct=origin,
+        )
+    if origin != replacement.digest:
+        raise ValueError(INVALID)
+
+
 async def publish_research_only_start(
     session: AsyncSession,
     *,
@@ -1289,6 +2283,41 @@ async def publish_research_only_start(
     operation_id: UUID,
     source: MonitorReplacement,
     model_id: UUID,
+    split_identity: str | None = None,
+    recovery_history: "RecoveryHistoryReadback | None" = None,
+) -> ResearchOnlyState:
+    from nexus.market.current_identity import identity_parse_scope
+    from nexus.paper.manual_request import account_history_evidence_scope
+
+    with (
+        identity_parse_scope(reuse_active=True, reuse_cover_parses=True),
+        account_history_evidence_scope(session, registration_limit=512),
+    ):
+        return await _publish_research_only_start(
+            session,
+            account_id=account_id,
+            worker=worker,
+            started=started,
+            version=version,
+            operation_id=operation_id,
+            source=source,
+            model_id=model_id,
+            split_identity=split_identity,
+            recovery_history=recovery_history,
+        )
+
+
+async def _publish_research_only_start(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    worker: str,
+    started: datetime,
+    version: str,
+    operation_id: UUID,
+    source: MonitorReplacement,
+    model_id: UUID,
+    split_identity: str | None = None,
     recovery_history: "RecoveryHistoryReadback | None" = None,
 ) -> ResearchOnlyState:
     from nexus.agents.research_usage import require_research_accounting_clear
@@ -1311,21 +2340,58 @@ async def publish_research_only_start(
         or source.sealed_history is None
         or source.exited_at is None
         or source.attempt == operation_id
-        or await monitor_only_origin_hash(
-            session,
-            account_id=account_id,
-            operation_id=source.attempt,
-            worker=source.worker,
-            version=source.version,
-            exited_at=source.exited_at,
-            source_schema=source.source_schema,
-            source_is_research=source.source_is_research,
-            source_seal=source.sealed_history,
-        )
-        != source.digest
     ):
         raise ValueError(INVALID)
-    with terminal_proof_read_scope(session), account_history_evidence_scope(session):
+    if source.synthesis_hold is not None:
+        if (source.clean_synthesis is None) == (source.synthesis_ancestry is None):
+            raise ValueError(INVALID)
+        for scope, seed in ((_SEND_SCOPE + str(account_id), 0), ("nexus:audit-chain", 2020)):
+            if (
+                await session.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope, :seed))"),
+                    {"scope": scope, "seed": seed},
+                )
+                is not True
+            ):
+                raise ValueError(INVALID)
+    elif source.clean_synthesis is not None or source.synthesis_ancestry is not None:
+        raise ValueError(INVALID)
+    await _require_replacement_origin(session, account_id, source)
+    from contextlib import nullcontext
+
+    from nexus.market.current_identity import identity_parse_scope
+    from nexus.monitoring.filing_content import filing_text_parse_scope
+    from nexus.ops.astra_subscription import sdk_configured
+    from nexus.paper.sdk_astra_budget import subscription_proof
+    from nexus.persistence.models.agents import AgentModelConfigRecord
+    from nexus.settings import AgentRuntimeMode, EngineSettings
+
+    settings = session.info.get("engine_settings")
+    sdk = (
+        isinstance(settings, EngineSettings)
+        and settings.agent_runtime_mode is AgentRuntimeMode.CODEX_SDK
+    )
+    batch_sdk = (
+        sdk
+        and source.synthesis_hold is None
+        and source.clean_synthesis is None
+        and source.synthesis_ancestry is None
+    )
+    history_options: _MonitorHistoryOptions = {}
+    if batch_sdk:
+        history_options["_batch_research_history"] = True
+        if recovery_history is not None:
+            history_options["_recovery_history"] = recovery_history
+    with (
+        terminal_proof_read_scope(session),
+        identity_parse_scope(reuse_active=True, reuse_cover_parses=True)
+        if batch_sdk
+        else nullcontext(),
+        account_history_evidence_scope(session, registration_limit=512)
+        if batch_sdk
+        else account_history_evidence_scope(session),
+        filing_text_parse_scope() if batch_sdk else nullcontext(),
+    ):
         seal = await read_aapl_monitor_seal(
             session, account_id=account_id, now=now, read_only=False
         )
@@ -1337,12 +2403,57 @@ async def publish_research_only_start(
                 account_id=account_id,
                 now=now,
                 read_only=False,
-                _recovery_history=recovery_history,
+                _required_disposed_hold=source.synthesis_hold,
+                **history_options,
             )
         ):
             raise ValueError(INVALID)
     await require_research_accounting_clear(session)
-    await require_sol_paid_price(session, model_id=model_id, now=now)
+    if source.synthesis_hold is not None:
+        from nexus.paper.synthesis_usage_acceptance import require_synthesis_execution_quiescent
+
+        # Readiness is only an observation. Recheck global execution in this
+        # writable publication transaction, not only the enumerated cycle jobs.
+        await require_synthesis_execution_quiescent(session, now=now)
+    if isinstance(prior, AstraIntakeHold):
+        # Restart must not turn a denied old claim into an enabled research host.
+        from nexus.agents.astra_sdk_runtime import require_no_reload
+
+        if (
+            not sdk
+            or not prior.next_slot_only
+            or not (datetime.fromisoformat(prior.held_at) < require_no_reload().observed_at <= now)
+        ):
+            raise ValueError(INVALID)
+    if sdk:
+        model = await session.get(AgentModelConfigRecord, model_id)
+        if (
+            not sdk_configured(settings)
+            or model is None
+            or settings.agent_paper_account_id != account_id
+        ):
+            raise ValueError(INVALID)
+        subscription_proof(settings, model, now=now)
+    else:
+        await require_sol_paid_price(session, model_id=model_id, now=now)
+    if (pair := getattr(source, "unpublished_pair", None)) is not None:
+        from nexus.ops.monitor_unpublished import require_unpublished_pair
+
+        # lock_portfolio_account is already held. Acquire the normal send fence
+        # now, after history reads, and keep both plus the evidence locks to commit.
+        if (
+            not sdk
+            or not source.clean_research_return
+            or not split_identity
+            or operation_id in {item[0] for item in pair}
+            or await session.scalar(
+                text("SELECT pg_try_advisory_xact_lock(hashtextextended(:scope, 0))"),
+                {"scope": _SEND_SCOPE + str(account_id)},
+            )
+            is not True
+        ):
+            raise ValueError(INVALID)
+        await require_unpublished_pair(session, pair=pair)
     await _require_bark_publication_fence(session)
     if (
         await session.scalar(select(bark_hold_exists(sealed_history=source.sealed_history)))
@@ -1350,6 +2461,7 @@ async def publish_research_only_start(
     ):
         _append_bark_hold(session, account_id, operation_id, source.sealed_history)
     state = ResearchOnlyState(
+        split_identity=split_identity,
         **_identity(worker, started, version),
         consecutive=0,
         total=0,
@@ -1383,7 +2495,7 @@ async def require_monitor_only_capture(
 
         if (
             not isinstance(state, ResearchOnlyState)
-            or isinstance(state, SettledSynthesisResearchHold)
+            or isinstance(state, SettledSynthesisResearchHold | AstraIntakeHold)
             or state != expected_probe
             or state.worker != worker
             or not state.consecutive
@@ -1443,6 +2555,7 @@ async def publish_and_confirm_probe_state(
     version: str,
     deadline: ReadProbeDeadline | None,
     allow_denial: bool = False,
+    repo_root: Path | None = None,
 ) -> ProbeState | None:
     """Return the verified durable state only when publication needed safe recovery."""
     from nexus.ops.monitor_probe_idle import has_null_disclosure_requests
@@ -1463,13 +2576,11 @@ async def publish_and_confirm_probe_state(
                 mark_pause_write(PauseWritePhase.PRIOR_STATE)
                 previous = await latest_probe_state(session, account_id)
                 previous_read = True
-                # This account already has conclusive evidence that an ordinary
-                # pause cannot be recorded. No primary write has started. Keep
-                # the account lock and use the normal denial writer, including
-                # its host, previous-state and send-fence checks. Never apply
-                # this shortcut to a resume, recovery, or an existing hold.
+                # Without the managed archive a null is conclusive. Otherwise
+                # the full locked check must verify both reviewed originals.
                 if (
-                    type(previous) is ResearchOnlyState
+                    repo_root is None
+                    and type(previous) is ResearchOnlyState
                     and previous.pause_outcome is None
                     and await has_null_disclosure_requests(session, account_id)
                 ):
@@ -1495,9 +2606,26 @@ async def publish_and_confirm_probe_state(
                     started=started,
                     version=version,
                     deadline=deadline,
+                    repo_root=repo_root if allow_denial else None,
                 )
                 mark_pause_write(PauseWritePhase.PRIMARY_COMMIT)
     except (SQLAlchemyError, OSError, TimeoutError, RuntimeError, ValueError) as error:
+        # Capture the failed phase before readback replaces it. Never log exception text.
+        diagnostic = pause_diagnostic.get()
+        if diagnostic is not None and diagnostic.first_failure is None:
+            diagnostic.first_failure = diagnostic.write_failure_fields()
+            if diagnostic.first_failure is not None:
+                diagnostic.first_failure["kind"] = (
+                    "timeout"
+                    if isinstance(error, TimeoutError)
+                    else "database"
+                    if isinstance(error, SQLAlchemyError)
+                    else "os_error"
+                    if isinstance(error, OSError)
+                    else "validation"
+                    if isinstance(error, ValueError)
+                    else "runtime"
+                )
         if direct_denial:
             # Never publish a second denial on an ambiguous write or commit.
             if denial is None:
@@ -1693,6 +2821,7 @@ async def publish_probe_denial(
             old,
             DeniedProbeState
             | SaturatedResearchOnlyState
+            | AstraIntakeHold
             | ManualUnknownResearchHold
             | SynthesisTimeoutResearchHold
             | SettledSynthesisResearchHold,

@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import contextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
-from datetime import timedelta
+from datetime import datetime, timedelta
+from time import perf_counter
 from typing import Any, cast
 
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents import codex_sdk, codex_staged
+from nexus.agents.astra_sdk_profile import (
+    SDK_ASTRA_MODEL,
+    sdk_astra_config_hash,
+    sdk_astra_model_matches,
+    sdk_model_options,
+)
 from nexus.agents.budget import ResearchAccountingBusy
 from nexus.agents.committee import ROLE_ORDER
 from nexus.agents.database_tools import database_read_only_tools
@@ -34,6 +42,57 @@ from nexus.agents.tools import ReadOnlyTools
 from nexus.jobs.repository import LeaseLostError, _lock_active_claim, execute_and_finalize_job
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
 from nexus.persistence.models.runtime import JobLease
+
+
+def stage_failure_code(error: Exception, *, phase: str) -> str:
+    """Persist fixed local codes, never arbitrary provider or exception text."""
+    from nexus.paper.research_failure import PRECLAIM_CODES
+
+    if type(error) not in {ValueError, ProtocolRejected}:
+        return "RESEARCH_FAILURE_UNCLASSIFIED"
+    code = str(error)
+    if code in PRECLAIM_CODES | {
+        "DURABLE_SEC_SDK_FENCE_UNSUPPORTED",
+        "RESEARCH_BUDGET_SEND_REFUSED",
+        "PLATFORM_PROFILE_INVALID",
+        "PLATFORM_WIRE_CHANGED",
+        "PLATFORM_COMPACT_INSTRUCTIONS_REQUIRED",
+        "PLATFORM_ALLOCATION_CHANGED",
+        "COMPARISON_INPUT_CHANGED",
+        "PLATFORM_CAPACITY_ENVELOPE_CHANGED",
+        "PLATFORM_INPUT_TOO_LARGE",
+        "PLATFORM_PRIOR_USAGE_INVALID",
+        "PLATFORM_OUTPUT_EXHAUSTED",
+        "PLATFORM_STAGE_INVALID",
+        "PLATFORM_NATIVE_REQUEST_REQUIRED",
+    }:
+        return code
+    if (
+        type(error) is ProtocolRejected
+        and phase == "authorization"
+        and code
+        in {
+            "ORIGIN_STOPPED_OR_UNAVAILABLE",
+            "MONITOR_ORIGINAL_OCCUPANCY_BLOCKED",
+            "STAGED_BINDING_MISSING",
+            "STAGED_JOB_BINDING_INVALID",
+            "ALREADY_AUTHORIZED",
+            "PLATFORM_NATIVE_EXECUTION_REQUIRED",
+            "SINGLE_SOL_GRANT_BLOCKED",
+            "SINGLE_SOL_SUCCESSOR_HISTORY_BLOCKED",
+            "STOPPED_OR_DEADLINE",
+            "FORMAL_SUCCESSOR_HISTORY_BLOCKED",
+            "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN",
+            "SEC_RESEARCH_PERMISSION_INVALID",
+            "SEC_RESEARCH_PERMISSION_BUSY",
+            "PRICING_EXPIRED",
+            "PLATFORM_AUTHORIZATION_BINDING_INVALID",
+            "HOST_READ_PROBE_STATE_INVALID",
+            "MANUAL_HOST_NOT_READY",
+        }
+    ):
+        return code
+    return "RESEARCH_FAILURE_UNCLASSIFIED"
 
 
 class StagedCommitUnconfirmed(BaseException):
@@ -84,13 +143,29 @@ class ShortTools:
         self.allow_sec_amendments = original.allow_sec_amendments
         self.filing_forms = original.filing_forms
         self.reads: list[str] = []
+        self._bound: tuple[ReadOnlyTools, datetime] | None = None
 
-    async def execute(self, name: Any, payload: Any) -> Any:
+    @asynccontextmanager
+    async def input_scope(self) -> AsyncIterator[None]:
+        """Hold the claim for input assembly only, never across model I/O."""
         async with self.factory.begin() as session:
-            await _lock_active_claim(session, claim=self.claim, now=self.clock())
+            _, lease, _ = await _lock_active_claim(session, claim=self.claim, now=self.clock())
             run = await session.get(AgentResearchRunRecord, self.run_id)
             tools = await database_read_only_tools(session, run, allow_fixture_evidence=False)
-            result = await tools.execute(name, payload)
+            expires = min(self.claim.expires_at, lease.expires_at)
+            self._bound = (tools, expires)
+            try:
+                yield
+                if self.clock() >= expires:
+                    raise LeaseLostError("job lease is stale or expired")
+            finally:
+                self._bound = None
+
+    async def execute(self, name: Any, payload: Any) -> Any:
+        async with self.input_scope() if self._bound is None else nullcontext():
+            if self._bound is None or self.clock() >= self._bound[1]:
+                raise LeaseLostError("job lease is stale or expired")
+            result = await self._bound[0].execute(name, payload)
         self.reads.append(name)
         return result
 
@@ -126,6 +201,7 @@ async def execute_staged_claim(
     execute: Any,
     comparison: Any = None,
     native_settings: Any = None,
+    material_deadline: float | None = None,
 ) -> Any:
     from nexus.agents.research_maintenance import require_research_open
 
@@ -158,23 +234,66 @@ async def execute_staged_claim(
     if native != (native_settings is not None) or native and comparison is not None:
         raise ProtocolRejected("PLATFORM_NATIVE_EXECUTION_REQUIRED")
 
+    from nexus.paper.manual_request import account_history_evidence_scope
+
+    def evidence_reads(session: AsyncSession) -> Any:
+        # One transaction only. Never retain originals across provider calls.
+        if native and route["kind"] == "independent":
+            return account_history_evidence_scope(session, registration_limit=512)
+        return nullcontext()
+
     mark("route_checked")
     captured_preparation = False
     with capture_preparation():
         try:
+            from nexus.agents.research_dispatch import current_dispatch
+
+            dispatch = (
+                current_dispatch(route["run_id"])
+                if native and route["kind"] in {"independent", "formal"}
+                else None
+            )
+            material = None
+            if dispatch is not None and dispatch.by_manifest:
+                from nexus.agents.platform_native import prepare_claimed_material
+
+                if (
+                    material_deadline is None
+                    or dispatch.formal != (route["kind"] == "formal")
+                    or dispatch.request_id != route["scope_id"]
+                    or dispatch.claims.get(route["run_id"]) != claim
+                ):
+                    raise ProtocolRejected("STAGED_ROUTE_BINDING_INVALID")
+                # Separate session: no pre-lock ORM state may reach the live checks.
+                async with (
+                    asyncio.timeout_at(material_deadline),
+                    factory() as inputs,
+                    dispatch_failure_boundary(inputs),
+                ):
+                    await inputs.execute(text("SET TRANSACTION READ ONLY"))
+                    material = await prepare_claimed_material(inputs, route["run_id"])
             async with factory() as preparation, dispatch_failure_boundary(preparation):
                 await preparation.begin()
+                # A peer installing its FK only needs KEY SHARE. Stops, authorization
+                # and other preparation writers remain mutually exclusive.
+                if material is not None:
+                    preparation.info["claimed_native_material"] = material
                 await preparation.execute(
-                    text("SELECT id FROM research_stage_scope WHERE id=:scope FOR UPDATE"),
+                    text("SELECT id FROM research_stage_scope WHERE id=:scope FOR NO KEY UPDATE")
+                    if material is not None
+                    else text("SELECT id FROM research_stage_scope WHERE id=:scope FOR UPDATE"),
                     {"scope": route["scope_id"]},
                 )
-                await _lock_active_claim(preparation, claim=claim, now=clock())
+                # execute_and_finalize_job locks the claim before entering
+                # the worker. Only the earlier comparison reader needs it here.
                 if comparison is not None:
+                    await _lock_active_claim(preparation, claim=claim, now=clock())
                     await comparison.validate(preparation, claim, route)
                 try:
-                    result = await execute_and_finalize_job(
-                        preparation, claim=claim, checked_at=clock(), execute=execute
-                    )
+                    with evidence_reads(preparation):
+                        result = await execute_and_finalize_job(
+                            preparation, claim=claim, checked_at=clock(), execute=execute
+                        )
                 except Prepared as prepared:
                     # This is intentional capture, not a dispatch failure. Remove
                     # the failure listener before session exit rolls it back.
@@ -216,6 +335,8 @@ async def execute_staged_claim(
     mark("inputs_ready")
     committee, run_id = (args["committee"], args["run_id"])
     assert isinstance(committee, codex_staged.StructuredStagedCodexCommittee)
+    sdk_model = committee._sdk_model
+    subscription_settings = None
     original_deadline = committee._deadline
     if original_deadline is None:
         raise ProtocolRejected("STAGED_DEADLINE_REQUIRED")
@@ -225,6 +346,22 @@ async def execute_staged_claim(
         lease = await session.scalar(select(JobLease).where(JobLease.job_id == claim.job_id))
         original_expiry = lease.expires_at
         run = await session.get(AgentResearchRunRecord, run_id)
+        if sdk_model == SDK_ASTRA_MODEL or (
+            not native and comparison is None and run.model_hash == sdk_astra_config_hash()
+        ):
+            subscription_settings = session.info.get("engine_settings")
+            frozen = await session.get(AgentModelConfigRecord, run.model_config_id)
+            if (
+                native
+                or comparison is not None
+                or route["kind"] not in {"formal", "increment"}
+                or sdk_model != SDK_ASTRA_MODEL
+                or frozen is None
+                or not sdk_astra_model_matches(frozen)
+                or frozen.config_hash != run.model_hash
+                or frozen.version != run.pricing_version
+            ):
+                raise ProtocolRejected("SDK_MODEL_BINDING_INVALID")
         platform_model = (
             await session.get(AgentModelConfigRecord, run.model_config_id)
             if native or comparison is not None and comparison.platform_funding_loader is not None
@@ -251,7 +388,11 @@ async def execute_staged_claim(
     from nexus.agents.research_dispatch import stop_current_dispatch
 
     protocol = StagedProtocol(
-        factory, clock=clock, on_failure=stop_current_dispatch, native_settings=native_settings
+        factory,
+        clock=clock,
+        on_failure=stop_current_dispatch,
+        native_settings=native_settings,
+        sdk_astra=sdk_model == SDK_ASTRA_MODEL,
     )
     cleanup_deadline = min(original_expiry, work_deadline + timedelta(seconds=7))
     await protocol.install(
@@ -268,6 +409,8 @@ async def execute_staged_claim(
     mark("protocol_installed")
     tools = ShortTools(factory, run_id, claim, clock, committee._tools)
     committee._tools = tools
+    if native and route["kind"] == "independent":
+        committee.input_scope = tools.input_scope
     outputs = {}
     stage_number = 0
     failure_phase = "input_preparation"
@@ -275,12 +418,13 @@ async def execute_staged_claim(
 
     async def invocation(payload: Any, **options: Any) -> Any:
         nonlocal stage_number, failure_phase
+        preflight_started = perf_counter()
         failure_phase = "compile"
+        if options.get("sdk_model", codex_sdk.MODEL_ID) != sdk_model:
+            raise ProtocolRejected("SDK_MODEL_BINDING_INVALID")
         stage_number += 1
-        stage_deadline = wall_anchor + timedelta(
-            seconds=min(original_deadline, options.get("deadline_at", original_deadline))
-            - monotonic_anchor
-        )
+        work = min(original_deadline, options.get("deadline_at", original_deadline))
+        stage_deadline = wall_anchor + timedelta(seconds=work - monotonic_anchor)
         chain = []
         if stage_number > 1:
             async with factory.begin() as check:
@@ -326,20 +470,19 @@ async def execute_staged_claim(
         elif comparison is not None and isinstance(comparison.manifest, PlatformManifest):
             platform_wire = comparison.platform_wire(payload, options["output_model"], chain)
             wire = platform_wire.wire
+        elif comparison is not None:
+            wire = comparison.wire(payload, options["output_model"])
         else:
-            wire = (
-                comparison.wire(payload, options["output_model"])
-                if comparison is not None
-                else json.dumps(
-                    {
-                        "wire": codex_sdk.codex_request_wire(payload),
-                        "schema": codex_sdk.codex_output_schema(options["output_model"]),
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode()
-            )
-        if not native:
+            sdk_options = sdk_model_options(sdk_model)
+            wire = json.dumps(
+                {
+                    "wire": codex_sdk.codex_request_wire(payload, **sdk_options),
+                    "schema": codex_sdk.codex_output_schema(options["output_model"], **sdk_options),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        if not native and sdk_model != SDK_ASTRA_MODEL:
             from nexus.monitoring.durable_sec_permission import has_sec_dependencies
 
             async with factory.begin() as permission:
@@ -348,6 +491,16 @@ async def execute_staged_claim(
         failure_phase = "authorization"
         try:
             mark("authorization_started")
+            if sdk_model == SDK_ASTRA_MODEL:
+                from nexus.agents.astra_sdk_runtime import refresh_if_due
+                from nexus.settings import EngineSettings
+
+                if not isinstance(subscription_settings, EngineSettings):
+                    raise ProtocolRejected("SDK_MODEL_BINDING_INVALID")
+                try:
+                    await refresh_if_due(subscription_settings)
+                except ValueError:
+                    raise ProtocolRejected("ASTRA_SUBSCRIPTION_UNCONFIRMED") from None
             ticket = await protocol.authorize(
                 claim,
                 stage=stage_number,
@@ -378,6 +531,9 @@ async def execute_staged_claim(
         except Exception as error:
             await stop_preserving_error(protocol, scope, error)
             raise StagedCommitUnconfirmed("AUTHORIZATION_COMMIT_UNCONFIRMED") from error
+        finally:
+            if native and (timings := options.get("phase_elapsed_ms")) is not None:
+                timings["preflight"] = max(0, int((perf_counter() - preflight_started) * 1000))
         failure_phase = "transport"
         old_guard = options.get("dispatch_guard")
 
@@ -423,18 +579,39 @@ async def execute_staged_claim(
         if native or comparison is not None and comparison.transport == "responses":
             from nexus.agents.research_stages.http_lifecycle import invoke_http_stage
 
-            work = min(original_deadline, options.get("deadline_at", original_deadline))
             cleanup = min(
                 work + 7,
                 original_deadline,
                 monotonic_anchor + (original_expiry - wall_anchor).total_seconds(),
             )
+
+            async def check_claim(check: AsyncSession) -> None:
+                if native and route["kind"] == "independent":
+                    member = await protocol._member(check, claim, pre_send=True)
+                else:
+                    member = await protocol._member(check, claim)
+                await _lock_active_claim(check, claim=claim, now=clock())
+                if member["stopped"] or protocol.local_stopped or clock() >= stage_deadline:
+                    raise ProtocolRejected("STOPPED_OR_DEADLINE")
+
             platform_options: dict[str, Any] = {}
             if native:
                 from nexus.agents.sol_price_authority import require_final_sol_price
                 from nexus.paper.single_sol_owner import OFF_SESSION_ACTOR
 
                 async def native_transport_check(session: AsyncSession) -> None:
+                    if route["kind"] == "independent":
+                        # Check the live lease inside the same fence as the price
+                        # and reserve, including after a new connection or CONNECT.
+                        await check_claim(session)
+                    if route["kind"] in {"formal", "increment"}:
+                        from nexus.agents.research_stages.routes import stage_send_account
+                        from nexus.paper.sdk_crossday import require_dispatch_clear
+
+                        account = await stage_send_account(session, run.id)
+                        if account is None:
+                            raise ProtocolRejected("STAGED_BINDING_MISSING")
+                        await require_dispatch_clear(session, account=account)
                     await require_final_sol_price(
                         session, model_id=run.model_config_id, owner_created_at=run.created_at
                     )
@@ -461,12 +638,10 @@ async def execute_staged_claim(
                 async def native_pre_send() -> Any:
                     from nexus.agents.platform_native import credential_for_preparation
 
-                    async with factory.begin() as check:
-                        member = await protocol._member(check, claim)
-                        await _lock_active_claim(check, claim=claim, now=clock())
-                        if member["stopped"] or protocol.local_stopped or clock() >= stage_deadline:
-                            raise ProtocolRejected("STOPPED_OR_DEADLINE")
-                        guard()
+                    if route["kind"] != "independent":
+                        async with factory.begin() as check:
+                            await check_claim(check)
+                    guard()
                     return credential_for_preparation(native_settings)
 
                 platform_options = dict(
@@ -482,10 +657,7 @@ async def execute_staged_claim(
                     assert comparison.platform_funding_loader is not None
                     funding = comparison.platform_funding_loader()
                     async with factory.begin() as check:
-                        member = await protocol._member(check, claim)
-                        await _lock_active_claim(check, claim=claim, now=clock())
-                        if member["stopped"] or protocol.local_stopped or clock() >= stage_deadline:
-                            raise ProtocolRejected("STOPPED_OR_DEADLINE")
+                        await check_claim(check)
                         await require_platform_funding(
                             check,
                             comparison.manifest,
@@ -503,35 +675,49 @@ async def execute_staged_claim(
                 )
             from nexus.agents.platform_native import native_http_client
 
-            return await invoke_http_stage(
-                protocol=protocol,
-                scope=scope,
-                ticket=ticket,
-                wire=wire,
-                output_model=options["output_model"],
-                grant=None if native else comparison.grant,
-                clock=clock,
-                wall_anchor=wall_anchor,
-                monotonic_anchor=monotonic_anchor,
-                work_deadline=work,
-                cleanup_deadline=cleanup,
-                client=native_http_client() if native else comparison.client_factory(),
-                dispatch_guard=guard,
-                **platform_options,
+            transport_started = perf_counter()
+            try:
+                return await invoke_http_stage(
+                    protocol=protocol,
+                    scope=scope,
+                    ticket=ticket,
+                    wire=wire,
+                    output_model=options["output_model"],
+                    grant=None if native else comparison.grant,
+                    clock=clock,
+                    wall_anchor=wall_anchor,
+                    monotonic_anchor=monotonic_anchor,
+                    work_deadline=work,
+                    cleanup_deadline=cleanup,
+                    client=native_http_client() if native else comparison.client_factory(),
+                    dispatch_guard=guard,
+                    **platform_options,
+                )
+            finally:
+                if native and (timings := options.get("phase_elapsed_ms")) is not None:
+                    # Includes final send checks, HTTP and cleanup; not provider-only latency.
+                    timings["turn_run"] = max(0, int((perf_counter() - transport_started) * 1000))
+        from nexus.agents.astra_sdk_runtime import send_fence
+        from nexus.agents.research_stages.astra_send import research_fence
+
+        with (
+            send_fence(lambda: research_fence(protocol, ticket, wire, clock, stage_deadline))
+            if sdk_model == SDK_ASTRA_MODEL
+            else nullcontext()
+        ):
+            return await invoke_stage(
+                protocol,
+                scope,
+                ticket,
+                wire,
+                clock,
+                wall_anchor,
+                monotonic_anchor,
+                original_deadline,
+                original_expiry,
+                payload,
+                options,
             )
-        return await invoke_stage(
-            protocol,
-            scope,
-            ticket,
-            wire,
-            clock,
-            wall_anchor,
-            monotonic_anchor,
-            original_deadline,
-            original_expiry,
-            payload,
-            options,
-        )
 
     async def timed_invocation(payload: Any, **options: Any) -> Any:
         with observe_stage(stage_number + 1):
@@ -552,7 +738,6 @@ async def execute_staged_claim(
             from nexus.agents.http_failure import HttpResponseRejected
             from nexus.agents.research_stages.http_lifecycle import HttpStageFailure
             from nexus.agents.responses_stream import ResponseUsageRejected
-            from nexus.paper.research_failure import PRECLAIM_CODES
 
             stage_failure = {
                 "run_id": str(run_id),
@@ -562,26 +747,7 @@ async def execute_staged_claim(
                 "scope_id": str(scope),
                 "stage": expected_stage,
                 "failure_phase": failure_phase,
-                "failure_code": str(error)
-                if type(error) in {ValueError, ProtocolRejected}
-                and str(error)
-                in PRECLAIM_CODES
-                | {
-                    "DURABLE_SEC_SDK_FENCE_UNSUPPORTED",
-                    "RESEARCH_BUDGET_SEND_REFUSED",
-                    "PLATFORM_PROFILE_INVALID",
-                    "PLATFORM_WIRE_CHANGED",
-                    "PLATFORM_COMPACT_INSTRUCTIONS_REQUIRED",
-                    "PLATFORM_ALLOCATION_CHANGED",
-                    "COMPARISON_INPUT_CHANGED",
-                    "PLATFORM_CAPACITY_ENVELOPE_CHANGED",
-                    "PLATFORM_INPUT_TOO_LARGE",
-                    "PLATFORM_PRIOR_USAGE_INVALID",
-                    "PLATFORM_OUTPUT_EXHAUSTED",
-                    "PLATFORM_STAGE_INVALID",
-                    "PLATFORM_NATIVE_REQUEST_REQUIRED",
-                }
-                else "RESEARCH_FAILURE_UNCLASSIFIED",
+                "failure_code": stage_failure_code(error, phase=failure_phase),
                 "exception_kind": "timeout"
                 if isinstance(error, TimeoutError)
                 else "protocol_rejected"
@@ -644,13 +810,12 @@ async def execute_staged_claim(
             complete = (
                 known and len(rows) == 3 and all(row["confirmed"] and row["valid"] for row in rows)
             )
-            publishing_stopped = member["stopped"] or protocol.local_stopped
-            if publishing_stopped:
-                frozen.outputs = {}
-                frozen.failure_reason = (
-                    "model_research_stopped" if known else "model_usage_uncertain"
-                )
-            elif not matched or (len(outputs) == len(ROLE_ORDER) and (not complete)):
+            if (
+                member["stopped"]
+                or protocol.local_stopped
+                or not matched
+                or (len(outputs) == len(ROLE_ORDER) and not complete)
+            ):
                 frozen.outputs = {}
                 frozen.failure_reason = (
                     "model_research_stopped" if known else "model_usage_uncertain"
@@ -671,7 +836,9 @@ async def execute_staged_claim(
                 # provider wait. Acquire its financial boundary before the
                 # shared executor can take the legacy blocking date check.
                 await require_reserved_daily_budget(target, run_id=run_id, accounting=True)
-                result = await execute_research_run(target, **{**args, "committee": frozen})
+                # Both live authority checks still run, including after the audit.
+                with evidence_reads(target):
+                    result = await execute_research_run(target, **{**args, "committee": frozen})
                 from nexus.jobs.repository import JobCompletion
                 from nexus.worker import _agent_result
 

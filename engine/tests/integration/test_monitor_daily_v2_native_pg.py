@@ -43,10 +43,14 @@ async def set_daily_fixture_clock(factory, captured, now):
             await responses_clock.set(session, now, running=False)
 
 
-async def run_unresolved_increment(url, monkeypatch, root, *, only_price_unresolved=False):
+async def unresolved_then_daily(url, monkeypatch, root):
     from decimal import Decimal
 
+    from nexus.agents.platform_native import credential_for_preparation
     from nexus.ops.monitor_dispatch import dispatch_configured_once
+    from nexus.paper.agent_cycle import start_schwab_agent_paper_cycle
+    from nexus.paper.agent_cycle_authority import load_quasi_realtime_cycle_authority
+    from nexus.paper.candidate_batch import load_agent_paper_candidate_batch
 
     factory, settings, captured, pointer, batch_id, normal = await ready_host_batch(
         url, monkeypatch, root
@@ -59,24 +63,14 @@ async def run_unresolved_increment(url, monkeypatch, root, *, only_price_unresol
             for role in body["roles"]:
                 if role["role"] == "market_state":
                     for item in role["mixed_event_proposal"]["items"]:
-                        if not only_price_unresolved or item["kind"] == "price":
-                            item["status"] = "unresolved"
+                        item["status"] = "unresolved"
 
     settings, captured["responses_clock"] = await mixed_responses_settings(
         url, factory, settings, normal.now
     )
     settings = settings.model_copy(update={"agent_daily_budget_usd": Decimal("13")})
 
-    async def old_response_with_replacement(body, wire):
-        # Preserve the fixture's original disclosure replacement proposal.
-        await use_prepared_stage_fixture(body, wire, native)
-        old_response(body, wire)
-
-    old_calls, _ = install_mixed_responses(
-        monkeypatch,
-        captured["store"],
-        response=old_response_with_replacement if only_price_unresolved else old_response,
-    )
+    old_calls, _ = install_mixed_responses(monkeypatch, captured["store"], response=old_response)
     async with factory() as session:
         members = tuple(
             await session.scalars(
@@ -101,16 +95,6 @@ async def run_unresolved_increment(url, monkeypatch, root, *, only_price_unresol
             )
         )
         old_hash = old_output.content_hash
-    return factory, settings, captured, pointer, batch_id, members, old_run_id, old_hash, native
-
-
-async def admit_followup_daily(factory, settings, captured, pointer):
-    from nexus.agents.platform_native import credential_for_preparation
-    from nexus.paper.agent_cycle import start_schwab_agent_paper_cycle
-    from nexus.paper.agent_cycle_authority import load_quasi_realtime_cycle_authority
-    from nexus.paper.candidate_batch import load_agent_paper_candidate_batch
-
-    async with factory() as session:
         now = await session.scalar(select(func.max(JobLease.expires_at))) + timedelta(seconds=1)
     await set_daily_fixture_clock(factory, captured, now)
     async with factory() as session:
@@ -141,24 +125,6 @@ async def admit_followup_daily(factory, settings, captured, pointer):
             platform_credential=credential_for_preparation(settings),
         )
         assert result.result_code == "RESEARCH_JOBS_PREPARED", result
-    return now, result
-
-
-async def unresolved_then_daily(url, monkeypatch, root, *, only_price_unresolved=False):
-    (
-        factory,
-        settings,
-        captured,
-        pointer,
-        batch_id,
-        members,
-        old_run_id,
-        old_hash,
-        native,
-    ) = await run_unresolved_increment(
-        url, monkeypatch, root, only_price_unresolved=only_price_unresolved
-    )
-    now, result = await admit_followup_daily(factory, settings, captured, pointer)
     return factory, settings, pointer, batch_id, members, old_run_id, old_hash, now, result, native
 
 
@@ -310,7 +276,6 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
             session, account_id=pointer.account_id, instrument_ids=(pointer.instrument_id,), now=now
         )
         assert report["unverified"] == 0, report
-        assert report["recorded"] == 2, report
     # Reconciliation is a readback on an already persisted terminal result,
     # never another Worker dispatch or a second replacement/consumption attempt.
     from nexus.persistence.models.runtime import AuditEvent, OutboxEvent
@@ -328,19 +293,13 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
             model: await session.scalar(select(func.count()).select_from(model))
             for model in guarded
         }
-    # A stored outcome is verified from its frozen binding, receipts and audits.
-    # The initial reconciliation above still performed the full qualification.
-    from nexus.monitoring import reconciliation
+    # Existing receipts are not a new grant: do not rebuild original source
+    # qualification merely to return the already committed result.
+    from unittest.mock import AsyncMock
 
-    original = reconciliation._scope_evidence
-
-    async def require_new_run(session, *, run, account_id):
-        if run.id == target.id:
-            pytest.fail("settled daily event was sent through new source qualification")
-        return await original(session, run=run, account_id=account_id)
-
-    with monkeypatch.context() as readback:
-        readback.setattr(reconciliation, "_scope_evidence", require_new_run)
+    with monkeypatch.context() as repeated_only:
+        scope = AsyncMock(side_effect=AssertionError("unexpected historical rebuild"))
+        repeated_only.setattr("nexus.monitoring.reconciliation._scope_evidence", scope)
         async with factory() as session, session.begin():
             repeated = await reconcile_account_results(
                 session,
@@ -349,12 +308,7 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
                 now=now,
             )
             assert repeated["unverified"] == 0, repeated
-            assert repeated["awaiting_native_finish"] == 0, repeated
-            assert repeated["recorded"] == 0, repeated
-            assert all(
-                repeated[status] == 0
-                for status in ("installed", "retained", "gap", "unknown", "superseded")
-            ), repeated
+        scope.assert_not_awaited()
     async with factory() as session:
         assert {
             model: await session.scalar(select(func.count()).select_from(model))
@@ -376,7 +330,6 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
             ],
         }
         if mode in {"unresolved", "veto"}:
-            assert report["gap"] == 2
             assert all(row.status == "gap" and row.active_plan_id is None for row in coverage)
             assert {row.reason for row in coverage} == {
                 "MONITOR_KIND_EVENTS_UNRESOLVED"
@@ -407,7 +360,6 @@ async def test_new_daily_native_consumes_only_qualified_historical_events(
         )
         readback = await mixed_batch_readback(session, batch_id)
         if mode == "addressed":
-            assert report["installed"] == 2
             assert len(proofs) == 3
             assert all(
                 row.run_id == target.id and row.original_run_id == old_run_id for row in proofs

@@ -1,5 +1,7 @@
 """Original research facts for monitoring only; never grants formal execution authority."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
@@ -37,7 +39,10 @@ from nexus.agents.persistence import _schema_hash
 from nexus.agents.platform_profile import sol_business_model_matches
 from nexus.agents.portfolio_context import read_portfolio_context
 from nexus.agents.research_only import require_formal_research
-from nexus.agents.sol_price_authority import frozen_sol_price_valid
+from nexus.agents.sol_price_authority import (
+    frozen_sol_price_valid,
+    workbench_source_price_and_clock,
+)
 from nexus.agents.synthesis import domain_evidence, synthesize_intent
 from nexus.api.research_stages import validate_stage_trace_with_outputs
 from nexus.domain.evidence import EvidenceRef
@@ -155,15 +160,27 @@ async def _qualify_source(
     # A completed Sol parent keeps its frozen evidence. A new child checks
     # the applicable rates independently when it seeks admission.
     native_sol = model is not None and sol_business_model_matches(model)
-    price_valid = model is not None and (
-        await frozen_sol_price_valid(
+    price_clock = None
+    if native_sol and model is not None and isinstance(context, IndependentMonitorContext):
+        price_clock = await workbench_source_price_and_clock(
             session, model.id, decision_at=run.decision_time, owner_created_at=run.created_at
         )
-        if native_sol
-        else model.pricing_available_at <= now < model.pricing_expires_at
-    )
+    if price_clock is not None:
+        price_valid = price_clock[0]
+    else:
+        price_valid = model is not None and (
+            await frozen_sol_price_valid(
+                session, model.id, decision_at=run.decision_time, owner_created_at=run.created_at
+            )
+            if native_sol
+            else model.pricing_available_at <= now < model.pricing_expires_at
+        )
     if isinstance(context, IndependentMonitorContext):
-        checked_at = await session.scalar(select(func.clock_timestamp()))
+        checked_at = (
+            price_clock[1]
+            if price_clock is not None
+            else await session.scalar(select(func.clock_timestamp()))
+        )
         if (
             model is None
             or not isinstance(checked_at, datetime)
@@ -174,9 +191,9 @@ async def _qualify_source(
             )
         ):
             raise ValueError(invalid)
-    from nexus.agents.research_stages.proof_rows import execution_rows
+    from nexus.agents.research_stages.proof_rows import source_execution_rows
 
-    execution = await execution_rows(session, run.id)
+    execution = await source_execution_rows(session, run.id)
     jobs = (
         (execution.job,)
         if execution is not None
@@ -362,11 +379,29 @@ class QualifiedSource:
     role_outputs: tuple[CommitteeRoleOutput, ...]
 
 
+@asynccontextmanager
+async def verified_qualified_source_scope(session: AsyncSession) -> AsyncIterator[None]:
+    """Compatibility boundary; successful source eligibility is never cached.
+
+    Even a frozen leaf uses formal_stage_output_qualified's actual clock and
+    whole-cycle member checks. A repeatable database snapshot cannot freeze
+    those decisions. Lower-level immutable evidence reuse stays independent.
+    """
+    yield
+
+
 async def load_qualified_source(
     session: AsyncSession, *, account_id: UUID, output_id: UUID, now: datetime
 ) -> QualifiedSource:
-    """Verify original complete/partial research facts without approving a proposal."""
-    now = require_utc(now)
+    """Verify original facts and all current eligibility checks on every use."""
+    return await _load_qualified_source(
+        session, account_id=account_id, output_id=output_id, now=require_utc(now)
+    )
+
+
+async def _load_qualified_source(
+    session: AsyncSession, *, account_id: UUID, output_id: UUID, now: datetime
+) -> QualifiedSource:
     invalid = "MONITOR_SOURCE_INVALID"
     output = await session.get(AgentResearchOutputRecord, output_id)
     run = None if output is None else await session.get(AgentResearchRunRecord, output.run_id)

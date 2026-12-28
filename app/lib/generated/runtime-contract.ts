@@ -13060,6 +13060,21 @@ export const runtimeContractSchemas = {
   "ResearchBudgetPreview": {
     "additionalProperties": false,
     "properties": {
+      "billing_mode": {
+        "anyOf": [
+          {
+            "enum": [
+              "codex_sdk",
+              "responses"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Billing Mode"
+      },
       "budget_day": {
         "format": "date",
         "title": "Budget Day",
@@ -13100,7 +13115,6 @@ export const runtimeContractSchemas = {
         "items": {
           "type": "string"
         },
-        "maxItems": 5,
         "minItems": 1,
         "title": "Symbols",
         "type": "array"
@@ -13511,9 +13525,21 @@ export const runtimeContractSchemas = {
             "$ref": "#/components/schemas/CoverageReason"
           },
           {
+            "enum": [
+              "sec_not_proposed",
+              "sec_review_rejected",
+              "sec_audit_veto",
+              "sec_missing_baseline_citation",
+              "sec_not_adopted",
+              "sec_not_installed"
+            ],
+            "type": "string"
+          },
+          {
             "type": "null"
           }
-        ]
+        ],
+        "title": "Coverage Reason"
       },
       "execution_locked": {
         "const": true,
@@ -16217,9 +16243,19 @@ export const runtimeContractSchemas = {
             "$ref": "#/components/schemas/CoverageReason"
           },
           {
+            "enum": [
+              "price_not_proposed",
+              "price_rejected",
+              "price_not_adopted",
+              "price_install_failed"
+            ],
+            "type": "string"
+          },
+          {
             "type": "null"
           }
-        ]
+        ],
+        "title": "Coverage Reason"
       },
       "execution_locked": {
         "const": true,
@@ -19468,7 +19504,6 @@ export const runtimeContractSchemas = {
         "items": {
           "$ref": "#/components/schemas/WorkbenchCandidateResponse"
         },
-        "maxItems": 5,
         "title": "Candidates",
         "type": "array"
       },
@@ -20088,7 +20123,10 @@ export const runtimeContractSchemas = {
               "RESEARCH_SETTLEMENT_HOLD",
               "SYNTHESIS_TIMEOUT_WAITING",
               "SYNTHESIS_TIMEOUT_SEC_ONLY",
-              "SYNTHESIS_TIMEOUT_STOPPED"
+              "SYNTHESIS_TIMEOUT_STOPPED",
+              "RESEARCH_PROCESS_UNAVAILABLE",
+              "ASTRA_NO_RELOAD_UNCONFIRMED",
+              "ASTRA_SUBSCRIPTION_UNCONFIRMED"
             ],
             "type": "string"
           },

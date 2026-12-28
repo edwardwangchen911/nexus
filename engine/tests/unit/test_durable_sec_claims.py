@@ -8,11 +8,7 @@ from uuid import UUID
 import pytest
 from nexus.monitoring import durable_sec_claims as claims
 from nexus.persistence.models.monitoring import MonitorIncrement
-from nexus.persistence.models.sec_monitor import (
-    SecAutoIncrementDayClaim,
-    SecDiscoveryEvent,
-    SecNotificationClaim,
-)
+from nexus.persistence.models.sec_monitor import SecAutoIncrementDayClaim, SecNotificationClaim
 
 NOW = datetime(2026, 1, 5, 15, tzinfo=UTC)
 ACCOUNT, INSTRUMENT, OUTBOX, TRIGGER, CALENDAR = (UUID(int=i) for i in range(1, 6))
@@ -111,7 +107,7 @@ async def test_new_notice_is_audited_before_return(monkeypatch):
     s.scalar.side_effect = [
         None,
         None,
-        SecDiscoveryEvent(id=UUID(int=10), observation_receipt_id=None),
+        SimpleNamespace(id=UUID(int=10), observation_receipt_id=None),
         None,
     ]
     assert await notice(s)
@@ -228,7 +224,7 @@ async def test_unproven_or_conflicted_durable_event_cannot_notice(monkeypatch, c
     monkeypatch.setattr(claims, "_rule_state", AsyncMock(return_value=(object(), True)))
     s = session()
     s.scalar.side_effect = (
-        [None, None, SecDiscoveryEvent(id=UUID(int=10), observation_receipt_id=None), UUID(int=11)]
+        [None, None, SimpleNamespace(id=UUID(int=10), observation_receipt_id=None), UUID(int=11)]
         if conflict
         else [None, None, None]
     )

@@ -12,8 +12,7 @@ from nexus.jobs.models import job_input_hash
 from nexus.persistence.models.runtime import AuditEvent, IdempotencyRecord, WorkerHeartbeat
 
 if TYPE_CHECKING:
-    from nexus.paper.host_probe_state import MonitorOnlyState
-    from nexus.paper.prepared_synthesis_origin import MonitorCleanSynthesis
+    from nexus.paper.host_probe_state import MonitorCleanSynthesis, MonitorOnlyState
     from nexus.paper.synthesis_usage_acceptance import MonitorSynthesisHold
 
 INVALID = "HOST_READ_PROBE_STATE_INVALID"
@@ -97,16 +96,15 @@ async def inspect_clean_lineage(
     direct_origin: str,
     clean_stop: str | None,
     abnormal_exit_hash: str | None = None,
-    proof_at: datetime,
+    historical: bool = False,
+    proof_at: datetime | None = None,
 ) -> tuple[str, str, "MonitorSynthesisHold", str]:
     from nexus.paper.host_probe_state import (
+        _CLEAN_SYNTHESIS_AUDIT,
         _SYNTHESIS_MONITOR_AUDIT,
         _SYNTHESIS_SUCCESSOR_AUDIT,
         _monitor_synthesis_event,
         _synthesis_monitor_payload,
-    )
-    from nexus.paper.prepared_synthesis_origin import (
-        _CLEAN_SYNTHESIS_AUDIT,
         inspect_monitor_synthesis_successor,
     )
 
@@ -135,6 +133,7 @@ async def inspect_clean_lineage(
         ancestry=lineage.ancestry,
         direct_origin=direct_origin,
         exited_at=base_exit,
+        historical=historical,
         proof_at=proof_at,
     )
     parent_hash = await _monitor_synthesis_event(
@@ -257,9 +256,10 @@ async def inspect_clean_lineage(
     state, _ = await _state(session, account_id, previous)
     if state.worker != worker:
         raise ValueError(INVALID)
-    from nexus.paper.sec_capture_quiescence import require_no_capture_after_owner_exits
+    if historical:
+        from nexus.paper.sec_capture_quiescence import require_no_capture_after_owner_exits
 
-    await require_no_capture_after_owner_exits(session, account_id, tuple(owners))
+        await require_no_capture_after_owner_exits(session, account_id, tuple(owners))
     if abnormal_exit_hash is None:
         fields = clean_payload_fields(parent, clean_stop)
     else:

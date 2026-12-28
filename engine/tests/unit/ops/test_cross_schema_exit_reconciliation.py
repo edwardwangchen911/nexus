@@ -17,7 +17,7 @@ _ended_host = existing.ended_activated_host
 
 @pytest.fixture(autouse=True)
 def historical_engine_version(monkeypatch):
-    # Only the in-process activation simulates the old installed engine.
+    # This suite proves the old 0099→0105 contract after the current head advances.
     monkeypatch.setattr(
         "nexus.ops.agent_paper_recovery_activation.CURRENT_MIGRATION_HEAD", TARGET_SCHEMA
     )
@@ -211,7 +211,7 @@ def test_cross_schema_interruption_and_competing_consumers(tmp_path, monkeypatch
     monkeypatch.setattr(existing, "ended_activated_host", cross_schema_host)
     if case == "orphan":
         existing.test_orphan_proof_requires_revalidation_before_pointer_link(
-            tmp_path, monkeypatch, target_schema=TARGET_SCHEMA
+            tmp_path, monkeypatch, schema=TARGET_SCHEMA
         )
     elif case == "revoked":
         existing.test_consumed_proof_archives_with_its_confirmed_pending_end(tmp_path, "revoked")
@@ -270,9 +270,12 @@ def test_malformed_v2_sections_report_only_fixed_safe_error(tmp_path, monkeypatc
     original = json.loads(proof.read_text())
     frozen = proof.read_bytes(), state_path.read_bytes(), receipt_path.read_bytes()
     service, _ = local_manager(root, env, monkeypatch)
-    for field in ("capture", "producer", "observed_readiness"):
+    for field in ("capture", "producer", "active_attempt", "observed_readiness"):
         malformed = deepcopy(original)
-        container = malformed["capture"] if field == "producer" else malformed
+        if field == "active_attempt":
+            container = malformed["capture"]["producer"]
+        else:
+            container = malformed["capture"] if field == "producer" else malformed
         container[field] = None
         with pytest.raises(ValueError, match="^AGENT_PAPER_EXIT_RECONCILIATION_PROOF_INVALID$"):
             service._reconciliation_module()._target(malformed)

@@ -68,13 +68,16 @@ def test_exact_standard_model_and_cache_columns():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True])
 async def test_astra_context_change_preserves_archive_and_original_expiry(
-    migrated_database_url, monkeypatch
+    migrated_database_url, monkeypatch, cached
 ):
     from nexus.agents.astra_profile import register_astra_profile
     from nexus.ops.astra_pricing_status import read_astra_pricing_status
     from nexus.persistence.models.agents import AgentModelConfigRecord
-    from unit.agents.test_pricing_context import CURRENT, ORIGINAL
+    from unit.agents.test_pricing_context import CACHED, CURRENT, ORIGINAL
+
+    updated = CACHED if cached else CURRENT
 
     url = DisposableClock.uncached_url(migrated_database_url)
     factory = session_factory(EngineSettings(database_url=url))
@@ -95,10 +98,10 @@ async def test_astra_context_change_preserves_archive_and_original_expiry(
             model_id, expiry = profile.id, profile.pricing_expires_at
         async with factory.begin() as session:
             await clock.set(session, base + timedelta(days=1), running=False)
-        document = CURRENT.replace("272,000", "128,000")
+        document = updated.replace("272,000", "128,000")
         rejected = await pricing.refresh_sol_prices(factory)
         assert rejected["failure_code"] == "SOL_PRICE_SOURCE_UNRECOGNIZED"
-        document = CURRENT
+        document = updated
         assert (await pricing.refresh_sol_prices(factory))["public_source_requests"] == 0
         async with factory.begin() as session:
             model = await session.get(AgentModelConfigRecord, model_id)
@@ -125,26 +128,34 @@ async def test_astra_context_change_preserves_archive_and_original_expiry(
             assert len(archived) == 3
             assert archived[1]["failure_code"] == "SOL_PRICE_SOURCE_UNRECOGNIZED"
             assert [(a["source_document"], a["source_sha256"]) for a in archived[::2]] == [
-                (d, hashlib.sha256(d.encode()).hexdigest()) for d in (ORIGINAL, CURRENT)
+                (d, hashlib.sha256(d.encode()).hexdigest()) for d in (ORIGINAL, updated)
             ]
     finally:
         await factory.kw["bind"].dispose()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True])
 async def test_paid_astra_context_validates_raw_documents_across_migration(
-    migrated_database_url, monkeypatch
+    migrated_database_url, monkeypatch, cached
 ):
     from alembic import command
     from alembic.config import Config
     from nexus.agents.astra_profile import register_astra_profile
     from nexus.audit.service import append_audit_event
-    from unit.agents.test_pricing_context import ASTRA_ROW, BAD_SCOPE, CURRENT, ORIGINAL
+    from unit.agents.test_pricing_context import (
+        ASTRA_ROW,
+        BAD_SCOPE,
+        CACHED,
+        CURRENT,
+        MISPLACED,
+        ORIGINAL,
+    )
 
     factory = session_factory(EngineSettings(database_url=migrated_database_url))
 
     async def fetch():
-        return CURRENT
+        return CACHED if cached else CURRENT
 
     async def paid(session):
         return await session.scalar(
@@ -159,10 +170,11 @@ async def test_paid_astra_context_validates_raw_documents_across_migration(
             model_id = (await register_astra_profile(session)).id
         # A rollback retains the evidence but the old reader must reject the new wording.
         cfg = Config("engine/alembic.ini")
-        await asyncio.to_thread(command.downgrade, cfg, "0158_astra_budget")
+        old_head = "0159_pricing_context" if cached else "0158_astra_budget"
+        await asyncio.to_thread(command.downgrade, cfg, old_head)
         async with factory() as session:
             assert await paid(session) == "PLATFORM_PRICE_SCOPE_UNCONFIRMED"
-        await asyncio.to_thread(command.upgrade, cfg, "0159_pricing_context")
+        await asyncio.to_thread(command.upgrade, cfg, "0160_pricing_cached_context")
         async with factory() as session:
             assert await paid(session) == "ok"
         # Challenge the SQL authority independently of the Python publication parser.
@@ -170,6 +182,13 @@ async def test_paid_astra_context_validates_raw_documents_across_migration(
         cases.extend(
             [
                 (ORIGINAL, "ok"),
+                (CURRENT, "ok"),
+                (CACHED, "ok"),
+                (CACHED.replace("\n", "\r\n"), "ok"),
+                (MISPLACED, "PLATFORM_PRICE_SCOPE_UNCONFIRMED"),
+                (CACHED.replace(ASTRA_ROW + "\n", "") + ASTRA_ROW, "ok"),
+                (CACHED + ASTRA_ROW, "PLATFORM_PRICE_SCOPE_UNCONFIRMED"),
+                (CACHED.replace("$8.00", "$9.00"), "PLATFORM_PRICE_CHANGED"),
                 (CURRENT + ASTRA_ROW, "PLATFORM_PRICE_SCOPE_UNCONFIRMED"),
                 (CURRENT.replace("$8.00", "$9.00"), "PLATFORM_PRICE_CHANGED"),
             ]

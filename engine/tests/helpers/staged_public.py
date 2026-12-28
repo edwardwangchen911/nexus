@@ -442,12 +442,20 @@ async def _history_proof(session, **kwargs):
 
 
 _native_research_settled = research_request.require_research_jobs_settled
-_native_cancel_unused = manual_cancel.cancel_unused_manual_research
+_public_cancel_unused = manual_cancel.cancel_unused_manual_research
+_native_cancel_unused = manual_cancel._legacy_cancel_unused_manual_research
 
 
-async def _research_settled(session, *, row, view, now, allow_unknown_usage=False):
+async def _research_settled(
+    session, *, row, view, now, allow_unknown_usage=False, close_empty_unknown=False
+):
     await _native_research_settled(
-        session, row=row, view=view, now=now, allow_unknown_usage=allow_unknown_usage
+        session,
+        row=row,
+        view=view,
+        now=now,
+        allow_unknown_usage=allow_unknown_usage,
+        close_empty_unknown=close_empty_unknown,
     )
     if await session.scalar(text("SELECT to_regclass('stage_proto_route')")) is None:
         return
@@ -540,7 +548,7 @@ async def _cycle_settled(session, **kwargs):
 
 async def _cancel_unused(session, **kwargs):
     if await session.scalar(text("SELECT to_regclass('stage_proto_route')")) is None:
-        return await _native_cancel_unused(session, **kwargs)
+        return await _public_cancel_unused(session, **kwargs)
     old = await session.scalar(text("SELECT current_setting('nexus.stage_protocol',true)"))
 
     async def restore():
@@ -550,6 +558,9 @@ async def _cancel_unused(session, **kwargs):
 
     await session.execute(text("SET LOCAL nexus.stage_protocol='staged-experiment-v1'"))
     try:
+        # The public adapter now installs the production protocol marker.
+        # Keep the archived prototype marker for its own claim trigger and
+        # run the same cancellation implementation underneath both adapters.
         result = await _native_cancel_unused(session, **kwargs)
     except BaseException as error:
         try:

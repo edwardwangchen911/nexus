@@ -16,7 +16,7 @@ from sqlalchemy import select, text
 
 from nexus.jobs.models import QueueName
 from nexus.jobs.repository import upsert_worker_heartbeat
-from nexus.monitoring.host import PriceMonitorCoordinator
+from nexus.monitoring.host import CLOSED_RECONCILIATION_DEFERRED, PriceMonitorCoordinator
 from nexus.ops.heartbeat_diagnostics import (
     FirstPulsePhase,
     FirstPulseTrace,
@@ -26,8 +26,10 @@ from nexus.ops.monitor_disclosure_refresh import refresh_disclosure_observations
 from nexus.ops.preparation_diagnostics import exception_code
 from nexus.paper.host_probe_state import (
     MonitorReplacement,
+    bark_hold_exists,
     confirm_monitor_synthesis_activation,
     latest_probe_state,
+    monitor_activation_bark_hold,
     publish_monitor_only_start,
 )
 from nexus.paper.manual_entry import manual_host_scope
@@ -49,8 +51,11 @@ def report_monitor_diagnostic(
         print(
             json.dumps(
                 {
-                    "event": "research.monitor.scan_failed",
-                    "error_code": code,
+                    **(
+                        {"event": "research.monitor.reconciliation_deferred", "reason": code}
+                        if code == CLOSED_RECONCILIATION_DEFERRED and not sec_only and not sources
+                        else {"event": "research.monitor.scan_failed", "error_code": code}
+                    ),
                     "scheduled_at": bucket.isoformat(),
                     **({"incomplete_sources": sources} if sources else {}),
                     **({"scope": "sec_only"} if sec_only else {}),
@@ -176,6 +181,7 @@ async def run_monitor_only(
     wait_sleep: Callable[[float], Awaitable[None]],
     replacement: MonitorReplacement | None = None,
     verify_synthesis_ancestry: Callable[[], None] | None = None,
+    verify_witnessed_readback: Callable[[], None] | None = None,
 ) -> "AgentPaperLoopAction":
     from nexus.ops.agent_paper_loop import (
         AgentPaperLoopAction,
@@ -217,11 +223,50 @@ async def run_monitor_only(
         worker, version = agent_paper_host_identity(
             settings, worker_id=worker_id, account_id=account_id
         )
+        expected = None
+        first_seen_at = clock()
+        from nexus.ops.split_exit_evidence import HELD_OBSERVED, INTERRUPTED, OBSERVED
+        from nexus.paper.split_idle import (
+            refresh_observed_pulse,
+            require_fresh_publication,
+            stage_observed_pulse,
+        )
+
+        evidence = getattr(replacement, "idle_split", None)
+        observed = isinstance(evidence, dict) and evidence.get("contract") in (
+            OBSERVED,
+            HELD_OBSERVED,
+            INTERRUPTED,
+        )
+        witnessed = isinstance(evidence, dict) and evidence.get("contract") in (
+            HELD_OBSERVED,
+            INTERRUPTED,
+        )
+        binding: tuple[str, UUID] | None = None
+        idle_successor = getattr(replacement, "idle_successor", None) is not None
+        if idle_successor:
+            if (
+                replacement is None
+                or verify_witnessed_readback is None
+                or verify_synthesis_ancestry is None
+                or replacement.attempt == operation_id
+                or replacement.sdk_loss_source(settings) is not replacement
+            ):
+                raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+            binding = (replacement.digest, operation_id)
+        elif witnessed:
+            if (
+                replacement is None
+                or verify_witnessed_readback is None
+                or replacement.attempt == operation_id
+                or not replacement.sdk_research_exit(settings)
+            ):
+                raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+            binding = (replacement.digest, operation_id)
         factory = session_factory(settings)
     except (Exception, asyncio.CancelledError) as error:
         _report_first_pulse(trace, commit, error)
         raise
-    expected = None
     completed = False
 
     async def verify_ancestry() -> None:
@@ -230,28 +275,62 @@ async def run_monitor_only(
         await asyncio.to_thread(verify_synthesis_ancestry)
 
     try:
-        first_seen_at = clock()
         try:
+            first_heartbeat_limit = (
+                90
+                if replacement is not None and replacement.allows_proven_natural_monitor_holds
+                else 29
+            )
             trace.mark(FirstPulsePhase.TRANSACTION)
-            async with asyncio.timeout(15), factory.begin() as db:
+            async with asyncio.timeout(first_heartbeat_limit), factory.begin() as db:
                 trace.mark(FirstPulsePhase.SCHEMA)
                 head = await db.scalar(text("SELECT version_num FROM alembic_version"))
                 if head != CURRENT_MIGRATION_HEAD:
                     raise ValueError("AGENT_PAPER_RECOVERY_SCHEMA_MISMATCH")
                 trace.mark(FirstPulsePhase.ACCOUNT_LOCK)
                 await lock_portfolio_account(db, account_id)
+                if replacement is not None and replacement.unpublished_monitor is not None:
+                    from nexus.ops.monitor_unpublished import require_unpublished_monitor
+
+                    pending_id, pending_start = replacement.unpublished_monitor
+                    if (
+                        operation_id in (pending_id, replacement.attempt)
+                        or not replacement.source_is_research
+                        or replacement.sealed_history is None
+                        or replacement.source_exit_hash is None
+                        or replacement.clean_stop is not None
+                        or pending_start.date() != clock().astimezone(UTC).date()
+                    ):
+                        raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+                    await verify_ancestry()
+                    await require_unpublished_monitor(
+                        db, attempt_id=pending_id, started_at=pending_start
+                    )
+                if replacement is not None and replacement.sdk_research_exit(settings):
+                    await verify_ancestry()
                 trace.mark(FirstPulsePhase.WRITE)
-                await upsert_worker_heartbeat(
-                    db,
-                    queue=QueueName.AGENT_PAPER,
-                    worker_id=worker,
-                    process_version=version,
-                    migration_head=CURRENT_MIGRATION_HEAD,
-                    started_at=started_at,
-                    seen_at=first_seen_at,
-                )
+                if observed:
+                    first_seen_at = clock()
+                    await stage_observed_pulse(
+                        db,
+                        worker=worker,
+                        version=version,
+                        started=started_at,
+                        seen=first_seen_at,
+                        v4_binding=binding,
+                    )
+                else:
+                    await upsert_worker_heartbeat(
+                        db,
+                        queue=QueueName.AGENT_PAPER,
+                        worker_id=worker,
+                        process_version=version,
+                        migration_head=CURRENT_MIGRATION_HEAD,
+                        started_at=started_at,
+                        seen_at=first_seen_at,
+                    )
                 trace.mark(FirstPulsePhase.PUBLICATION)
-                expected = await publish_monitor_only_start(
+                candidate = await publish_monitor_only_start(
                     db,
                     trace=trace,
                     account_id=account_id,
@@ -265,13 +344,46 @@ async def run_monitor_only(
                         if replacement is not None
                         and (
                             replacement.synthesis_ancestry is not None
+                            or replacement.clean_synthesis is not None
                             or replacement.sealed_monitor_exit
                         )
                         else {}
                     ),
                 )
+                # The heartbeat reports completion of the actual locked proof,
+                # not the earlier instant when that proof started.
+                trace.mark(FirstPulsePhase.RECHECK)
+                if replacement is not None and (
+                    replacement.unpublished_monitor is not None
+                    or replacement.sdk_research_exit(settings)
+                ):
+                    await verify_ancestry()
+                await asyncio.to_thread(verify_activation)
+                first_seen_at = clock()
+                trace.mark(FirstPulsePhase.REFRESH)
+                if observed:
+                    await refresh_observed_pulse(
+                        db, worker=worker, seen=first_seen_at, v4_binding=binding
+                    )
+                else:
+                    await upsert_worker_heartbeat(
+                        db,
+                        queue=QueueName.AGENT_PAPER,
+                        worker_id=worker,
+                        process_version=version,
+                        migration_head=CURRENT_MIGRATION_HEAD,
+                        started_at=started_at,
+                        seen_at=first_seen_at,
+                    )
+                trace.mark(FirstPulsePhase.FLUSH)
+                await db.flush()
+                if observed:
+                    await require_fresh_publication(
+                        db, worker=worker, seen=first_seen_at, committed=False
+                    )
                 trace.mark(FirstPulsePhase.COMMIT)
                 commit = "unknown"
+                expected = candidate
         except Exception as error:
             if expected is None:
                 raise
@@ -297,8 +409,43 @@ async def run_monitor_only(
                 or heartbeat.migration_head != CURRENT_MIGRATION_HEAD
             ):
                 raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+            if observed:
+                await require_fresh_publication(
+                    db, worker=worker, seen=first_seen_at, committed=True
+                )
             if replacement is not None and replacement.synthesis_hold is not None:
                 await confirm_monitor_synthesis_activation(db, account_id, expected, replacement)
+            if replacement is not None and replacement.sdk_loss_source(settings) is not None:
+                hold = await monitor_activation_bark_hold(db, account_id, expected)
+                if replacement.idle_split is not None or idle_successor:
+                    if (
+                        hold is not None
+                        or not replacement.sealed_history
+                        or not await db.scalar(
+                            select(bark_hold_exists(sealed_history=replacement.sealed_history))
+                        )
+                    ):
+                        raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+                elif (
+                    hold is None or hold.response_payload.get("seal") != replacement.sealed_history
+                ):
+                    raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+            if binding is not None:
+                if (
+                    replacement is None
+                    or verify_witnessed_readback is None
+                    or binding != (replacement.digest, operation_id)
+                    or expected.operation_id != str(operation_id)
+                    or expected.worker != worker
+                ):
+                    raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+                # Read back the exact source and successor, independent of the
+                # publishing transaction. A match cannot authorize research.
+                await asyncio.to_thread(verify_witnessed_readback)
+                await asyncio.to_thread(verify_activation)
+                await require_fresh_publication(
+                    db, worker=worker, seen=first_seen_at, committed=True
+                )
         if commit == "unknown":
             commit = "verified_by_readback"
             _report_first_pulse(trace, commit, None)
@@ -344,8 +491,11 @@ async def run_monitor_only(
                         worker_id=worker_id,
                         account_id=account_id,
                         started_at=started_at,
-                        seen_at=clock(),
+                        # Only this recurring monitor pulse uses the same database
+                        # clock as its admission, freshness and completion checks.
+                        seen_at=None,
                         expected_hold=expected,
+                        verify_held_activation=verify_activation,
                     )
                 phase, phase_started = "monitor_schedule", monotonic_ns()
                 monitor.kick(clock())

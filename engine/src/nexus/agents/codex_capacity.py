@@ -6,12 +6,18 @@ from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
-from sqlalchemy import func, select
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.agents.astra_sdk_profile import (
+    SDK_ASTRA_MAX_WIRE,
+    SDK_ASTRA_MODEL,
+    SDK_ASTRA_TOTAL_INPUT,
+    sdk_model_options,
+)
 from nexus.agents.codex_sdk import (
     BASE_INSTRUCTIONS,
     DEVELOPER_INSTRUCTIONS,
@@ -56,9 +62,12 @@ from nexus.monitoring.contracts import (
     PriceMonitoringReview,
     PriceReviewCondition,
 )
-from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
+from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.persistence.models.runtime import Job
 from nexus.strategy.intents import ResearchClaim
+
+if TYPE_CHECKING:
+    from nexus.agents.astra_sdk_capacity import AstraCapacity
 
 
 def capacity_config() -> dict[str, str | int | bool]:
@@ -135,45 +144,17 @@ def isolated_capacity_model_matches(model: AgentModelConfigRecord) -> bool:
 async def capacity_job_qualified(session: AsyncSession, job: Job, *, claimed: bool = False) -> bool:
     """Exact isolated first-claim authority; pool binding is still required by analyze."""
     from nexus.agents.codex_candidate import _candidate_job_hash, require_candidate_database
-    from nexus.jobs.models import JobType, QueueName, RetryPolicy
+    from nexus.agents.research_job_identity import read_prepared_research_job
 
     await require_candidate_database(session)
-    if (
-        type(claimed) is not bool
-        or job.job_type != JobType.AGENT_PAPER_RESEARCH.value
-        or job.queue != QueueName.GENERAL.value
-        or job.schema_version != "agent_research_job_v1"
-        or job.retry_policy != RetryPolicy.AUTOMATIC_SAFE.value
-        or job.max_attempts != 1
-        or job.status != ("running" if claimed else "queued")
-        or job.attempt_count != (1 if claimed else 0)
-        or job.manual_retry_count != 0
-        or set(job.payload) != {"run_id"}
-        or type(job.payload.get("run_id")) is not str
-    ):
+    prepared = await read_prepared_research_job(session, job, claimed=claimed)
+    if prepared is None:
         return False
-    try:
-        run_id = UUID(cast(str, job.payload["run_id"]))
-    except ValueError:
-        return False
-    run = await session.get(
-        AgentResearchRunRecord, run_id, with_for_update=True, populate_existing=True
-    )
-    if run is None or run.status != "prepared" or run.retry_count != 0:
-        return False
-    model = await session.get(AgentModelConfigRecord, run.model_config_id, populate_existing=True)
-    now = await session.scalar(select(func.clock_timestamp()))
+    run, model, now = prepared
     return (
-        model is not None
-        and isinstance(now, datetime)
-        and isolated_capacity_model_matches(model)
+        isolated_capacity_model_matches(model)
         and model.created_at <= now
         and model.pricing_available_at <= now < model.pricing_expires_at
-        and run.model_hash == model.config_hash
-        and run.pricing_version == model.version
-        and job.scope_kind == "instrument"
-        and job.scope_id == str(run.instrument_id)
-        and job.effective_at == run.decision_time
         and job.input_hash == _candidate_job_hash(run)
     )
 
@@ -490,6 +471,19 @@ def candidate_capacity_envelope(
     evidence_refs: tuple[EvidenceRef, ...],
     inputs: dict[str, object],
 ) -> dict[str, object]:
+    envelope, _ = compile_capacity_envelope(
+        committee, request=request, evidence_refs=evidence_refs, inputs=inputs
+    )
+    return envelope
+
+
+def compile_capacity_envelope(
+    committee: StagedCodexCommittee,
+    *,
+    request: ResearchRequest,
+    evidence_refs: tuple[EvidenceRef, ...],
+    inputs: dict[str, object],
+) -> tuple[dict[str, object], list[tuple[dict[str, object], type[BaseModel]]]]:
     """Bound wire shapes for these frozen inputs, not model success or SDK usage.
 
     Valid Unicode characters need at most six UTF-8 JSON bytes. Fixed role/ID
@@ -523,6 +517,7 @@ def candidate_capacity_envelope(
     ):
         raise ValueError("WORKLOAD_RUN_AUTHORITY_INVALID")
     stages = []
+    samples = []
     widest_text = (
         "𠀀"
         if committee._prompts["portfolio"].version == INDEPENDENT_MONITOR_COMPACT_PROMPT_VERSION
@@ -578,11 +573,14 @@ def candidate_capacity_envelope(
         check_stage_schema(output_model.model_json_schema())
         if not claims_seen:
             raise ValueError("WORKLOAD_RUN_AUTHORITY_INVALID")
-        wire_upper = len(codex_request_wire(payload).encode())
+        sdk_options = sdk_model_options(committee._sdk_model)
+        samples.append((payload, output_model))
+        wire = codex_request_wire(payload, **sdk_options)
+        wire_upper = len(wire.encode())
         sample = {
-            "wire_bytes": len(codex_request_wire(payload).encode()),
+            "wire_bytes": len(wire.encode()),
             "input_allowance_units": codex_input_allowance(
-                codex_request_wire(payload), codex_output_schema(output_model)
+                wire, codex_output_schema(output_model), **sdk_options
             ),
         }
         if wire_upper < cast(int, sample["wire_bytes"]):
@@ -638,7 +636,7 @@ def candidate_capacity_envelope(
         "aggregate_sdk_input_completion_proven": False,
         "wire_upper_bytes": max(cast(int, row["wire_upper_bytes"]) for row in stages),
         "stages": stages,
-    }
+    }, samples
 
 
 @dataclass(frozen=True, slots=True)
@@ -646,6 +644,54 @@ class CapacityPoolMember:
     committee: StagedCodexCommittee
     request: ResearchRequest
     evidence_refs: tuple[EvidenceRef, ...]
+
+
+def _qualify_astra_input(
+    committee: StagedCodexCommittee,
+    *,
+    request: ResearchRequest,
+    evidence_refs: tuple[EvidenceRef, ...],
+    inputs: dict[str, object],
+) -> tuple[dict[str, object], "AstraCapacity"]:
+    from nexus.agents.astra_sdk_capacity import astra_capacity_envelope
+
+    if (
+        committee._sdk_model != SDK_ASTRA_MODEL
+        or committee._platform_allocation is not None
+        or committee._diagnostic_profile is not None
+        or committee._max_wire_bytes != SDK_ASTRA_MAX_WIRE
+        or committee._aggregate_input_tokens != SDK_ASTRA_TOTAL_INPUT
+    ):
+        raise ValueError("CODEX_CAPACITY_POOL_BINDING_INVALID")
+    capacity = astra_capacity_envelope(
+        committee, request=request, evidence_refs=evidence_refs, inputs=inputs
+    )
+    payload, model = committee.build_stage_request(
+        stage="research",
+        request=request,
+        evidence_refs=evidence_refs,
+        frozen_inputs=inputs,
+        previous=[],
+    )
+    wire = codex_request_wire(payload, sdk_model=SDK_ASTRA_MODEL)
+    allowance = codex_input_allowance(
+        wire, codex_output_schema(model, sdk_model=SDK_ASTRA_MODEL), sdk_model=SDK_ASTRA_MODEL
+    )
+    capacity.validate_stage(
+        "research", wire=wire, input_units=allowance, prior_input_tokens=0, prior_output_tokens=0
+    )
+    if capacity.research_request_hash != codex_request_hash(
+        payload, model, sdk_model=SDK_ASTRA_MODEL
+    ):
+        raise ValueError("CODEX_CAPACITY_POOL_BINDING_INVALID")
+    return {
+        "instrument_id": str(request.instrument_id),
+        "snapshot_id": str(request.data_snapshot_id),
+        "request_hash": capacity.research_request_hash,
+        "allocation_hash": capacity.allocation_hash,
+        "wire_upper_bytes": max(capacity.stage_wire_upper_bytes),
+        "research_allowance_units": allowance,
+    }, capacity
 
 
 def qualify_capacity_input(
@@ -656,6 +702,10 @@ def qualify_capacity_input(
     inputs: dict[str, object],
 ) -> dict[str, object]:
     """Check one frozen input with the runner's gates; grant no pool/send authority."""
+    if committee._sdk_model == SDK_ASTRA_MODEL:
+        return _qualify_astra_input(
+            committee, request=request, evidence_refs=evidence_refs, inputs=inputs
+        )[0]
     envelope = candidate_capacity_envelope(
         committee, request=request, evidence_refs=evidence_refs, inputs=inputs
     )
@@ -668,7 +718,10 @@ def qualify_capacity_input(
         frozen_inputs=inputs,
         previous=[],
     )
-    allowance = codex_input_allowance(codex_request_wire(payload), codex_output_schema(model))
+    sdk_options = sdk_model_options(committee._sdk_model)
+    allowance = codex_input_allowance(
+        codex_request_wire(payload, **sdk_options), codex_output_schema(model), **sdk_options
+    )
     if allowance > MAX_INPUT_TOKENS or allowance > committee._aggregate_input_tokens:
         raise ValueError("CODEX_CAPACITY_POOL_INPUT_EXCEEDED")
     return {
@@ -705,23 +758,35 @@ async def preflight_capacity_pool(
         )
     ):
         raise ValueError("CODEX_CAPACITY_POOL_BINDING_INVALID")
-    profiles = {member.committee._stage_budget_version for member in members}
+    profiles = {(m.committee._stage_budget_version, m.committee._sdk_model) for m in members}
     if len(profiles) != 1:
         raise ValueError("CODEX_CAPACITY_POOL_BINDING_INVALID")
-    profile = next(iter(profiles))
+    profile, sdk_model = next(iter(profiles))
+    astra = sdk_model == SDK_ASTRA_MODEL
+    expected_wire = SDK_ASTRA_MAX_WIRE if astra else FULL_INPUT_CAPACITY_MAX_WIRE_BYTES
+    expected_input = SDK_ASTRA_TOTAL_INPUT if astra else 96000
     pending = []
     rows = []
     for member in members:
         committee, request, refs = member.committee, member.request, member.evidence_refs
         inputs = await committee._inputs(request)
-        row = qualify_capacity_input(committee, request=request, evidence_refs=refs, inputs=inputs)
+        if astra:
+            row, capacity = _qualify_astra_input(
+                committee, request=request, evidence_refs=refs, inputs=inputs
+            )
+        else:
+            capacity = None
+            row = qualify_capacity_input(
+                committee, request=request, evidence_refs=refs, inputs=inputs
+            )
         request_hash = cast(str, row["request_hash"])
-        pending.append((member, request_hash))
+        pending.append((member, request_hash, capacity))
         rows.append(row)
     manifest = hashlib.sha256(
         json.dumps(
             {
                 "profile": profile,
+                **sdk_model_options(sdk_model),
                 "members": rows,
             },
             sort_keys=True,
@@ -734,20 +799,26 @@ async def preflight_capacity_pool(
         member.committee._capacity_pool_manifest is not None
         or member.committee._attempted
         or member.committee._stage_budget_version != profile
-        or member.committee._max_wire_bytes != FULL_INPUT_CAPACITY_MAX_WIRE_BYTES
-        or member.committee._aggregate_input_tokens != 96000
+        or member.committee._sdk_model != sdk_model
+        or member.committee._max_wire_bytes != expected_wire
+        or member.committee._aggregate_input_tokens != expected_input
+        or (astra and member.committee._platform_allocation is not None)
         or member.committee._inline_citations is not True
         or member.committee._paper_stage_scope is not True
         or member.committee._stage_time_budget is not True
         or member.committee.structured_synthesis is not True
-        for member, _ in pending
+        for member, _, _ in pending
     ):
         raise ValueError("CODEX_CAPACITY_POOL_BINDING_INVALID")
-    for member, request_hash in pending:
+    for member, request_hash, capacity in pending:
         member.committee._capacity_pool_manifest = manifest
         member.committee._capacity_pool_request = member.request
         member.committee._capacity_pool_evidence = member.evidence_refs
         member.committee._capacity_research_hash = request_hash
+        member.committee._capacity_sdk_model = sdk_model
+        if capacity is not None:
+            member.committee._astra_capacity = capacity
+            member.committee._astra_allocation_hash = capacity.allocation_hash
     return {
         "candidate_count": len(members),
         "manifest_hash": manifest,

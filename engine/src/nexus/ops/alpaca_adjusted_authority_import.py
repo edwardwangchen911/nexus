@@ -66,6 +66,7 @@ async def import_adjusted_authority(
     *,
     instrument_id: UUID,
     collection_dir: Path,
+    expected_manifest_hash: str | None = None,
     purpose: AuthorityPurpose = "diagnostic",
     store: S3ProviderEvidenceStore | None = None,
 ) -> dict[str, object]:
@@ -87,6 +88,11 @@ async def import_adjusted_authority(
     ):
         raise ValueError("ADJUSTED_AUTHORITY_LOCAL_STORAGE_REQUIRED")
     archive = load_price_collection(collection_dir, instrument_id=instrument_id)
+    if (
+        expected_manifest_hash is not None
+        and archive.manifest_content_hash != expected_manifest_hash
+    ):
+        raise ValueError("ALPACA_PRICES_ARCHIVE_INVALID")
     if archive.request.adjustment != "all" or archive.request.interval != "1Day":
         raise ValueError("ADJUSTED_AUTHORITY_ALL_DAILY_REQUIRED")
     transport = _ArchivedTransport(archive)
@@ -97,6 +103,10 @@ async def import_adjusted_authority(
         now=lambda: archive.received_at,
     )
     page = await provider.fetch_bars(archive.request)
+    if purpose == "agent-paper-decision" and (
+        len(page.items) != 1 or page.items[0].session != archive.identity_asof
+    ):
+        raise ValueError("ADJUSTED_AUTHORITY_REQUEST_MISMATCH")
     if not page.items:
         raise ValueError("ADJUSTED_AUTHORITY_EMPTY")
     object_store = store or S3ProviderEvidenceStore(settings, disable_environment_proxies=True)

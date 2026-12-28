@@ -1,3 +1,4 @@
+import { astraPause } from "./astra-research-pause";
 import type { components } from "./generated/schema";
 import { researchExecutionFailureExplanation } from "./paper-research-status";
 
@@ -117,6 +118,10 @@ export function executionPresentation(cycle: Cycle, orders: Order[]): Actionable
 
 export function loopPresentation(loop: Loop, session: Session): ProductPresentation<LoopKey> {
   const sessionLabel = sessionStatusLabel(session.status);
+  const pause = astraPause(loop);
+  if (pause) {
+    return presentation("degraded", "宿主心跳在线，研究暂停", pause.reason, "warning", loop.reason_code);
+  }
   if (loop.status === "degraded") {
     if (loop.reason_code === "RESEARCH_SETTLEMENT_HOLD") {
       return presentation("degraded", "只读 SEC 监控", "宿主在线，按有效时段检查 SEC。付费研究暂停。新公告能否推送取决于单独的通知许可。", "warning", loop.reason_code);

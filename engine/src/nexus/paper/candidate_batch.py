@@ -16,14 +16,16 @@ from nexus.agents.persistence import select_authoritative_snapshot
 from nexus.agents.portfolio_synthesis_prompts import select_ordinary_synthesis_prompt
 from nexus.domain.ids import new_uuid7
 from nexus.market.scope import US_EQUITY_EXCHANGES
-from nexus.paper.agent_cycle_authority import select_agent_paper_service_calendar_authority
+from nexus.paper.agent_cycle_authority import (
+    last_completed_session,
+    select_agent_paper_service_calendar_authority,
+    select_prior_daily_authority,
+)
 from nexus.paper.agent_cycle_models import PAPER_MACRO_SERIES
 from nexus.paper.portfolio_policy import PORTFOLIO_ALLOCATION_V1
 from nexus.paper.universe_scope import is_formal_agent_paper_universe
 from nexus.persistence.idempotency import IdempotencyClaimError, claim_idempotency
 from nexus.persistence.models.agents import AgentDataSnapshotEvidenceRecord
-from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
-from nexus.persistence.models.data import PriceBarRecord, PriceBarSetAuthority, PriceSeriesManifest
 from nexus.persistence.models.market import (
     Instrument,
     InstrumentAlias,
@@ -32,7 +34,6 @@ from nexus.persistence.models.market import (
     UniverseSnapshot,
 )
 from nexus.persistence.models.paper import (
-    PAPER_DECISION_SOURCE_POLICY_ID,
     AgentPaperCandidateBatchRecord,
     AgentPaperCycleEventRecord,
     AgentPaperCycleRecord,
@@ -42,6 +43,7 @@ from nexus.persistence.models.portfolio import Account
 from nexus.persistence.models.runtime import IdempotencyRecord
 from nexus.research.current_identity_storage import inspect_identity_binding_snapshot
 from nexus.research.current_price_trends import SOURCE as CURRENT_TRENDS_SOURCE
+from nexus.research.current_price_trends import trends_ready
 from nexus.research.current_price_trends_storage import read_current_price_trends
 from nexus.research.fred_storage import (
     FredResearchObservation,
@@ -49,6 +51,7 @@ from nexus.research.fred_storage import (
     read_fred_observations,
 )
 
+MAX_FORMAL_CANDIDATES = 5
 _ROUTE = "agent-paper-candidate-batch-v1"
 _SCHEMA = "agent_paper_candidate_batch_v1"
 _SOURCE = "explicit_research_scope"
@@ -84,7 +87,7 @@ class CandidateBatchInput(BaseModel):
             raise ValueError("CANDIDATE_BATCH_INVALID")
         instrument_ids = tuple(value)
         if (
-            not 1 <= len(instrument_ids) <= 5
+            not instrument_ids
             or any(not isinstance(item, UUID) for item in instrument_ids)
             or len(set(instrument_ids)) != len(instrument_ids)
         ):
@@ -269,6 +272,7 @@ async def validate_agent_paper_candidate_batch(
     account_id: UUID,
     as_of: datetime,
     universe_snapshot_id: UUID | None = None,
+    independent_research: bool = False,
 ) -> tuple[CandidateBatchResult, tuple[CandidateInstrumentIdentity, ...]]:
     """Revalidate the complete explicit scope before a new cycle can collect evidence."""
     if batch_id is None:
@@ -279,6 +283,7 @@ async def validate_agent_paper_candidate_batch(
     underlying = None if account is None else await session.get(Account, account.account_id)
     if (
         batch is None
+        or (not independent_research and len(batch.instrument_ids) > MAX_FORMAL_CANDIDATES)
         or batch.account_id != account_id
         or batch.created_at > as_of
         or (universe_snapshot_id is not None and batch.universe_snapshot_id != universe_snapshot_id)
@@ -314,16 +319,7 @@ async def inspect_agent_paper_candidate_static_readiness(
         session, batch_id=batch_id, account_id=account_id, as_of=as_of
     )
     calendar = await select_agent_paper_service_calendar_authority(session, now=as_of)
-    prior_session = await session.scalar(
-        select(ExchangeCalendarSessionRecord.session)
-        .where(
-            ExchangeCalendarSessionRecord.calendar_authority_id == calendar.calendar_authority_id,
-            ExchangeCalendarSessionRecord.session < calendar.session,
-            ExchangeCalendarSessionRecord.created_at <= as_of,
-        )
-        .order_by(ExchangeCalendarSessionRecord.session.desc())
-        .limit(1)
-    )
+    prior_session = await last_completed_session(session, as_of=as_of, calendar=calendar)
     if prior_session is None:
         raise ValueError("AGENT_PAPER_CALENDAR_PRIOR_SESSION_MISSING")
     synthesis_prompt_ready = await has_active_portfolio_synthesis_prompt(session, as_of=as_of)
@@ -504,32 +500,8 @@ async def inspect_agent_paper_candidate_static_readiness(
         )
         if not sector_ready:
             missing.append("REVIEWED_SECTOR_MISSING")
-        daily_authority = await session.scalar(
-            select(PriceBarSetAuthority.id)
-            .join(
-                PriceSeriesManifest,
-                PriceSeriesManifest.id == PriceBarSetAuthority.price_series_manifest_id,
-            )
-            .join(
-                PriceBarRecord,
-                PriceBarRecord.price_series_manifest_id == PriceSeriesManifest.id,
-            )
-            .where(
-                PriceBarSetAuthority.source_policy_id == PAPER_DECISION_SOURCE_POLICY_ID,
-                PriceBarSetAuthority.available_at <= as_of,
-                PriceBarSetAuthority.created_at <= as_of,
-                PriceBarRecord.instrument_id == identity.instrument_id,
-                PriceBarRecord.session == prior_session,
-                PriceBarRecord.available_at <= as_of,
-                PriceBarRecord.created_at <= as_of,
-                PriceSeriesManifest.created_at <= as_of,
-                PriceSeriesManifest.source == "alpaca",
-                PriceSeriesManifest.feed == "sip",
-                PriceSeriesManifest.delivery_mode == "delayed",
-                PriceSeriesManifest.adjustment == "all",
-                PriceSeriesManifest.interval == "1Day",
-            )
-            .limit(1)
+        daily_authority = await select_prior_daily_authority(
+            session, instrument_id=identity.instrument_id, prior_session=prior_session, as_of=as_of
         )
         if daily_authority is None:
             missing.append("PRIOR_DAILY_AUTHORITY_MISSING")
@@ -537,14 +509,7 @@ async def inspect_agent_paper_candidate_static_readiness(
         trends = await read_current_price_trends(
             session, instrument_id=identity.instrument_id, as_of=as_of
         )
-        trend_ready = len(trends) == 1 and all(
-            trend.last_observed_on == prior_session
-            and all(
-                trend.features[name] is not None
-                for name in ("sma_20", "sma_200", "rsi_14", "volatility_20")
-            )
-            for trend in trends.values()
-        )
+        trend_ready = trends_ready(trends, prior_session)
         trend_bound = False
         if trend_ready and snapshot is not None:
             trend_ref_id = next(iter(trends))
@@ -721,7 +686,7 @@ async def create_agent_paper_candidate_batch(
     idempotency_key: str,
     created_at: datetime,
 ) -> CandidateBatchResult:
-    """Create or exactly replay one explicit, bounded candidate batch."""
+    """Create or exactly replay one explicit, universe-validated candidate batch."""
     created_at = _require_utc(created_at)
     canonical = CandidateBatchInput(instrument_ids=instrument_ids).instrument_ids
     if not 1 <= len(idempotency_key) <= 255:

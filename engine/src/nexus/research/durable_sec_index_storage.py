@@ -31,6 +31,7 @@ from nexus.research.sec_index_storage import (
     IndexArchiveBinding,
     _archive,
     _original,
+    _prefetch_index_originals,
     _receipt,
 )
 
@@ -174,8 +175,9 @@ async def persist_durable_index_archive(
 def _capture_syntax(session: AsyncSession, row: DataSnapshot) -> DurableIndexCapture:
     """Reuse only a frozen parse of the exact canonical JSON in this reader."""
     from nexus.agents.paper_context import current_daily_sec_parses
+    from nexus.paper.recovery_history_inputs import recovery_syntax
 
-    scope = current_daily_sec_parses(session)
+    scope = current_daily_sec_parses(session) or recovery_syntax(session)
     body = None
     if scope is not None and type(row.payload) is dict:
         try:
@@ -254,6 +256,9 @@ async def read_durable_index_capture(
     baseline_observed_too_late = False
     artifact_values = await read_archive_registrations(
         session, ((binding.artifact_id, binding.sha256) for binding in capture.originals)
+    )
+    await _prefetch_index_originals(
+        session, store, capture.originals, artifact_values, row.available_at
     )
     for binding in capture.originals:
         artifact: DataArtifact | ArtifactRegistration | None

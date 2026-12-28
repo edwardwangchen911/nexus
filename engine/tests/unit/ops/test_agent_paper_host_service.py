@@ -1022,3 +1022,344 @@ def test_late_stop_requires_the_same_clean_exit_twice(late_stop, case):
     assert service.main(service.command) != 0
     assert service.actions == [] and not service.time.sleep.called
     assert recovery.path(root).read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "blocked",
+        "missing",
+        "failed",
+        "malformed",
+        "duplicate",
+        "stale",
+        "project",
+        "config",
+        "pending",
+        "late_config",
+        "transition",
+        "other_binding",
+        "non_monitor",
+        "changed",
+        "owner",
+        "activation",
+        "unmanaged",
+        "cooldown",
+        "ok",
+    ],
+)
+def test_research_switch_checks_processes_before_disabling_recovery(
+    stop_controller, tmp_path, scenario
+):
+    import hashlib
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    service = stop_controller
+    path = tmp_path / "fixture"
+    path.write_text("synthetic")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    active = dict(id="a", runtime_mode="monitor_only", revision="r", generation="g", boot="b", at=1)
+    if scenario == "non_monitor":
+        active["runtime_mode"] = "research_only"
+    owner = dict(pid=100, started="first")
+    state = dict(
+        desired="enabled",
+        active_attempt=active,
+        attempts=[active],
+        instance=owner,
+        config_hash="0" * 64 if scenario == "other_binding" else digest,
+        research_profile_transition={} if scenario == "transition" else None,
+        revision="r",
+        generation="g",
+        boot="b",
+        checked_at=1,
+        schema="test",
+        next_start_at=200 if scenario == "cooldown" else 0,
+        attempt={} if scenario == "pending" else None,
+    )
+    receipt = dict(pid=100, process_started="first", phase="activated", reason="READY")
+    heartbeat = dict(
+        dispatch_ready=False,
+        dispatch_reason="RESEARCH_SETTLEMENT_HOLD",
+        intake_hold_current=True,
+        intake_hold_attempt_id="a",
+        migration_head="test",
+    )
+    recovery = SimpleNamespace(
+        PROCESS_CODES=service._recovery_module().PROCESS_CODES,
+        read=lambda root: state,
+        bound=Mock(),
+        boot_id=lambda: "b",
+        healthy=lambda *a: heartbeat,
+        activation_receipt=Mock(return_value=(receipt, "stamp")),
+        identity=Mock(return_value=owner),
+        disable=Mock(),
+    )
+    if scenario == "late_config":
+
+        def late_check(*args):
+            if recovery.identity.call_count:
+                path.write_text("changed while checking")
+            return heartbeat
+
+        recovery.healthy = late_check
+    if scenario == "owner":
+        recovery.identity.side_effect = ValueError("owner mismatch")
+    if scenario == "activation":
+        recovery.activation_receipt.side_effect = [(receipt, "stamp"), (receipt, "replaced")]
+    service._has_recovery = lambda root: scenario != "unmanaged"
+    service._recovery_module = lambda: recovery
+    service.time.time = lambda: 100
+    service._runtime_executable = lambda: "python"
+    service._engine_environment = lambda root: {}
+
+    def probe(args, **kwargs):
+        assert service.held and "--service-research-process-check" in args
+        recovery.disable.assert_not_called()
+        response = dict(
+            status="processes_checked",
+            execution_locked=True,
+            external_requests=0,
+            checked_config_hash=digest,
+        )
+        if scenario == "stale":
+            response["checked_config_hash"] = "0" * 64
+        if scenario == "config":
+            path.write_text("changed")
+        if scenario == "changed":
+            recovery.identity.return_value = {**owner, "started": "reused"}
+        if scenario == "blocked":
+            response.update(
+                status="blocked",
+                diagnostic_code="HOST_IDENTITY_UNCONFIRMED",
+                debug="private-sentinel",
+            )
+        raw = json.dumps(response)
+        if scenario == "duplicate":
+            raw = '{"status":"blocked",' + raw[1:]
+        if scenario in ("missing", "malformed"):
+            raw = "" if scenario == "missing" else "private-sentinel"
+        return SimpleNamespace(stdout=raw, returncode=int(scenario in ("blocked", "failed")))
+
+    service.subprocess = SimpleNamespace(run=probe, SubprocessError=subprocess.SubprocessError)
+    service._stop = Mock(return_value=0)
+    args = _stop_args(tmp_path)
+    if scenario == "project":
+        args[-1] = "another-project"
+    result = service.main([*args, "--for-research"])
+    assert "private-sentinel" not in str(service._emit.mock_calls)
+    assert not service.held and state["desired"] == "enabled" and state["attempts"] == [active]
+    if scenario == "ok":
+        assert result == 0 and recovery.identity.call_count == 2
+        service._stop.assert_called_once()
+    else:
+        assert result == 1
+        recovery.disable.assert_not_called()
+        service._stop.assert_not_called()
+        if scenario == "blocked":
+            assert service._emit.call_args.args[0]["diagnostic_code"] == "HOST_IDENTITY_UNCONFIRMED"
+
+
+@pytest.mark.parametrize(
+    "action,extra",
+    [
+        ("start", []),
+        ("stop", ["--acknowledge-unconfirmed"]),
+        ("stop", ["--finish-stop-attempt-id", "never"]),
+    ],
+)
+def test_research_switch_cannot_be_combined_with_other_actions(tmp_path, action, extra):
+    root, env = _service_root(tmp_path)
+    job = _register(root)
+    result = _invoke(root, env, action, "--for-research", *extra)
+    assert result.returncode != 0
+    assert not _calls(root)
+    assert json.loads((root.parent / "state").read_text()) == job
+
+
+def test_research_switch_timeout_does_not_enter_stop(stop_controller, tmp_path, monkeypatch):
+    service = stop_controller
+    (tmp_path / "fixture").write_text("synthetic")
+    service._runtime_executable = lambda: "python"
+    service._engine_environment = lambda root: {}
+
+    def timeout(args, **kwargs):
+        assert service.held and "--service-research-process-check" in args
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"], output=b"sensitive-sentinel")
+
+    service._research_stop_source = lambda *args: ()
+    service.subprocess = subprocess
+    monkeypatch.setattr(subprocess, "run", timeout)
+    service._stop = lambda *a, **kw: pytest.fail("unexpected stop")
+    assert service.main([*_stop_args(tmp_path), "--for-research"]) == 1
+    service._emit.assert_called_once_with(
+        {"error_code": "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"}
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "research",
+        "monitor",
+        "supervisor",
+        "slow_heartbeat",
+        "failed",
+        "replaced",
+        "disabled",
+        "exited",
+        "wrong_owner",
+        "wrong_attempt",
+        "paused",
+        "timeout",
+        "late_exit",
+        "late_health",
+        "delayed_commit",
+        "stale_forever",
+    ],
+)
+def test_start_waits_for_the_same_activation_without_relaunch(stop_controller, tmp_path, case):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    svc = stop_controller
+    manager = svc._recovery_module()
+    svc._recovery_module = lambda: manager
+    svc._has_recovery = lambda _: True
+    svc.subprocess = subprocess
+    monitor = case == "monitor"
+    attempt = dict(
+        id="new",
+        generation="gen",
+        boot="boot",
+        runtime_mode="monitor_only" if monitor else "research_only",
+    )
+    owner = dict(pid=104, started="new")
+    state = dict(
+        desired="enabled",
+        generation="gen",
+        boot="boot",
+        attempt=attempt,
+        checked_at=0,
+        schema="head",
+        instance={"pid": 100},
+        attempts=[attempt],
+    )
+    now = 0
+    checks = 0
+
+    def sleep(_):
+        nonlocal now
+        assert not svc.held
+        now += 5
+        if now == 10:
+            if case == "replaced":
+                state["attempt"] = dict(attempt, id="other")
+            if case == "disabled":
+                state["desired"] = "disabled"
+            if case == "supervisor":
+                state.update(attempt=None, active_attempt=attempt, instance=owner)
+
+    def receipt(*args):
+        if now == 0:
+            return None
+        if now < (45 if case == "delayed_commit" else 10) or case == "timeout":
+            assert not svc.held
+            return {"phase": "checking"}
+        if case == "failed" or (case == "late_exit" and checks):
+            return {"phase": "exited"}
+        return dict(
+            phase="activated",
+            reason="READY",
+            pid=105 if case == "wrong_owner" else 104,
+            process_started="new",
+        )
+
+    def health(*args, deadline):
+        nonlocal checks, now
+        assert svc.held and 10 <= now < deadline
+        if case == "late_health":
+            now = deadline
+        checks += 1
+        if case == "stale_forever" or (case == "delayed_commit" and now < 70):
+            return None, "HEARTBEAT_STALE"
+        if case == "slow_heartbeat" and checks == 1:
+            return None, "HEARTBEAT_MISSING"
+        if monitor:
+            return dict(
+                dispatch_ready=False,
+                dispatch_reason="RESEARCH_SETTLEMENT_HOLD",
+                intake_hold_attempt_id="new",
+                migration_head="head",
+            ), None
+        return dict(
+            dispatch_ready=case != "paused",
+            notifications_allowed=False,
+            migration_head="head",
+            research_only_attempt_id="different" if case == "wrong_attempt" else "new",
+        ), None
+
+    svc.time = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    manager.time = SimpleNamespace(time=lambda: 100, monotonic_ns=lambda: 0, monotonic=lambda: now)
+    svc._launchctl_inspection = lambda *_: (
+        "inactive" if now >= 10 and case == "exited" else "running",
+        None,
+    )
+    manager.enable = Mock()
+    manager.bound = lambda *_: None
+    manager.read = lambda _: deepcopy(state)
+    manager.write = lambda _, s: state.update(deepcopy(s))
+    manager.activation_receipt = receipt
+    manager.identity = lambda *_: owner
+    manager.boot_id = lambda: "boot"
+    manager.inspect_health = health
+    manager.engine_check = lambda *_: pytest.fail("unexpected re-admission")
+    args = ["start", *_stop_args(tmp_path)[1:]]
+    if not monitor:
+        args.append("--resume-research-only")
+    ok = case in {"research", "monitor", "supervisor", "slow_heartbeat", "delayed_commit"}
+    assert svc.main(args) == int(not ok)
+    assert manager.enable.call_count == 1 and state["attempts"] == [attempt]
+    if case in {"timeout", "delayed_commit", "stale_forever"}:
+        assert now == {"timeout": 50, "delayed_commit": 70, "stale_forever": 55}[case]
+    if ok:
+        assert state["active_attempt"] == attempt and not state["attempt"]
+        assert svc._emit.call_args.args[0]["status"] == "started"
+    else:
+        assert state["attempt"] and not state.get("active_attempt")
+        assert svc._emit.call_args.args[0]["error_code"] == "AGENT_PAPER_RECOVERY_START_UNCONFIRMED"
+
+
+def test_start_diagnostics_preserve_only_fixed_process_or_lock_details(stop_controller):
+    manager = stop_controller._recovery_module()
+    report = dict(
+        blocking_codes=["AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED", "private"],
+        failed_stage="research_processes",
+        stage_elapsed_ms=19,
+        diagnostic_stage="research_processes",
+        diagnostic_code="HOST_MAPPING_UNCONFIRMED",
+        diagnostic_issue="timeout",
+        diagnostic_command="lsof",
+        diagnostic_hop="private",
+        pid=900,
+        path="private",
+    )
+    diagnostic = manager.StartDependencyBlocked("engine_readiness", report).diagnostic
+    assert diagnostic["diagnostic_code"] == "HOST_MAPPING_UNCONFIRMED"
+    assert (
+        diagnostic["diagnostic_issue"] == "timeout" and diagnostic["diagnostic_command"] == "lsof"
+    )
+    assert (
+        diagnostic["stage_elapsed_ms"] == 19 and diagnostic["failed_stage"] == "research_processes"
+    )
+    assert "private" not in str(diagnostic) and "pid" not in diagnostic
+    lock = dict(
+        failed_stage="account_occupancy",
+        safe_code="RECOVERY_DB_LOCK_UNAVAILABLE",
+        stage_elapsed_ms=501,
+    )
+    assert manager.StartDependencyBlocked("engine_readiness", lock).diagnostic == dict(
+        lock, check="engine_readiness"
+    )

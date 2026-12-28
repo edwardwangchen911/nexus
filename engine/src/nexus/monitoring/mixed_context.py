@@ -7,7 +7,7 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.paper_context import AgentPaperPortfolioContext
@@ -82,6 +82,14 @@ def content(context: MixedMonitorContext) -> bytes:
 async def read_mixed_context(
     session: AsyncSession, *, snapshot_id: UUID, instrument_id: UUID, as_of: datetime
 ) -> tuple[MixedMonitorContext, ResearchEvidenceRef] | None:
+    return await _read_mixed_context(
+        session, snapshot_id=snapshot_id, instrument_id=instrument_id, as_of=as_of, closed=False
+    )
+
+
+async def _read_mixed_context(
+    session: AsyncSession, *, snapshot_id: UUID, instrument_id: UUID, as_of: datetime, closed: bool
+) -> tuple[MixedMonitorContext, ResearchEvidenceRef] | None:
     from decimal import Decimal, localcontext
 
     from nexus.monitoring.observations import read_latest_price
@@ -107,9 +115,32 @@ async def read_mixed_context(
             json.dumps(snapshot.payload["monitor_context"])
         )
         material_row = await session.get(DataSnapshot, context.materials_snapshot_id)
-        material = await read_batch_inputs(
-            session, snapshot_id=context.materials_snapshot_id, as_of=as_of
-        )
+        material: BatchInputs | None
+        if closed:
+            # Check the frozen snapshots, batch, plans, triggers and job, not
+            # whether the original investment sources would qualify today.
+            material = context.materials
+            visible = await session.scalar(
+                text("""
+                    SELECT greatest(created_at,sealed_at,checked_at) <= :prepared,
+                           public.nexus_monitor_validate_mixed_members(:snapshot)
+                    FROM public.research_monitor_batches WHERE id=:batch
+                """),
+                {
+                    "batch": context.batch_id,
+                    "snapshot": snapshot_id,
+                    "prepared": material.prepared_at,
+                },
+            )
+            if (
+                visible is not True
+                or hashlib.sha256(material.canonical()).hexdigest() != context.materials_hash
+            ):
+                return None
+        else:
+            material = await read_batch_inputs(
+                session, snapshot_id=context.materials_snapshot_id, as_of=as_of
+            )
         if (
             material_row is None
             or material_row.revision != context.materials_hash
@@ -124,6 +155,8 @@ async def read_mixed_context(
         if (
             context.instrument_id != instrument_id
             or context.decision_time != as_of
+            or context.disclosure_monitoring.instrument_id != instrument_id
+            or context.disclosure_monitoring.research_as_of != as_of
             or context.authority.account_id != context.account_id
             or context.authority.decision_time != as_of
             or context.candidate.instrument_id != instrument_id
@@ -150,44 +183,46 @@ async def read_mixed_context(
             MixedTriggerCheck.model_validate(item) for item in expected
         ):
             return None
-        if (
-            not await validate_candidate_manifest(
+        if not closed:
+            if (
+                not await validate_candidate_manifest(
+                    session,
+                    authority=context.authority,
+                    manifest=(context.candidate,),
+                    requested_instrument_ids=(instrument_id,),
+                    max_instruments=1,
+                )
+                or await read_latest_price(session, instrument_id=instrument_id, now=as_of)
+                != context.decision_quote
+            ):
+                return None
+            if not await validate_disclosure_baseline(session, context.disclosure_monitoring):
+                return None
+            projection = await load_paper_projection(
                 session,
-                authority=context.authority,
-                manifest=(context.candidate,),
-                requested_instrument_ids=(instrument_id,),
-                max_instruments=1,
+                account_id=context.account_id,
+                as_of=as_of,
+                derived_snapshots_known_at=as_of,
             )
-            or await read_latest_price(session, instrument_id=instrument_id, now=as_of)
-            != context.decision_quote
-        ):
-            return None
-        if (
-            context.disclosure_monitoring.instrument_id != instrument_id
-            or context.disclosure_monitoring.research_as_of != as_of
-            or not await validate_disclosure_baseline(session, context.disclosure_monitoring)
-        ):
-            return None
-        projection = await load_paper_projection(
-            session, account_id=context.account_id, as_of=as_of, derived_snapshots_known_at=as_of
-        )
-        position = next((p for p in projection.positions if p.instrument_id == instrument_id), None)
-        if projection.nav <= 0:
-            return None
-        with localcontext() as arithmetic:
-            arithmetic.prec = 38
-            weight = (
-                Decimal(0)
-                if position is None
-                else position.quantity * position.reference_close / projection.nav
+            position = next(
+                (p for p in projection.positions if p.instrument_id == instrument_id), None
             )
-            cash = (projection.available_cash + projection.reserved_cash) / projection.nav
-        if (
-            context.paper_portfolio.projection_hash != projection.projection_hash
-            or context.paper_portfolio.candidate_position_weight != str(weight)
-            or context.paper_portfolio.cash_weight != str(cash)
-        ):
-            return None
+            if projection.nav <= 0:
+                return None
+            with localcontext() as arithmetic:
+                arithmetic.prec = 38
+                weight = (
+                    Decimal(0)
+                    if position is None
+                    else position.quantity * position.reference_close / projection.nav
+                )
+                cash = (projection.available_cash + projection.reserved_cash) / projection.nav
+            if (
+                context.paper_portfolio.projection_hash != projection.projection_hash
+                or context.paper_portfolio.candidate_position_weight != str(weight)
+                or context.paper_portfolio.cash_weight != str(cash)
+            ):
+                return None
         output = await session.get(AgentResearchOutputRecord, context.parent_output_id)
         if output is None or output.content_hash != context.parent_output_hash:
             return None

@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.budget import BudgetExhausted
 from nexus.agents.persistence import _lock_budget_day, _shared_daily_budget_used
+from nexus.agents.platform_pricing import ASTRA_MODEL
 from nexus.audit.service import append_audit_event
 from nexus.domain.ids import new_uuid7
 from nexus.paper.native_budget import (
@@ -19,10 +20,15 @@ from nexus.paper.native_budget import (
     require_compatible_budget_day,
 )
 from nexus.paper.research_request import database_now
+from nexus.paper.sdk_astra_budget import (
+    closed_sdk_settlements,
+    record_subscription_scope,
+    subscription_proof,
+)
 from nexus.paper.single_sol_obligations import closed_settlements, original_slot
 from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.persistence.models.data import DataSnapshot
-from nexus.settings import EngineSettings
+from nexus.settings import AgentRuntimeMode, EngineSettings
 
 
 async def _schema_present(session: AsyncSession) -> bool:
@@ -45,6 +51,40 @@ async def scope(session: AsyncSession, day: date) -> RowMapping | None:
         )
         .mappings()
         .one_or_none()
+    )
+
+
+async def off_session_window(session: AsyncSession, now: datetime) -> RowMapping | None:
+    """Use the complete exchange calendar for the UTC budget day, even after close."""
+    return (
+        (
+            await session.execute(
+                text("SELECT * FROM public.off_session_sol_window(:checked)"), {"checked": now}
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+
+
+def off_session_scope_matches(
+    guard: RowMapping,
+    window: RowMapping,
+    *,
+    account_id: UUID | None,
+    batch_id: UUID | None,
+    model_id: UUID | None,
+    daily_limit: Decimal,
+    maximum: Decimal,
+) -> bool:
+    return (
+        guard["day_is_session"] is window["day_is_session"]
+        and guard["calendar_id"] == window["calendar_id"]
+        and guard["account_id"] == account_id
+        and guard["batch_id"] == batch_id
+        and guard["model_id"] == model_id
+        and guard["daily_limit"] == daily_limit
+        and guard["maximum"] == maximum
     )
 
 
@@ -115,7 +155,12 @@ async def _adopt_original_owners(session: AsyncSession, guard: RowMapping) -> No
 
 
 async def _ensure_scope(
-    session: AsyncSession, *, now: datetime, daily_limit_usd: Decimal, read_only: bool = False
+    session: AsyncSession,
+    *,
+    now: datetime,
+    daily_limit_usd: Decimal,
+    read_only: bool = False,
+    reserving: bool = False,
 ) -> RowMapping | None:
     policies = await _policies(session)
     guard = await scope(session, now.date())
@@ -152,19 +197,31 @@ async def _ensure_scope(
         account_id=settings.agent_paper_account_id,
         batch_id=settings.agent_paper_candidate_batch_id,
         as_of=fresh,
+        independent_research=settings.research_admission_mode == AgentRuntimeMode.RESPONSES,
     )
     model = await require_formal_stage_model_profile(
         session, model_config_id=settings.agent_paper_formal_model_config_id, now=fresh
     )
-    if (
-        not native_budget_matches(
-            settings,
-            model,
-            allow_unconfigured_sol=True,
-            read_only=read_only and await credentialless_read_only(session, settings),
-        )
-        or len(batch.instrument_ids) != 3
+    subscription = None
+    if model.model_id == ASTRA_MODEL and model.platform_profile is None:
+        subscription = subscription_proof(settings, model, now=fresh)
+        if guard is None and not reserving:
+            raise BudgetExhausted("ROUTINE_BUDGET_CURRENT_SCOPE_REQUIRED")
+    elif (
+        model.model_id == ASTRA_MODEL and settings.agent_runtime_mode is AgentRuntimeMode.CODEX_SDK
     ):
+        # Both channels use the same public model name and daily ceiling.
+        # A paid profile cannot be inferred from an explicit SDK request.
+        raise BudgetExhausted("ROUTINE_BUDGET_MODEL_CHANGED")
+    elif not native_budget_matches(
+        settings,
+        model,
+        allow_unconfigured_sol=True,
+        read_only=read_only and await credentialless_read_only(session, settings),
+    ):
+        raise BudgetExhausted("ROUTINE_BUDGET_AUTHORITY_UNAVAILABLE")
+    # The subscription grant is narrower than the paid API batch contract.
+    if subscription is not None and len(batch.instrument_ids) != 3:
         raise BudgetExhausted("ROUTINE_BUDGET_AUTHORITY_UNAVAILABLE")
     await require_compatible_budget_day(session, day=fresh.date(), daily_limit_usd=daily_limit_usd)
     if guard is not None:
@@ -176,9 +233,11 @@ async def _ensure_scope(
         ):
             raise BudgetExhausted("ROUTINE_BUDGET_SCOPE_INVALID")
         if guard["model_id"] == model.id:
-            if not read_only:
+            if not read_only and subscription is None:
                 await _adopt_original_owners(session, guard)
             return guard
+        if subscription is not None or guard["maximum"] == 0:
+            raise BudgetExhausted("ROUTINE_BUDGET_MODEL_CHANGED")
         previous_model = await session.get(AgentModelConfigRecord, guard["model_id"])
         if (
             previous_model is None
@@ -209,6 +268,8 @@ async def _ensure_scope(
         dict(calendar=calendar_id, day=fresh.date(), slot=slot, at=fresh),
     )
     identity = new_uuid7()
+    if subscription is not None and not is_session:
+        raise BudgetExhausted("ROUTINE_BUDGET_WINDOW_CLOSED")
     at = await database_now(session)
     if at.date() != now.date():
         raise BudgetExhausted("ROUTINE_BUDGET_WINDOW_CLOSED")
@@ -252,16 +313,28 @@ async def _ensure_scope(
     )
     result = await scope(session, at.date())
     assert result is not None
-    await _adopt_original_owners(session, result)
+    if subscription is not None:
+        await record_subscription_scope(session, at=at, scope_id=identity, proof=subscription)
+    else:
+        await _adopt_original_owners(session, result)
     return result
 
 
 async def ensure_scope(
-    session: AsyncSession, *, now: datetime, daily_limit_usd: Decimal, read_only: bool = False
+    session: AsyncSession,
+    *,
+    now: datetime,
+    daily_limit_usd: Decimal,
+    read_only: bool = False,
+    reserving: bool = False,
 ) -> RowMapping | None:
     try:
         return await _ensure_scope(
-            session, now=now, daily_limit_usd=daily_limit_usd, read_only=read_only
+            session,
+            now=now,
+            daily_limit_usd=daily_limit_usd,
+            read_only=read_only,
+            reserving=reserving,
         )
     except BudgetExhausted:
         raise
@@ -316,7 +389,8 @@ async def remaining(
             is not True
         ):
             raise BudgetExhausted("ROUTINE_BUDGET_CREDIT_INVALID")
-    closed = await closed_settlements(
+    settlements = closed_sdk_settlements if guard["maximum"] == 0 else closed_settlements
+    closed = await settlements(
         session, {r["run_id"] for r in rows if r["state"] == "settled"}, now=now
     )
     return tasks - {
@@ -334,7 +408,7 @@ async def require_capacity(
     amount: Decimal,
     allocation: object = None,
 ) -> bool:
-    guard = await ensure_scope(session, now=now, daily_limit_usd=daily_limit_usd)
+    guard = await ensure_scope(session, now=now, daily_limit_usd=daily_limit_usd, reserving=True)
     if guard is None:
         return False
     if allocation is not None:
@@ -348,6 +422,9 @@ async def require_capacity(
         else None
     )
     credit = task is not None and task not in recorded
+    # No auxiliary runs or second increment can borrow a zero-cost SDK allocation.
+    if guard["maximum"] == 0 and not credit:
+        raise BudgetExhausted("ROUTINE_BUDGET_CREDIT_INVALID")
     used = await _shared_daily_budget_used(session, business_date=guard["budget_day"])
     if used + amount + (len(left) - int(credit)) * guard["maximum"] > daily_limit_usd:
         raise BudgetExhausted("ROUTINE_NATURAL_BUDGET_PROTECTED")
@@ -369,6 +446,8 @@ async def require_new_send(
     now = await database_now(session)
     guard = await scope(session, business_date)
     settings = session.info.get("engine_settings")
+    if guard is not None and guard["maximum"] == 0 and now.date() != business_date:
+        raise BudgetExhausted("ROUTINE_BUDGET_WINDOW_CLOSED")
     if guard is not None and now.date() == business_date:
         if not isinstance(settings, EngineSettings):
             raise BudgetExhausted("ROUTINE_BUDGET_AUTHORITY_UNAVAILABLE")

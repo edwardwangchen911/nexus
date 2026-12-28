@@ -108,9 +108,11 @@ async def execute_research_run(
         raise ValueError("only a prepared research run can execute")
     from nexus.agents.research_stages.executor import is_staged_preparation
 
-    if is_staged_preparation(committee) and await session.scalar(
+    staged = is_staged_preparation(committee)
+    routed_preparation = staged and await session.scalar(
         text("SELECT 1 FROM research_stage_route WHERE run_id=:run"), {"run": run.id}
-    ):
+    )
+    if routed_preparation:
         # An admitted worker may stop before preparation creates any event/member.
         # Route freezing at admission has no committed route and does not enter here.
         try:
@@ -214,14 +216,14 @@ async def execute_research_run(
     from nexus.agents.research_stages.executor import (
         FrozenCommittee,
         capture_validated_preparation,
-        is_staged_preparation,
     )
 
     try:
-        if is_staged_preparation(committee):
-            # Preparation rolls back before provider work: keep the existing
-            # short accounting boundary, never the legacy long-lived day lock.
-            await require_reserved_daily_budget(session, run_id=run.id, accounting=True)
+        if staged:
+            # The routed preparation already locked the reservation and day
+            # in this transaction. Route freezing still needs its own check.
+            if not routed_preparation:
+                await require_reserved_daily_budget(session, run_id=run.id, accounting=True)
         else:
             await require_reserved_daily_budget(
                 session, run_id=run.id, for_new_send=not isinstance(committee, FrozenCommittee)

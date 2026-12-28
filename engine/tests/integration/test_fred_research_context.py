@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import exchange_calendars
 import pytest
 from helpers.research_snapshots import INSTRUMENT, seed_filing
+from helpers.research_snapshots import synthetic_context_model as synthetic_context_model
 from nexus.agents import snapshots as snapshot_module
 from nexus.agents.database_tools import database_read_only_tools
 from nexus.agents.models import ResearchRequest
@@ -36,22 +37,6 @@ from pydantic import SecretStr
 from sqlalchemy import func, select
 from unit.market.test_object_store import FakeS3Client
 from unit.research.test_fred_observations import parse
-
-
-@pytest.fixture(autouse=True)
-def synthetic_fred_context_model(monkeypatch: pytest.MonkeyPatch):
-    # These storage/admission tests never call a model. Keep their synthetic
-    # configuration independent of expiring official production price evidence.
-    from nexus.ops import openai_local
-
-    configured = dict(openai_local._CONFIG)
-    configured.update(
-        model_id="synthetic-fred-context-model",
-        version="synthetic-fred-context-v1",
-        pricing_available_at="2026-09-01T00:00:00+00:00",
-        pricing_expires_at=(datetime.now(UTC) + timedelta(days=365)).isoformat(),
-    )
-    monkeypatch.setattr(openai_local, "_CONFIG", configured)
 
 
 def _macro_collection(
@@ -347,21 +332,14 @@ async def test_agent_paper_binds_complete_macro_evidence_before_continuing(
             **kwargs,
         )
 
-    async def inspect_prior(
-        _settings, *, account_id, now, expected_calendar_authority_id, candidate
-    ):
-        assert expected_calendar_authority_id == calendar_authority_id
-        return loop.PriorDailyScope(
-            instrument_id=INSTRUMENT,
-            prior_session=vintage,
-            authority_ready=True,
-            decision_session=vintage + timedelta(days=1),
-        )
+    async def check_candidate(session, *, account_id, calendar, candidate):
+        assert candidate.instrument_id == INSTRUMENT
+        assert calendar.calendar_authority_id == calendar_authority_id
 
     async def unexpected_provider(*_args, **_kwargs):
         raise AssertionError("complete persisted macro evidence must not call FRED")
 
-    monkeypatch.setattr(loop, "_inspect_prior_daily_scope", inspect_prior)
+    monkeypatch.setattr(loop, "_check_preparation_candidate", check_candidate)
     monkeypatch.setattr(loop, "collect_fred", unexpected_provider)
     monkeypatch.setattr(loop, "prepare_research_snapshot", prepare_scoped_snapshot)
 
@@ -423,6 +401,32 @@ async def test_agent_paper_binds_complete_macro_evidence_before_continuing(
     )
     assert scope_after_trends.snapshot_ready is True
 
+    # Exercise the last freeze too. The admission and SEC identity checks have
+    # their own full-host tests; here the real FRED reader and model tool must agree.
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nexus.ops import formal_research_preparation as formal
+
+    async with factory() as session:
+        freeze_at = await session.scalar(select(func.clock_timestamp()))
+    final_scope = formal.FormalPreparationScope(
+        freeze_at, calendar_authority_id, (SimpleNamespace(instrument_id=INSTRUMENT),)
+    )
+    context = SimpleNamespace(
+        account_id=UUID(int=1),
+        reservation=SimpleNamespace(decision_session=vintage + timedelta(days=1)),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(formal, "read_preparation_scope", AsyncMock(return_value=final_scope))
+        patch.setattr(formal, "require_preparation_scope", AsyncMock())
+        patch.setattr(
+            formal,
+            "inspect_identity_binding_snapshot",
+            AsyncMock(return_value={"snapshot_status": "ready"}),
+        )
+        await formal.freeze_prepared_snapshots(settings, context, final_scope)
+
     async with factory() as session:
         read_now = await session.scalar(select(func.clock_timestamp()))
         assert isinstance(read_now, datetime)
@@ -433,6 +437,7 @@ async def test_agent_paper_binds_complete_macro_evidence_before_continuing(
         )
         persisted_original = await session.get(DataSnapshot, original.id)
         assert current is not None and current.id != original.id
+        assert current.observed_at == freeze_at
         assert persisted_original is not None
         assert persisted_original.payload == original_payload
         admitted = await admit_research_run(
@@ -547,8 +552,11 @@ async def test_current_trends_snapshot_does_not_bind_partial_macro_vintage(
         actual_current = await read_fred_observations(session, as_of=as_of, vintage=new_vintage)
         assert {row.series for row in actual_current.values()} == {"DFF"}
 
+    async def check_candidate(*_args, **_kwargs):
+        return None
+
     async def prior_scope(*_args, **_kwargs):
-        return loop.PriorDailyScope(INSTRUMENT, prior_session, True)
+        return prior_session
 
     async def calendar_scope(*_args, **_kwargs):
         return None
@@ -559,7 +567,8 @@ async def test_current_trends_snapshot_does_not_bind_partial_macro_vintage(
     async def provider_not_needed(*_args, **_kwargs):
         raise AssertionError("verified trends need no fresh provider request")
 
-    monkeypatch.setattr(loop, "_inspect_prior_daily_scope", prior_scope)
+    monkeypatch.setattr(loop, "_check_preparation_candidate", check_candidate)
+    monkeypatch.setattr(loop, "last_completed_session", prior_scope)
     monkeypatch.setattr(loop, "load_agent_paper_service_calendar_authority", calendar_scope)
     monkeypatch.setattr(loop, "latest_visible_macro_vintage", expected_vintage)
     monkeypatch.setattr(loop, "collect_prices", provider_not_needed)

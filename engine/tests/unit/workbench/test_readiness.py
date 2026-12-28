@@ -1,10 +1,14 @@
 """Read-only interpretation never turns absent evidence into execution readiness."""
 
-from datetime import UTC, datetime
+from contextlib import nullcontext
+from datetime import UTC, date, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
 from nexus.api.schemas.paper import AgentPaperCycleResponse, AgentPaperSessionSummaryResponse
+from nexus.workbench import read_service
 from nexus.workbench.readiness import cycle_blocker, runtime_readiness
 
 NOW = datetime(2026, 9, 17, 12, tzinfo=UTC)
@@ -200,3 +204,84 @@ def test_precycle_failure_does_not_override_cycle_or_calendar():
         ).reason_code
         == "CALENDAR_UNAVAILABLE"
     )
+
+
+def test_non_session_waits_without_claiming_a_missing_cycle() -> None:
+    holiday = summary("closed").model_copy(
+        update={
+            "decision_session": None,
+            "cycle_count": 0,
+            "completed_count": 0,
+            "next_eligible_reason": "NEXT_SESSION",
+        }
+    )
+    result = runtime_readiness((), holiday, ())
+    assert (result.stage, result.blocker, result.reason_code) == (
+        "window",
+        "none",
+        "WAIT_FOR_SESSION",
+    )
+    assert result.previous_cycle_id is None
+    assert result.changes == ()
+
+
+@pytest.mark.parametrize("status", ["ready", "stopped", "closed"])
+def test_empty_trading_day_still_reports_missing_cycle(status: str) -> None:
+    empty = summary(status).model_copy(update={"cycle_count": 0, "completed_count": 0})
+    result = runtime_readiness((), empty, ())
+    assert result.reason_code == "CYCLE_MISSING"
+    assert result.blocker == "unknown"
+
+
+def test_preopen_wait_does_not_hide_a_persisted_failure() -> None:
+    preopen = summary("not_started").model_copy(
+        update={"cycle_count": 0, "completed_count": 0, "next_eligible_reason": "SESSION_OPEN"}
+    )
+    waiting = runtime_readiness((), preopen, ())
+    assert (waiting.stage, waiting.blocker, waiting.reason_code) == (
+        "window",
+        "none",
+        "WAIT_FOR_SLOT",
+    )
+    failure = runtime_readiness((), preopen, (), trigger_failure_code="SCHWAB_L1_INCOMPLETE")
+    assert failure.reason_code == "SCHWAB_L1_INCOMPLETE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["today", "no_calendar", "superseded", "wrong_account"])
+async def test_incremental_review_reads_only_current_session_before_activity(monkeypatch, case):
+    now = datetime(2026, 12, 23, 2, tzinfo=UTC)
+    local = date(2026, 12, 22)
+    day = None if case == "no_calendar" else local
+    session = SimpleNamespace(scalar=AsyncMock(return_value=day))
+    account, portfolio = (SimpleNamespace(id=UUID(int=i)) for i in (1, 2))
+    lookup = AsyncMock(return_value=(account, portfolio))
+    monkeypatch.setattr(read_service.PaperReadService, "account", lookup)
+    visit = SimpleNamespace(
+        previous=SimpleNamespace(account=UUID(int=3) if case == "wrong_account" else account.id),
+        current=lambda: case != "superseded",
+        original_time=lambda: NOW,
+    )
+    monkeypatch.setattr(read_service, "review_read", lambda *a, **kw: nullcontext(visit))
+    scopes = [
+        SimpleNamespace(mode=m, selection="none", occupancy="not_indicated", candidates=())
+        for m in ("research_only", "research_and_monitor", "research_and_paper")
+    ]
+    activity = AsyncMock(return_value=SimpleNamespace(scopes=scopes))
+    monkeypatch.setattr(read_service, "read_activity", activity)
+    result = await read_service.WorkbenchReadService(session, now).review()
+    lookup.assert_awaited_once()
+    assert result.portfolio_id == portfolio.id and result.observed_at == now
+    assert not result.can_start and result.execution_locked
+    if case == "wrong_account":
+        session.scalar.assert_not_awaited()
+    else:
+        session.scalar.assert_awaited_once()
+        params = session.scalar.await_args.args[0].compile().params.values()
+        assert local in params and now in params
+    if case in ("wrong_account", "superseded"):
+        activity.assert_not_awaited()
+        assert result.mode == "full_required" and result.originals_verified_at is None
+    else:
+        activity.assert_awaited_once_with(session, read_at=now, decision_session=day)
+        assert result.mode == "incremental" and result.originals_verified_at == NOW

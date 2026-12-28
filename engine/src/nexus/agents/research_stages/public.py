@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from nexus.agents.research_stages.catalog import uses_current_stage_schema
 from nexus.agents.research_stages.proof import TerminalProof, read_terminal_proof
-from nexus.agents.research_stages.proof_rows import member_rows
+from nexus.agents.research_stages.proof_rows import member_rows, unstaged_route
 from nexus.agents.research_stages.protocol import ProtocolRejected
 from nexus.agents.research_stages.routes import owner, selected_route
 from nexus.jobs.models import JobStatus
@@ -72,7 +72,7 @@ async def _zero_call_increment(session: Any, *, run_id: Any, now: Any) -> bool:
     )
 
 
-async def _member_available(session: Any, *, member: Any, now: Any) -> Any:
+async def _member_available(session: Any, *, member: Any, now: Any, scheduled: bool = False) -> Any:
     if await _zero_call_increment(session, run_id=member.run_id, now=now):
         return await admission._legacy_require_monitor_member_available(
             session, member=member, now=now
@@ -86,7 +86,21 @@ async def _member_available(session: Any, *, member: Any, now: Any) -> Any:
         # and an inapplicable disposition need to enter that reader.
         if await accepted(session, run_id=member.run_id, account_id=member.account_id, now=now):
             return
-        proof = await read_terminal_proof(session, run_id=member.run_id, now=now)
+        from nexus.paper.recovery_history_inputs import pinned_inputs_active
+
+        if scheduled and pinned_inputs_active(session):
+            from nexus.agents.research_stages.proof import _read_terminal_proof
+
+            proof = await _read_terminal_proof(
+                session,
+                run_id=member.run_id,
+                now=now,
+                closed_increment=member,
+                expected_owner=(member.id, "increment"),
+                expected_job_id=member.job_id,
+            )
+        else:
+            proof = await read_terminal_proof(session, run_id=member.run_id, now=now)
     except (ProtocolRejected, ValueError) as error:
         from nexus.monitoring.original_occupancy import BLOCKED
 
@@ -304,13 +318,25 @@ async def _selected_member_settled(
     require_stopped_platform: bool = False,
 ) -> bool:
     """Return false for an unselected member, otherwise require its native closeout."""
-    from nexus.agents.research_stages.routes import VERSION, _selected_route_row
+    from nexus.agents.research_stages.routes import (
+        VERSION,
+        _selected_route_row,
+        _validate_selected_route,
+    )
+    from nexus.paper.recovery_history_inputs import pinned_inputs_active
     from nexus.paper.research_failure import require_unused_research_member_closed
 
     probe_terminal_proof_step("member_route")
     # Resolve the original route facts first. Staged members validate their
     # owner once in the canonical proof, with these caller constraints intact.
-    route = await _selected_route_row(session, member.job_id)
+    joined_read = kind == "independent" and (
+        research_request.pending_manifest_active(session) or pinned_inputs_active(session)
+    )
+    route = (
+        await _selected_route_row(session, member.job_id, with_member=True)
+        if joined_read
+        else await _selected_route_row(session, member.job_id)
+    )
     if route is None:
         return False
     if (
@@ -321,25 +347,47 @@ async def _selected_member_settled(
         or route["version"] != VERSION
     ):
         raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
-    staged = (
-        1
-        if member_rows(session, member.run_id) is not None
-        else await session.scalar(
+    adjacent = False
+    if joined_read and type(route.get("member_present")) is bool:
+        # No intervening await: the live binding and exact member predicate
+        # came from one statement. Keep all owner and disposition checks.
+        adjacent = not route["member_present"]
+        staged = None if adjacent else 1
+    elif member_rows(session, member.run_id) is not None:
+        staged = 1
+    elif unstaged_route(session, member.run_id) is not None:
+        # No intervening await after fetching this exact job's live route.
+        # Owner and unused-member validation still run below.
+        adjacent = True
+        staged = None
+    else:
+        staged = await session.scalar(
             text("SELECT 1 FROM research_stage_member WHERE run_id=:run"), {"run": member.run_id}
         )
-    )
     if require_stopped_platform:
         # The stopped-platform consumer needs a real terminal. Uncalled and
         # unused dispositions cannot establish this stricter condition.
         if staged is None or kind != "independent" or close_empty_unknown:
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
-        route = await _selected_route_row(session, member.job_id)
+        # The live joined query already checked the platform binding and
+        # member together. No await separates that observation from this
+        # predicate. All other paths keep the independent reload.
+        if not (
+            joined_read
+            and route.get("member_present") is True
+            and (research_request.pending_manifest_active(session) or pinned_inputs_active(session))
+        ):
+            route = await _selected_route_row(session, member.job_id)
         if route is None or not route.get("platform_binding"):
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
     if staged is None:
         # No terminal proof follows this path: keep the full legacy route
         # qualification before any unused/uncalled disposition.
-        route = await selected_route(session, member.job_id)
+        route = (
+            await _validate_selected_route(session, route, member.job_id)
+            if adjacent
+            else await selected_route(session, member.job_id)
+        )
         if route is None or route["kind"] != kind or route["scope_id"] != owner_id:
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
         job = await session.get(Job, member.job_id)
@@ -412,6 +460,7 @@ async def _require_stopped_terminal(
 
 
 async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
+    execution_account = kwargs.pop("_closed_execution_account", None)
     run_ids = await manual_request._legacy_require_cycle_jobs_settled(session, **kwargs)
     if not run_ids:
         return
@@ -441,6 +490,27 @@ async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
         job, closed_without_route = matched[0]
         if closed_without_route:
             continue
+        if execution_account is not None:
+            from nexus.agents.research_stages.closed_formal import (
+                closed_formal_execution_applicable,
+                read_closed_formal_execution,
+            )
+
+            if await closed_formal_execution_applicable(
+                session, cycle_id=kwargs["cycle_id"], run_id=run_id, job_id=job.id
+            ):
+                try:
+                    await read_closed_formal_execution(
+                        session,
+                        account_id=execution_account,
+                        cycle_id=kwargs["cycle_id"],
+                        run_id=run_id,
+                        job_id=job.id,
+                        now=kwargs["now"],
+                    )
+                except ProtocolRejected:
+                    raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN") from None
+                continue
         await _selected_member_settled(
             session,
             owner_id=kwargs["cycle_id"],

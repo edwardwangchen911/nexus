@@ -5,6 +5,7 @@ from datetime import datetime
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.agents.committee import CommitteeRoleOutput
 from nexus.api.schemas.research_monitoring import (
     BlockedReason,
     CoverageReason,
@@ -26,6 +27,7 @@ from nexus.persistence.models.monitoring import (
     MonitorTrigger,
 )
 from nexus.persistence.models.runtime import Job, OutboxEvent
+from nexus.strategy.intents import ResearchIntent
 
 _REASONS: dict[str, CoverageReason] = {
     "MONITOR_AUDIT_REJECTED": "audit_rejected",
@@ -40,6 +42,45 @@ _REASONS: dict[str, CoverageReason] = {
     "MONITOR_AUDIT_OR_EVENT_REVIEW_UNVERIFIED": "review_unverified",
     "MONITOR_CONDITION_REPLACEMENT_REJECTED": "replacement_rejected",
 }
+
+
+def explain_price_gap(
+    view: ResearchMonitoringView, outputs: tuple[CommitteeRoleOutput, ...], intent: ResearchIntent
+) -> ResearchMonitoringView:
+    """Refine a settled gap only with verified roles from this run."""
+    if (
+        view.plan_id
+        or view.condition
+        or view.coverage_reason not in {"no_condition", "audit_rejected"}
+    ):
+        return view
+    roles = {row.role: row for row in outputs}
+    if not {"market_state", "bear", "evidence_audit", "portfolio"} <= roles.keys():
+        return view
+    proposal = roles["market_state"].monitoring_proposal
+    adopted = roles["portfolio"].monitoring_adoption_hash
+    reviews = (roles["bear"].monitoring_review, roles["evidence_audit"].monitoring_review)
+    if proposal is None:
+        if any(reviews) or adopted or intent.monitoring_proposal:
+            return view
+        return view.model_copy(update={"coverage_reason": "price_not_proposed"})
+    if any(r is None or r.proposal_hash != proposal.content_hash for r in reviews):
+        return view
+    if roles["evidence_audit"].vote != "support" or any(
+        r is not None and r.decision == "rejected" for r in reviews
+    ):
+        reason = "price_rejected"
+    elif adopted is None and intent.monitoring_proposal is None:
+        reason = "price_not_adopted"
+    elif adopted != proposal.content_hash or view.coverage_reason != "no_condition":
+        return view
+    elif intent.monitoring_proposal is None:
+        reason = "price_rejected"
+    elif intent.monitoring_proposal.content_hash == adopted:
+        reason = "price_install_failed"
+    else:
+        return view
+    return view.model_copy(update={"coverage_reason": reason})
 
 
 def state_without_source_plan(receipt: MonitorCoverageReceipt | None) -> MonitoringState:

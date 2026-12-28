@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -62,6 +62,102 @@ def context_payload():
             gap_reason="SEC_BASELINE_MISSING",
         ),
     )
+
+
+@pytest.mark.asyncio
+async def test_independent_release_requires_unique_verified_latest_filing(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from nexus.monitoring import independent_storage as storage
+
+    entry = SimpleNamespace(accession_number="example", accepted_at=AT)
+    index = SimpleNamespace(instrument_id=UUID(int=4), issuer_cik="0000000001", entries=(entry,))
+    baseline = SimpleNamespace(
+        snapshot_hash="a" * 64,
+        snapshot_id=UUID(int=1),
+        instrument_id=index.instrument_id,
+        issuer_cik=index.issuer_cik,
+    )
+    disclosure = SimpleNamespace(baseline=baseline, research_as_of=AT)
+    session = SimpleNamespace(
+        get=AsyncMock(
+            return_value=SimpleNamespace(revision=baseline.snapshot_hash, payload={"index": {}})
+        ),
+        scalar=AsyncMock(return_value=None),
+        scalars=AsyncMock(return_value=[UUID(int=9)]),
+    )
+    monkeypatch.setattr(storage.SecDisclosureIndex, "model_validate", lambda _: index)
+    doc = SimpleNamespace(document_type="EX-99.1", text="reported figures")
+    filing = SimpleNamespace(
+        archive=SimpleNamespace(
+            instrument_id=index.instrument_id,
+            issuer_cik=index.issuer_cik,
+            entry=entry,
+            documents=(doc,),
+        )
+    )
+    read = AsyncMock(return_value=filing)
+    monkeypatch.setattr(storage, "read_filing_content", read)
+    assert await storage.archived_release(session, disclosure) is filing
+    read.assert_awaited_once_with(session, snapshot_id=UUID(int=9), as_of=AT)
+    filing.archive.instrument_id = UUID(int=5)
+    assert await storage.archived_release(session, disclosure) is None
+    read.reset_mock()
+    session.scalar.return_value = UUID(int=7)
+    assert await storage.archived_release(session, disclosure) is None
+    session.scalar.return_value = None
+    session.scalars.return_value = [UUID(int=9), UUID(int=10)]
+    assert await storage.archived_release(session, disclosure) is None
+    read.assert_not_awaited()
+
+
+def test_optional_quote_preserves_old_bytes_and_rejects_unqualified_prices():
+    from nexus.monitoring.independent_context import IndependentMonitorContext, content
+
+    value = context_payload()
+    old = IndependentMonitorContext.model_validate_json(json.dumps(value))
+    assert b'"decision_quote"' not in content(old)
+    assert b'"archived_filing"' not in content(old)
+    with pytest.raises(ValueError):
+        IndependentMonitorContext.model_validate_json(
+            json.dumps({**value, "archived_filing": [str(UUID(int=8)), "0" * 64]})
+        )
+    quote = dict(
+        instrument_id=value["instrument_id"],
+        quote_id=UUID(int=9),
+        artifact_id=UUID(int=10),
+        content_hash="0" * 64,
+        source="schwab",
+        feed="l1",
+        currency="USD",
+        price_basis="unadjusted_bid_ask_midpoint",
+        delivery_mode="real_time",
+        evidence_status="verified",
+        bid="10.3",
+        ask="10.4",
+        observed_at=AT - timedelta(seconds=60),
+        available_at=AT,
+        received_at=AT,
+    )
+    current = IndependentMonitorContext.model_validate_json(
+        json.dumps(value | {"decision_quote": quote}, default=str)
+    )
+    assert IndependentMonitorContext.model_validate_json(content(current)) == current
+    for patch in [
+        dict(observed_at=AT - timedelta(seconds=60, microseconds=1)),
+        dict(received_at=AT + timedelta(microseconds=1)),
+        dict(instrument_id=UUID(int=5)),
+        dict(currency="HKD"),
+        dict(delivery_mode="delayed"),
+        dict(evidence_status="unknown"),
+        dict(bid=None),
+        dict(ask="10.2"),
+        dict(source="fosun"),
+    ]:
+        with pytest.raises(ValueError, match="INDEPENDENT_MONITOR_CONTEXT_INVALID"):
+            IndependentMonitorContext.model_validate_json(
+                json.dumps(value | {"decision_quote": quote | patch}, default=str)
+            )
 
 
 def test_independent_context_requires_both_explicit_predecessors_and_exact_membership():
@@ -466,3 +562,26 @@ async def test_compact_independent_version_is_explicit_and_preserves_legacy_wire
     assert new_schema.model_json_schema() == old_schema.model_json_schema()
     assert codex_request_wire(legacy.build_stage_request(**kwargs)[0]) == original
     assert "$iv2" not in old
+    assert "level, direction and horizon" not in old["instructions"]
+    inputs["security_snapshot"]["raw_close_window_sessions"] = 20
+    for stage in ("research", "critique", "synthesis"):
+        payload, _ = compact.build_stage_request(**(kwargs | {"stage": stage}))
+        message = restore_independent_input(payload)["instructions"]
+        if stage == "research":
+            assert "level, direction and horizon" in message
+            assert "return null and explain the specific gap" in message
+        else:
+            assert "Keep material gaps unresolved" in message
+            assert payload["monitoring_proposal"] is None
+        assert "Daily scope:" not in message
+    inputs["security_snapshot"]["corporate_action_window"] = {"status": "not_observed"}
+    for stage in ("research", "critique", "synthesis"):
+        payload, _ = compact.build_stage_request(**(kwargs | {"stage": stage}))
+        message = restore_independent_input(payload)["instructions"]
+        assert "Daily scope:" in message
+        assert "live entry point is optional" in message
+        assert "Abstain on material" in message
+        assert "anchor date and horizon" in message
+        assert "research-specific plan is optional" in message
+        assert "preserve every veto" in message
+        assert "monitoring_adoption_hash" in message

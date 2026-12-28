@@ -22,19 +22,29 @@ from nexus.persistence.models.runtime import Job
 from sqlalchemy import event, func, select
 
 
-def archive(root, entry, *, extra=False, exhibit_text="", sec_display=False, submission=False):
+def archive(
+    root, entry, *, extra=False, exhibit_text="", sec_display=False, brief=False, submission=False
+):
     root.mkdir(parents=True)
     accession = entry["accession_number"]
     base = f"https://www.sec.gov/Archives/edgar/data/123456/{accession.replace('-', '')}/"
     documents = {
         entry["primary_document"]: (
             entry["form"],
-            b"<p>Item 2.02. Quarterly results are furnished; fiscal definitions unchanged.</p>",
+            b"<p>Item 2.02. Q1 results.</p>"
+            if brief
+            else (
+                b"<p>Item 2.02. Quarterly results are furnished; fiscal definitions unchanged.</p>"
+            ),
         ),
         "ex99.htm": (
             "EX-99.1",
             (
-                "<p>Unaudited revenue USD 100 million; quarter, not year to date."
+                (
+                    "<p>Q1 revenue USD 100m unaudited."
+                    if brief
+                    else "<p>Unaudited revenue USD 100 million; quarter, not year to date."
+                )
                 + exhibit_text
                 + "</p>"
             ).encode(),
@@ -43,7 +53,9 @@ def archive(root, entry, *, extra=False, exhibit_text="", sec_display=False, sub
     if extra:
         documents["ex992.htm"] = (
             "EX-99.2",
-            b"<p>Additional GAAP reconciliation for the same fiscal quarter.</p>",
+            b"<p>Q1 GAAP reconciliation.</p>"
+            if brief
+            else b"<p>Additional GAAP reconciliation for the same fiscal quarter.</p>",
         )
     rows = "".join(
         f'<tr><td>{number}</td><td>Document</td><td><a href="{base}{name}">{name}</a></td>'

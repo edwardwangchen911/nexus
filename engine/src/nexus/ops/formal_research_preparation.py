@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexus.agents.persistence import select_authoritative_snapshot
 from nexus.jobs.models import job_input_hash
 from nexus.ops.agent_paper_identity import prepare_agent_paper_identity_once
+from nexus.ops.preparation_diagnostics import preparation_step
 from nexus.paper.account_transaction_turn import account_transaction_turn
 from nexus.paper.agent_cycle_authority import (
     ServiceCalendarAuthority,
@@ -186,6 +187,8 @@ async def freeze_prepared_snapshots(
             settings,
             instrument_id=candidate.instrument_id,
             now=current.now,
+            # Use the same conservative vintage as preflight, including Mondays.
+            macro_vintage=context.reservation.decision_session - timedelta(days=1),
         )
         factory = session_factory(settings)
         try:
@@ -244,8 +247,9 @@ async def prepare_formal_trigger_inputs(
             repo_root=repo_root,
             expected_calendar_authority_id=scope.calendar_id,
         )
-        if status not in {"ready", "prepared"}:
-            raise ValueError("AGENT_PAPER_TRIGGER_FAILED")
+        with preparation_step("prior_daily", "readback"):
+            if status not in {"ready", "prepared"}:
+                raise ValueError("AGENT_PAPER_TRIGGER_FAILED")
     identity = await prepare_agent_paper_identity_once(
         settings,
         batch_id=batch_id,
@@ -255,8 +259,9 @@ async def prepare_formal_trigger_inputs(
         repo_root=repo_root,
         expected_calendar_authority_id=scope.calendar_id,
     )
-    if identity not in {"ready", "prepared"}:
-        raise ValueError("AGENT_PAPER_TRIGGER_FAILED")
+    with preparation_step("research_identity", "readback"):
+        if identity not in {"ready", "prepared"}:
+            raise ValueError("AGENT_PAPER_TRIGGER_FAILED")
     macro_settings = loop._FileDailySettings.model_validate(dict(process_environment))
     for candidate in scope.candidates:
         current = await read_preparation_scope(settings, context)
@@ -281,6 +286,30 @@ async def prepare_formal_trigger_inputs(
             repo_root=repo_root,
             expected_calendar_authority_id=scope.calendar_id,
         )
-        if status not in {"ready", "prepared"}:
-            raise ValueError("AGENT_PAPER_TRIGGER_FAILED")
+        with preparation_step("current_trends", "readback"):
+            if status not in {"ready", "prepared"}:
+                raise ValueError("AGENT_PAPER_TRIGGER_FAILED")
+    current = await read_preparation_scope(settings, context)
+    await prepare_research_sources(
+        settings,
+        repo_root=repo_root,
+        now=current.now,
+        bindings={item.symbol: item.instrument_id for item in current.candidates},
+        contact=process_environment.get("SEC_CONTACT", ""),
+    )
     await freeze_prepared_snapshots(settings, context, scope)
+
+
+async def prepare_research_sources(
+    settings: "AgentPaperTriggerSettings",
+    *,
+    repo_root: Path,
+    now: datetime,
+    bindings: dict[str, UUID],
+    contact: str,
+) -> None:
+    from nexus.ops.alpaca_actions_import import prepare_research_actions
+    from nexus.ops.sec_local import prepare_research_filings
+
+    await prepare_research_filings(settings, now=now, bindings=bindings, contact=contact)
+    await prepare_research_actions(settings, repo_root=repo_root, now=now, bindings=bindings)

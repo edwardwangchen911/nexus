@@ -318,3 +318,7 @@ psql -X -v session_date=2025-02-07 -f docs/runbooks/sec-day-coverage.sql
   0146 仅为追加事实增加索引。登记前确认 CLI 和 API 均能读回对应的来源编号。
   回退时保留审计和原发送记录。旧 API 可能把无法识别的询问编号显示为实收待核验，
   恢复新版后沿同一编号读回。
+
+### 分开核对盘中时段与公告受理
+
+按纽约交易日执行 `.venv/bin/python -B scripts/monitor_coverage.py YYYY-MM-DD --elapsed --scan-log --atom`。只统计已结束时段。分别核对五分钟检查、公告原件与受理回执、限定通知投递和后续研究。缺少对应日志或存在多条冲突线索时保留未确认状态。不得由检查次数推断来源完整，也不得用发送服务回执代替设备实收。

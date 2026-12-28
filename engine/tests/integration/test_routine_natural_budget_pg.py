@@ -203,7 +203,7 @@ async def test_normal_scheduled_cycle_initializes_protection_and_funds_three_tas
 
         monkeypatch.setattr(worker, "datetime", TradingClock)
         monkeypatch.setattr(worker, "_ONCE_STARTED_AT", clock.now())
-        requests, _ = install_sol_http(monkeypatch, None, wire_model=selected)
+        requests, _ = install_sol_http(monkeypatch, None, expected_model=selected)
         if failed_first:
             import json
 

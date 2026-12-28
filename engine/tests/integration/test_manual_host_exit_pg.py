@@ -3,12 +3,6 @@
 import asyncio
 
 import pytest
-from integration.test_research_request_pg import (
-    isolated_host_lock as isolated_host_lock,
-)
-from integration.test_research_request_pg import (
-    research_snapshot_uses_database_clock as research_snapshot_uses_database_clock,
-)
 from nexus.jobs.models import QueueName
 from nexus.jobs.repository import upsert_worker_heartbeat
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -269,7 +263,7 @@ async def test_normal_research_exit_allows_immediate_next_preparation(
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
     monkeypatch.setattr(
         "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
-        lambda _settings, *, disable_environment_proxies=False: store,
+        lambda _, *, disable_environment_proxies: store if disable_environment_proxies else None,
     )
     try:
         first = await run_pure_research_once(settings, idempotency_key="first-complete")
@@ -325,7 +319,7 @@ async def test_exited_host_does_not_release_unknown_usage(
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", unknown)
     monkeypatch.setattr(
         "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
-        lambda _settings, *, disable_environment_proxies=False: store,
+        lambda _, *, disable_environment_proxies: store if disable_environment_proxies else None,
     )
     try:
         with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
@@ -530,6 +524,7 @@ async def test_stopped_host_inspection_cannot_take_a_live_heartbeat_lock(
                     account_id=account,
                     now=now + timedelta(days=1),
                     read_only=mode != "writable",
+                    _snapshot_observation=mode == "snapshot",
                 )
             # A second transaction needs this same advisory lock for a heartbeat.
             async with factory.begin() as heartbeat:

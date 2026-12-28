@@ -65,6 +65,9 @@ async def test_committed_usage_counts_before_terminal_and_after_closeout_rollbac
     result, manifest, old, claim, now, p, ticket = await observed(factory)
     async with factory() as s:
         assert await _shared_daily_budget_used(s, business_date=now.date()) == Decimal("3.2")
+        assert await _shared_daily_budget_used(
+            s, business_date=now.date(), check_accounting=True
+        ) == Decimal("3.2")
     assert await verify(p, ticket, now)
     await p.cleanup(ticket, now=now, confirmed=True)
     from nexus.agents.research_stages import protocol as native_protocol
@@ -222,6 +225,10 @@ async def test_historical_unknown_suffix_cannot_hide_known_overrun_after_midnigh
     async with factory() as s:
         assert await _shared_daily_budget_used(s, business_date=now.date()) == Decimal(252)
         assert await _shared_daily_budget_used(s, business_date=now.date() + timedelta(days=1)) == 0
+        from nexus.agents.budget import BudgetExhausted
+
         for at in (now, now + timedelta(days=1)):
+            with pytest.raises(BudgetExhausted, match="RESEARCH_ACCOUNTING_UNSETTLED"):
+                await _shared_daily_budget_used(s, business_date=at.date(), check_accounting=True)
             with pytest.raises(ProtocolRejected, match="STAGED_TERMINAL_PROOF_INVALID"):
                 await read_terminal_proof(s, run_id=result.run_id, now=at)

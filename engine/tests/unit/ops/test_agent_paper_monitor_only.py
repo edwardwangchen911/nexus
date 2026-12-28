@@ -4,7 +4,7 @@ import asyncio
 import json
 import subprocess
 from contextlib import nullcontext
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import uuid4
@@ -12,7 +12,43 @@ from uuid import uuid4
 import pytest
 from nexus.ops import agent_paper_loop
 from nexus.ops import agent_paper_monitor_only as monitor
+from nexus.ops.heartbeat_diagnostics import (
+    PulseDiagnostic,
+    PulseRefusal,
+    heartbeat_failure_fields,
+)
+from nexus.paper import host_probe_state as gate
 from nexus.settings import EngineSettings
+
+
+def _monitor(worker, version, started, operation):
+    return gate.MonitorOnlyState(
+        worker=worker,
+        version=version,
+        started=started.isoformat(),
+        consecutive=1,
+        total=1,
+        stage="monitor_only_startup",
+        stage_ms=0,
+        elapsed_ms=0,
+        reason=gate.MONITOR_REASON,
+        operation_id=str(operation),
+        recorded_at=started.isoformat(),
+        admitting=False,
+    )
+
+
+def test_closed_reconciliation_does_not_record_a_failed_or_completed_scan(capsys):
+    bucket = datetime(2026, 12, 19, 14, 30, tzinfo=UTC)
+    code = "MONITOR_CLOSED_RECONCILIATION_DEFERRED"
+    monitor.report_monitor_diagnostic(bucket, code, ())
+    assert json.loads(capsys.readouterr().err) == {
+        "event": "research.monitor.reconciliation_deferred",
+        "reason": code,
+        "scheduled_at": bucket.isoformat(),
+    }
+    monitor.report_monitor_diagnostic(bucket, code, (), sec_only=True)
+    assert json.loads(capsys.readouterr().err)["event"] == "research.monitor.scan_failed"
 
 
 @pytest.mark.asyncio
@@ -59,10 +95,10 @@ async def test_pulse_reports_failed_phase_without_advancing(
     )
     started_at = datetime.now(UTC)
     operation = uuid4()
-    _, version = agent_paper_loop.agent_paper_host_identity(
+    worker, version = agent_paper_loop.agent_paper_host_identity(
         settings, worker_id=f"agent-paper-loop-{operation}", account_id=account_id
     )
-    activation = Mock(side_effect=[None, error if phase == "activation" else None])
+    activation = Mock(side_effect=[None, None, error if phase == "activation" else None, None])
     runtime = AsyncMock(side_effect=[settings, error if phase == "configuration" else settings])
 
     heartbeat = AsyncMock(wraps=agent_paper_loop.heartbeat_agent_paper_loop)
@@ -70,7 +106,7 @@ async def test_pulse_reports_failed_phase_without_advancing(
     monkeypatch.setattr("nexus.ops.research_monitor.load_host_settings", runtime)
     monkeypatch.setattr(agent_paper_loop, "heartbeat_agent_paper_loop", heartbeat)
     monkeypatch.setattr(monitor, "PriceMonitorCoordinator", Mock(return_value=coordinator))
-    marker = SimpleNamespace(worker=f"agent-paper-loop-{operation}", consecutive=1, version=version)
+    marker = _monitor(worker, version, started_at, operation)
     monkeypatch.setattr(monitor, "lock_portfolio_account", AsyncMock())
     monkeypatch.setattr(monitor, "upsert_worker_heartbeat", AsyncMock())
     monkeypatch.setattr(monitor, "publish_monitor_only_start", AsyncMock(return_value=marker))
@@ -82,9 +118,14 @@ async def test_pulse_reports_failed_phase_without_advancing(
         migration_head=monitor.CURRENT_MIGRATION_HEAD,
     )
     transaction = MagicMock()
+    bound = SimpleNamespace(
+        id=uuid4(), seen_at=started_at, observed_at=started_at + timedelta(seconds=15)
+    )
     transaction.__aenter__.return_value = SimpleNamespace(
-        execute=AsyncMock(),
-        scalar=AsyncMock(side_effect=[monitor.CURRENT_MIGRATION_HEAD, stored]),
+        connection=AsyncMock(),
+        execute=AsyncMock(return_value=Mock(one_or_none=Mock(return_value=bound))),
+        flush=AsyncMock(),
+        scalar=AsyncMock(side_effect=[monitor.CURRENT_MIGRATION_HEAD, stored, error]),
     )
     factory = SimpleNamespace(
         kw={"bind": SimpleNamespace(dispose=AsyncMock())},
@@ -98,7 +139,9 @@ async def test_pulse_reports_failed_phase_without_advancing(
     monkeypatch.setattr(
         "nexus.paper.host_probe_state.latest_probe_state", AsyncMock(return_value=marker)
     )
-    monkeypatch.setattr(agent_paper_loop, "upsert_worker_heartbeat", AsyncMock(side_effect=error))
+    monkeypatch.setattr(gate, "_host_send_fence", AsyncMock())
+    monkeypatch.setattr(gate, "verify_monitor_only_binding", AsyncMock())
+    monkeypatch.setattr(agent_paper_loop, "upsert_worker_heartbeat", AsyncMock())
 
     with pytest.raises(type(error)) as caught:
         await monitor.run_monitor_only(
@@ -122,6 +165,13 @@ async def test_pulse_reports_failed_phase_without_advancing(
     assert report["phase"] == phase and report["code"] == code
     assert report["phase_elapsed_ms"] >= 0
     if phase == "heartbeat":
+        assert heartbeat.await_args.kwargs["seen_at"] is None
+        assert monitor.upsert_worker_heartbeat.await_count == 2
+        assert all(
+            c.kwargs["seen_at"] == started_at
+            for c in monitor.upsert_worker_heartbeat.await_args_list
+        )
+        agent_paper_loop.upsert_worker_heartbeat.assert_not_awaited()
         assert report["heartbeat_phase"] == "heartbeat_write"
         assert report["heartbeat_phase_elapsed_ms"] >= 0
     else:
@@ -134,7 +184,17 @@ async def test_pulse_reports_failed_phase_without_advancing(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "failure", ["activation", "setup", "heartbeat_write", "account_lock", "publication"]
+    "failure",
+    [
+        "activation",
+        "setup",
+        "account_lock",
+        "publication",
+        "activation_recheck",
+        "heartbeat_write",
+        "heartbeat_refresh",
+        "flush",
+    ],
 )
 async def test_first_pulse_failure_before_commit_does_not_enter_commit_readback(
     failure, monkeypatch, tmp_path, capsys
@@ -143,7 +203,12 @@ async def test_first_pulse_failure_before_commit_does_not_enter_commit_readback(
         agent_paper_account_id=uuid4(), agent_paper_cycle_enabled=True, release_revision="a" * 40
     )
     error = ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
-    activation = Mock(side_effect=error if failure == "activation" else None)
+    activation = Mock(
+        side_effect=[
+            error if failure == "activation" else None,
+            error if failure == "activation_recheck" else None,
+        ]
+    )
     monkeypatch.setattr(
         "nexus.ops.research_monitor.load_host_settings", AsyncMock(return_value=settings)
     )
@@ -155,17 +220,23 @@ async def test_first_pulse_failure_before_commit_does_not_enter_commit_readback(
     monkeypatch.setattr(
         monitor,
         "publish_monitor_only_start",
-        AsyncMock(side_effect=error if failure == "publication" else None),
+        AsyncMock(return_value=object(), side_effect=error if failure == "publication" else None),
     )
     monkeypatch.setattr(
         monitor,
         "upsert_worker_heartbeat",
-        AsyncMock(side_effect=error if failure == "heartbeat_write" else None),
+        AsyncMock(
+            side_effect=[
+                error if failure == "heartbeat_write" else None,
+                error if failure == "heartbeat_refresh" else None,
+            ]
+        ),
     )
     readback = AsyncMock()
     monkeypatch.setattr(monitor, "latest_probe_state", readback)
     db = SimpleNamespace(
         scalar=AsyncMock(return_value=monitor.CURRENT_MIGRATION_HEAD),
+        flush=AsyncMock(side_effect=error if failure == "flush" else None),
     )
     tx = MagicMock()
     tx.__aenter__.return_value = db
@@ -197,6 +268,7 @@ async def test_first_pulse_failure_before_commit_does_not_enter_commit_readback(
     assert factory.begin.call_count == int(failure not in ("activation", "setup"))
     if failure not in ("activation", "setup"):
         assert tx.__aexit__.call_args.args[1] is error
+    assert db.flush.await_count == int(failure == "flush")
     readback.assert_not_awaited()
     report = json.loads(capsys.readouterr().err)
     assert report["event"] == "agent_paper.monitor_only.first_pulse_failed"
@@ -209,18 +281,19 @@ async def test_first_pulse_failure_before_commit_does_not_enter_commit_readback(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "commit_error,matched,cleanup_error,expected_commit",
+    "commit_error,matched,expected_commit,cleanup_error",
     [
-        (True, True, False, "verified_by_readback"),
-        (True, False, False, "unknown"),
-        (False, False, False, "acknowledged"),
-        (False, False, True, "acknowledged"),
-        (True, True, True, "verified_by_readback"),
-        (False, True, True, "acknowledged"),
+        (True, True, "verified_by_readback", False),
+        (True, False, "unknown", False),
+        (False, False, "acknowledged", False),
+        (True, True, "verified_by_readback", True),
+        (True, False, "unknown", True),
+        (False, False, "acknowledged", True),
+        (False, True, "acknowledged", True),
     ],
 )
 async def test_first_pulse_readback_never_infers_rollback(
-    commit_error, matched, cleanup_error, expected_commit, monkeypatch, tmp_path, capsys
+    commit_error, matched, expected_commit, cleanup_error, monkeypatch, tmp_path, capsys
 ):
     account_id, operation = uuid4(), uuid4()
     settings = EngineSettings(
@@ -246,7 +319,7 @@ async def test_first_pulse_readback_never_infers_rollback(
     monkeypatch.setattr(monitor, "latest_probe_state", AsyncMock(return_value=marker))
     write, read = MagicMock(), MagicMock()
     write.__aenter__.return_value = SimpleNamespace(
-        scalar=AsyncMock(return_value=monitor.CURRENT_MIGRATION_HEAD)
+        scalar=AsyncMock(return_value=monitor.CURRENT_MIGRATION_HEAD), flush=AsyncMock()
     )
     if commit_error:
         write.__aexit__.side_effect = TimeoutError("private commit details")
@@ -256,10 +329,9 @@ async def test_first_pulse_readback_never_infers_rollback(
     factory = SimpleNamespace(
         begin=Mock(side_effect=[write, read]), kw={"bind": SimpleNamespace(dispose=AsyncMock())}
     )
-    monkeypatch.setattr(monitor, "session_factory", Mock(return_value=factory))
-    cleanup_failure = OSError("private cleanup failure")
     if cleanup_error:
-        factory.kw["bind"].dispose.side_effect = cleanup_failure
+        factory.kw["bind"].dispose.side_effect = OSError("private cleanup failure")
+    monkeypatch.setattr(monitor, "session_factory", Mock(return_value=factory))
     shutdown = asyncio.Event()
     shutdown.set()
     run = monitor.run_monitor_only(
@@ -276,9 +348,8 @@ async def test_first_pulse_readback_never_infers_rollback(
         wait_sleep=AsyncMock(),
     )
     if matched and cleanup_error:
-        with pytest.raises(OSError) as caught:
+        with pytest.raises(OSError):
             await run
-        assert caught.value is cleanup_failure
     elif matched:
         assert await run == agent_paper_loop.AgentPaperLoopAction.STOP_REQUESTED
     else:
@@ -290,8 +361,8 @@ async def test_first_pulse_readback_never_infers_rollback(
     reports = [json.loads(line) for line in output.splitlines()]
     if cleanup_error:
         cleanup = reports.pop()
-        assert cleanup["phase"] == "cleanup" and cleanup["code"] == "OS_ERROR"
-        assert cleanup["commit_status"] == expected_commit
+        assert cleanup["phase"] == "cleanup" and cleanup["commit_status"] == expected_commit
+        assert cleanup["code"] == "OS_ERROR"
         if matched and not commit_error:
             assert reports == []
             return
@@ -343,3 +414,124 @@ async def test_monitor_history_keeps_writable_checks_and_discards_filing_parses(
         assert trace.phase == monitor.FirstPulsePhase.HISTORY
         assert not scopes[-1].active and filing_content._TEXT_SCOPE.get() is None
     assert scopes[0] is not scopes[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_skew_ms", [-8, 8])
+async def test_database_observation_is_used_verbatim_across_bucket(monkeypatch, host_skew_ms):
+    # The host-side read can be in either five-minute bucket. Only PostgreSQL
+    # sets the observation; the old pulse is still checked after the write.
+    seen = datetime(2026, 12, 22, 7, 25, tzinfo=UTC)
+    old = seen - timedelta(seconds=15)
+    row = uuid4()
+    marker = _monitor("private-worker", "private-version", old, uuid4())
+    db = AsyncMock()
+    monkeypatch.setattr(gate, "_host_send_fence", AsyncMock())
+    monkeypatch.setattr(gate, "latest_probe_state", AsyncMock(return_value=marker))
+    monkeypatch.setattr(gate, "verify_monitor_only_binding", AsyncMock())
+
+    class LocalClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return seen + timedelta(milliseconds=host_skew_ms)
+
+    monkeypatch.setattr(gate, "datetime", LocalClock)
+    db_seen = LocalClock.fromisoformat(seen.isoformat())
+    db.execute.side_effect = [
+        Mock(
+            one_or_none=Mock(return_value=SimpleNamespace(id=row, seen_at=old, observed_at=db_seen))
+        ),
+        Mock(one_or_none=Mock(return_value=SimpleNamespace(id=row, seen_at=db_seen))),
+    ]
+    db.scalar.side_effect = [
+        row,
+        LocalClock.fromisoformat((old + timedelta(seconds=30)).isoformat()),
+    ]
+    await gate.pulse_held_monitor(db, uuid4(), marker, old, None, lambda: None)
+    select_row, update_row = (call.args[0] for call in db.execute.await_args_list)
+    assert "clock_timestamp() AS observed_at" in str(select_row)
+    assert update_row.compile().params["seen_at"] == seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "same",
+        "backwards",
+        "before_start",
+        "clock_invalid",
+        "row_changed",
+        "update_guard",
+        "returning_mismatch",
+        "completion_clock_invalid",
+        "previous_expired",
+        "completed_before_seen",
+    ],
+)
+async def test_monitor_pulse_failure_diagnostics_use_no_host_identifiers(case, monkeypatch, capsys):
+    old = datetime.now(UTC)
+    operation, account, row = uuid4(), uuid4(), uuid4()
+    started = old - timedelta(seconds=10)
+    marker = _monitor("private-worker", "private-version", started, operation)
+    seen = {
+        "same": old,
+        "backwards": old - timedelta(microseconds=1),
+        "before_start": started - timedelta(microseconds=1),
+        "clock_invalid": old.replace(tzinfo=None),
+    }.get(case, old + timedelta(seconds=15))
+    completed = {
+        "completed_before_seen": seen - timedelta(microseconds=1),
+        "previous_expired": old + timedelta(seconds=30, microseconds=1),
+        "completion_clock_invalid": None,
+    }.get(case, seen)
+    update_result = (
+        None
+        if case in ("same", "backwards", "update_guard")
+        else SimpleNamespace(id=row, seen_at=old if case == "returning_mismatch" else seen)
+    )
+    db = AsyncMock()
+    db.scalar.side_effect = [None if case == "row_changed" else row, completed]
+    db.execute.side_effect = [
+        Mock(one_or_none=Mock(return_value=SimpleNamespace(id=row, seen_at=old, observed_at=seen))),
+        Mock(one_or_none=Mock(return_value=update_result)),
+    ]
+    monkeypatch.setattr(gate, "_host_send_fence", AsyncMock())
+    monkeypatch.setattr(gate, "latest_probe_state", AsyncMock(return_value=marker))
+    monkeypatch.setattr(gate, "verify_monitor_only_binding", AsyncMock())
+    with pytest.raises(ValueError, match=gate.INVALID) as caught:
+        await gate.pulse_held_monitor(db, account, marker, started, None, lambda: None)
+    assert type(caught.value) is ValueError and caught.value.args == (gate.INVALID,)
+    monitor._report_pulse_failure("heartbeat", monitor.monotonic_ns(), caught.value)
+    raw = capsys.readouterr().err
+    assert all(str(x) not in raw for x in ("private", row, operation, account, old.isoformat()))
+    report = json.loads(raw)
+    assert report["code"] == gate.INVALID
+    assert report["heartbeat_refusal"] == (
+        "not_advancing" if case in ("same", "backwards") else case
+    )
+    assert report["heartbeat_phase"] == (
+        "hold_validation" if case in ("clock_invalid", "before_start") else "heartbeat_write"
+    )
+    if case != "clock_invalid":
+        assert report["heartbeat_advance_us"] == (seen - old) // timedelta(microseconds=1)
+        assert (
+            report["heartbeat_host_minus_db_before_us"]
+            <= report["heartbeat_host_minus_db_after_us"]
+        )
+    if case in ("previous_expired", "completed_before_seen"):
+        assert report["heartbeat_completion_us"] == (completed - seen) // timedelta(microseconds=1)
+    assert db.execute.await_count == (
+        1 if case in ("before_start", "clock_invalid", "row_changed") else 2
+    )
+
+
+def test_heartbeat_diagnostic_fields_do_not_trust_untyped_attributes():
+    error = ValueError(gate.INVALID)
+    for malformed in ({"heartbeat_refusal": "private"}, PulseDiagnostic("private")):
+        vars(error)["_nexus_pulse_diagnostic"] = malformed
+        assert heartbeat_failure_fields(error) == {}
+    vars(error)["_nexus_pulse_diagnostic"] = PulseDiagnostic(
+        PulseRefusal.UPDATE_GUARD, "private", timedelta(days=1)
+    )
+    assert heartbeat_failure_fields(error) == {"heartbeat_refusal": "update_guard"}

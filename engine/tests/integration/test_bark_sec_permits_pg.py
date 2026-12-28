@@ -490,7 +490,7 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
                     await entered.wait()
                 continue_scan.set()
             assert permit.effective_at < accepted
-            check, notices = scan_task.result()
+            scanned = scan_task.result()
         elif case == "savepoint":
 
             async def early_permit_clock(_session):
@@ -503,14 +503,15 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
                         permit = await issue_permit(session, **permit_request)
                 assert permit.effective_at < accepted
                 now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
-                check, notices = await durable_sec_host.scan_registered(session, rule, now)
+                scanned = await durable_sec_host.scan_registered(session, rule, now)
         elif case == "nested_discovery":
             async with factory.begin() as session, session.begin_nested():
                 now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
-                check, notices = await durable_sec_host.scan_registered(session, rule, now)
+                scanned = await durable_sec_host.scan_registered(session, rule, now)
         else:
-            check, notices = await scan()
-        assert check.result == "true" and notices == 1
+            scanned = await scan()
+        check, discoveries, notices = scanned
+        assert check.result == "true" and discoveries == notices == 1
         async with factory() as session:
             event = await session.scalar(select(SecDiscoveryEvent))
             claim = await session.scalar(select(SecNotificationClaim))
@@ -528,7 +529,7 @@ async def test_normal_discovery_binds_only_new_accepted_filing(
         version = f"nexus-manual-paper-v1+{'a' * 40}"
         host_id = f"agent-paper-loop-{host_attempt}:manual:{'b' * 64}"
         async with factory.begin() as session:
-            beat = await session.scalar(select(func.clock_timestamp()))
+            beat = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
             started = beat - timedelta(seconds=1)
             session.add(
                 WorkerHeartbeat(

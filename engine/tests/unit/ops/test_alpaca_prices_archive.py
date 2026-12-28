@@ -446,3 +446,53 @@ def test_future_identity_date_never_reads_master_or_calls_http(invoke):
     code, directory, _ = invoke([], extra=("--identity-asof", "2099-01-01"))
     assert code == 1
     assert not invoke.queries and not invoke.requests and not directory.exists()
+
+
+@pytest.mark.parametrize("mismatch", [None, "window", "symbol", "purpose", "identity"])
+def test_completed_archive_after_restart_is_bound_before_import(invoke, monkeypatch, mismatch):
+    import asyncio
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from nexus.ops import agent_paper_loop as loop
+    from nexus.research.alpaca_prices_archive import load_price_collection
+
+    iid = UUID("00000000-0000-4000-8000-000000000001")
+    end = date(2024, 6, 14)
+    daily = mismatch == "purpose"
+    path = invoke.repo / ".secrets" / "nexus-agent-paper" / ("daily" if daily else "trends")
+    path.mkdir(mode=0o700, parents=True)
+    extra = ("--identity-asof", "2024-06-13") if mismatch == "identity" else ()
+    code, directory, _ = invoke(
+        [httpx.Response(200, content=page())], output=path / f"{end}-{iid}", extra=extra
+    )
+    assert code == 0
+    original = load_price_collection(directory, instrument_id=iid)
+    imports = []
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("a previously attempted request must not be repeated or repurposed")
+
+    async def store(settings, **kwargs):
+        assert kwargs["expected_manifest_hash"] == original.manifest_content_hash
+        imports.append(kwargs["collection_dir"])
+        return {"status": "stored_context", "last_observed_on": end.isoformat()}
+
+    monkeypatch.setattr(loop, "collect_prices", forbidden)
+    monkeypatch.setattr(loop, "import_adjusted_authority", forbidden)
+    monkeypatch.setattr(loop, "import_trends", store)
+    start = date(2024, 6, 11 if mismatch == "window" else 10)
+    status = asyncio.run(
+        loop._prepare_price_input(
+            SimpleNamespace(),
+            invoke.repo,
+            SimpleNamespace(instrument_id=iid, symbol="MSFT" if mismatch == "symbol" else "AAPL"),
+            end if daily else start,
+            end,
+            datetime.now(UTC),
+            phase="prior_daily" if daily else "current_trends",
+        )
+    )
+    assert status == ("prepared" if mismatch is None else "unavailable")
+    assert imports == ([directory] if mismatch is None else [])
+    assert len(invoke.requests) == 1

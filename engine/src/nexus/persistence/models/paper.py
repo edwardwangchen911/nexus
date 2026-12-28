@@ -81,7 +81,7 @@ class AgentPaperCandidateBatchRecord(ImmutableCreatedAt, Base):
         CheckConstraint("batch_hash ~ '^[0-9a-f]{64}$'", name="hash_canonical"),
         CheckConstraint(
             "array_ndims(candidate_instrument_ids) = 1 "
-            "AND cardinality(candidate_instrument_ids) BETWEEN 1 AND 5 "
+            "AND cardinality(candidate_instrument_ids) >= 1 "
             "AND array_position(candidate_instrument_ids, NULL) IS NULL",
             name="candidates_bounded",
         ),

@@ -7,7 +7,7 @@ type View = components["schemas"]["DurableSecView"];
 type DailyProposal = components["schemas"]["DurableSecPendingProposal"];
 type Notice = components["schemas"]["DurableSecNoticeView"];
 type ResearchStatus = NonNullable<components["schemas"]["DurableSecEventView"]["research_status"]>;
-const states = { active: "规则已启用", paused: "规则已暂停", revoked: "规则已撤销", unknown: "规则状态待核验" } as const;
+export const states = { active: "规则已启用", paused: "规则已暂停", revoked: "规则已撤销", unknown: "规则状态待核验" } as const;
 const coverage = { complete: "完整覆盖", partial: "部分覆盖", unknown: "覆盖范围未知" } as const;
 const results = { true: "发现规则生效后由 SEC 受理的新公告", false: "本次完整覆盖区间未发现新公告", unknown: "本次检查无法确认是否有新公告" } as const;
 const reasons = {
@@ -245,7 +245,7 @@ export function DurableSecDiscovery({ discovery, dailyProposal, runId }: {
   const checkSlot = Date.parse(check?.scheduled_at ?? "");
   const differentSlots = Number.isFinite(collectionSlot) && Number.isFinite(checkSlot) && collectionSlot !== checkSlot;
   const dailyReviews = new Map(dailyProposal?.items.map((item) => [item.event_id, item]));
-  return <section className="decision-card" aria-label="长期 SEC 公告发现">
+  return <section id="research-standing-sec" tabIndex={-1} className="decision-card" aria-label="长期 SEC 公告发现">
     <header className="decision-card__heading"><div><p className="eyebrow">独立于研究有效期 · 只读记录</p><h2>长期 SEC 公告发现</h2></div><Badge>{states[discovery.state]}</Badge></header>
     <p>公告发现规则不随旧研究计划到期；规则已启用不代表宿主当前在线。</p>
     <dl className="decision-card__versions">

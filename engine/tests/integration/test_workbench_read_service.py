@@ -525,3 +525,62 @@ async def test_workbench_reads_only_exact_visible_natural_trigger_failure(
         assert response.status_code == 200
         assert response.json()["data"]["readiness"]["reason_code"] == "SCHWAB_L1_INCOMPLETE"
         assert response.json()["data"]["execution_locked"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_activity", [True, False])
+async def test_workbench_skips_version_rollups_and_waits_only_for_confirmed_non_session(
+    migrated_database_url: str, monkeypatch: pytest.MonkeyPatch, include_activity: bool
+) -> None:
+    from helpers.paper_batch import CALENDAR_ID
+    from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
+    from sqlalchemy import text
+
+    seed = await seed_paper_batch(migrated_database_url)
+    factory = session_factory(settings(migrated_database_url))
+    await _seed_no_order_cycle(
+        migrated_database_url,
+        account_id=seed.account_id,
+        portfolio_id=seed.portfolio_id,
+        cycle_id=UUID(int=881),
+    )
+    async with factory.begin() as session:
+        session.add(
+            ExchangeCalendarSessionRecord(
+                calendar_authority_id=CALENDAR_ID,
+                session=date(2026, 8, 31),
+                decision_at=datetime(2026, 8, 31, 20, tzinfo=UTC),
+            )
+        )
+
+    async def unexpected(*_args, **_kwargs):
+        pytest.fail("version rollups belong only to the cycle history page")
+
+    monkeypatch.setattr(PaperReadService, "_agent_version_history", unexpected)
+    monkeypatch.setattr(PaperReadService, "_agent_version_evaluation", unexpected)
+    async with factory() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        closed = await WorkbenchReadService(session, datetime(2026, 8, 29, 12, tzinfo=UTC)).read(
+            include_activity=include_activity
+        )
+        assert closed.latest_cycle is None
+        assert closed.session.status == "closed"
+        assert closed.session.decision_session is None
+        assert closed.session.next_eligible_at == datetime(2026, 8, 31, 14, tzinfo=UTC)
+        assert closed.readiness is not None
+        assert closed.readiness.reason_code == "WAIT_FOR_SESSION"
+        assert closed.readiness.blocker == "none"
+        assert (closed.activity is not None) == include_activity
+        assert closed.execution_locked
+        missing = await WorkbenchReadService(session, datetime(2026, 9, 5, 12, tzinfo=UTC)).read(
+            include_activity=include_activity
+        )
+        assert missing.readiness is not None
+        assert missing.readiness.reason_code == "CALENDAR_UNAVAILABLE"
+        assert missing.readiness.blocker == "data_missing"
+        assert missing.session.next_eligible_at is None
+        active = await WorkbenchReadService(
+            session, ACTIVE_DECISION_TIME + timedelta(minutes=1)
+        ).read(include_activity=include_activity)
+        assert active.latest_cycle is not None
+        assert active.latest_cycle.result_code == "NO_ORDER_REQUIRED"

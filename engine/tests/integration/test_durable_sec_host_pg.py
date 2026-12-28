@@ -59,10 +59,10 @@ async def test_unavailable_issuer_original_records_unknown(
             monkeypatch.setattr(durable, "read_durable_index_capture", unavailable)
         async with factory() as session, session.begin():
             now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
-            check, notices = await host.scan_registered(session, rule, now)
+            check, discoveries, notices = await host.scan_registered(session, rule, now)
             assert check is not None and (check.coverage, check.result) == ("unknown", "unknown")
             assert check.reason == "DURABLE_SEC_SOURCE_INVALID"
-            assert notices == 0
+            assert discoveries == notices == 0
         async with factory() as session:
             assert await session.scalar(select(func.count()).select_from(SecDiscoveryCheck)) == 1
             assert await session.scalar(select(func.count()).select_from(SecDiscoveryEvent)) == 0
@@ -155,15 +155,15 @@ async def test_expired_research_anchor_keeps_durable_host_discovery_and_no_recol
                 contact="test@example.invalid",
             )
             assert claim is None, "fresh durable source must not recollect"
-            check, notices = await host.scan_registered(session, rule, now)
-            assert notices == 1
+            check, discoveries, notices = await host.scan_registered(session, rule, now)
+            assert discoveries == notices == 1
             assert (check.result, check.coverage) == ("true", "partial")
             assert len(check.observation["row_issues"]) == 1
             check_id = check.id
         async with factory() as session, session.begin():
             now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
-            check2, notices = await host.scan_registered(session, rule, now)
-            assert notices == 0
+            check2, discoveries, notices = await host.scan_registered(session, rule, now)
+            assert discoveries == notices == 0
             assert check2.id == check_id
             assert await session.scalar(select(func.count()).select_from(SecDiscoveryEvent)) == 1
             assert await session.scalar(select(func.count()).select_from(SecNotificationClaim)) == 1
@@ -183,7 +183,7 @@ async def test_expired_research_anchor_keeps_durable_host_discovery_and_no_recol
                 contact="test@example.invalid",
             )
             assert claim["status"] == "paused"
-            assert await host.scan_registered(session, rule, now) == (None, 0)
+            assert await host.scan_registered(session, rule, now) == (None, 0, 0)
             with pytest.raises(ValueError, match="MONITOR_PLAN_UNAVAILABLE"):
                 await scan_stock_batch(
                     session,
@@ -204,3 +204,86 @@ async def test_expired_research_anchor_keeps_durable_host_discovery_and_no_recol
     finally:
         await client.aclose()
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_latest_capture_keeps_both_identifiers_and_all_visibility_ties(migrated_database_url):
+    from datetime import UTC, datetime
+
+    from nexus.persistence.models.data import DataSnapshot
+    from nexus.persistence.models.sec_monitor import SecMonitorRule
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    now = datetime(2026, 12, 20, 18, tzinfo=UTC)
+    rule = SecMonitorRule(instrument_id=UUID(int=123))
+    other = UUID(int=456)
+    engine = create_async_engine(migrated_database_url)
+    fields = ("observed_at", "available_at", "received_at", "created_at")
+    base = dict.fromkeys(fields, now - timedelta(minutes=1))
+    payload = {"index": {"instrument_id": str(rule.instrument_id)}}
+    unrelated = {"index": {"instrument_id": str(other)}}
+
+    def row(n, *, prefix, body, source=host.SOURCE, **stamps):
+        return DataSnapshot(
+            id=UUID(int=n),
+            source=source,
+            provider_object_id=f"{prefix}:{n}",
+            revision=str(n),
+            schema_version="test",
+            payload=body,
+            **{**base, **stamps},
+        )
+
+    try:
+        async with AsyncSession(engine) as session, session.begin():
+
+            async def expect(expected):
+                await session.flush()
+                assert await host.latest_capture(session, rule, now) is expected
+
+            await expect(None)
+            session.add_all(
+                [
+                    row(1, prefix=other, body=None),
+                    row(2, prefix=other, body={"index": None}),
+                    row(3, prefix=rule.instrument_id, body=payload, source="wrong"),
+                    row(4, prefix=other, body=unrelated),
+                ]
+            )
+            await expect(None)
+            # No provider identifier matches yet. An inconsistent newer capture
+            # must still be returned for validation, never silently discarded.
+            candidate = row(5, prefix=other, body=payload)
+            session.add(candidate)
+            await expect(candidate)
+            # Exact tie resolved by id even with a malformed body.
+            candidate = row(6, prefix=rule.instrument_id, body={"index": "invalid"})
+            session.add(candidate)
+            await expect(candidate)
+            candidate = row(7, prefix=other, body=payload)
+            session.add(candidate)
+            await expect(candidate)
+            for i, field in enumerate(reversed(fields)):
+                # Stronger timestamp wins despite a smaller id and earlier
+                # lower-priority timestamps. Alternate the winning identifier.
+                candidate = row(
+                    20 - i,
+                    prefix=rule.instrument_id if i % 2 else other,
+                    body=unrelated if i % 2 else payload,
+                    **{field: now},
+                )
+                session.add(candidate)
+                await expect(candidate)
+            # Prefix rows beyond any individual bound cannot hide valid data.
+            for i, field in enumerate(fields):
+                session.add(
+                    row(
+                        30 + i,
+                        prefix=rule.instrument_id,
+                        body=payload,
+                        **{**dict.fromkeys(fields, now), field: now + timedelta(microseconds=1)},
+                    )
+                )
+            await expect(candidate)
+    finally:
+        await engine.dispose()

@@ -13,6 +13,11 @@ vi.mock("../../../app/lib/engine/client", () => ({
   sanitizeEngineResponse: vi.fn(async (response: Response) => response),
 }));
 
+async function route(suffix: string) {
+  if (suffix === "/review") return import("../../../app/api/v1/workbench/review/route");
+  return suffix ? import("../../../app/api/v1/workbench/overview/route") : import("../../../app/api/v1/workbench/route");
+}
+
 describe("workbench BFF route", () => {
   beforeEach(() => {
     engineFetch.mockReset();
@@ -22,8 +27,8 @@ describe("workbench BFF route", () => {
     }));
   });
 
-  it.each(["", "/overview"])("forwards the workbench%s as a query-free GET", async suffix => {
-    const { GET } = suffix ? await import("../../../app/api/v1/workbench/overview/route") : await import("../../../app/api/v1/workbench/route");
+  it.each(["", "/overview", "/review"])("forwards the workbench%s as a query-free GET", async suffix => {
+    const { GET } = await route(suffix);
     const controller = new AbortController();
     const request = new Request("https://nexus.test/api/v1/workbench" + suffix, { signal: controller.signal });
     const response = await GET(request);
@@ -32,19 +37,21 @@ describe("workbench BFF route", () => {
     expect(response.headers.get("server-timing")).toMatch(/^bff;dur=\d+\.\d$/);
     expect(engineFetch).toHaveBeenCalledWith(
       "/internal/v1/workbench" + suffix,
-      { method: "GET", actor, signal: expect.anything() },
+      { method: "GET", actor, signal: expect.anything(), ...(suffix === "/review" ? { cache: "no-store" } : {}) },
     );
+    if (suffix === "/review") expect(response.headers.get("cache-control")).toBe("no-store");
     const upstream = engineFetch.mock.calls[0][1].signal;
     expect(upstream.aborted).toBe(false);
     controller.abort();
     expect(upstream.aborted).toBe(true);
   });
 
-  it.each(["", "/overview"])("rejects arbitrary workbench%s filters before Engine", async suffix => {
-    const { GET } = suffix ? await import("../../../app/api/v1/workbench/overview/route") : await import("../../../app/api/v1/workbench/route");
+  it.each(["", "/overview", "/review"])("rejects arbitrary workbench%s filters before Engine", async suffix => {
+    const { GET } = await route(suffix);
     const response = await GET(new Request("https://nexus.test/api/v1/workbench" + suffix + "?account_id=secret"));
 
     expect(response.status).toBe(400);
+    if (suffix === "/review") expect(response.headers.get("cache-control")).toBe("no-store");
     expect(engineFetch).not.toHaveBeenCalled();
   });
 });

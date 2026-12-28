@@ -13,11 +13,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexus.agents.execution_authority import MAX_FROZEN_EVIDENCE
 from nexus.agents.portfolio_context import freeze_portfolio_context
 from nexus.domain.time import require_utc
+from nexus.market.scope import US_EQUITY_EXCHANGES
 from nexus.persistence.models.agents import AgentDataSnapshotEvidenceRecord
 from nexus.persistence.models.data import DataSnapshot
+from nexus.persistence.models.market import Instrument
 from nexus.persistence.models.research import Filing, ResearchEvidenceRef
+from nexus.research.alpaca_actions import action_window
 from nexus.research.alpaca_actions_storage import read_action_observations
 from nexus.research.current_identity_storage import CAPACITY_REASON, read_identity_bindings
+from nexus.research.current_price_trends import trends_ready
 from nexus.research.current_price_trends_storage import read_current_price_trends
 from nexus.research.fmp_profile_storage import read_company_profiles
 from nexus.research.fosun_security_classification_storage import (
@@ -148,6 +152,11 @@ async def prepare_research_snapshot(
     if not evidence:
         return None
     trends = await read_current_price_trends(session, instrument_id=instrument_id, as_of=as_of)
+    if research_only and trends:
+        from nexus.paper.agent_cycle_authority import last_completed_session
+
+        if not trends_ready(trends, await last_completed_session(session, as_of=as_of)):
+            trends = {}
     if trends:
         trend_refs = list(
             await session.scalars(
@@ -307,6 +316,21 @@ async def prepare_research_snapshot(
         if distributions
         else "persisted_sec_filings",
     }
+    # The daily bar itself has no currency. Bind the instrument's denomination
+    # at the cutoff instead of looking up today's metadata when replaying a run.
+    instrument = await session.get(Instrument, instrument_id)
+    if (
+        instrument is not None
+        and instrument.created_at <= as_of
+        and instrument.exchange in US_EQUITY_EXCHANGES
+        and instrument.currency == "USD"
+    ):
+        payload["instrument_currency"] = instrument.currency
+        # Old frozen research must reproduce its original single-close tool result.
+        payload["raw_close_window_sessions"] = 20
+        payload["financial_fact_scope"] = "comparative_periods"
+        payload["corporate_action_window"] = [d.isoformat() for d in action_window(as_of)]
+    payload["disclosure_context_citation"] = True
     if research_only:
         payload["purpose"] = "research_only_v2"
     if identity_capacity_exhausted:

@@ -76,11 +76,14 @@ class SecRequestFence:
         account_id: UUID | None = None,
         price_check: Callable[[AsyncSession], Awaitable[None]] | None = None,
         native_research: bool = False,
+        dispatch_guard: Callable[[], None] | None = None,
     ):
         self.factory, self.run_id = factory, run_id
         self.account_id = account_id
         self.price_check = price_check
         self.native_research = native_research
+        self.dispatch_guard = dispatch_guard
+        self._independent_scope: UUID | None = None
         self.session: AsyncSession | None = None
         self.work_deadline: float | None = None
 
@@ -93,15 +96,27 @@ class SecRequestFence:
             )
 
             if self.run_id is not None:
-                original_request = await session.scalar(
+                # A sibling may be committing its observation under FOR UPDATE.
+                # Wait within the existing send deadline and check the locked row.
+                result = await session.execute(
                     text(
-                        "SELECT r.scope_id FROM research_stage_route r "
+                        "SELECT r.scope_id, s.stopped FROM research_stage_route r "
                         "JOIN research_stage_scope s ON s.id=r.scope_id "
-                        "WHERE r.run_id=:run AND r.kind='independent' FOR SHARE OF s NOWAIT"
+                        "WHERE r.run_id=:run AND r.kind='independent' FOR SHARE OF s"
                     ),
                     {"run": self.run_id},
                 )
-                if original_request is not None:
+                self._require_deadline()
+                scope = result.one_or_none()
+                if self._independent_scope is not None and (
+                    scope is None or scope[0] != self._independent_scope
+                ):
+                    raise ValueError("PLATFORM_NATIVE_ROUTE_INVALID")
+                if scope is not None:
+                    original_request, stopped = scope
+                    self._independent_scope = original_request
+                    if stopped:
+                        raise ValueError("PLATFORM_NATIVE_ROUTE_INVALID")
                     await require_independent_execution_open(session, request_id=original_request)
         if self.price_check is not None:
             await self.price_check(session)
@@ -143,13 +158,22 @@ class SecRequestFence:
                     if original is not None:
                         await original(name, info)
                 finally:
-                    if not proxy_connect_headers and name in {
+                    if name in {
                         "http11.send_request_headers.complete",
                         "http2.send_request_headers.complete",
                         "http11.send_request_headers.failed",
                         "http2.send_request_headers.failed",
                     }:
-                        await self.release()
+                        if not proxy_connect_headers or name.endswith(".failed"):
+                            await self.release()
+                        elif self._independent_scope is not None:
+                            # The tunnel is open. No model bytes until the next
+                            # headers.started, which reacquires every permission.
+                            await session.rollback()
+                if name == "connection.connect_tcp.started" and self._independent_scope is not None:
+                    # Only a traced native connection may release the fence.
+                    # Other transports keep their original transaction.
+                    await session.rollback()
                 if name in {
                     "http11.send_request_headers.started",
                     "http2.send_request_headers.started",
@@ -163,13 +187,24 @@ class SecRequestFence:
                     if self.session is None:
                         raise ValueError("SEC_RESEARCH_PERMISSION_INVALID")
                     self._require_deadline()
-                    await self._validate(self.session)
-                    if account is not None:
+                    fresh = self._independent_scope is not None and not session.in_transaction()
+                    if fresh:
+                        await session.begin()
+                    await self._validate(session)
+                    if fresh:
+                        if (
+                            self.run_id is None
+                            or account is None
+                            or (await stage_send_account(session, self.run_id) != account)
+                        ):
+                            raise ValueError("PLATFORM_NATIVE_ROUTE_INVALID")
+                        await require_host_send(session, account, native_research=True)
+                    elif account is not None:
                         await check_host_send_state(
-                            self.session,
-                            account,
-                            native_research=self.native_research,
+                            session, account, native_research=self.native_research
                         )
+                    if self._independent_scope is not None and self.dispatch_guard is not None:
+                        self.dispatch_guard()
                     self._require_deadline()
 
             request.extensions["trace"] = traced

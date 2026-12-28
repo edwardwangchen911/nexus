@@ -1,20 +1,29 @@
 """Bounded database-backed research worker composition root."""
 
 import asyncio
-from datetime import UTC, datetime
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID
 
 from openai import AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from nexus.agents.astra_sdk_profile import (
+    SDK_ASTRA_MAX_WIRE,
+    SDK_ASTRA_MODEL,
+    SDK_ASTRA_TOTAL_INPUT,
+    sdk_astra_selected,
+    sdk_model_options,
+)
 from nexus.agents.codex_versions import (
     ACTIONABLE_CONFIG_VERSIONS,
     BOUNDED_RESEARCH_HANDLER_TIMEOUT_SECONDS,
+    BOUNDED_RESEARCH_JOB_TIMEOUT_SECONDS,
     BOUNDED_STAGE_BUDGET_CONFIG_VERSION,
     CANDIDATE_BUDGET_CONFIG_VERSION,
     CANDIDATE_RESEARCH_HANDLER_TIMEOUT_SECONDS,
@@ -82,7 +91,7 @@ from nexus.jobs.registry import (
     JobHandlerSpec,
     JobRegistry,
 )
-from nexus.jobs.repository import LockedJobGuard
+from nexus.jobs.repository import ClaimedJob, LockedJobGuard
 from nexus.jobs.worker import PreclaimGuard, UnsafeJobError, run_job_worker_once
 from nexus.market.object_store import S3ProviderEvidenceStore
 from nexus.optimizer.jobs import build_optimization_registry
@@ -99,6 +108,9 @@ from nexus.persistence.models.runtime import Job
 from nexus.persistence.session import session_factory
 from nexus.settings import AgentRuntimeMode, EngineSettings, Environment
 
+if TYPE_CHECKING:
+    from nexus.agents.research_dispatch import ResearchDispatch
+
 _JOB_SCHEMA = "agent_research_job_v1"
 _RUN_TO_JOB_STATUS = {
     "completed": "succeeded",
@@ -111,6 +123,17 @@ _ONCE_WORKER_ID = f"agent-once-{new_uuid7()}"
 _ONCE_STARTED_AT = datetime.now(UTC)
 _PORTFOLIO_ONCE_WORKER_ID = f"portfolio-decision-once-{new_uuid7()}"
 _PORTFOLIO_ONCE_STARTED_AT = datetime.now(UTC)
+
+
+def _single_local_job(database_url: str | None, job_ids: tuple[UUID, ...] | None) -> bool:
+    if not isinstance(job_ids, tuple) or len(job_ids) != 1 or not isinstance(job_ids[0], UUID):
+        return False
+    if database_url is None:
+        return False
+    url = make_url(database_url)
+    return url.host in {"127.0.0.1", "localhost", "::1"} and not (
+        set(url.query) & {"host", "hostaddr", "port", "dsn", "database", "dbname"}
+    )
 
 
 @guard_worker_model_io
@@ -137,17 +160,8 @@ async def run_portfolio_synthesis_worker_once(
         formal_stage_capacity
         and (
             candidate_stage_capacity is not False
-            or not isinstance(job_ids, tuple)
-            or len(job_ids) != 1
-            or not isinstance(job_ids[0], UUID)
-            or settings.database_url is None
-            or not native
-            and _require_worker_runtime(settings) is not AgentRuntimeMode.CODEX_SDK
-            or make_url(settings.database_url).host not in {"127.0.0.1", "localhost", "::1"}
-            or bool(
-                set(make_url(settings.database_url).query)
-                & {"host", "hostaddr", "port", "dsn", "database", "dbname"}
-            )
+            or not _single_local_job(settings.database_url, job_ids)
+            or (not native and _require_worker_runtime(settings) is not AgentRuntimeMode.CODEX_SDK)
         )
     ):
         raise ValueError("CODEX_FORMAL_WORKER_ARGUMENT_INVALID")
@@ -174,11 +188,25 @@ async def run_portfolio_synthesis_worker_once(
             if actual != make_url(cast(str, settings.database_url)).database:
                 raise ValueError("CODEX_FORMAL_WORKER_DATABASE_INVALID")
 
+    sdk_profile = None
+    if (
+        formal_stage_capacity
+        and not native
+        and SDK_ASTRA_MODEL in (settings.openai_extraction_model, settings.openai_reasoning_model)
+    ):
+        selected_id = settings.agent_paper_formal_model_config_id
+        if selected_id is None:
+            raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
+        async with factory() as session:
+            sdk_profile = await session.get(AgentModelConfigRecord, selected_id)
+            if sdk_profile is None or not sdk_astra_selected(settings, sdk_profile):
+                raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
+
     return await run_synthesis_job_once(
         factory,
         transport=NativePortfolioTransport(factory, settings)
         if native
-        else CodexSynthesisTransport(formal_stage_capacity=True)
+        else CodexSynthesisTransport(formal_stage_capacity=True, sdk_profile=sdk_profile)
         if formal_stage_capacity
         else CodexSynthesisTransport(candidate_stage_capacity=True)
         if candidate_stage_capacity
@@ -255,20 +283,14 @@ async def run_agent_worker_once(
         and (
             candidate_stage_capacity
             or runtime_mode not in {AgentRuntimeMode.CODEX_SDK, AgentRuntimeMode.RESPONSES}
-            or job_ids is None
-            or len(job_ids) != 1
-            or not isinstance(job_ids[0], UUID)
-            or settings.database_url is None
-            or make_url(settings.database_url).host not in {"127.0.0.1", "localhost", "::1"}
-            or bool(
-                set(make_url(settings.database_url).query)
-                & {"host", "hostaddr", "port", "dsn", "database", "dbname"}
-            )
+            or not _single_local_job(settings.database_url, job_ids)
         )
     ):
         raise ValueError("CODEX_FORMAL_WORKER_ARGUMENT_INVALID")
     factory = session_factory(settings)
     locked_guard: LockedJobGuard | None = None
+    sdk_astra_run_id: UUID | None = None
+    sdk_astra_config_id: UUID | None = None
     formal_full_input_capacity = False
     capacity_profile_version = FULL_INPUT_CAPACITY_CONFIG_VERSION
     if full_input_capacity:
@@ -321,7 +343,9 @@ async def run_agent_worker_once(
             if actual != make_url(cast(str, settings.database_url)).database:
                 raise ValueError("CODEX_FORMAL_WORKER_DATABASE_INVALID")
             selected = await session.get(Job, cast(tuple[UUID, ...], job_ids)[0])
-            if selected is not None and type(selected.payload.get("run_id")) is str:
+            if selected is None or selected.job_type != JobType.AGENT_PAPER_RESEARCH.value:
+                return False
+            if type(selected.payload.get("run_id")) is str:
                 selected_run = await session.get(
                     AgentResearchRunRecord, UUID(cast(str, selected.payload["run_id"]))
                 )
@@ -337,6 +361,25 @@ async def run_agent_worker_once(
                 )
                 if runtime_mode is AgentRuntimeMode.RESPONSES and not native_sol:
                     raise ValueError("CODEX_FORMAL_WORKER_ARGUMENT_INVALID")
+                if (
+                    runtime_mode is AgentRuntimeMode.CODEX_SDK
+                    and selected_model is not None
+                    and SDK_ASTRA_MODEL
+                    in (
+                        selected_model.model_id,
+                        settings.openai_extraction_model,
+                        settings.openai_reasoning_model,
+                    )
+                ):
+                    if (
+                        selected_run is None
+                        or not sdk_astra_selected(settings, selected_model)
+                        or selected_run.model_hash != selected_model.config_hash
+                        or selected_run.pricing_version != selected_model.version
+                    ):
+                        raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
+                    sdk_astra_run_id = selected_run.id
+                    sdk_astra_config_id = selected_model.id
                 formal_full_input_capacity = native_sol or (
                     selected_run is not None
                     and selected_run.pricing_version in ISOLATED_CAPACITY_CONFIG_VERSIONS
@@ -383,10 +426,25 @@ async def run_agent_worker_once(
             preclaim_guard = guard_formal_pool
     research_executor = None
     if job_ids is not None and len(job_ids) == 1:
-        from nexus.agents.research_stages.routes import VERSION, selected_route, stage_send_account
+        from nexus.agents.research_stages.routes import selected_route
 
         async with factory() as routing_session:
             stage_route = await selected_route(routing_session, job_ids[0])
+        if (
+            formal_stage_capacity
+            and runtime_mode is AgentRuntimeMode.CODEX_SDK
+            and SDK_ASTRA_MODEL
+            in (settings.openai_extraction_model, settings.openai_reasoning_model)
+            and (
+                sdk_astra_run_id is None
+                or stage_route is None
+                or stage_route["run_id"] != sdk_astra_run_id
+                or stage_route["job_id"] != job_ids[0]
+                or stage_route["kind"] not in {"formal", "increment"}
+                or stage_route.get("platform_binding") is not None
+            )
+        ):
+            raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
         if (
             stage_route is None
             and runtime_mode is AgentRuntimeMode.RESPONSES
@@ -401,48 +459,9 @@ async def run_agent_worker_once(
             )
             if locked_guard is None or runtime_mode is not expected_runtime:
                 raise ValueError("CODEX_STAGED_WORKER_ARGUMENT_INVALID")
-            native_locked_guard = locked_guard
-
-            async def stage_locked_guard(session: AsyncSession, job: Job) -> bool:
-                if not await native_locked_guard(session, job):
-                    return False
-                if await selected_route(session, job.id) != stage_route:
-                    raise ValueError("STAGED_ROUTE_BINDING_INVALID")
-                await session.execute(
-                    text("SELECT set_config('nexus.stage_protocol',:value,true)"),
-                    {"value": VERSION},
-                )
-                if (
-                    stage_route["kind"] == "independent"
-                    and stage_route.get("platform_binding") is not None
-                ):
-                    from nexus.paper.single_sol_research import (
-                        require_single_sol_first_claim_window,
-                    )
-                    from nexus.persistence.models.manual_paper import ManualPaperRequest
-
-                    owner = await session.get(ManualPaperRequest, stage_route["scope_id"])
-                    if owner is None:
-                        raise ValueError("STAGED_ROUTE_BINDING_INVALID")
-                    if owner.contract_version in {4, 5, 6, OFF_SESSION_VERSION}:
-                        # Preclaim retained the funding locks. Time can advance while the
-                        # heartbeat or Job is acquired: check again before the first attempt.
-                        await require_single_sol_first_claim_window(session, owner)
-                from nexus.paper.host_probe_state import HostSendBlocked, require_host_send
-
-                try:
-                    account = await stage_send_account(session, stage_route["run_id"])
-                    if account is not None:
-                        await require_host_send(
-                            session,
-                            account,
-                            native_research=stage_route.get("platform_binding") is not None,
-                        )
-                except HostSendBlocked:
-                    return False
-                return True
-
-            locked_guard = stage_locked_guard
+            locked_guard = _stage_claim_guard(
+                settings, stage_route, locked_guard, sdk_astra_run_id, sdk_astra_config_id
+            )
             from functools import partial
 
             from nexus.agents.research_stages.executor import execute_staged_claim
@@ -478,6 +497,250 @@ async def run_agent_worker_once(
         preclaim_guard=preclaim_guard,
         locked_job_guard=locked_guard,
         research_executor=research_executor,
+    )
+
+
+def _stage_claim_guard(
+    settings: EngineSettings,
+    stage_route: Mapping[str, Any],
+    native_locked_guard: LockedJobGuard,
+    sdk_astra_run_id: UUID | None = None,
+    sdk_astra_config_id: UUID | None = None,
+) -> LockedJobGuard:
+    from nexus.agents.research_stages.routes import VERSION, selected_route, stage_send_account
+
+    async def stage_locked_guard(session: AsyncSession, job: Job) -> bool:
+        if not await native_locked_guard(session, job):
+            return False
+        if await selected_route(session, job.id) != stage_route:
+            raise ValueError("STAGED_ROUTE_BINDING_INVALID")
+        await session.execute(
+            text("SELECT set_config('nexus.stage_protocol',:value,true)"),
+            {"value": VERSION},
+        )
+        if stage_route["kind"] == "independent" and stage_route.get("platform_binding") is not None:
+            from nexus.paper.single_sol_research import (
+                require_single_sol_first_claim_window,
+            )
+            from nexus.persistence.models.manual_paper import ManualPaperRequest
+
+            owner = await session.get(ManualPaperRequest, stage_route["scope_id"])
+            if owner is None:
+                raise ValueError("STAGED_ROUTE_BINDING_INVALID")
+            if owner.contract_version in {4, 5, 6, OFF_SESSION_VERSION}:
+                # Preclaim retained the funding locks. Time can advance while the
+                # heartbeat or Job is acquired: check again before the first attempt.
+                await require_single_sol_first_claim_window(session, owner)
+        from nexus.paper.host_probe_state import HostSendBlocked, require_host_send
+
+        try:
+            account = await stage_send_account(session, stage_route["run_id"])
+            if sdk_astra_run_id is not None:
+                # The formal guard just locked the run and refreshed its frozen
+                # model. Rebind the selected subscription to that exact claim.
+                run = await session.get(AgentResearchRunRecord, sdk_astra_run_id)
+                model = await session.get(AgentModelConfigRecord, sdk_astra_config_id)
+                if (
+                    account is None
+                    or account != settings.agent_paper_account_id
+                    or job.id != stage_route["job_id"]
+                    or job.payload != {"run_id": str(sdk_astra_run_id)}
+                    or run is None
+                    or model is None
+                    or run.model_config_id != sdk_astra_config_id
+                    or run.model_hash != model.config_hash
+                    or run.pricing_version != model.version
+                    or not sdk_astra_selected(settings, model)
+                ):
+                    raise ValueError("STAGED_ROUTE_BINDING_INVALID")
+            if account is not None:
+                await require_host_send(
+                    session,
+                    account,
+                    native_research=(
+                        stage_route.get("platform_binding") is not None
+                        or sdk_astra_run_id is not None
+                    ),
+                )
+        except HostSendBlocked:
+            return False
+        return True
+
+    return stage_locked_guard
+
+
+async def prepare_research_manifest(
+    session: AsyncSession, settings: EngineSettings, state: "ResearchDispatch"
+) -> None:
+    """Check the frozen research pool once, inside its claim transaction."""
+    from nexus.agents.codex_formal_stage import formal_stage_job_qualified
+    from nexus.agents.research_dispatch import dispatch_member
+    from nexus.agents.research_maintenance import require_research_open
+    from nexus.agents.research_stages.routes import selected_route
+
+    require_research_open()
+    members = state.claim_members
+    if (
+        not state.by_manifest
+        or not members
+        or state.claims
+        or state.active
+        or settings.agent_runtime_mode is not AgentRuntimeMode.RESPONSES
+        or not _single_local_job(settings.database_url, (members[0].job_id,))
+        or await session.scalar(select(func.current_database()))
+        != make_url(cast(str, settings.database_url)).database
+    ):
+        raise ValueError("RESEARCH_DISPATCH_INVALID")
+    first = members[0]
+    for member in members:
+        state.start(member.run_id)
+    job = await session.get(Job, first.job_id, populate_existing=True)
+    run = await session.get(AgentResearchRunRecord, first.run_id)
+    route = await selected_route(session, first.job_id)
+    if (
+        job is None
+        or job.status != "queued"
+        or run is None
+        or route is None
+        or route["kind"] != ("formal" if state.formal else "independent")
+        or route["scope_id"] != state.request_id
+        or route.get("platform_binding") is None
+    ):
+        raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
+    # This checks the exact live manifest, each original allocation and all
+    # still-queued inputs. It does not confer a lease or permission to send.
+    with dispatch_member(state, first.run_id):
+        await _prepare_preclaim_capacity_pool(
+            session, settings, run, formal_stage_capacity=True, preclaim_job=job
+        )
+    for member in members[1:]:
+        peer = await session.get(Job, member.job_id, populate_existing=True)
+        if (
+            peer is None
+            or peer.status != "queued"
+            or peer.payload.get("run_id") != str(member.run_id)
+            or not await formal_stage_job_qualified(session, peer)
+        ):
+            raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
+
+
+async def claim_research_manifest(
+    session: AsyncSession, settings: EngineSettings, state: "ResearchDispatch"
+) -> tuple[tuple[ClaimedJob, ...], float]:
+    """Claim only this manifest, in order. The caller publishes after commit."""
+    from nexus.agents.codex_formal_stage import formal_stage_job_qualified
+    from nexus.agents.codex_versions import BOUNDED_RESEARCH_LEASE_SECONDS
+    from nexus.agents.research_stages.routes import selected_route
+    from nexus.jobs.repository import claim_next_job, upsert_worker_heartbeat
+
+    if _require_worker_runtime(settings) is not AgentRuntimeMode.RESPONSES:
+        raise ValueError("RESEARCH_DISPATCH_INVALID")
+    async with asyncio.timeout(CAPACITY_PRECLAIM_TIMEOUT_SECONDS):
+        await prepare_research_manifest(session, settings, state)
+    anchor = asyncio.get_running_loop().time()
+    now = datetime.now(UTC)
+    await upsert_worker_heartbeat(
+        session,
+        queue=QueueName.GENERAL,
+        worker_id=_ONCE_WORKER_ID,
+        process_version=_PROCESS_VERSION,
+        migration_head=_MIGRATION_HEAD,
+        started_at=_ONCE_STARTED_AT,
+        seen_at=now,
+    )
+    claims = []
+    for member in state.claim_members:
+        route = await selected_route(session, member.job_id)
+        if (
+            route is None
+            or route["scope_id"] != state.request_id
+            or route["run_id"] != member.run_id
+            or route["kind"] != ("formal" if state.formal else "independent")
+            or route.get("platform_binding") is None
+        ):
+            raise ValueError("STAGED_ROUTE_BINDING_INVALID")
+        claim = await claim_next_job(
+            session,
+            queue=QueueName.GENERAL,
+            worker_id=_ONCE_WORKER_ID,
+            now=now,
+            lease_seconds=BOUNDED_RESEARCH_LEASE_SECONDS,
+            job_types=(JobType.AGENT_PAPER_RESEARCH.value,),
+            job_ids=(member.job_id,),
+            locked_job_guard=_stage_claim_guard(settings, route, formal_stage_job_qualified),
+            research_budget_profile=BOUNDED_STAGE_BUDGET_CONFIG_VERSION,
+        )
+        if claim is None or not claim.dependencies_satisfied:
+            raise ValueError("RESEARCH_DISPATCH_INVALID")
+        claims.append(claim)
+    if state.formal:
+        # The cycle owns admission. Each send still checks formal history
+        # under the protocol's account turn, never a manual-request grant.
+        return tuple(claims), anchor
+    # One final account check for the full claimed set, before any sibling
+    # can start. A refusal rolls back every claim. Stage authorization still
+    # rereads history, deadlines and money on every paid call.
+    from nexus.monitoring.host import INCREMENT_ACTION_HEADROOM_SECONDS
+    from nexus.paper.independent_history_scope import recheck
+    from nexus.paper.research_request import database_now
+    from nexus.persistence.models.manual_paper import ManualPaperRequest
+
+    owner = await session.get(ManualPaperRequest, state.request_id, populate_existing=True)
+    if owner is None:
+        raise ValueError("STAGED_ROUTE_BINDING_INVALID")
+    if owner.contract_version == 3:
+        async with asyncio.timeout_at(anchor + CAPACITY_PRECLAIM_TIMEOUT_SECONDS):
+            checked = await database_now(session)
+            await recheck(
+                session,
+                owner,
+                now=checked,
+                run_id=frozenset(m.run_id for m in state.manifest.members),
+                cleanup_deadline=checked + timedelta(seconds=INCREMENT_ACTION_HEADROOM_SECONDS),
+            )
+    return tuple(claims), anchor
+
+
+@guard_worker_model_io
+async def execute_research_member(
+    settings: EngineSettings,
+    factory: async_sessionmaker[AsyncSession],
+    claim: ClaimedJob,
+    anchor: float,
+) -> bool:
+    from functools import partial
+
+    from nexus.agents.research_dispatch import current_dispatch
+    from nexus.agents.research_maintenance import require_research_open
+    from nexus.agents.research_stages.executor import execute_staged_claim
+    from nexus.jobs.worker import execute_claimed_job
+
+    require_research_open()
+    run_id = UUID(str(claim.payload["run_id"]))
+    dispatch = current_dispatch(run_id)
+    if dispatch is None or not dispatch.by_manifest or dispatch.claims.get(run_id) != claim:
+        raise ValueError("RESEARCH_DISPATCH_INVALID")
+    return await execute_claimed_job(
+        factory,
+        registry=_agent_registry(
+            settings,
+            responses_client=None,
+            tools=None,
+            include_agent_paper=True,
+            formal_stage_capacity=True,
+            formal_full_input_capacity=True,
+            capacity_profile_version=BOUNDED_STAGE_BUDGET_CONFIG_VERSION,
+        ),
+        clock=lambda: datetime.now(UTC),
+        claim=claim,
+        claim_started_at=anchor,
+        research_budget_profile=BOUNDED_STAGE_BUDGET_CONFIG_VERSION,
+        research_executor=partial(
+            execute_staged_claim,
+            factory=factory,
+            native_settings=settings,
+            material_deadline=anchor + BOUNDED_RESEARCH_JOB_TIMEOUT_SECONDS,
+        ),
     )
 
 
@@ -588,6 +851,11 @@ async def run_portfolio_decision_worker_once(
 
     require_research_open()
     runtime_mode = _require_worker_runtime(settings)
+    if runtime_mode is AgentRuntimeMode.CODEX_SDK and SDK_ASTRA_MODEL in (
+        settings.openai_extraction_model,
+        settings.openai_reasoning_model,
+    ):
+        raise ValueError("PORTFOLIO_DECISION_TRANSPORT_UNSUPPORTED")
     client = responses_client
     if client is None:
         if runtime_mode is AgentRuntimeMode.CODEX_SDK:
@@ -794,34 +1062,23 @@ def _agent_registry(
         )
         if run is None:
             raise UnsafeJobError("RUN_NOT_FOUND")
-        if candidate_stage_capacity:
-            from nexus.agents.codex_candidate import candidate_job_qualified
+        if candidate_stage_capacity or formal_stage_capacity or full_input_capacity:
+            if candidate_stage_capacity:
+                from nexus.agents.codex_candidate import candidate_job_qualified as qualify
 
-            selected = await context.session.get(Job, context.claim.job_id, populate_existing=True)
-            if selected is None or not await candidate_job_qualified(
-                context.session,
-                selected,
-                claimed=True,
-            ):
-                raise UnsafeJobError("CODEX_CANDIDATE_AUTHORITY_INVALID")
-        if formal_stage_capacity:
-            from nexus.agents.codex_formal_stage import formal_stage_job_qualified
+                code = "CODEX_CANDIDATE_AUTHORITY_INVALID"
+            elif formal_stage_capacity:
+                from nexus.agents.codex_formal_stage import formal_stage_job_qualified as qualify
 
-            selected = await context.session.get(Job, context.claim.job_id, populate_existing=True)
-            if selected is None or not await formal_stage_job_qualified(
-                context.session,
-                selected,
-                claimed=True,
-            ):
-                raise UnsafeJobError("CODEX_FORMAL_AUTHORITY_INVALID")
-        if full_input_capacity:
-            from nexus.agents.codex_capacity import capacity_job_qualified
+                code = "CODEX_FORMAL_AUTHORITY_INVALID"
+            else:
+                from nexus.agents.codex_capacity import capacity_job_qualified as qualify
 
-            selected = await context.session.get(Job, context.claim.job_id, populate_existing=True)
-            if selected is None or not await capacity_job_qualified(
-                context.session, selected, claimed=True
-            ):
-                raise UnsafeJobError("CODEX_CAPACITY_AUTHORITY_INVALID")
+                code = "CODEX_CAPACITY_AUTHORITY_INVALID"
+            # execute_and_finalize_job owns the refreshed Job and its lease throughout.
+            selected = await context.session.get(Job, context.claim.job_id)
+            if selected is None or not await qualify(context.session, selected, claimed=True):
+                raise UnsafeJobError(code)
         mark("qualified")
         if run.status in TERMINAL:
             return _agent_result(run.status)
@@ -831,6 +1088,8 @@ def _agent_registry(
 
         committee: CommitteeModel
         try:
+            if dispatch is not None and dispatch.by_manifest:
+                dispatch.guard()
             if full_input_capacity or formal_full_input_capacity:
                 from nexus.agents.capacity_cycle import prepare_cycle_capacity_pool
 
@@ -1078,14 +1337,35 @@ async def _committee(
         from nexus.agents.codex_staged import StagedCodexCommittee, StructuredStagedCodexCommittee
 
         prompts = await load_frozen_prompts(session, run)
+        astra = (
+            formal_stage_capacity
+            and model is not None
+            and model.model_id == SDK_ASTRA_MODEL
+            and sdk_astra_selected(settings, model)
+        )
         if (
             model is None
-            or model.model_id != MODEL_ID
+            or (model.model_id != MODEL_ID and not astra)
+            or (
+                formal_stage_capacity
+                and not astra
+                and SDK_ASTRA_MODEL
+                in (
+                    getattr(settings, "openai_extraction_model", None),
+                    getattr(settings, "openai_reasoning_model", None),
+                )
+            )
             or (model.version not in SDK_CONFIG_VERSIONS and not capacity_profile)
             or model.version != run.pricing_version
             or model.config_hash != run.model_hash
             or model.max_input_tokens
-            != (96000 if capacity_profile else aggregate_input_limit(model.version))
+            != (
+                SDK_ASTRA_TOTAL_INPUT
+                if astra
+                else 96000
+                if capacity_profile
+                else aggregate_input_limit(model.version)
+            )
             or model.max_output_tokens != 8192
             or model.input_usd_per_million != 0
             or model.output_usd_per_million != 0
@@ -1137,6 +1417,7 @@ async def _committee(
                 else {
                     "stage_time_budget": True,
                     "stage_budget_version": model.version,
+                    **sdk_model_options(model.model_id),
                 }
                 if formal_stage_capacity
                 else {
@@ -1163,7 +1444,9 @@ async def _committee(
                 {
                     "deadline": deadline,
                     "aggregate_input_tokens": model.max_input_tokens,
-                    "max_wire_bytes": FULL_INPUT_CAPACITY_MAX_WIRE_BYTES
+                    "max_wire_bytes": SDK_ASTRA_MAX_WIRE
+                    if astra
+                    else FULL_INPUT_CAPACITY_MAX_WIRE_BYTES
                     if full_input_model
                     else 64000
                     if capacity_profile

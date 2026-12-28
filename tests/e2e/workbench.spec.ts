@@ -4,7 +4,7 @@ import type { components } from "../../app/lib/generated/schema";
 import { agentPaperCycle, cancellableOrder, meta, paperPortfolio } from "../unit/paper/fixtures";
 import { assertReleaseAccessibility } from "./helpers/accessibility";
 import { managementSummary } from "../unit/paper/management-fixtures";
-import { researchPreview } from "../unit/manual-paper/research-fixture";
+import { astraSdkPreview, researchPreview } from "../unit/manual-paper/research-fixture";
 
 test("workbench portfolio management is only a summary", async ({ page }) => {
   await installFixtures(page, readyWorkbench(), []);
@@ -618,7 +618,7 @@ test("overview, refocus, refresh and failures never request activity or submit",
   expect(writes).toEqual([]);
 });
 
-test("a missing fee preview blocks every mode until an explicit fresh check", async ({ page }) => {
+test("an unavailable manual budget preview hides starts until a valid estimate is returned", async ({ page }) => {
   const payload = readyWorkbench();
   payload.data.research_preview = null;
   const reads: string[] = [];
@@ -630,9 +630,10 @@ test("a missing fee preview blocks every mode until an explicit fresh check", as
   });
   await page.goto("/workspace");
   await verifyButton(page).click();
-  await expect(page.getByText(/费用预览.*重新核验/)).toBeVisible();
-  await expect(startButtons(page)).toHaveCount(3);
-  for (const button of await startButtons(page).all()) await expect(button).toBeDisabled();
+  await expect(page.getByText("已核验活动。当前没有可用的手动研究预算预览，手动提交已禁用。定时研究由宿主单独核验。")).toBeVisible();
+  await expect(startButtons(page)).toHaveCount(0);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByText(/已核验本轮活动。开始研究|选择模式后先查看标的/)).toHaveCount(0);
   payload.data.research_preview = researchPreview(payload.meta.as_of);
   await page.getByRole("button", { name: "重新核验活动与研究限制" }).click();
   await page.getByRole("button", { name: "研究并内部模拟", exact: true }).click();
@@ -640,6 +641,35 @@ test("a missing fee preview blocks every mode until an explicit fresh check", as
   await expect(page.getByRole("dialog")).toContainText("待核对");
   await page.getByRole("button", { name: "取消" }).click();
   expect(reads).toEqual(["GET overview", "GET full", "GET full"]);
+  expect(manual).toEqual([]);
+});
+
+test("Astra SDK preview separates subscription usage from reserved dollars and never submits on cancel", async ({ page }) => {
+  const payload = readyWorkbench();
+  payload.data.research_preview = astraSdkPreview(payload.meta.as_of);
+  const reads: string[] = [];
+  const manual: string[] = [];
+  await page.route("**/api/v1/**", route => route.fulfill({ status: 404 }));
+  await installFixtures(page, payload, reads);
+  await page.route("**/api/v1/paper/manual-requests", route => {
+    manual.push(route.request().method());
+    return route.abort();
+  });
+  await page.goto("/workspace");
+  await verifyButton(page).click();
+  for (const name of ["仅研究", "研究并持续监控", "研究并内部模拟"]) {
+    await page.getByRole("button", { name, exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: `确认${name}` });
+    await expect(dialog).toContainText("gpt-6.3-astra");
+    await expect(dialog).toContainText("USD 0");
+    await expect(dialog).toContainText("USD 43");
+    await expect(dialog).toContainText("已有积分");
+    await expect(dialog).toContainText("未核对套餐剩余额度");
+    await expect(dialog.getByRole("button", { name: "取消" })).toBeFocused();
+    expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await dialog.getByRole("button", { name: "取消" }).click();
+  }
+  expect(reads).toEqual(["GET overview", "GET full"]);
   expect(manual).toEqual([]);
 });
 

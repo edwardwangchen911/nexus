@@ -10,10 +10,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.agents.research_only import require_research_only_snapshot
+from nexus.monitoring.contracts import PriceObservation
 from nexus.monitoring.disclosure_context import (
+    DisclosureMonitoringContext,
     freeze_disclosure_baseline,
     validate_disclosure_baseline,
 )
+from nexus.monitoring.filing_archive import SOURCE as FILING_SOURCE
+from nexus.monitoring.filing_archive import VerifiedFilingContent, read_filing_content
 from nexus.monitoring.independent_context import (
     CONTRACT_VERSION,
     MODE,
@@ -23,8 +27,11 @@ from nexus.monitoring.independent_context import (
     IndependentPredecessor,
     content,
     require_independent_snapshot,
+    valid_decision_quote,
 )
+from nexus.monitoring.observations import read_latest_price
 from nexus.monitoring.storage import lock_security
+from nexus.paper.agent_cycle_authority import select_agent_paper_service_calendar_authority
 from nexus.paper.candidate_batch import load_agent_paper_candidate_batch
 from nexus.persistence.models.agents import AgentDataSnapshotEvidenceRecord, AgentResearchRunRecord
 from nexus.persistence.models.data import DataSnapshot
@@ -33,24 +40,87 @@ from nexus.persistence.models.manual_paper import (
 )
 from nexus.persistence.models.monitoring import MonitorPlan
 from nexus.persistence.models.research import ResearchEvidenceRef
+from nexus.persistence.models.sec_conflicts import SecDisclosureKeyConflict
+from nexus.research.sec_disclosure_index import SecDisclosureIndex
+
+
+async def archived_release(
+    session: AsyncSession, disclosure: DisclosureMonitoringContext
+) -> VerifiedFilingContent | None:
+    """Use only the latest entry in the validated baseline. No event consumption."""
+    baseline = disclosure.baseline
+    if baseline is None:
+        return None
+    row = await session.get(DataSnapshot, baseline.snapshot_id)
+    if row is None or row.revision != baseline.snapshot_hash:
+        return None
+    index = SecDisclosureIndex.model_validate(row.payload["index"])
+    entry = max(index.entries, key=lambda e: e.accepted_at, default=None)
+    if (
+        entry is None
+        or index.issuer_cik != baseline.issuer_cik
+        or index.instrument_id != baseline.instrument_id
+    ):
+        return None
+    key = f"{index.issuer_cik}:{entry.accession_number}"
+    at = disclosure.research_as_of
+    rows = list(
+        await session.scalars(
+            select(DataSnapshot.id)
+            .where(
+                DataSnapshot.source == FILING_SOURCE,
+                DataSnapshot.provider_object_id == key,
+                DataSnapshot.created_at <= at,
+                DataSnapshot.available_at <= at,
+                DataSnapshot.received_at <= at,
+            )
+            .limit(2)
+        )
+    )
+    if len(rows) != 1 or await session.scalar(
+        select(SecDisclosureKeyConflict.id)
+        .where(
+            SecDisclosureKeyConflict.instrument_id == index.instrument_id,
+            SecDisclosureKeyConflict.event_key == "sec:" + key,
+            SecDisclosureKeyConflict.created_at <= at,
+        )
+        .limit(1)
+    ):
+        return None
+    verified = await read_filing_content(session, snapshot_id=rows[0], as_of=at)
+    if verified is None:
+        return None
+    archive = verified.archive
+    if (
+        archive.instrument_id != index.instrument_id
+        or archive.issuer_cik != index.issuer_cik
+        or archive.entry != entry
+        or not any(d.document_type.startswith("EX-99") for d in archive.documents)
+        or sum(len(d.text) for d in archive.documents) > 32000
+    ):
+        return None
+    return verified
 
 
 async def predecessors(
     session: AsyncSession, *, account_id: UUID, instrument_id: UUID, as_of: datetime
 ) -> tuple[IndependentPredecessor, ...]:
+    # One as-of view of both plan kinds. Generation is unique within each kind.
+    latest = await session.execute(
+        select(MonitorPlan.kind, MonitorPlan.id, MonitorPlan.generation)
+        .where(
+            MonitorPlan.account_id == account_id,
+            MonitorPlan.instrument_id == instrument_id,
+            MonitorPlan.kind.in_(("price", "disclosure")),
+            MonitorPlan.created_at <= as_of,
+        )
+        .distinct(MonitorPlan.kind)
+        .order_by(MonitorPlan.kind, MonitorPlan.generation.desc())
+    )
+    by_kind = {item.kind: item for item in latest}
     result = []
     for kind in ("price", "disclosure"):
-        row = await session.scalar(
-            select(MonitorPlan)
-            .where(
-                MonitorPlan.account_id == account_id,
-                MonitorPlan.instrument_id == instrument_id,
-                MonitorPlan.kind == kind,
-                MonitorPlan.created_at <= as_of,
-            )
-            .order_by(MonitorPlan.generation.desc())
-            .limit(1)
-        )
+        row = by_kind.get(kind)
         result.append(
             IndependentPredecessor(
                 kind=kind,
@@ -61,8 +131,37 @@ async def predecessors(
     return tuple(result)
 
 
+async def _decision_quote(
+    session: AsyncSession,
+    request: ManualPaperRequest,
+    instrument_id: UUID,
+    as_of: datetime,
+    binding: tuple[UUID, UUID],
+) -> PriceObservation | None:
+    """Only this claim's capture, still in regular hours at the common cutoff."""
+    if request.contract_version != CONTRACT_VERSION:
+        return None
+    calendar = await select_agent_paper_service_calendar_authority(session, now=as_of)
+    if not calendar.market_open_at <= as_of < calendar.market_close_at:
+        return None
+    quote = await read_latest_price(session, instrument_id=instrument_id, now=as_of)
+    if (
+        quote is None
+        or (quote.quote_id, quote.artifact_id) != binding
+        or quote.received_at < request.requested_at
+        or quote.observed_at < calendar.market_open_at
+        or not valid_decision_quote(quote, instrument_id, as_of)
+    ):
+        return None
+    return quote
+
+
 async def freeze_independent_snapshot(
-    session: AsyncSession, *, request: ManualPaperRequest, base: DataSnapshot
+    session: AsyncSession,
+    *,
+    request: ManualPaperRequest,
+    base: DataSnapshot,
+    quote_binding: tuple[UUID, UUID] | None = None,
 ) -> DataSnapshot:
     invalid = "INDEPENDENT_MONITOR_CONTEXT_INVALID"
     require_research_only_snapshot(base)
@@ -84,6 +183,10 @@ async def freeze_independent_snapshot(
         if binding_for(request).instrument_id != instrument_id:
             raise ValueError(invalid)
     await lock_security(session, account_id=request.account_id, instrument_id=instrument_id)
+    disclosure = await freeze_disclosure_baseline(
+        session, instrument_id=instrument_id, as_of=base.observed_at
+    )
+    release = await archived_release(session, disclosure)
     context = IndependentMonitorContext(
         request_id=request.id,
         request_hash=request.request_hash,
@@ -93,6 +196,11 @@ async def freeze_independent_snapshot(
         candidate_ids=batch.instrument_ids,
         instrument_id=instrument_id,
         decision_time=base.observed_at,
+        decision_quote=await _decision_quote(
+            session, request, instrument_id, base.observed_at, quote_binding
+        )
+        if quote_binding is not None
+        else None,
         source_snapshot_id=base.id,
         source_snapshot_hash=base.revision,
         predecessors=await predecessors(
@@ -101,9 +209,8 @@ async def freeze_independent_snapshot(
             instrument_id=instrument_id,
             as_of=base.observed_at,
         ),
-        disclosure_monitoring=await freeze_disclosure_baseline(
-            session, instrument_id=instrument_id, as_of=base.observed_at
-        ),
+        disclosure_monitoring=disclosure,
+        archived_filing=(release.snapshot_id, release.canonical_hash) if release else None,
     )
     # Research originals are an exact copy. Native price authority is separately
     # frozen by admission and revalidated by execution/source qualification; it
@@ -221,8 +328,21 @@ async def read_independent_context(
         or batch.instrument_ids != context.candidate_ids
         or base is None
         or base.revision != context.source_snapshot_hash
+        or base.payload.get("instrument_currency") != snapshot.payload.get("instrument_currency")
+        or base.payload.get("disclosure_context_citation")
+        != snapshot.payload.get("disclosure_context_citation")
+        or base.payload.get("financial_fact_scope") != snapshot.payload.get("financial_fact_scope")
+        or base.payload.get("corporate_action_window")
+        != snapshot.payload.get("corporate_action_window")
+        or base.payload.get("raw_close_window_sessions")
+        != snapshot.payload.get("raw_close_window_sessions")
         or base.observed_at != as_of
         or base.created_at > as_of
+    ):
+        return None
+    quote = context.decision_quote
+    if quote is not None and quote != await _decision_quote(
+        session, request, instrument_id, as_of, (quote.quote_id, quote.artifact_id)
     ):
         return None
     if request.contract_version == 6:
@@ -241,22 +361,16 @@ async def read_independent_context(
         session, account_id=context.account_id, instrument_id=instrument_id, as_of=as_of
     ) or not await validate_disclosure_baseline(session, context.disclosure_monitoring):
         return None
-    rows = tuple(
+    evidence = tuple(
         await session.scalars(
             select(AgentDataSnapshotEvidenceRecord).where(
-                AgentDataSnapshotEvidenceRecord.data_snapshot_id == snapshot_id,
+                AgentDataSnapshotEvidenceRecord.data_snapshot_id.in_((snapshot_id, base.id)),
                 AgentDataSnapshotEvidenceRecord.authority_kind == "research",
             )
         )
     )
-    original = tuple(
-        await session.scalars(
-            select(AgentDataSnapshotEvidenceRecord).where(
-                AgentDataSnapshotEvidenceRecord.data_snapshot_id == base.id,
-                AgentDataSnapshotEvidenceRecord.authority_kind == "research",
-            )
-        )
-    )
+    rows = tuple(r for r in evidence if r.data_snapshot_id == snapshot_id)
+    original = tuple(r for r in evidence if r.data_snapshot_id == base.id)
 
     def binding(row: AgentDataSnapshotEvidenceRecord) -> tuple[object, ...]:
         return (

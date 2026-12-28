@@ -34,7 +34,8 @@ def pending_read(monkeypatch):
     async def begin():
         yield session
 
-    factory = SimpleNamespace(begin=begin, kw={"bind": SimpleNamespace(dispose=AsyncMock())})
+    engine = SimpleNamespace(dispose=AsyncMock(), pool=SimpleNamespace(checkedout=lambda: 0))
+    factory = SimpleNamespace(begin=begin, kw={"bind": engine})
     monkeypatch.setattr(host, "session_factory", lambda _: factory)
     monkeypatch.setattr(formal_intraday_intent, "due_intent", AsyncMock(return_value=None))
     account = uuid4()
@@ -47,6 +48,60 @@ def pending_read(monkeypatch):
         return await host.manual_work_pending(settings, account_id=account)
 
     return session, read
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["bounded", "direct", "saturation"])
+@pytest.mark.parametrize("counts", [(0, 0), (1, 0), (0, 1), (None, 0)])
+async def test_only_original_idle_pool_can_release_a_pending_result(
+    monkeypatch, pending_read, mode, counts, capsys
+):
+    from nexus.market.object_store import ObjectIOSlotUnavailable
+    from nexus.ops import pending_probe
+
+    _, read = pending_read
+    engine = host.session_factory(None).kw["bind"]
+    original = SimpleNamespace(checkedout=Mock(side_effect=counts))
+    engine.pool = original
+    replacement = SimpleNamespace(checkedout=Mock(return_value=0))
+    engine.dispose.side_effect = lambda: setattr(engine, "pool", replacement)
+    refusal = ObjectIOSlotUnavailable()
+
+    async def peek(*args, **kwargs):
+        if mode == "saturation":
+            host.probe_stage("independent_proof")
+            probe_independent_proof_step("terminal_proof")
+            assert pending_probe.record_baseline_slot_refusal(refusal)
+            raise refusal
+        return None
+
+    async def run():
+        if mode == "direct":
+            return await read(peek)
+        return await pending_probe.bounded_probe(lambda: read(peek), asyncio.timeout(None))
+
+    if counts == (0, 0):
+        result = await run()
+        if mode == "saturation":
+            assert isinstance(result, pending_probe.ReadProbeSaturation)
+        else:
+            assert result is False
+    elif mode == "saturation":
+        with pytest.raises(ObjectIOSlotUnavailable) as raised:
+            await run()
+        assert raised.value is refusal
+    else:
+        with pytest.raises(RuntimeError, match="MANUAL_QUEUE_CLOSE_UNCONFIRMED") as raised:
+            await run()
+        assert raised.value._nexus_pending_work_phase == "engine_dispose"
+        loop._emit_agent_paper_unknown_failure(
+            "inspect", datetime.now(UTC), error=raised.value, inspection_site="pending_work"
+        )
+        diagnostic = json.loads(capsys.readouterr().err)
+        assert diagnostic["pending_work_kind"] == "pool_release_unconfirmed"
+        assert diagnostic["pending_work_phase"] == "engine_dispose"
+    engine.dispose.assert_awaited_once()
+    replacement.checkedout.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -387,7 +442,14 @@ async def test_deadline_retains_time_spent_before_the_last_pending_stage(monkeyp
         await asyncio.Event().wait()
 
     def factory(_settings):
-        return SimpleNamespace(begin=begin, kw={"bind": SimpleNamespace(dispose=AsyncMock())})
+        return SimpleNamespace(
+            begin=begin,
+            kw={
+                "bind": SimpleNamespace(
+                    dispose=AsyncMock(), pool=SimpleNamespace(checkedout=lambda: 0)
+                )
+            },
+        )
 
     monkeypatch.setattr(host, "session_factory", factory)
     monkeypatch.setattr(host, "artifact_read_scope", lambda _: nullcontext())
@@ -421,7 +483,7 @@ async def test_deadline_retains_time_spent_before_the_last_pending_stage(monkeyp
 @pytest.mark.parametrize(
     "failure", ["own", "inner", "close", "dispose", "external", "object_reader"]
 )
-async def test_only_ended_owned_read_is_a_safe_deadline(monkeypatch, failure):
+async def test_only_ended_owned_read_is_a_safe_deadline(monkeypatch, capsys, failure):
     from nexus.ops.pending_probe import ReadProbeDeadline, bounded_probe
 
     deadline = asyncio.timeout(None)
@@ -465,7 +527,15 @@ async def test_only_ended_owned_read_is_a_safe_deadline(monkeypatch, failure):
     monkeypatch.setattr(
         host,
         "session_factory",
-        lambda _: SimpleNamespace(begin=begin, kw={"bind": SimpleNamespace(dispose=dispose)}),
+        lambda _: SimpleNamespace(
+            begin=begin,
+            kw={
+                "bind": SimpleNamespace(
+                    dispose=dispose,
+                    pool=SimpleNamespace(checkedout=lambda: 0) if failure == "own" else None,
+                )
+            },
+        ),
     )
     monkeypatch.setattr(host, "artifact_read_scope", lambda _: nullcontext())
     monkeypatch.setattr(host, "evidence_read_scope", lambda _: nullcontext())
@@ -492,12 +562,153 @@ async def test_only_ended_owned_read_is_a_safe_deadline(monkeypatch, failure):
                 "close": OSError,
                 "dispose": OSError,
             }[failure]
-        ):
+        ) as raised:
             await task
+        if failure != "external":
+            if failure == "object_reader":
+                release.set()
+                await asyncio.wait_for(drained.wait(), 3)
+            detail = _timeout_fields(raised.value, capsys)
+            assert detail["timer_expired"] is (failure != "inner")
+            assert detail["interrupted"] is (failure != "inner")
+            assert detail["cleanup_confirmed"] is (failure == "object_reader")
+            assert detail["same_cancel"] is (failure == "object_reader")
+            assert detail["active_readers"] is (failure == "object_reader")
+            assert detail["pool_idle"] is detail["drain_ms"] is None
 
-    if failure == "object_reader":
-        release.set()
-        await asyncio.wait_for(drained.wait(), 3)
+
+def _timeout_fields(error, capsys):
+    loop._emit_agent_paper_unknown_failure(
+        "inspect", datetime.now(UTC), error=error, inspection_site="pending_work"
+    )
+    captured = capsys.readouterr().err
+    assert "private-" not in captured
+    return json.loads(captured)["pending_probe_timeout"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "closed",
+        "busy",
+        "late_borrower",
+        "unavailable",
+        "invalid",
+        "late",
+        "second_cancel",
+        "idle_reader_busy_pool",
+        "idle_reader_unknown_pool",
+        "idle_reader_closed_pool",
+    ],
+)
+async def test_reader_drain_requires_proven_pool_and_never_reuses_a_result(
+    monkeypatch, pending_read, capsys, case
+):
+    from nexus.ops import pending_probe
+
+    session, read = pending_read
+    timer = asyncio.timeout(None)
+    started = asyncio.Event()
+    active = not case.startswith("idle_reader")
+    reads = 0
+    reader = SimpleNamespace(is_alive=lambda: active)
+    monkeypatch.setattr(pending_probe, "track_object_readers", lambda: nullcontext([reader]))
+
+    @asynccontextmanager
+    async def begin():
+        yield session
+
+    def checkedout():
+        if case in {"unavailable", "idle_reader_unknown_pool"}:
+            raise OSError("private-pool")
+        if case == "invalid":
+            return False
+        # Simulate disposal clearing an outstanding checkout from the old statistics.
+        if engine.pool is old_pool:
+            return int(case in {"busy", "idle_reader_busy_pool"})
+        return int(case == "late_borrower")
+
+    old_pool = SimpleNamespace(checkedout=Mock(side_effect=checkedout))
+
+    async def dispose():
+        engine.pool = SimpleNamespace(checkedout=Mock(return_value=0))
+
+    engine = SimpleNamespace(pool=old_pool, dispose=AsyncMock(side_effect=dispose))
+    factory = SimpleNamespace(begin=begin, kw={"bind": engine})
+    monkeypatch.setattr(host, "session_factory", lambda _: factory)
+
+    async def peek(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        host.probe_stage("independent_proof")
+        probe_independent_proof_step("terminal_proof")
+        probe_terminal_proof_step("member_route")
+        started.set()
+        await asyncio.Event().wait()
+
+    def finish():
+        nonlocal active
+        active = False
+
+    if case == "late":
+        monkeypatch.setattr(pending_probe, "_READER_DRAIN_SECONDS", 0.0)
+    original = pending_probe._drain_readers
+
+    async def drain(readers, deadline):
+        assert deadline == timer.when()
+        if case == "closed":
+            asyncio.get_running_loop().call_soon(finish)
+        if case == "second_cancel":
+            asyncio.get_running_loop().call_soon(task.cancel)
+        return await original(readers, deadline)
+
+    observe = AsyncMock(side_effect=drain)
+    monkeypatch.setattr(pending_probe, "_drain_readers", observe)
+    task = asyncio.create_task(pending_probe.bounded_probe(lambda: read(peek), timer))
+    await asyncio.wait_for(started.wait(), 2)
+    timer.reschedule(asyncio.get_running_loop().time())
+    if case == "idle_reader_closed_pool":
+        result = await task
+        assert isinstance(result, pending_probe.ReadProbeDeadline)
+        assert result.reader_drain_ms is None
+    elif case == "closed":
+        result = await task
+        assert isinstance(result, pending_probe.ReadProbeDeadline)
+        assert result.cleanup_ms >= 0
+        assert not active and 0 <= result.reader_drain_ms <= 500
+        assert result.terminal_proof_step == "member_route"
+        loop._emit_pending_read_deadline(result)
+        assert json.loads(capsys.readouterr().err)["reader_drain_ms"] == result.reader_drain_ms
+    elif case == "second_cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(TimeoutError) as raised:
+            await task
+        detail = _timeout_fields(raised.value, capsys)
+        assert detail["timer_expired"] and detail["same_cancel"]
+        assert detail["active_readers"] is active
+        expected = {
+            "busy": False,
+            "idle_reader_busy_pool": False,
+            "late_borrower": False,
+            "late": True,
+        }
+        assert detail["pool_idle"] is expected.get(case)
+        assert detail["cleanup_ms"] >= 0
+        assert (detail["drain_ms"] is not None) is (case == "late")
+        assert "independent_proof" in detail["read_phase_ms"]
+    assert reads == 1
+    engine.dispose.assert_awaited_once()
+    assert old_pool.checkedout.call_count == (
+        1
+        if case
+        in {"busy", "unavailable", "invalid", "idle_reader_busy_pool", "idle_reader_unknown_pool"}
+        else 2
+    )
+    engine.pool.checkedout.assert_not_called()
+    assert observe.await_count == int(case in {"closed", "second_cancel", "late"})
 
 
 @pytest.mark.asyncio
@@ -517,11 +728,12 @@ async def test_only_ended_owned_read_is_a_safe_deadline(monkeypatch, failure):
         "drain_timeout",
         "swallowed_cancel",
         "borrowed_connection",
+        "borrowed_before_disposal",
         "unknown_pool",
     ],
 )
 async def test_only_own_deadline_after_a_confirmed_dispose_can_pause(
-    monkeypatch, pending_read, case
+    monkeypatch, pending_read, case, capsys
 ):
     from nexus.ops.pending_probe import ReadProbeDeadline, bounded_probe
 
@@ -566,7 +778,11 @@ async def test_only_own_deadline_after_a_confirmed_dispose_can_pause(
     pool = (
         None
         if case == "unknown_pool"
-        else SimpleNamespace(checkedout=lambda: int(case == "borrowed_connection"))
+        else SimpleNamespace(
+            checkedout=lambda: int(
+                case == "borrowed_connection" or (case == "borrowed_before_disposal" and not closes)
+            )
+        )
     )
     factory = SimpleNamespace(begin=begin, kw={"bind": SimpleNamespace(dispose=dispose, pool=pool)})
     monkeypatch.setattr(host, "session_factory", lambda _: factory)
@@ -600,8 +816,13 @@ async def test_only_own_deadline_after_a_confirmed_dispose_can_pause(
                     "second_cancel": asyncio.CancelledError,
                     "dispose_failed": OSError,
                 }.get(case, TimeoutError)
-            ):
+            ) as raised:
                 await task
+            if case == "replaced_cancel":
+                detail = _timeout_fields(raised.value, capsys)
+                assert detail["timer_expired"] and detail["cleanup_confirmed"]
+                assert not detail["same_cancel"]
+                assert detail["drain_ms"] is None
         assert len(closes) == 1 and closes[0].done()
     finally:
         release.set()
@@ -663,7 +884,14 @@ async def test_recovery_reinspects_new_day_before_one_dispatch(monkeypatch, caps
     monkeypatch.setattr(
         host,
         "session_factory",
-        lambda _: SimpleNamespace(begin=begin, kw={"bind": SimpleNamespace(dispose=AsyncMock())}),
+        lambda _: SimpleNamespace(
+            begin=begin,
+            kw={
+                "bind": SimpleNamespace(
+                    dispose=AsyncMock(), pool=SimpleNamespace(checkedout=lambda: 0)
+                )
+            },
+        ),
     )
     monkeypatch.setattr(host, "artifact_read_scope", lambda _: nullcontext())
     monkeypatch.setattr(host, "evidence_read_scope", lambda _: nullcontext())
@@ -757,12 +985,17 @@ async def test_recovery_reinspects_new_day_before_one_dispatch(monkeypatch, caps
             return True
         return False
 
+    async def check_work(*, paused):
+        assert paused is ("pause" in logs)
+        return await host.manual_work_pending(settings, account_id=account)
+
     result = await loop.run_foreground_loop(
         inspect=inspect,
         execute=execute,
         heartbeat=heartbeat,
         sleep=sleep,
-        wake_for_pending_work=lambda: host.manual_work_pending(settings, account_id=account),
+        wake_for_pending_work=lambda: check_work(paused=False),
+        recheck_paused_work=lambda: check_work(paused=True),
         kick_monitor=lambda _: logs.append("kick"),
         monitor_busy=monitor_busy,
         note_busy_monitor=lambda _: logs.append("noted"),
@@ -834,3 +1067,51 @@ async def test_recovery_reinspects_new_day_before_one_dispatch(monkeypatch, caps
         assert "commit unconfirmed" not in json.dumps(diagnostic)
         assert "private heartbeat failure" not in json.dumps(diagnostic)
         assert "private-deadline-field" not in json.dumps(diagnostic)
+
+
+@pytest.mark.asyncio
+async def test_wake_then_failed_snapshot_never_dispatches_or_logs_inputs(
+    pending_read, monkeypatch, capsys
+):
+    from nexus.ops.pending_probe import trace
+
+    account = uuid4()
+    settings = EngineSettings.for_test().model_copy(
+        update={"agent_paper_manual_enabled": True, "agent_paper_account_id": account}
+    )
+    wake = host.ManualWake()
+    wake.remember_idle((account,), start=host.monotonic())
+    monkeypatch.setattr(
+        host, "_wake_signal", AsyncMock(side_effect=[host._LOCAL_TIMEOUT, (account,)])
+    )
+    assert await wake.poll(settings, account)
+
+    async def fail(*args, **kwargs):
+        assert trace.get() is None
+        raise ValueError("private-input")
+
+    monkeypatch.setattr(host, "peek_manual_request", fail)
+
+    async def inspect():
+        return await host.inspect_manual_queue(
+            settings,
+            account_id=account,
+            snapshot=loop.AgentPaperLoopSnapshot(now=datetime.now(UTC)),
+            wake=wake,
+        )
+
+    execute = AsyncMock()
+    with pytest.raises(ValueError, match="private-input"):
+        await loop.run_foreground_loop(
+            inspect=inspect, execute=execute, sleep=AsyncMock(), heartbeat=AsyncMock()
+        )
+    execute.assert_not_awaited()
+    assert not wake.idle
+    logs = capsys.readouterr().err
+    assert "private-input" not in logs and str(account) not in logs
+    event = json.loads(logs)
+    assert event["inspection_site"] == "snapshot" and "attempt_tag" not in event
+    assert event["pending_work_phase"] == "manual_requests"
+    assert event["wake_reason"] == "local_timeout"
+    assert set(event["queue_ms"]) == {"wake_signal", "history_transaction", "engine_dispose"}
+    assert all(ms >= 0 for ms in event["queue_ms"].values())

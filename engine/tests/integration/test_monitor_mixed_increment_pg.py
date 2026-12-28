@@ -83,9 +83,13 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
     independent=False,
     accepted_unknown_root=None,
     forward=False,
-    native_responses=True,
+    formal_responses=None,
 ):
-    use_responses = native_responses or accepted_unknown_root is not None
+    native_unknown = accepted_unknown_root is not None
+    if formal_responses is None:
+        # Ordinary durable SEC events require a guarded transport. Keep the
+        # explicit legacy fixtures and preclaim-only refusal on their original route.
+        formal_responses = not (independent or native_unknown or forward or unknown == "capacity")
     frozen_without_price = unknown == "superseded_unfrozen_price"
     if frozen_without_price:
         unknown = "sec_only"
@@ -215,38 +219,58 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
             assert all(
                 c.scheduled_at.minute % 5 == 0 and c.scheduled_at.second == 0 for c in checks
             )
-    async with factory() as session, session.begin():
-        monday = later + timedelta(days=3)
-        session.add(
-            ExchangeCalendarSessionRecord(
-                calendar_authority_id=CALENDAR_ID,
-                session=monday.date(),
-                decision_at=monday.replace(hour=21),
-                market_open_at=monday.replace(hour=13, minute=30),
-                market_close_at=monday.replace(hour=20),
+    if not independent:
+        async with factory() as session, session.begin():
+            monday = later + timedelta(days=3)
+            session.add(
+                ExchangeCalendarSessionRecord(
+                    calendar_authority_id=CALENDAR_ID,
+                    session=monday.date(),
+                    decision_at=monday.replace(hour=21),
+                    market_open_at=monday.replace(hour=13, minute=30),
+                    market_close_at=monday.replace(hour=20),
+                )
             )
-        )
-    if not use_responses:
-        settings = settings.model_copy(
-            update={
-                "agent_paper_formal_model_config_id": parent.model_config_id,
-                "agent_runtime_mode": AgentRuntimeMode.CODEX_SDK,
-                "agent_paper_cycle_enabled": True,
-            }
-        )
+    # new_daily uses the original parent's model when replaying the
+    # historical successor, independently of the increment's transport.
+    parent_settings = settings.model_copy(
+        update={
+            "agent_paper_formal_model_config_id": parent.model_config_id,
+            "agent_runtime_mode": AgentRuntimeMode.CODEX_SDK,
+            "agent_paper_cycle_enabled": True,
+        }
+    )
+    if not (native_unknown or formal_responses):
+        settings = parent_settings
     else:
         import httpx
-        from helpers.mixed_stage import mixed_responses_settings
+        from helpers.durable_test_clock import DisposableClock
+        from integration.test_sol_profile_pg import current_record, register
+        from pydantic import SecretStr
 
         async def forbid_real_http(*_args, **_kwargs):
             raise AssertionError("only the isolated Responses transport is permitted")
 
         monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", forbid_real_http)
-        settings, responses_clock = await mixed_responses_settings(
-            migrated_database_url, factory, settings, later
+        clock = DisposableClock(migrated_database_url)
+        async with factory.begin() as session:
+            # The dated portfolio fixture uses a fixed insert time. Advancing
+            # it separately can postdate the admission snapshot it belongs to.
+            await clock.set(session, later, running=independent)
+        price = await current_record(factory)
+        model_id = await register(factory, price)
+        settings = settings.model_copy(
+            update={
+                "agent_paper_formal_model_config_id": model_id,
+                "agent_runtime_mode": AgentRuntimeMode.RESPONSES,
+                "openai_api_key": SecretStr("sk-proj-" + "synthetic-only" * 5),
+                "openai_extraction_model": "gpt-6.1-sol",
+                "openai_reasoning_model": "gpt-6.1-sol",
+                "agent_paper_cycle_enabled": True,
+            }
         )
-        captured.update(responses_clock=responses_clock, store=store)
-        settings = settings.model_copy(update={"agent_paper_cycle_enabled": True})
+        if formal_responses:
+            captured["formal_responses"] = settings, clock
     args = argparse.Namespace(
         action="admit-batch",
         batch_id=batch_id,
@@ -257,9 +281,6 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
     assert admitted["status"] == "admitted" and admitted["reserved_sdk_calls"] == 3, admitted
     repeated = await run(settings, args)
     assert repeated["run_id"] == admitted["run_id"] and repeated["job_id"] == admitted["job_id"]
-    if use_responses:
-        async with factory.begin() as session:
-            await responses_clock.set(session, later)
     from nexus.monitoring.context import read_monitor_context
 
     async with factory() as session:
@@ -421,9 +442,19 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
             for document in content["archive"]["documents"]
         )
 
-    def apply_mixed_outcome(body, wire):
+    async def tracked(payload, **kwargs):
+        wire = _restore_view(payload)
+        stages.append(wire["stage"])
+        if unknown is False and wire["stage"] == "research":
+            entered.set()
+            await release.wait()
+        assert_frozen_inputs(wire)
+        if unknown is True and wire["stage"] == "critique":
+            raise TimeoutError("controlled mixed unknown usage")
         from helpers.mixed_stage import add_mixed_fields
 
+        raw, usage = await native(payload, **kwargs)
+        body = json.loads(raw)
         add_mixed_fields(body, wire)
         if unknown == "unresolved" and wire["stage"] == "research":
             proposal = next(
@@ -436,53 +467,36 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
             row = next(row for row in body["roles"] if row["role"] == "evidence_audit")
             row["mixed_event_review"]["decision"] = "rejected"
             row["vote"] = "oppose"
-
-    async def tracked(payload, **kwargs):
-        wire = _restore_view(payload)
-        stages.append(wire["stage"])
-        if unknown is False and wire["stage"] == "research":
-            entered.set()
-            await release.wait()
-        assert_frozen_inputs(wire)
-        if unknown is True and wire["stage"] == "critique":
-            raise TimeoutError("controlled mixed unknown usage")
-        raw, usage = await native(payload, **kwargs)
-        body = json.loads(raw)
-        apply_mixed_outcome(body, wire)
         return json.dumps(body), usage
 
-    if not use_responses:
+    if formal_responses:
+        from helpers.mixed_stage import install_mixed_responses, use_prepared_stage_fixture
+        from nexus.monitoring.durable_sec_permission import has_sec_dependencies
+
+        async with factory() as session:
+            assert await has_sec_dependencies(session, member.run_id)
+
+        async def respond(body, wire):
+            await use_prepared_stage_fixture(body, wire, tracked)
+
+        requests, clients = install_mixed_responses(monkeypatch, store, response=respond)
+    elif not native_unknown:
         monkeypatch.setattr(codex_staged, "invoke_codex", tracked)
     else:
-        from helpers.mixed_stage import use_prepared_stage_fixture
+        from helpers.mixed_stage import add_mixed_fields
         from integration.test_sol_native_stage_pg import install_sol_http
         from nexus.monitoring.durable_sec_permission import has_sec_dependencies
 
         async with factory() as session:
             assert await has_sec_dependencies(session, member.run_id)
 
-        async def observe_native_request(wire):
+        async def lose_critique_response(wire):
             assert_frozen_inputs(wire)
-            if unknown is True and wire["stage"] == "critique":
+            if wire["stage"] == "critique":
                 raise httpx.ReadError("PRIVATE_TRANSPORT_DETAIL")
 
-        async def observe_native_body(wire):
-            # The protected source lock lasts through headers. Exercise the
-            # concurrent scan while the worker is reading the response body.
-            if unknown is False and wire["stage"] == "research":
-                entered.set()
-                await release.wait()
-
-        async def native_response(body, wire):
-            await use_prepared_stage_fixture(body, wire, native)
-            apply_mixed_outcome(body, wire)
-
         stages, clients = install_sol_http(
-            monkeypatch,
-            store,
-            model_response=native_response,
-            on_request=observe_native_request,
-            before_body=observe_native_body,
+            monkeypatch, store, model_response=add_mixed_fields, on_request=lose_critique_response
         )
     if unknown == "tokenizer_missing":
         from nexus.agents import codex_token_budget
@@ -570,7 +584,9 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
     assert stages == (
         ["research", "critique"] if unknown is True else ["research", "critique", "synthesis"]
     )
-    if use_responses:
+    if formal_responses:
+        assert requests == stages
+    if native_unknown or formal_responses:
         assert all(client.is_closed for client in clients)
     assert not await run_agent_worker_once(
         settings, job_ids=(member.job_id,), formal_stage_capacity=True
@@ -596,7 +612,7 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
         await assert_shared_day_preserved(
             session, budgets_before, budget_day, shared_before, reservation
         )
-        if use_responses and unknown is True:
+        if native_unknown:
             from nexus.agents.committee import StageFailureDiagnostic
             from nexus.agents.research_stages.proof import read_terminal_proof
             from nexus.agents.research_stages.protocol import stage_evidence, usage_known
@@ -670,6 +686,40 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
             await require_monitor_account_available(
                 session, account_id=pointer.account_id, now=captured["clock"][0]
             )
+    if formal_responses and unknown is False:
+        from nexus.monitoring import mixed_context
+        from nexus.paper.manual_request import _locked_admission_inputs
+        from nexus.paper.target_service import lock_portfolio_account
+        from nexus.persistence.models.data import DataSnapshot
+
+        async def no_redownload(*args, **kwargs):
+            raise AssertionError("sealed execution reloaded source materials")
+
+        async with factory.begin() as session:
+            with monkeypatch.context() as patch:
+                await lock_portfolio_account(session, pointer.account_id)
+                patch.setattr(mixed_context, "read_batch_inputs", no_redownload)
+                with _locked_admission_inputs(session):
+                    await require_monitor_account_available(
+                        session,
+                        account_id=pointer.account_id,
+                        scheduled=True,
+                        now=captured["clock"][0],
+                    )
+                snapshot = await session.get(DataSnapshot, member.snapshot_id)
+                with patch.context() as corrupt:
+                    corrupt.setitem(snapshot.__dict__, "revision", "0" * 64)
+                    with (
+                        session.no_autoflush,
+                        pytest.raises(ValueError),
+                        _locked_admission_inputs(session),
+                    ):
+                        await require_monitor_account_available(
+                            session,
+                            account_id=pointer.account_id,
+                            scheduled=True,
+                            now=captured["clock"][0],
+                        )
     if unknown in (False, "unresolved", "veto"):
         from nexus.persistence.models.agents import AgentResearchOutputRecord
 
@@ -697,11 +747,9 @@ async def test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three
 
         if frozen_without_price:
             assert {item["kind"] for item in frozen[0].materials.parents} == {"disclosure"}
-        if use_responses:
-            settings = settings.model_copy(update={"agent_daily_budget_usd": Decimal("13")})
         await assert_old_run_superseded(
             factory,
-            settings,
+            parent_settings,
             captured,
             pointer,
             member.run_id,

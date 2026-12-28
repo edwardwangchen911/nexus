@@ -1,5 +1,7 @@
 import { isManualReceipt, manualEntryErrors } from "../paper/manual-receipt";
 import "server-only";
+import { validReview } from "../workbench-review";
+import { validAstraHeartbeat } from "../astra-research-pause";
 
 import { v7 as uuidv7, validate as validateUuid, version as uuidVersion } from "uuid";
 import {
@@ -133,7 +135,9 @@ export function rebuildAllowedEngineResponse(status: number, value: unknown, ups
   const readinessStatus = status === 503 && ["/health/ready", "/internal/v1/readiness"].includes(pathname);
   if (([200, 201, 202].includes(status) || readinessStatus) && isObject(value, ["data", "meta"])) {
     const { data, meta } = value;
-    const safeData = allowedSuccessData(data, requestUrl, schemaPath, requestMethod);
+    const safeData = pathname === "/internal/v1/workbench/review"
+      ? status === 200 && requestMethod?.toUpperCase() === "GET" && validReview(value) ? data : INVALID_DATA
+      : allowedSuccessData(data, requestUrl, schemaPath, requestMethod);
     if (safeData !== INVALID_DATA && isObject(meta, ["request_id", "schema_version", "as_of"])
       && isV7(meta.request_id) && meta.schema_version === "1" && isUtcIso(meta.as_of)
       && responseIdentityValid(safeData, meta, requestUrl)) {
@@ -372,8 +376,12 @@ function allowedSuccessData(data: unknown, requestUrl?: string, schemaPath?: str
   if (pathname === "/internal/v1/workbench" || pathname === "/internal/v1/workbench/overview") {
     if (requestMethod?.toUpperCase() !== "GET"
       || !matchesRuntimeSchema(data, workbenchRuntimeSchema)
-      || !isPlain(data)
+      || !isPlain(data) || !isPlain(data.loop) || !validAstraHeartbeat(data.loop)
       || (pathname.endsWith("/overview") && data.activity != null)
+      || (isPlain(data.research_preview) && Array.isArray(data.research_preview.symbols)
+        && data.research_preview.symbols.length > 5 && data.research_preview.billing_mode !== "responses")
+      || (isPlain(data.activity) && Array.isArray(data.activity.scopes) && data.activity.scopes.some(scope =>
+        isPlain(scope) && scope.mode !== "research_and_monitor" && Array.isArray(scope.candidates) && scope.candidates.length > 5))
       || data.mode !== "internal_paper"
       || data.execution_locked !== true
       || !Array.isArray(data.active_orders)

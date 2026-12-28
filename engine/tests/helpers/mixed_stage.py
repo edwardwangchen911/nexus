@@ -30,6 +30,7 @@ async def mixed_responses_settings(url, factory, settings, now):
 def install_mixed_responses(monkeypatch, store, *, response, fail_on_critique=False):
     from integration.test_sol_native_stage_pg import install_sol_http
 
+    # Exercise the real SEC send fence with MockTransport, as in #254.
     async def send_headers(request, payload):
         trace = request.extensions["trace"]
         await trace("http11.send_request_headers.started", {})

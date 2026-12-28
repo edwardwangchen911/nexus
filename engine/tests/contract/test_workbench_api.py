@@ -78,6 +78,30 @@ def test_workbench_schema_is_strict_bounded_and_execution_locked() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "reason", ("ASTRA_NO_RELOAD_UNCONFIRMED", "ASTRA_SUBSCRIPTION_UNCONFIRMED")
+)
+def test_astra_pause_is_a_live_degraded_host(reason: str) -> None:
+    loop: dict[str, object] = {
+        "status": "degraded",
+        "reason_code": reason,
+        "started_at": NOW,
+        "last_seen_at": NOW,
+        "stale_after_seconds": 30,
+    }
+    assert WorkbenchResponse.model_validate(_workbench(loop=loop)).loop.reason_code == reason
+    for changed in (
+        {"status": "online"},
+        {"status": "offline"},
+        {"status": "unknown"},
+        {"last_seen_at": None},
+        {"started_at": None},
+        {"started_at": NOW.replace(day=16)},
+    ):
+        with pytest.raises(ValidationError):
+            WorkbenchResponse.model_validate(_workbench(loop={**loop, **changed}))
+
+
 @pytest.mark.parametrize("href", ("https://example.com", "//example.com", "workspace"))
 def test_attention_rejects_non_local_actions(href: str) -> None:
     with pytest.raises(ValidationError):

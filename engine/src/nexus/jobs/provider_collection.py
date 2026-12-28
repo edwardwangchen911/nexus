@@ -31,6 +31,7 @@ from nexus.jobs.daily_payloads import (
     instrument_alias_identity_sha256,
     parse_utc,
 )
+from nexus.jobs.daily_profiles import RESEARCH_PRICES_PROFILE
 from nexus.jobs.errors import RetryableJobError, UnsafeJobError
 from nexus.jobs.market_authority import (
     FrozenFosunMarketAuthority,
@@ -91,8 +92,10 @@ from nexus.providers.composition import ProviderBundle
 from nexus.providers.fred import FRED_SERIES, normalize_alfred_observation
 from nexus.providers.market.alpaca import MarketProviderPayloadError
 from nexus.providers.market.fosun_gateway import (
+    FosunBarPage,
     FosunMarketGatewayError,
     RawGatewayResponse,
+    _load_exact_json,
     fosun_bars_request_body_sha256,
 )
 from nexus.providers.sec import (
@@ -340,21 +343,15 @@ def build_provider_collection_registry(
         loop = asyncio.get_running_loop()
         handler_started_at = loop.time()
         worker_deadline = context.monotonic_deadline()
-        overall_deadline = (
-            handler_started_at + _FOSUN_DAILY_HANDLER_INTERNAL_TIMEOUT_SECONDS
-        )
+        overall_deadline = handler_started_at + _FOSUN_DAILY_HANDLER_INTERNAL_TIMEOUT_SECONDS
         if worker_deadline is not None:
             overall_deadline = min(
                 overall_deadline,
                 worker_deadline - _FOSUN_DAILY_OUTER_MARGIN_SECONDS,
             )
         archive_deadline = overall_deadline - _FOSUN_DAILY_FINALIZE_RESERVE_SECONDS
-        acquisition_deadline = (
-            archive_deadline - _FOSUN_DAILY_RAW_ARCHIVE_RESERVE_SECONDS
-        )
-        latest_call_start_deadline = (
-            acquisition_deadline - _FOSUN_DAILY_FETCH_TIMEOUT_SECONDS
-        )
+        acquisition_deadline = archive_deadline - _FOSUN_DAILY_RAW_ARCHIVE_RESERVE_SECONDS
+        latest_call_start_deadline = acquisition_deadline - _FOSUN_DAILY_FETCH_TIMEOUT_SECONDS
         current_task = asyncio.current_task()
         if current_task is None:
             raise UnsafeJobError("FOSUN_DAILY_ASYNC_TASK_REQUIRED")
@@ -392,9 +389,7 @@ def build_provider_collection_registry(
                 if (
                     not callable(getattr(provider, "fetch_raw_bars", None))
                     or not callable(getattr(provider, "normalize_bars", None))
-                    or not callable(
-                        getattr(provider, "expected_bars_request_body_sha256", None)
-                    )
+                    or not callable(getattr(provider, "expected_bars_request_body_sha256", None))
                 ):
                     raise UnsafeJobError("FOSUN_RAW_FIRST_PROVIDER_REQUIRED")
                 request = BarsRequest(
@@ -1055,6 +1050,8 @@ async def _publish_fosun_daily(
             )
         except MarketProviderPayloadError as error:
             raise UnsafeJobError("FOSUN_MARKET_PAYLOAD_INVALID") from error
+        if payload.profile_id == RESEARCH_PRICES_PROFILE:
+            page = _verified_research_daily_page(page, response, frozen)
         if not _fosun_page_matches_authority(page, response, frozen):
             raise UnsafeJobError("FOSUN_MARKET_CONTRACT_MISMATCH")
         page = page.model_copy(
@@ -1465,6 +1462,21 @@ async def _fosun_daily_expected_sessions(
             )
             .order_by(ExchangeCalendarSessionRecord.session)
         )
+    )
+
+
+def _verified_research_daily_page(
+    page: ProviderPage[PriceBar], response: RawGatewayResponse, frozen: FrozenFosunMarketAuthority
+) -> ProviderPage[PriceBar]:
+    """The archived response and frozen authority must independently agree."""
+    declared = FosunBarPage.model_validate(_load_exact_json(response.raw_payload))
+    if declared.provider_reported_delay is None or declared.sdk_requested_adjustment != "noward":
+        raise UnsafeJobError("FOSUN_RESPONSE_DECLARATION_MISSING")
+    mode = "delayed" if declared.provider_reported_delay else "real_time"
+    if mode != frozen.delivery_mode or page.provenance.delivery_mode not in {"unknown", mode}:
+        raise UnsafeJobError("FOSUN_MARKET_CONTRACT_MISMATCH")
+    return page.model_copy(
+        update={"provenance": page.provenance.model_copy(update={"delivery_mode": mode})}
     )
 
 
@@ -2085,10 +2097,9 @@ def _submission_metadata(
             forms,
             strict=True,
         ):
-            if (
-                not all(isinstance(value, str) for value in (accession, accepted_at, form))
-                or not is_canonical_sec_accession_number(accession)
-            ):
+            if not all(
+                isinstance(value, str) for value in (accession, accepted_at, form)
+            ) or not is_canonical_sec_accession_number(accession):
                 raise RuntimeError("SEC_SUBMISSIONS_INVALID")
             parsed = datetime.fromisoformat(
                 cast(str, accepted_at).replace("Z", "+00:00")

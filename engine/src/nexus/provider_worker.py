@@ -10,13 +10,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, cast
+from uuid import UUID
 
 import httpx
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from nexus.domain.ids import new_uuid7
-from nexus.jobs.daily_profiles import PRIMARY_DAILY_PROFILE
+from nexus.jobs.daily_profiles import PRIMARY_DAILY_PROFILE, RESEARCH_PRICES_PROFILE
 from nexus.jobs.intraday_collection import (
     IntradaySnapshotProvider,
     build_intraday_collection_registry,
@@ -759,6 +760,7 @@ async def _provider_registry(
     store: ProviderStore,
     raw_archive_session_factory: async_sessionmaker[AsyncSession] | None = None,
     fosun_gateway_factory: FosunGatewayFactory = FosunMarketGatewayClient,
+    daily_profile: str = PRIMARY_DAILY_PROFILE,
     repo_root: Path = _REPO_ROOT,
 ) -> AsyncIterator[JobRegistry]:
     """Compose only provider jobs; construction performs no external request."""
@@ -787,7 +789,7 @@ async def _provider_registry(
             store,
             store,
             lambda: datetime.now(UTC),
-            expected_profile_id=PRIMARY_DAILY_PROFILE,
+            expected_profile_id=daily_profile,
             raw_archive_session_factory=raw_archive_session_factory,
         )
         intraday_specs: tuple[JobHandlerSpec, ...] = (_disabled_intraday_spec(),)
@@ -844,6 +846,7 @@ async def run_provider_worker(
     *,
     run_forever: bool = False,
     repo_root: Path = _REPO_ROOT,
+    research_jobs: tuple[UUID, ...] | None = None,
 ) -> None:
     """Poll only the provider queue and schedule provider-owned data jobs."""
     runtime = runtime_settings or ProviderWorkerSettings.model_validate({})
@@ -861,7 +864,7 @@ async def run_provider_worker(
         async with factory() as session:
             await _assert_provider_migration_head(session)
             await _assert_intraday_job_queue_drained(session)
-        if not run_forever:
+        if not run_forever and research_jobs is None:
             await asyncio.sleep(0)
             return
         store = S3ProviderEvidenceStore(runtime)
@@ -872,6 +875,9 @@ async def run_provider_worker(
                 store=store,
                 raw_archive_session_factory=factory,
                 repo_root=repo_root,
+                daily_profile=PRIMARY_DAILY_PROFILE
+                if research_jobs is None
+                else RESEARCH_PRICES_PROFILE,
             ) as registry:
                 worker_id = f"provider-{new_uuid7()}"
                 started_at = datetime.now(UTC)
@@ -879,7 +885,40 @@ async def run_provider_worker(
                     now = datetime.now(UTC)
                     async with factory() as session, session.begin():
                         await _assert_provider_preclaim_ready(session)
-                        if configured.intraday_monitor_mode is IntradayMonitorMode.PRODUCTION:
+                        if research_jobs is not None:
+                            states = tuple(
+                                await session.scalars(
+                                    select(Job.status).where(
+                                        Job.id.in_(research_jobs),
+                                        Job.queue == QueueName.PROVIDER.value,
+                                        Job.job_type.in_(
+                                            (
+                                                JobType.COLLECT_FOSUN_DAILY_INSTRUMENT.value,
+                                                JobType.PUBLISH_FOSUN_DAILY.value,
+                                            )
+                                        ),
+                                        Job.payload["profile_id"].as_string()
+                                        == RESEARCH_PRICES_PROFILE,
+                                    )
+                                )
+                            )
+                            if (
+                                not states
+                                or len(states) != len(research_jobs)
+                                or not set(states) <= {"queued", "running", "succeeded"}
+                            ):
+                                if (
+                                    len(states) == len(research_jobs)
+                                    and "running" not in states
+                                    and set(states).intersection(
+                                        {"dead_letter", "skipped", "failed"}
+                                    )
+                                ):
+                                    raise ValueError("RESEARCH_PRICE_JOB_TERMINAL")
+                                raise RuntimeError("RESEARCH_PRICE_JOB_UNAVAILABLE")
+                            if all(status == "succeeded" for status in states):
+                                return
+                        elif configured.intraday_monitor_mode is IntradayMonitorMode.PRODUCTION:
                             await schedule_due_intraday_snapshot(
                                 session,
                                 now=now,
@@ -896,6 +935,7 @@ async def run_provider_worker(
                         clock=lambda: datetime.now(UTC),
                         claim_registered_only=True,
                         preclaim_guard=_assert_provider_preclaim_ready,
+                        job_ids=research_jobs,
                     )
                     if not worked:
                         await asyncio.sleep(0.5)

@@ -29,7 +29,7 @@ async def test_claimed_uncalled_stop_closes_with_native_job_and_public_admission
 ):
     import nexus.worker as worker_module
     from nexus.ops.agent_paper_recovery import inspect_recovery_readiness
-    from nexus.ops.manual_paper_host import _dispatch_two_flight_members
+    from nexus.ops.manual_paper_host import _dispatch_research_members
 
     install_public_readers(monkeypatch)
     native_admit = manual_request.admit_manual_request
@@ -121,9 +121,9 @@ async def test_claimed_uncalled_stop_closes_with_native_job_and_public_admission
             )
 
         monkeypatch.setattr(worker_module, "_committee", stop_at_preparation)
-        monkeypatch.setattr("nexus.ops.agent_paper_once.run_agent_worker_once", staged)
+        monkeypatch.setattr("nexus.worker.run_agent_worker_once", staged)
         if outcome == "normal":
-            await _dispatch_two_flight_members(settings, view=view)
+            await _dispatch_research_members(settings, view=view)
         else:
             from helpers.staged_worker import StagedCommitUnconfirmed, StagedFinalizationFailed
 
@@ -131,7 +131,7 @@ async def test_claimed_uncalled_stop_closes_with_native_job_and_public_admission
                 StagedFinalizationFailed if outcome == "sql_error" else StagedCommitUnconfirmed
             )
             with pytest.raises(expected):
-                await _dispatch_two_flight_members(settings, view=view)
+                await _dispatch_research_members(settings, view=view)
         assert captured.get("sdk_run_calls", 0) == 0
         if outcome != "sql_error":
             assert captured["uncommitted_verified"]

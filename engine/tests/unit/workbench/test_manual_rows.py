@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -20,7 +20,12 @@ from nexus.persistence.models.manual_paper import ResearchRequestManifest as Man
 from nexus.persistence.models.manual_paper import ResearchRequestMember as Member
 from nexus.persistence.models.paper import AgentPaperCandidateBatchRecord as Batch
 from nexus.persistence.models.runtime import Job
-from nexus.workbench.manual_rows import current_manual_rows, load_manual_rows, use_manual_rows
+from nexus.workbench.manual_rows import (
+    current_manual_rows,
+    load_manual_rows,
+    prefetch_manual_history,
+    use_manual_rows,
+)
 from sqlalchemy import inspect
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -223,8 +228,10 @@ async def test_scope_stays_local_and_wake_refreshes_even_within_workbench():
                 assert await load_manual_rows(session, requests) == {}
                 session.scalar = AsyncMock(return_value=manifests[0][0])
                 session.scalars = AsyncMock(return_value=SimpleNamespace(all=lambda: events[:3]))
-                session.execute = AsyncMock(return_value=members[:1])
+                joined = [(*manifests[0], *members[0])]
+                session.execute = AsyncMock(return_value=joined)
                 await read_manual_request(session, row)
+                session.execute.assert_awaited_once()
                 assert session.execute.await_args.args[0].get_execution_options()[
                     "populate_existing"
                 ]
@@ -243,3 +250,31 @@ async def test_no_truncated_or_untrusted_batch(enabled):
         assert await load_manual_rows(session, requests) == {}
         assert session.scalars.await_count == int(enabled)
         session.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skip", ["warm", "today", "active", "expired", "pending", None])
+async def test_only_cold_terminal_manual_rows_suggest_snapshot_keys(monkeypatch, skip):
+    prefetch = AsyncMock()
+    monkeypatch.setattr("nexus.workbench.manual_rows.prefetch_history", prefetch)
+    async with _scan() as (session, requests, events, _, members):
+        if skip != "active":
+            events.extend(
+                _persist(session, Event, request_id=key, status="unknown", sequence=4)
+                for key in requests
+            )
+        inputs = await load_manual_rows(session, requests)
+        if skip == "expired":
+            session.expire(members[0][1])
+        before = NOW if skip == "today" else NOW + timedelta(days=1)
+        released = {next(iter(requests))} if skip == "warm" else set()
+        if skip == "pending":
+            with pending_manifest_reads(session):
+                await prefetch_manual_history(session, inputs, before=before, released=released)
+        else:
+            await prefetch_manual_history(session, inputs, before=before, released=released)
+        if skip:
+            prefetch.assert_not_awaited()
+        else:
+            prefetch.assert_awaited_once_with(session, [member[1] for member in members])
+        assert current_manual_rows(session, next(iter(requests.values()))) is None

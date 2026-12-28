@@ -145,6 +145,22 @@ def build_material(data: object, *, source_root: Path, now: datetime) -> ReviewM
     return material
 
 
+def _matches_unit(unit: ET.Element, expected: str | None, namespace: str) -> bool:
+    measure = f"{namespace}measure"
+    if expected == "USD":
+        return len(unit) == 1 and unit.findtext(measure) == "iso4217:USD"
+    divide = unit.find(f"{namespace}divide")
+    return (
+        expected == "USD/shares"
+        and len(unit) == 1
+        and divide is not None
+        and len(divide) == 2
+        and all(len(side) == 1 for side in divide)
+        and divide.findtext(f"{namespace}unitNumerator/{measure}") == "iso4217:USD"
+        and divide.findtext(f"{namespace}unitDenominator/{measure}") == "xbrli:shares"
+    )
+
+
 def verify_xbrl_contexts(material: ReviewMaterial, *, source_root: Path, now: datetime) -> int:
     """Independently reparse exact inline nodes; this is not accounting clearance."""
     sources = read_sources(material, source_root, now)
@@ -204,15 +220,7 @@ def verify_xbrl_contexts(material: ReviewMaterial, *, source_root: Path, now: da
                     or any(
                         n.tag.endswith(("}explicitMember", "}typedMember")) for n in context.iter()
                     )
-                    or fact.binding["unit"] != "USD/shares"
-                    or unit.findtext(
-                        f"{namespace}divide/{namespace}unitNumerator/{namespace}measure"
-                    )
-                    != "iso4217:USD"
-                    or unit.findtext(
-                        f"{namespace}divide/{namespace}unitDenominator/{namespace}measure"
-                    )
-                    != "xbrli:shares"
+                    or not _matches_unit(unit, fact.binding["unit"], namespace)
                     or not value.is_finite()
                     or value != Decimal(str(fact.binding["value"]))
                 ):

@@ -43,7 +43,7 @@ async def test_controller_disposal_preserves_only_its_own_exception(
 
     async def invoke():
         with pytest.raises(type(expected)) as raised:
-            await manual_paper_host._dispatch_two_flight_members(object(), view=view)
+            await manual_paper_host._dispatch_research_members(object(), view=view)
         assert raised.value is expected
 
     if outer_error:

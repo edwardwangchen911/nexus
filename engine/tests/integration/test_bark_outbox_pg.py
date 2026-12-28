@@ -19,8 +19,19 @@ from nexus.settings import EngineSettings
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-_OUTBOX_TIME = datetime(2027, 1, 1, 0, 0, 1, tzinfo=UTC)
 _BARK_ENCRYPTION_KEY = b"0123456789abcdef"
+
+
+async def _bark_delivery_at(
+    factory: async_sessionmaker[AsyncSession], *not_before: datetime
+) -> datetime:
+    # DurableSecPublisher checks the claimed lease against this qualified
+    # database clock even for ordinary notifications. Never change the
+    # historical business clock or the original activation cutoff.
+    async with factory() as session:
+        observed = await session.scalar(select(func.pg_catalog.clock_timestamp()))
+    assert isinstance(observed, datetime)
+    return max((observed, *not_before))
 
 
 def _decrypted_bark_notification(request: httpx.Request) -> dict[str, str]:
@@ -69,13 +80,14 @@ async def test_bark_failure_is_recorded_without_changing_committed_paper_facts(
         async def unavailable(request: httpx.Request) -> httpx.Response:
             return httpx.Response(503, text="private APNs detail")
 
+        delivery_at = await _bark_delivery_at(sessions)
         async with httpx.AsyncClient(transport=httpx.MockTransport(unavailable)) as client:
             assert (
                 await run_bark_worker(
                     settings,
                     run_forever=False,
                     client=client,
-                    clock=lambda: _OUTBOX_TIME,
+                    clock=lambda: delivery_at,
                 )
                 == 1
             )
@@ -146,13 +158,14 @@ async def test_bark_worker_acknowledges_legacy_terminal_event_without_transport_
                 "NEXUS_BARK_ACTIVATED_AT": "2025-12-31T23:59:59Z",
             }
         )
+        delivery_at = await _bark_delivery_at(sessions)
         async with httpx.AsyncClient(transport=httpx.MockTransport(accepted)) as client:
             assert (
                 await run_bark_worker(
                     settings,
                     run_forever=False,
                     client=client,
-                    clock=lambda: _OUTBOX_TIME,
+                    clock=lambda: delivery_at,
                 )
                 == 1
             )
@@ -238,13 +251,14 @@ async def test_bark_delivers_only_frozen_rejected_and_filled_paper_outcomes(
             )
         assert rejected_event is not None
         assert filled_event is not None and filled_event.aggregate_id == seed.order_id
+        delivery_at = await _bark_delivery_at(factory)
         async with httpx.AsyncClient(transport=httpx.MockTransport(accepted)) as client:
             assert (
                 await run_bark_worker(
                     settings,
                     run_forever=False,
                     client=client,
-                    clock=lambda: _OUTBOX_TIME,
+                    clock=lambda: delivery_at,
                 )
                 == 1
             )
@@ -253,7 +267,7 @@ async def test_bark_delivers_only_frozen_rejected_and_filled_paper_outcomes(
                     settings,
                     run_forever=False,
                     client=client,
-                    clock=lambda: _OUTBOX_TIME,
+                    clock=lambda: delivery_at,
                 )
                 == 1
             )

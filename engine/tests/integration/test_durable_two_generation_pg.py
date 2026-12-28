@@ -256,6 +256,11 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                         ExchangeCalendarSessionRecord.session == day.date(),
                     )
                 )
+                if day == sessions[0]:
+                    assert prior is not None and prior.created_at <= at
+                    assert prior.market_open_at == day.replace(hour=14, minute=30, second=0)
+                    assert prior.market_close_at == day.replace(hour=21, minute=0, second=0)
+                    continue
                 assert prior is None, day
                 db.add(
                     ExchangeCalendarSessionRecord(
@@ -1917,6 +1922,9 @@ async def test_two_ordinary_ny_sessions_complete_native_settlement_and_successor
                 settings, account_id=pointer.account_id, trigger_id=UUID(batch.trigger_ids[0])
             )
             if daily_handoff:
+                # Daily research and portfolio fixtures each emit their own
+                # send trace. Do not fire the incremental trace a second time.
+                monkeypatch.setattr(httpx.MockTransport, "handle_async_request", normal_mock)
                 await _assert_bound_daily_handoff(
                     factory,
                     settings,
@@ -2134,7 +2142,7 @@ async def _assert_bound_daily_handoff(
     legacy_batch_id=None,
     capacity_handoff=False,
 ):
-    from integration.test_sol_native_stage_pg import install_sol_http
+    from helpers.mixed_stage import install_mixed_responses
     from nexus.agents.platform_native import credential_for_preparation
     from nexus.api.durable_sec import read_event_research_status
     from nexus.paper.agent_cycle import (
@@ -2415,7 +2423,7 @@ async def _assert_bound_daily_handoff(
         else:
             body["daily_pending_adoption_hash"] = wire["daily_pending_proposal"]["content_hash"]
 
-    sent, clients = install_sol_http(monkeypatch, store, model_response=respond)
+    sent, clients = install_mixed_responses(monkeypatch, store, response=respond)
     assert await worker(settings, job_ids=(job.id,), formal_stage_capacity=True)
     assert sent == ["research", "critique", "synthesis"]
     assert all(client.is_closed for client in clients)
@@ -2479,7 +2487,37 @@ async def _assert_bound_daily_handoff(
     if legacy_batch_id is not None:
         from alembic import command
         from alembic.config import Config
+        from integration.test_daily_v2_readback_pg import close_daily_cycle
 
+        # A settled member does not close the formal cycle. Prove that both
+        # downgrade guards fire, on their respective sides of normal closeout.
+        with pytest.raises(ValueError, match="FORMAL_DISPATCH_STILL_ACTIVE"):
+            await asyncio.to_thread(
+                command.downgrade, Config("engine/alembic.ini"), "0167_send_audit"
+            )
+        remaining = set(result.research_run_ids) - {target.id}
+        async with factory() as db:
+            jobs = list(
+                await db.scalars(
+                    select(Job.id).where(
+                        Job.payload["run_id"].astext.in_([str(r) for r in remaining])
+                    )
+                )
+            )
+        assert len(jobs) == len(remaining)
+        for job_id in jobs:
+            assert await worker(settings, job_ids=(job_id,), formal_stage_capacity=True)
+        captured["responses_clock"] = clock
+        await close_daily_cycle(
+            factory,
+            settings,
+            captured,
+            pointer,
+            result,
+            clock.now(),
+            monkeypatch,
+            first_target=True,
+        )
         with pytest.raises(DBAPIError, match="MONITOR_DAILY_PARTITION_COMPATIBLE_READER_REQUIRED"):
             await asyncio.to_thread(
                 command.downgrade, Config("engine/alembic.ini"), "0146_sec_handset_receipt"

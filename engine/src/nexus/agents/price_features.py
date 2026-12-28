@@ -1,7 +1,8 @@
 """Deterministic Decimal features over one frozen daily price series."""
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal, localcontext
 from typing import Literal, cast
 
@@ -16,6 +17,48 @@ _SCALE = Decimal("0.000000000001")
 class PriceFeatureSet:
     values: dict[str, str]
     missing: tuple[str, ...]
+
+
+def raw_close_history(
+    bars: Sequence[PriceBarRecord],
+    *,
+    action_dates: Iterable[date | None],
+    as_of: date,
+    cash_dates: Iterable[date | None] = (),
+    unbound: bool = False,
+) -> dict[str, object]:
+    """Use only the validated raw series. Missing action evidence never proves continuity."""
+    window = bars[-20:]
+    if unbound:
+        return {"corporate_actions": "unbound_event"}
+    dates = list(action_dates)
+    cash = list(cash_dates)
+    if None in dates or None in cash:
+        return {"corporate_actions": "undated_event"}
+    changes = [d for d in dates if d is not None and window[0].session < d <= as_of]
+    if changes:
+        cutoff = max(changes)
+        window = [bar for bar in window if bar.session >= cutoff]
+    result: dict[str, object] = {
+        "corporate_actions": "window_truncated" if changes else "completeness_unknown",
+        "closes": [
+            {"session": bar.session.isoformat(), "close": _format(bar.close)} for bar in window[-5:]
+        ],
+    }
+    dividends = sorted(
+        {d.isoformat() for d in cash if d and window and window[0].session <= d <= as_of}
+    )
+    if dividends:
+        result["cash_dividend_ex_dates"] = dividends
+        result["comparison"] = "unadjusted_observations_only_no_cross_event_inference"
+    if len(window) == 20:
+        result["close_range_20"] = {
+            "first_session": window[0].session.isoformat(),
+            "last_session": window[-1].session.isoformat(),
+            "min": _format(min(bar.close for bar in window)),
+            "max": _format(max(bar.close for bar in window)),
+        }
+    return result
 
 
 def compute_price_features(

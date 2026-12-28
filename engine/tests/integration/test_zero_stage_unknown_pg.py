@@ -221,7 +221,10 @@ async def test_zero_stage_unknown_closes_without_acceptance(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage,phase", [(2, "input_preparation"), (3, "compile")])
+@pytest.mark.parametrize(
+    "stage,phase",
+    [(2, "input_preparation"), (3, "compile"), (3, "authorization_host")],
+)
 async def test_later_pre_authorization_failure_uses_stage_not_role(
     migrated_database_url, monkeypatch, tmp_path, request, stage, phase
 ):
@@ -244,6 +247,19 @@ async def test_later_pre_authorization_failure_uses_stage_not_role(
                 raise ValueError("SECRET-MARKER-later-compile")
             return compile_stage(**kwargs)
 
+        authorize = StagedProtocol.authorize
+
+        async def authorization_failure(self, *args, **kwargs):
+            if kwargs["stage"] == stage and phase == "authorization_host":
+                from nexus.paper import host_probe_state
+
+                async def denied(*args, **kwargs):
+                    raise host_probe_state.HostSendBlocked("HOST_READ_PROBE_STATE_INVALID")
+
+                monkeypatch.setattr(host_probe_state, "require_host_send", denied)
+            return await authorize(self, *args, **kwargs)
+
+        monkeypatch.setattr(StagedProtocol, "authorize", authorization_failure)
         install = StagedProtocol.install
 
         async def after_claim(*args, **kwargs):
@@ -267,7 +283,14 @@ async def test_later_pre_authorization_failure_uses_stage_not_role(
                 )
             ).one()
             assert audit.payload["stage"] == stage
-            assert audit.payload["failure_phase"] == phase
+            assert audit.payload["failure_phase"] == (
+                "authorization" if phase == "authorization_host" else phase
+            )
+            assert audit.payload["failure_code"] == (
+                "HOST_READ_PROBE_STATE_INVALID"
+                if phase == "authorization_host"
+                else "RESEARCH_FAILURE_UNCLASSIFIED"
+            )
             assert "SECRET-MARKER" not in json.dumps(audit.payload)
             now = await db.scalar(text("SELECT clock_timestamp()"))
             proof = await read_terminal_proof(db, run_id=member.run_id, now=now)

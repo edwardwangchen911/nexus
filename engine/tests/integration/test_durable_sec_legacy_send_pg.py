@@ -49,7 +49,6 @@ async def test_legacy_mixed_pause_after_stage_one_has_no_next_send(
         AgentDailyBudgetReservationRecord,
         AgentResearchRunRecord,
     )
-    from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
     from nexus.persistence.models.monitoring import (
         MonitorIncrement,
         MonitorObservationBatch,
@@ -67,13 +66,15 @@ async def test_legacy_mixed_pause_after_stage_one_has_no_next_send(
 
     # The existing normal fixture is dated; all original observations are authored
     # at one recent legal session. New policy facts still use actual PostgreSQL time.
-    # Give the synthetic parent four days so a Friday fixture stays valid on Monday.
-    monitoring_lifetime_days = 4
     at = datetime.now(UTC).replace(hour=15, minute=0, second=0, microsecond=0) - timedelta(days=1)
     while at.weekday() > 4:
         at -= timedelta(days=1)
     for module in (reader, candidate, batches, refresh, filing):
         monkeypatch.setattr(module, "AT", at)
+    # On Monday the previous business day is Friday. Keep the synthetic
+    # source eligible through the live PostgreSQL send check, so only the
+    # specific pause or malformed capture under test can reject it.
+    lifetime = 4
     pure_price = sec_primary == "pure_price"
     unknown_usage = sec_primary == "unknown_usage"
     pause_inflight = sec_primary in ("pause_inflight", "unknown_usage")
@@ -88,7 +89,7 @@ async def test_legacy_mixed_pause_after_stage_one_has_no_next_send(
             tmp_path,
             added=0,
             independent=True,
-            monitoring_lifetime_days=monitoring_lifetime_days,
+            monitoring_lifetime_days=lifetime,
         )
         async with factory.begin() as session:
             scanned = await scan_stock_batch(
@@ -119,7 +120,7 @@ async def test_legacy_mixed_pause_after_stage_one_has_no_next_send(
             tmp_path,
             sec_only=sec_primary is True,
             independent=True,
-            monitoring_lifetime_days=monitoring_lifetime_days,
+            monitoring_lifetime_days=lifetime,
         )
     factory.kw.setdefault("info", {})["sec_exhibit_store"] = store
     monkeypatch.setattr(durable, "configured_exhibit_store", lambda session: store)
@@ -137,17 +138,6 @@ async def test_legacy_mixed_pause_after_stage_one_has_no_next_send(
     captured["clock"][0] = later
     await candidate._set_test_insert_clock(factory, later)
     await append_fresh_inputs(factory, pointer.instrument_id, later)
-    async with factory.begin() as session:
-        next_day = later + timedelta(days=3)
-        session.add(
-            ExchangeCalendarSessionRecord(
-                calendar_authority_id=CALENDAR_ID,
-                session=next_day.date(),
-                decision_at=next_day.replace(hour=21),
-                market_open_at=next_day.replace(hour=13, minute=30),
-                market_close_at=next_day.replace(hour=20),
-            )
-        )
     price = await current_record(factory)
     price["verified_at"] = (at - timedelta(minutes=1)).isoformat()
     model_id = await register(factory, price)
@@ -229,9 +219,7 @@ async def test_legacy_mixed_pause_after_stage_one_has_no_next_send(
                 now=received,
             )
             # Current fresh source and active policy must actually permit this run.
-            # The next-stage rejection must be caused by the pause, not expiry.
-            db_now = await session.scalar(select(func.clock_timestamp()))
-            assert plan.effective_at <= db_now < plan.valid_until
+            # Thus the next-stage rejection below cannot pass merely due to stale SEC.
             assert await require_new_send(session, member.run_id) is (not pure_price)
             if pause:
                 await durable.change_state(

@@ -98,6 +98,13 @@ def test_normal_archive_builds_non_authority_trends_document(invoke, bad_close):
     assert not document.total_return_eligible
     assert document.execution_locked
     assert document.originals[0].raw_text.encode() == raw
+    bound = {UUID(int=1): document}
+    assert trends.trends_ready(bound, document.last_observed_on)
+    assert not trends.trends_ready(bound, document.first_observed_on)
+    assert not trends.trends_ready(bound, None)
+    assert not trends.trends_ready({}, document.last_observed_on)
+    incomplete = document.model_copy(update={"features": {**document.features, "rsi_14": None}})
+    assert not trends.trends_ready({UUID(int=1): incomplete}, document.last_observed_on)
 
 
 def metrics(bars, sessions):
@@ -209,3 +216,20 @@ def test_invalid_source_bars_cannot_become_a_candidate(kind):
         bars = (bars[0].model_copy(update=updates), *bars[1:])
     with pytest.raises(ValueError, match="CURRENT_TRENDS_BARS_INVALID"):
         metrics(bars, sessions)
+
+
+def test_page_parser_reuses_only_a_verified_body(monkeypatch):
+    from hashlib import sha256
+
+    from nexus.research import alpaca_prices_archive as archive
+
+    raw = b'{"symbol":"PGTEST","bars":[],"next_page_token":null}'
+    digest = sha256(raw).hexdigest()
+    monkeypatch.setattr(archive, "_page_index", type(archive._page_index)())
+    assert archive._page_header(raw, digest) == ("PGTEST", None)
+    monkeypatch.setattr(archive, "load_exact_json", lambda _: pytest.fail("unexpected reparse"))
+    assert archive._page_header(raw, digest) == ("PGTEST", None)
+    with pytest.raises(ValueError):
+        archive._page_header(raw + b" ", digest)
+    with pytest.raises(ValueError):
+        archive._page_header(raw, "0" * 64)

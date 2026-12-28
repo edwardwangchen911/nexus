@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from botocore import exceptions as store_errors  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import or_, select
+from sqlalchemy import func, literal_column, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -131,18 +131,31 @@ async def freeze_disclosure_baseline(
 ) -> DisclosureMonitoringContext:
     """Select newest visible network capture once; a broken newest capture is a gap."""
     as_of = require_utc(as_of)
+    visible = (
+        DataSnapshot.source.in_((SOURCE, DURABLE_SOURCE)),
+        DataSnapshot.observed_at <= as_of,
+        DataSnapshot.available_at <= as_of,
+        DataSnapshot.received_at <= as_of,
+        DataSnapshot.created_at <= as_of,
+    )
+    prefix = DataSnapshot.provider_object_id.startswith(f"{instrument_id}:")
+    # A prefix hit already qualifies for the original OR. Only strictly older
+    # records can be skipped. Keep ties and even corrupt, JSON-only candidates.
+    floor = (
+        select(func.max(DataSnapshot.observed_at))
+        .where(*visible, prefix)
+        .correlate(None)
+        .scalar_subquery()
+    )
     candidate = await session.scalar(
         select(DataSnapshot)
         .where(
-            DataSnapshot.source.in_((SOURCE, DURABLE_SOURCE)),
+            *visible,
+            DataSnapshot.observed_at
+            >= func.coalesce(floor, literal_column("'-infinity'::timestamptz")),
             or_(
-                DataSnapshot.provider_object_id.startswith(f"{instrument_id}:"),
-                DataSnapshot.payload["index"]["instrument_id"].astext == str(instrument_id),
+                prefix, DataSnapshot.payload["index"]["instrument_id"].astext == str(instrument_id)
             ),
-            DataSnapshot.observed_at <= as_of,
-            DataSnapshot.available_at <= as_of,
-            DataSnapshot.received_at <= as_of,
-            DataSnapshot.created_at <= as_of,
         )
         .order_by(
             DataSnapshot.observed_at.desc(),

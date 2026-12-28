@@ -425,9 +425,10 @@ async def test_native_authority_preparation_and_terminal_remain_consistent(
                   JOIN agent_daily_budget_reservations b ON b.run_id=r.id WHERE r.id=:run""")
                 async with factory.begin() as session:
                     run = await session.get(AgentResearchRunRecord, run_id)
-                    binding = await platform_authorization_binding(
+                    binding, prior = await platform_authorization_binding(
                         session, run, stage=1, wire=compiled.wire, compiled=compiled
                     )
+                    assert prior is None
                     parameters = {
                         "run": run_id,
                         "job": job_id,

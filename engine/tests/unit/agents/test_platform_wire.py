@@ -67,6 +67,22 @@ def compile_stage(prepared, *, stage="research", prior_usage=(), previous=None, 
     )
 
 
+def test_allocation_compiles_each_capacity_sample_once(prepared, monkeypatch):
+    from nexus.agents.codex_staged import StagedCodexCommittee
+
+    original = StagedCodexCommittee.build_stage_request
+    seen = []
+
+    def counted(self, **kwargs):
+        seen.append(kwargs["stage"])
+        return original(self, **kwargs)
+
+    expected = freeze_platform_allocation(prepared)
+    monkeypatch.setattr(StagedCodexCommittee, "build_stage_request", counted)
+    assert freeze_platform_allocation(prepared) == expected
+    assert seen == ["research", "critique", "synthesis"]
+
+
 def test_legacy_normal_compiler_real_schema_and_sdk_http_bytes_are_unchanged(prepared):
     payload, schema = compile_comparison_stage(
         prepared, expected_input_hash=prepared.input_hash, stage="research", previous=[]
@@ -237,7 +253,19 @@ def test_allocation_hash_binds_exact_bounds_and_final_bytes_cannot_change(prepar
             prior_usage=(),
         )
     result = compile_stage(prepared, allocation=allocation)
+    assert result.authorization_fields == (
+        allocation.profile.model,
+        allocation.profile.effort,
+        8192,
+    )
     changed_body = json.loads(result.wire)
+    changed_body["store"] = True
+    changed = replace(result, wire=json.dumps(changed_body).encode())
+    with pytest.raises(ValueError, match="^PLATFORM_AUTHORIZATION_BINDING_INVALID$"):
+        _ = changed.authorization_fields
+    with pytest.raises(ValueError, match="^PLATFORM_WIRE_CHANGED$"):
+        changed.verify_wire(result.wire)
+    changed_body["store"] = False
     changed_body["max_output_tokens"] -= 1
     with pytest.raises(ValueError, match="^PLATFORM_WIRE_CHANGED$"):
         result.verify_wire(json.dumps(changed_body).encode())

@@ -154,19 +154,23 @@ curl -fsS \
 
 ## 5. 开盘前受控页面验收
 
-用独立的 PostgreSQL 测试实例运行以下用例。它会在临时数据库中生成两笔内部模拟成交，启动临时
-Engine API 和 Web，核对订单、成交、持仓与上述四个页面，然后停止临时服务；不会读取或写入正式
-模拟账户。测试实例的 `DATABASE_URL` 须指向测试库服务，不能指向本地业务库。
+使用与业务栈相同镜像版本的独立 PostgreSQL 测试实例。将 `DATABASE_URL` 指向该测试实例，严禁指向业务库。
+用例在临时库中覆盖两个或三个候选、两笔内部模拟成交及部分成交。临时 Engine API 和 Web
+用于核对订单、成交、持仓和上述四个页面，结束后停止。测试不读写正式模拟账户。
+
+运行前用 `git rev-parse HEAD` 记录版本。若检测到当前工作区的 Web 开发锁，浏览器辅助程序
+会检查相关 Web 文件。有未提交改动时拒绝运行，否则从同一 HEAD 建立临时工作区。
+需要验证未提交的改动时，在独立工作区单独验证，不能将 HEAD 的结果用于这些改动。
 
 ```bash
 DATABASE_URL="$ISOLATED_TEST_POSTGRES_URL" \
 PYTHONPATH=engine/src:engine/tests \
 NEXUS_CONTROLLED_BROWSER=1 \
-uv run pytest engine/tests/integration/test_portfolio_management_e2e.py -q
+uv run --project engine pytest engine/tests/integration/test_portfolio_management_e2e.py -q
 ```
 
-此项通过只证明冻结的两笔成交样例能贯通 PostgreSQL、Engine API、Web 接口和浏览器；真实行情、
-正式多股票候选池、自然时间窗及用户账户的验收仍须分别核对。
+通过这些用例仅能证明冻结样例可贯通 PostgreSQL、Engine API、Web 接口和浏览器。
+真实行情、正式候选池、自然时间窗和用户账户仍须分别验收。
 
 
 ### 正式综合失败诊断（0082 起）

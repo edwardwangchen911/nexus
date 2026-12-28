@@ -6,6 +6,17 @@ import { blockedReasons, coverageReasons, notificationStatuses, researchHref, re
 
 export type DisclosureMonitoringView = components["schemas"]["ResearchDisclosureMonitoringView"];
 
+const disclosureReasons = {
+  ...coverageReasons,
+  no_condition: "研究未提供可安装的披露复核条件。",
+  sec_not_proposed: "本轮研究没有提出公告复核计划。",
+  sec_review_rejected: "公告计划未通过专项审核，至少一位审核者拒绝了该提案。",
+  sec_audit_veto: "公告计划通过双审，但整体证据审核未支持本轮研究，计划未安装。",
+  sec_missing_baseline_citation: "公告原提案缺少监控基线引用，未安装。",
+  sec_not_adopted: "公告计划通过双审，综合研究未采纳。",
+  sec_not_installed: "综合研究已采纳公告计划，未查到安装记录。",
+} as const;
+
 const eventReviews = {
   addressed: "事件已复核处理", unresolved: "事件仍未解决",
   unverified: "事件复核尚未获确认", not_performed: "尚未进行事件复核",
@@ -26,14 +37,14 @@ export function ResearchDisclosureMonitoring({ monitoring, instrumentId }: { mon
   return (
     <section className="decision-card" aria-label="SEC 披露监控记录">
       <header className="decision-card__heading">
-        <div><p className="eyebrow">研究之后 · 只读监控记录</p><h2>SEC 研究监控条件</h2></div>
+        <div><p className="eyebrow">研究之后 · 只读监控记录</p><h2>本轮 SEC 公告复核计划</h2></div>
         <Badge>{stateLabels[monitoring.state]}</Badge>
       </header>
       {monitoring.state === "expired" ? <p role="note">这份研究的投资判断待更新。</p> : null}
       <p>读取时点：<time className="numeric-data" dateTime={monitoring.observed_at}>{formatDisplayTime(monitoring.observed_at)}</time>。冻结研究内容保持原样。</p>
-      <p>公告按披露事件核对；这里不按五分钟推算应有公告数。</p>
+      <p>本轮计划可选，未安装或到期不改变长期 SEC 公告发现规则。公告按披露事件核对。</p>
       <p role="note">计划状态不代表监控进程当前在线。官方 SEC 披露触发仅表示收录变化，不是经营影响结论；交易保持锁定。</p>
-      {monitoring.coverage_reason ? <p role="note">{monitoring.coverage_reason === "no_condition" ? "研究未提供可安装的披露复核条件。" : coverageReasons[monitoring.coverage_reason]}</p> : null}
+      {monitoring.coverage_reason ? <p role="note">{disclosureReasons[monitoring.coverage_reason]}</p> : null}
       {monitoring.condition ? <section className="decision-card__section" aria-label="披露复核条件">
         <h3>披露复核条件</h3><p>SEC · {monitoring.condition.forms.join(" · ")}</p>
         <p>对比冻结索引与本地实际收录，检查是否新增指定类型披露。检查依据须在 {monitoring.condition.max_age_seconds} 秒以内。</p>

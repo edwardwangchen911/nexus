@@ -16,7 +16,7 @@ class IdentitySourceParses:
 
     def __init__(self, usable: Callable[[], bool]) -> None:
         self.usable = usable
-        self.directory: dict[tuple[str, str], tuple[str, str]] = {}
+        self.directory: dict[tuple[str, str], tuple[int, str]] = {}
         self.submissions: set[tuple[str, str, str, str]] = set()
 
     def clear(self) -> None:
@@ -49,12 +49,37 @@ def identity_source_parse_scope(*, reuse: IdentitySourceParses | None = None) ->
 
 def directory_binding_from_raw(raw: bytes, symbol: str) -> tuple[str, str]:
     scope = _PARSE_SCOPE.get()
-    key = (identity_original_digest(raw), symbol)
-    if scope is not None and scope.usable() and key in scope.directory:
-        return scope.directory[key]
-    result = directory_binding(parse_identity_source(raw), symbol)
-    if scope is not None and scope.usable() and len(scope.directory) < 128:
-        scope.directory[key] = result
+    digest = identity_original_digest(raw)
+    if scope is None or not scope.usable():
+        return directory_binding(parse_identity_source(raw), symbol)
+    key = (digest, symbol)
+    if key in scope.directory:
+        return _directory_binding(*scope.directory[key])
+    document = parse_identity_source(raw)
+    if (
+        len(scope.directory) >= 128
+        or type(raw) is not bytes
+        or type(symbol) is not str
+        or not scope.usable()
+    ):
+        return directory_binding(document, symbol)
+
+    # Learn only the symbols already seen in this scope. Never retain the whole
+    # directory, a duplicate, or a previous source's mapping for a new digest.
+    wanted = {
+        ticker
+        for _, ticker in scope.directory
+        if ticker != symbol and (digest, ticker) not in scope.directory
+    }
+    selected, matches = _directory_pairs(document, symbol, wanted)
+    result = _directory_binding(*selected)
+    if scope.usable() and len(scope.directory) < 128:
+        scope.directory[key] = selected
+        for ticker, pair in matches.items():
+            if len(scope.directory) >= 128:
+                break
+            if pair is not None and type(pair[1]) is str and _valid_pair(*pair):
+                scope.directory[digest, ticker] = pair
     return result
 
 
@@ -88,17 +113,42 @@ def parse_identity_source(raw: bytes) -> dict[str, Any]:
     return value
 
 
-def directory_binding(directory: dict[str, Any], symbol: str) -> tuple[str, str]:
+def _directory_pairs(
+    directory: dict[str, Any], symbol: str, wanted: set[str]
+) -> tuple[tuple[Any, Any], dict[str, tuple[Any, Any] | None]]:
     if directory.get("fields") != ["cik", "name", "ticker", "exchange"]:
         raise ValueError("IDENTITY_COLLECTION_MAPPING_INVALID")
     rows = directory.get("data")
-    if not isinstance(rows, list) or any(not isinstance(r, list) or len(r) != 4 for r in rows):
+    if not isinstance(rows, list):
         raise ValueError("IDENTITY_COLLECTION_MAPPING_INVALID")
-    matches = [r for r in rows if r[2] == symbol]
-    if len(matches) != 1:
+    selected = None
+    matches: dict[str, tuple[Any, Any] | None] = {}
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 4:
+            raise ValueError("IDENTITY_COLLECTION_MAPPING_INVALID")
+        ticker = row[2]
+        if ticker == symbol:
+            if selected is not None:
+                raise ValueError("IDENTITY_COLLECTION_MAPPING_INVALID")
+            selected = (row[0], row[3])
+        elif wanted and type(ticker) is str and ticker in wanted:
+            matches[ticker] = None if ticker in matches else (row[0], row[3])
+    if selected is None:
         raise ValueError("IDENTITY_COLLECTION_MAPPING_INVALID")
-    cik, _, _, exchange = matches[0]
-    if type(cik) is not int or not 0 < cik < 10**10 or exchange not in _EXCHANGES:
+    return selected, matches
+
+
+def _valid_pair(cik: Any, exchange: Any) -> bool:
+    return type(cik) is int and 0 < cik < 10**10 and exchange in _EXCHANGES
+
+
+def directory_binding(directory: dict[str, Any], symbol: str) -> tuple[str, str]:
+    selected, _ = _directory_pairs(directory, symbol, set())
+    return _directory_binding(*selected)
+
+
+def _directory_binding(cik: Any, exchange: Any) -> tuple[str, str]:
+    if not _valid_pair(cik, exchange):
         raise ValueError("IDENTITY_COLLECTION_MAPPING_INVALID")
     return str(cik).zfill(10), _EXCHANGES[exchange]
 

@@ -125,6 +125,42 @@ def setup_preview(monkeypatch, profile="bounded"):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure", [None, "ASTRA_SDK_CAPACITY_EXCEEDED", "ASTRA_SDK_CAPACITY_INVALID"]
+)
+async def test_astra_preview_uses_its_formal_envelope_without_granting_authority(
+    monkeypatch, failure
+):
+    from unit.agents.test_astra_sdk_profile import _row
+
+    module, session, run, _, model, *_ = setup_preview(monkeypatch)
+    sdk = _row(id=run.model_config_id)
+    model.__dict__.update(sdk.__dict__)
+    run.model_hash, run.pricing_version = model.config_hash, model.version
+    old = Mock(side_effect=AssertionError("legacy Terra preview"))
+    monkeypatch.setattr(module, "candidate_capacity_envelope", old)
+    preview = Mock(wraps=module.qualify_capacity_input)
+    if failure:
+        preview.side_effect = ValueError(failure)
+    monkeypatch.setattr(module, "qualify_capacity_input", preview)
+    if failure == "ASTRA_SDK_CAPACITY_EXCEEDED":
+        with pytest.raises(module.DailyEventCapacityExceeded) as error:
+            await module.preview_daily_event_capacity(session, run)
+        assert error.value.pending_count == 3
+    elif failure:
+        with pytest.raises(ValueError, match=f"^{failure}$"):
+            await module.preview_daily_event_capacity(session, run)
+    else:
+        await module.preview_daily_event_capacity(session, run)
+    preview.assert_called_once()
+    committee = preview.call_args.args[0]
+    assert committee._sdk_model == sdk.model_id
+    assert committee._capacity_pool_manifest is None and committee._astra_capacity is None
+    assert committee.usage.provider_calls == 0
+    old.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("overflow", ["wire", "token", None])
 async def test_exact_capacity_gates_and_zero_provider_calls(monkeypatch, overflow):
     module, session, run, *_ = setup_preview(monkeypatch)

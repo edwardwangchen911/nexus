@@ -48,7 +48,7 @@ def fail_controller_dispose(monkeypatch):
 async def test_native_two_flight_keeps_cleanup_slot_and_replaces_only_completed_peer(
     migrated_database_url, monkeypatch, tmp_path, dispose_fails
 ):
-    from nexus.ops.manual_paper_host import _dispatch_two_flight_members
+    from nexus.ops.manual_paper_host import _dispatch_research_members
 
     native_admit = manual_request.admit_manual_request
 
@@ -127,9 +127,9 @@ async def test_native_two_flight_keeps_cleanup_slot_and_replaces_only_completed_
                 config, monkeypatch=monkeypatch, fixture=fixture, **options
             )
 
-        monkeypatch.setattr("nexus.ops.agent_paper_once.run_agent_worker_once", worker)
+        monkeypatch.setattr("nexus.worker.run_agent_worker_once", worker)
         disposal = fail_controller_dispose(monkeypatch) if dispose_fails else None
-        task = asyncio.create_task(_dispatch_two_flight_members(settings, view=view))
+        task = asyncio.create_task(_dispatch_research_members(settings, view=view))
         waiter = asyncio.create_task(two_started.wait())
         third = None
         try:
@@ -194,7 +194,7 @@ async def test_native_two_flight_failure_drains_both_without_replacement_or_budg
     migrated_database_url, monkeypatch, tmp_path, caller_cancel, dispose_fails
 ):
     from nexus.agents.codex_sdk import CodexInvocationError
-    from nexus.ops.manual_paper_host import _dispatch_two_flight_members
+    from nexus.ops.manual_paper_host import _dispatch_research_members
 
     native_admit = manual_request.admit_manual_request
 
@@ -221,6 +221,18 @@ async def test_native_two_flight_failure_drains_both_without_replacement_or_budg
             captured = {"clock": shared["clock"]}
             captures[member.run_id] = captured
 
+            if caller_cancel:
+                # Each SDK stream wakes when its own client closes, before the
+                # dispatcher joins both workers. Do not wait for that join to release it.
+                from types import SimpleNamespace
+
+                stream = asyncio.get_running_loop().create_future()
+
+                async def setup(client, *_):
+                    client._client._sync._router = SimpleNamespace(fail_all=stream.set_exception)
+
+                captured["sdk_client_setup"] = setup
+
             async def phase(name, _factory, _settings):
                 state = current_dispatch(member.run_id)
                 assert state is not None
@@ -229,12 +241,13 @@ async def test_native_two_flight_failure_drains_both_without_replacement_or_budg
                     started.append(member.run_id)
                     if len(started) == 2:
                         both_started.set()
+                    if caller_cancel:
+                        await stream
                     await release.wait()
-                    if member.run_id == run_ids[0] and not caller_cancel:
+                    if member.run_id == run_ids[0]:
                         raise original
-                    if not caller_cancel:
-                        await first_cleanup.wait()
-                        assert state.stopped
+                    await first_cleanup.wait()
+                    assert state.stopped
                 elif not caller_cancel and member.run_id == run_ids[0]:
                     # The SDK's native invocation boundary must stop the shared
                     # state BEFORE this cleanup wait; the hook never stops it.
@@ -252,10 +265,10 @@ async def test_native_two_flight_failure_drains_both_without_replacement_or_budg
                 if member.run_id == run_ids[1]:
                     peer_exited.set()
 
-        monkeypatch.setattr("nexus.ops.agent_paper_once.run_agent_worker_once", worker)
+        monkeypatch.setattr("nexus.worker.run_agent_worker_once", worker)
         if dispose_fails:
             fail_controller_dispose(monkeypatch)
-        task = asyncio.create_task(_dispatch_two_flight_members(settings, view=view))
+        task = asyncio.create_task(_dispatch_research_members(settings, view=view))
         waiter = asyncio.create_task(both_started.wait())
         try:
             async with asyncio.timeout(90):

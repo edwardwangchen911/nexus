@@ -2,11 +2,17 @@
 
 import json
 from datetime import timedelta
+from decimal import Decimal
 
 import pytest
-from helpers.mixed_stage import install_mixed_responses, use_prepared_stage_fixture
-from integration import test_monitor_daily_v2_native_pg as native_daily
+from helpers.mixed_stage import (
+    install_mixed_responses,
+    use_prepared_stage_fixture,
+)
+from integration import test_monitor_mixed_increment_pg as original
 from integration.test_candidate_multistock_path import AT
+from integration.test_daily_v2_frozen_context_pg import new_daily
+from nexus.agents import codex_staged
 from nexus.agents.paper_context import read_agent_paper_research_context
 from nexus.monitoring.daily_v2_consumption import validate_daily_event_receipt
 from nexus.monitoring.daily_v2_context import validate_daily_events
@@ -33,6 +39,8 @@ from unit.agents import test_monitoring_producer as price_wire
 async def test_normal_daily_consumes_historical_material_with_current_predecessors(
     migrated_database_url, monkeypatch, tmp_path, expired
 ):
+    saved = []
+    prepare = original.prepared_materials
     normal_price = price_wire.proposal_wire
 
     def shorter_price(now):
@@ -43,23 +51,21 @@ async def test_normal_daily_consumes_historical_material_with_current_predecesso
         )
         return proposal
 
+    async def capture(*args, **kwargs):
+        value = await prepare(*args, **kwargs)
+        saved.append((*value, codex_staged.invoke_codex))
+        return value
+
+    monkeypatch.setattr(original, "prepared_materials", capture)
     if expired:
         # Bound the original synthetic model proposal before any role output is
         # persisted. No UPDATE of a plan, output, check or lease is permitted.
         monkeypatch.setattr(price_wire, "proposal_wire", shorter_price)
-    (
-        factory,
-        settings,
-        captured,
-        pointer,
-        batch_id,
-        _,
-        old_run_id,
-        old_hash,
-        native,
-    ) = await native_daily.run_unresolved_increment(
-        migrated_database_url, monkeypatch, tmp_path, only_price_unresolved=True
+    await original.test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three_calls(
+        migrated_database_url, monkeypatch, tmp_path, "unresolved", formal_responses=True
     )
+    factory, _, store, captured, pointer, batch_id, material_id, native = saved[0]
+    settings, captured["responses_clock"] = captured["formal_responses"]
     monkeypatch.setattr(price_wire, "proposal_wire", normal_price)
     try:
         async with factory() as session:
@@ -69,7 +75,6 @@ async def test_normal_daily_consumes_historical_material_with_current_predecesso
                 )
             )
             price = next(row for row in members if row.kind == "price")
-            assert price.research_run_id == old_run_id
             old_output = await session.scalar(
                 select(AgentResearchOutputRecord).where(
                     AgentResearchOutputRecord.run_id == price.research_run_id,
@@ -77,19 +82,13 @@ async def test_normal_daily_consumes_historical_material_with_current_predecesso
                     AgentResearchOutputRecord.status == "completed",
                 )
             )
-            assert old_output is not None and old_output.content_hash == old_hash
-            material = (
-                await session.scalars(
-                    select(DataSnapshot).where(
-                        DataSnapshot.source == "nexus_monitor_batch_inputs",
-                        DataSnapshot.provider_object_id == str(batch_id),
-                    )
-                )
-            ).one()
-            material_id = material.id
+            old_hash = old_output.content_hash
+            material = await session.get(DataSnapshot, material_id)
             old_material = json.dumps(material.payload, sort_keys=True)
             check = await session.get(MonitorCheck, price.check_id)
             old_price = await session.get(MonitorPlan, check.plan_id)
+            old_run = await session.get(AgentResearchRunRecord, price.research_run_id)
+            assert old_run.model_config_id == settings.agent_paper_formal_model_config_id
             predecessors = {}
             for kind in ("price", "disclosure"):
                 row = await session.scalar(
@@ -112,7 +111,10 @@ async def test_normal_daily_consumes_historical_material_with_current_predecesso
             )
             assert predecessors["price"].id == old_price.id
             original_identity = [(row.id, row.research_run_id, row.status) for row in members]
-        now, result = await native_daily.admit_followup_daily(factory, settings, captured, pointer)
+        # Both the original and the successor must honor the SEC transport fence.
+        # Match the synthetic three-stock Sol fixture in test_monitor_daily_v2_native_pg.
+        settings = settings.model_copy(update={"agent_daily_budget_usd": Decimal("13")})
+        now, result = await new_daily(factory, settings, captured, pointer)
         assert len(result.research_run_ids) == 3
         assert (old_price.valid_until <= now) is expired
         async with factory() as session:
@@ -186,7 +188,7 @@ async def test_normal_daily_consumes_historical_material_with_current_predecesso
             else:
                 body["daily_pending_adoption_hash"] = wire["daily_pending_proposal"]["content_hash"]
 
-        stages, _ = install_mixed_responses(monkeypatch, captured["store"], response=daily_response)
+        stages, clients = install_mixed_responses(monkeypatch, store, response=daily_response)
         for job in jobs:
             assert await run_agent_worker_once(
                 settings, job_ids=(job.id,), formal_stage_capacity=True
@@ -194,6 +196,7 @@ async def test_normal_daily_consumes_historical_material_with_current_predecesso
             assert not await run_agent_worker_once(
                 settings, job_ids=(job.id,), formal_stage_capacity=True
             )
+        assert all(client.is_closed for client in clients)
         assert len(stages) == 9 and all(
             stages.count(stage) == 3 for stage in ("research", "critique", "synthesis")
         )

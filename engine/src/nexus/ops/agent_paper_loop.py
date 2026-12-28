@@ -32,6 +32,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from nexus.agents.astra_sdk_profile import SDK_ASTRA_MODEL
 from nexus.agents.codex_sdk import sdk_status
 from nexus.agents.persistence import select_authoritative_snapshot
 from nexus.agents.research_stages.formal_defer import (
@@ -67,6 +68,7 @@ from nexus.ops.agent_paper_once import (
     AgentPaperResumeRequest,
     AgentPaperTriggerRequest,
     AgentPaperTriggerSettings,
+    _validate_local_database,
     collect_window_once,
     load_agent_version_candidate,
     prepare_agent_version_slot_once,
@@ -77,6 +79,8 @@ from nexus.ops.agent_paper_once import (
 from nexus.ops.alpaca_adjusted_authority_import import import_adjusted_authority
 from nexus.ops.alpaca_prices_import import import_trends
 from nexus.ops.alpaca_prices_local import collect_prices
+from nexus.ops.astra_intake import AdmissionDenied, Intake, check_admission, local_confirmation
+from nexus.ops.astra_subscription import refresh_subscription, sdk_configured, verify_business
 from nexus.ops.daily_once import DailyOnceSettings
 from nexus.ops.fosun_local import load_local_environment
 from nexus.ops.fred_local import collect as collect_fred
@@ -97,6 +101,7 @@ from nexus.ops.pending_probe import (
     STAGES,
     TERMINAL_PROOF_STEPS,
     PauseDiagnostic,
+    ProbeTimeout,
     ReadProbeDeadline,
     ReadProbeSaturation,
     bounded_probe,
@@ -112,11 +117,15 @@ from nexus.ops.preparation_diagnostics import (
     preparation_unavailable,
     preparation_unknown,
 )
+from nexus.ops.split_process import _PULSE_LIMIT, ResearchLink, Spec, Supervisor
+from nexus.ops.split_process_diagnostics import ProgressStage, progress_interval
 from nexus.paper.agent_cycle_authority import (
     ServiceCalendarAuthority,
+    last_completed_session,
     load_agent_paper_service_calendar_authority,
     load_quasi_realtime_cycle_authority,
     select_agent_paper_service_calendar_authority,
+    select_prior_daily_authority,
 )
 from nexus.paper.agent_cycle_models import PAPER_MACRO_SERIES as _PAPER_MACRO_SERIES
 from nexus.paper.agent_cycle_models import floor_decision_slot
@@ -158,12 +167,8 @@ from nexus.persistence.models.backtest import (
 )
 from nexus.persistence.models.data import (
     MacroObservation,
-    PriceBarRecord,
-    PriceBarSetAuthority,
-    PriceSeriesManifest,
 )
 from nexus.persistence.models.paper import (
-    PAPER_DECISION_SOURCE_POLICY_ID,
     PAPER_EXECUTION_SOURCE_POLICY_ID,
     PAPER_SCHWAB_DECISION_SOURCE_POLICY_ID,
     AgentPaperCycleEventRecord,
@@ -183,17 +188,22 @@ from nexus.providers.market.schwab_oauth import (
     load_schwab_token,
     require_live_schwab_access_token,
 )
-from nexus.research.alpaca_prices_archive import collection_window
+from nexus.research.alpaca_prices_archive import collection_window, load_price_collection
 from nexus.research.current_price_trends import SOURCE as CURRENT_TRENDS_SOURCE
+from nexus.research.current_price_trends import trends_ready
 from nexus.research.current_price_trends_storage import read_current_price_trends
 from nexus.research.fred_collection import has_archived_timeout_failure, load_fred_collection
 from nexus.research.fred_observations import FredVintageRequest
-from nexus.research.fred_storage import read_fred_observations
+from nexus.research.fred_storage import (
+    inspect_persisted_fred_vintage_for_slot,
+    read_fred_observations,
+)
 from nexus.risk.query_authority_producer import inspect_query_authority_scope
 from nexus.settings import AgentRuntimeMode, EngineSettings
 
 if TYPE_CHECKING:
     from nexus.paper.host_probe_state import ProbeState
+    from nexus.paper.manual_request import ResearchManifestView
     from nexus.paper.synthesis_usage_acceptance import SettledSynthesisOutputFailure
 from nexus.worker import run_agent_worker_once
 
@@ -319,6 +329,16 @@ class SettledSynthesisLeasePending(ValueError):
 
 
 @dataclass(frozen=True)
+class MonitorCloseout:
+    """Restrict a dispatch to one terminal native job. Never grants a claim."""
+
+    trigger_id: UUID
+    run_id: UUID
+    job_id: UUID
+    status: str
+
+
+@dataclass(frozen=True)
 class AgentPaperLoopSnapshot:
     now: datetime
     enabled: bool = True
@@ -360,6 +380,10 @@ class AgentPaperLoopSnapshot:
     monitor_materials_status: str | None = None
     monitor_preclaim_deferred: bool = False
     host_prepared_market_open_at: datetime | None = None
+    synthesis_admission_pending: bool = False
+    research_manifest: "ResearchManifestView | None" = None
+    formal_by_count: bool = False
+    monitor_closeout: MonitorCloseout | None = None
 
 
 @dataclass(frozen=True)
@@ -407,6 +431,7 @@ class MacroScope:
     ready_series: frozenset[str]
     snapshot_ready: bool
     attempt_session: date | None = None
+    observation_ids: frozenset[str] = frozenset()
 
 
 _TERMINAL_JOB_STATUSES = frozenset({"succeeded", "failed", "dead_letter", "skipped"})
@@ -649,6 +674,19 @@ def _bind_agent_paper_service_environment(
     return environment
 
 
+def _service_database_valid(environment: Mapping[str, str]) -> bool:
+    try:
+        database = make_url(environment.get("DATABASE_URL", ""))
+    except (TypeError, ValueError):
+        return False
+    return (
+        database.drivername == "postgresql+asyncpg"
+        and database.host in _LOOPBACK_HOSTS
+        and bool(database.database)
+        and not database.query
+    )
+
+
 def _agent_paper_engine_config_valid(environment: Mapping[str, str]) -> bool:
     required = (
         "DATABASE_URL",
@@ -663,15 +701,11 @@ def _agent_paper_engine_config_valid(environment: Mapping[str, str]) -> bool:
     if not _nonempty_environment_values(environment, required):
         return False
     try:
-        database = make_url(environment["DATABASE_URL"])
         object_store = urlsplit(environment["OBJECT_STORE_ENDPOINT"])
     except (TypeError, ValueError):
         return False
     return (
-        database.drivername == "postgresql+asyncpg"
-        and database.host in _LOOPBACK_HOSTS
-        and bool(database.database)
-        and not database.query
+        _service_database_valid(environment)
         and object_store.scheme in {"http", "https"}
         and object_store.hostname in _LOOPBACK_HOSTS
         and object_store.username is None
@@ -740,10 +774,9 @@ def _native_service_configuration_valid(environment: Mapping[str, str]) -> bool:
         return False
 
 
-def agent_paper_service_startup_preflight(
-    environment: Mapping[str, str], *, repo_root: Path
-) -> dict[str, object]:
-    """Validate only static prerequisites needed to wait and inspect persistence."""
+def _service_prerequisites(
+    environment: Mapping[str, str], repo_root: Path
+) -> tuple[set[str], str | None]:
     blocking_codes: set[str] = set()
     if environment.get("NEXUS_AGENT_PAPER_CYCLE_ENABLED", "false").strip().lower() in {
         "",
@@ -757,29 +790,29 @@ def agent_paper_service_startup_preflight(
         UUID(environment.get("NEXUS_AGENT_PAPER_ACCOUNT_ID", ""))
     except (AttributeError, TypeError, ValueError):
         blocking_codes.add("AGENT_PAPER_ACCOUNT_INVALID")
-    try:
-        database = make_url(environment.get("DATABASE_URL", ""))
-    except (TypeError, ValueError):
-        database = None
-    if (
-        database is None
-        or database.drivername != "postgresql+asyncpg"
-        or database.host not in _LOOPBACK_HOSTS
-        or not database.database
-        or database.query
-    ):
-        blocking_codes.add("AGENT_PAPER_DATABASE_CONFIG_INVALID")
+    if not _agent_paper_output_directory_valid(repo_root):
+        blocking_codes.add("AGENT_PAPER_OUTPUT_DIRECTORY_INVALID")
     runtime_mode = environment.get("AGENT_RUNTIME_MODE", "").strip().lower()
     if not runtime_mode:
         blocking_codes.add("AGENT_PAPER_MODEL_CONFIG_REQUIRED")
-    elif runtime_mode != "codex_sdk" and not _native_service_configuration_valid(environment):
+        return blocking_codes, None
+    if runtime_mode != "codex_sdk" and not _native_service_configuration_valid(environment):
         blocking_codes.add("AGENT_PAPER_MODEL_RUNTIME_MISMATCH")
+        return blocking_codes, None
+    return blocking_codes, runtime_mode
+
+
+def agent_paper_service_startup_preflight(
+    environment: Mapping[str, str], *, repo_root: Path
+) -> dict[str, object]:
+    """Validate only static prerequisites needed to wait and inspect persistence."""
+    blocking_codes, _ = _service_prerequisites(environment, repo_root)
+    if not _service_database_valid(environment):
+        blocking_codes.add("AGENT_PAPER_DATABASE_CONFIG_INVALID")
     try:
         _FileEngineSettings.model_validate(environment)
     except Exception:
         blocking_codes.add("AGENT_PAPER_RUNTIME_CONFIG_INVALID")
-    if not _agent_paper_output_directory_valid(repo_root):
-        blocking_codes.add("AGENT_PAPER_OUTPUT_DIRECTORY_INVALID")
     return {
         "status": "blocked" if blocking_codes else "ready",
         "execution_locked": True,
@@ -809,34 +842,38 @@ def agent_paper_service_preflight(
     environment: Mapping[str, str], *, repo_root: Path, now: datetime | None = None
 ) -> dict[str, object]:
     """Validate local service prerequisites without network or persistence access."""
-    blocking_codes: set[str] = set()
+    blocking_codes, runtime_mode = _service_prerequisites(environment, repo_root)
     optional_codes: list[str] = []
-    requested = environment.get("NEXUS_AGENT_PAPER_CYCLE_ENABLED", "false")
-    requested_normalized = requested.strip().lower()
-    if requested_normalized in {"", "0", "false", "no", "off"}:
-        blocking_codes.add("AGENT_PAPER_CYCLE_DISABLED")
-    try:
-        UUID(environment.get("NEXUS_AGENT_PAPER_ACCOUNT_ID", ""))
-    except (AttributeError, TypeError, ValueError):
-        blocking_codes.add("AGENT_PAPER_ACCOUNT_INVALID")
-    engine_config_valid = _agent_paper_engine_config_valid(environment)
-    if not engine_config_valid:
+    if not _agent_paper_engine_config_valid(environment):
         blocking_codes.add("AGENT_PAPER_ENGINE_CONFIG_INVALID")
-    runtime_mode = environment.get("AGENT_RUNTIME_MODE", "").strip().lower()
-    model_config_valid = runtime_mode == "codex_sdk" or _native_service_configuration_valid(
-        environment
-    )
-    if not runtime_mode:
-        blocking_codes.add("AGENT_PAPER_MODEL_CONFIG_REQUIRED")
-    elif not model_config_valid:
-        blocking_codes.add("AGENT_PAPER_MODEL_RUNTIME_MISMATCH")
-    if engine_config_valid and model_config_valid:
+    elif runtime_mode is not None:
         try:
-            _FileEngineSettings.model_validate(environment)
+            effective = _FileEngineSettings.model_validate(environment)
         except Exception:
             blocking_codes.add("AGENT_PAPER_RUNTIME_CONFIG_INVALID")
         else:
-            if runtime_mode == "codex_sdk":
+            if runtime_mode == "codex_sdk" and SDK_ASTRA_MODEL in (
+                effective.openai_reasoning_model,
+                effective.openai_extraction_model,
+            ):
+                # Status reads do not dispatch or renew research eligibility.
+                if not sdk_configured(effective):
+                    blocking_codes.add("AGENT_PAPER_MODEL_RUNTIME_MISMATCH")
+                else:
+                    optional_codes.append("ASTRA_SUBSCRIPTION_RECHECK_BEFORE_DISPATCH")
+                    confirmation = local_confirmation()
+                    if confirmation is not None:
+                        try:
+                            verify_business(effective, confirmation)
+                        except ValueError:
+                            confirmation = None
+                    if confirmation is None:
+                        optional_codes.append("ASTRA_NO_RELOAD_UNCONFIRMED")
+                    elif not confirmation.standing and (
+                        confirmation.valid_until - datetime.now(UTC) < timedelta(hours=1)
+                    ):
+                        optional_codes.append("ASTRA_NO_RELOAD_EXPIRING")
+            elif runtime_mode == "codex_sdk":
                 if model_blocker := _codex_sdk_preflight_blocker():
                     blocking_codes.add(model_blocker)
     if not _nonempty_environment_values(
@@ -873,8 +910,6 @@ def agent_paper_service_preflight(
         "SCHWAB_OAUTH_REFRESH_ATTEMPT_STORE_INVALID",
     }:
         optional_codes.append(str(authentication["reason_code"]))
-    if not _agent_paper_output_directory_valid(repo_root):
-        blocking_codes.add("AGENT_PAPER_OUTPUT_DIRECTORY_INVALID")
     if not _nonempty_environment_values(environment, ("FRED_API_KEY",)):
         optional_codes.append("AGENT_PAPER_FRED_OPTIONAL_UNCONFIGURED")
     return {
@@ -914,59 +949,99 @@ async def latest_visible_macro_vintage(
     return opened_session - timedelta(days=1)
 
 
+def _loop_database_url(database_url: str | None) -> str:
+    try:
+        _validate_local_database(database_url)
+    except ValueError as error:
+        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN") from error
+    assert database_url is not None
+    return database_url
+
+
 async def heartbeat_agent_paper_loop(
     settings: EngineSettings,
     *,
     worker_id: str,
     started_at: datetime,
-    seen_at: datetime,
+    seen_at: datetime | None,
     account_id: UUID | None = None,
     expected_hold: "ProbeState | None" = None,
+    verify_held_activation: Callable[[], None] | None = None,
+    held_supervisor: Supervisor | None = None,
 ) -> None:
     """Persist one Agent paper-loop liveness fact without changing business state."""
-    if not settings.database_url:
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    database = make_url(settings.database_url)
-    if (
-        database.drivername != "postgresql+asyncpg"
-        or database.host not in {"localhost", "127.0.0.1", "::1"}
-        or bool(set(database.query) & {"host", "hostaddr", "port", "dsn", "database", "dbname"})
-    ):
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
+    database_url = _loop_database_url(settings.database_url)
     worker_id, process_version = agent_paper_host_identity(
         settings, worker_id=worker_id, account_id=account_id
     )
-    engine = create_async_engine(settings.database_url)
+    engine = create_async_engine(database_url)
     try:
         factory = async_sessionmaker(engine, expire_on_commit=False)
         with heartbeat_phase(HeartbeatPhase.TRANSACTION):
             async with factory.begin() as session:
                 if expected_hold is not None:
                     from nexus.paper.host_probe_state import (
+                        AstraIntakeHold,
                         ManualUnknownResearchHold,
                         MonitorOnlyState,
+                        ResearchOnlyState,
                         SaturatedResearchOnlyState,
                         SettledSynthesisResearchHold,
                         SynthesisTimeoutResearchHold,
                         latest_probe_state,
+                        pulse_held_monitor,
                         require_monitor_only_capture,
+                        split_admission_paused,
+                        split_scanning_paused,
+                        verify_research_only_binding,
                     )
                     from nexus.paper.target_service import lock_portfolio_account
 
                     if (
                         account_id is None
+                        or (seen_at is None and type(expected_hold) is not MonitorOnlyState)
                         or expected_hold.worker != worker_id
                         or not expected_hold.consecutive
                         or expected_hold.version != process_version
                     ):
                         raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                    # AsyncSession checks out its connection lazily. Separate
+                    # that work from the first (advisory lock) statement.
+                    with heartbeat_phase(HeartbeatPhase.CONNECTION):
+                        await session.connection()
+                    if (
+                        isinstance(expected_hold, MonitorOnlyState)
+                        or (
+                            isinstance(expected_hold, ResearchOnlyState)
+                            and split_scanning_paused(expected_hold)
+                        )
+                        or (
+                            isinstance(expected_hold, AstraIntakeHold)
+                            and (
+                                expected_hold.reason == "RESEARCH_PROCESS_UNAVAILABLE"
+                                or split_admission_paused(expected_hold)
+                            )
+                        )
+                    ):
+                        if verify_held_activation is None:
+                            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+                        await pulse_held_monitor(
+                            session,
+                            account_id,
+                            expected_hold,
+                            started_at,
+                            seen_at,
+                            verify_held_activation,
+                            supervisor=held_supervisor,
+                        )
+                        return
                     with heartbeat_phase(HeartbeatPhase.ACCOUNT_LOCK):
                         await lock_portfolio_account(session, account_id)
                     with heartbeat_phase(HeartbeatPhase.HOLD_VALIDATION):
                         if await latest_probe_state(session, account_id) != expected_hold:
                             raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-                        if isinstance(expected_hold, MonitorOnlyState):
-                            await require_monitor_only_capture(session, account_id, worker_id)
+                        if isinstance(expected_hold, AstraIntakeHold):
+                            await verify_research_only_binding(session, expected_hold)
                         elif isinstance(expected_hold, SaturatedResearchOnlyState):
                             await require_monitor_only_capture(
                                 session, account_id, worker_id, expected_probe=expected_hold
@@ -985,6 +1060,8 @@ async def heartbeat_agent_paper_loop(
                             )
 
                             await require_settled_synthesis_wait(session, account_id, expected_hold)
+                if seen_at is None:
+                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
                 with heartbeat_phase(HeartbeatPhase.WRITE):
                     await upsert_worker_heartbeat(
                         session,
@@ -1040,6 +1117,37 @@ async def _select_initial_service_calendar_authority_id(
         await engine.dispose()
 
 
+async def _check_preparation_candidate(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    calendar: ServiceCalendarAuthority,
+    candidate: CandidateInstrumentIdentity,
+) -> None:
+    authority = await load_quasi_realtime_cycle_authority(
+        session,
+        account_id=account_id,
+        now=calendar.as_of,
+        expected_calendar_authority_id=calendar.calendar_authority_id,
+        expected_universe_snapshot_id=candidate.universe_snapshot_id,
+    )
+    if (
+        authority.calendar_authority_id != calendar.calendar_authority_id
+        or authority.decision_session != calendar.session
+    ):
+        raise ValueError("AGENT_PAPER_CALENDAR_AUTHORITY_MISMATCH")
+    scope = await inspect_query_authority_scope(
+        session,
+        decision_session=authority.decision_session,
+        symbol=candidate.symbol,
+        as_of=calendar.as_of,
+        universe_snapshot_id=authority.universe_snapshot_id,
+        source_policy_id=PAPER_SCHWAB_DECISION_SOURCE_POLICY_ID,
+    )
+    if scope.instrument_id != candidate.instrument_id:
+        raise ValueError("CANDIDATE_BATCH_INVALID")
+
+
 async def _inspect_prior_daily_scope(
     settings: EngineSettings,
     *,
@@ -1049,94 +1157,37 @@ async def _inspect_prior_daily_scope(
     candidate: CandidateInstrumentIdentity,
 ) -> PriorDailyScope:
     require_utc(now)
-    if not settings.database_url:
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    database = make_url(settings.database_url)
-    if (
-        database.drivername != "postgresql+asyncpg"
-        or database.host not in {"localhost", "127.0.0.1", "::1"}
-        or bool(set(database.query) & {"host", "hostaddr", "port", "dsn", "database", "dbname"})
-    ):
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    engine = create_async_engine(settings.database_url)
+    engine = create_async_engine(_loop_database_url(settings.database_url))
     try:
         factory = async_sessionmaker(engine, expire_on_commit=False)
         async with factory() as session:
             database_now = await session.scalar(select(func.clock_timestamp()))
             if not isinstance(database_now, datetime):
                 raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-            service_calendar = await load_agent_paper_service_calendar_authority(
+            calendar = await load_agent_paper_service_calendar_authority(
                 session,
                 now=database_now,
                 expected_calendar_authority_id=expected_calendar_authority_id,
             )
-            authority = await load_quasi_realtime_cycle_authority(
-                session,
-                account_id=account_id,
-                now=database_now,
-                expected_calendar_authority_id=expected_calendar_authority_id,
-                expected_universe_snapshot_id=candidate.universe_snapshot_id,
+            await _check_preparation_candidate(
+                session, account_id=account_id, calendar=calendar, candidate=candidate
             )
-            if (
-                service_calendar.calendar_authority_id != expected_calendar_authority_id
-                or authority.calendar_authority_id != expected_calendar_authority_id
-            ):
-                raise ValueError("AGENT_PAPER_CALENDAR_AUTHORITY_MISMATCH")
-            scope = await inspect_query_authority_scope(
-                session,
-                decision_session=authority.decision_session,
-                symbol=candidate.symbol,
-                as_of=database_now,
-                universe_snapshot_id=authority.universe_snapshot_id,
-                source_policy_id=PAPER_SCHWAB_DECISION_SOURCE_POLICY_ID,
+            prior_session = await last_completed_session(
+                session, as_of=database_now, calendar=calendar
             )
-            if scope.instrument_id != candidate.instrument_id:
-                raise ValueError("CANDIDATE_BATCH_INVALID")
-            prior_session = await session.scalar(
-                select(ExchangeCalendarSessionRecord.session)
-                .where(
-                    ExchangeCalendarSessionRecord.calendar_authority_id
-                    == authority.calendar_authority_id,
-                    ExchangeCalendarSessionRecord.session < authority.decision_session,
-                )
-                .order_by(ExchangeCalendarSessionRecord.session.desc())
-                .limit(1)
-            )
-            if not isinstance(prior_session, date):
+            if prior_session is None:
                 raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-            existing = await session.scalar(
-                select(PriceBarSetAuthority.id)
-                .join(
-                    PriceSeriesManifest,
-                    PriceSeriesManifest.id == PriceBarSetAuthority.price_series_manifest_id,
-                )
-                .join(
-                    PriceBarRecord,
-                    PriceBarRecord.price_series_manifest_id == PriceSeriesManifest.id,
-                )
-                .where(
-                    PriceBarSetAuthority.source_policy_id == PAPER_DECISION_SOURCE_POLICY_ID,
-                    PriceBarSetAuthority.available_at <= database_now,
-                    PriceBarSetAuthority.created_at <= database_now,
-                    PriceBarRecord.instrument_id == scope.instrument_id,
-                    PriceBarRecord.session == prior_session,
-                    PriceBarRecord.available_at <= database_now,
-                    PriceBarRecord.created_at <= database_now,
-                    PriceSeriesManifest.created_at <= database_now,
-                    PriceSeriesManifest.source == "alpaca",
-                    PriceSeriesManifest.feed == "sip",
-                    PriceSeriesManifest.delivery_mode == "delayed",
-                    PriceSeriesManifest.adjustment == "all",
-                    PriceSeriesManifest.interval == "1Day",
-                )
-                .order_by(PriceBarSetAuthority.available_at.desc(), PriceBarSetAuthority.id)
-                .limit(1)
+            existing = await select_prior_daily_authority(
+                session,
+                instrument_id=candidate.instrument_id,
+                prior_session=prior_session,
+                as_of=database_now,
             )
             return PriorDailyScope(
-                instrument_id=scope.instrument_id,
+                instrument_id=candidate.instrument_id,
                 prior_session=prior_session,
                 authority_ready=existing is not None,
-                decision_session=authority.decision_session,
+                decision_session=calendar.session,
             )
     finally:
         await engine.dispose()
@@ -1165,55 +1216,18 @@ async def prepare_prior_daily_once(
     )
     if scope.authority_ready:
         return "ready"
-    parent = repo_root / ".secrets" / "nexus-agent-paper" / "daily"
-    with preparation_step("prior_daily", "archive"):
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if candidate.symbol == "AAPL" and (parent / scope.prior_session.isoformat()).exists():
-        return preparation_unavailable("prior_daily", "archive", "ATTEMPT_EXISTS")
-    output_dir = parent / f"{scope.prior_session.isoformat()}-{scope.instrument_id}"
     try:
-        with preparation_step("prior_daily", "archive"):
-            output_dir.mkdir(mode=0o700)
-    except FileExistsError:
-        return preparation_unavailable("prior_daily", "archive", "ATTEMPT_EXISTS")
-    try:
-        with preparation_step("prior_daily", "window"):
-            request, calendar = collection_window(
-                scope.instrument_id,
-                scope.prior_session,
-                scope.prior_session,
-                "all",
-                now=now,
-            )
-        collected = await preparation_call(
-            "prior_daily",
-            "collect",
-            collect_prices(
-                request,
-                symbol=candidate.symbol,
-                calendar=calendar,
-                resolved_at=now,
-                key_id=settings.alpaca_key,
-                secret=settings.alpaca_secret,
-                output_dir=output_dir,
-                max_pages=10,
-                identity_asof=scope.prior_session,
-            ),
+        status = await _prepare_price_input(
+            settings,
+            repo_root,
+            candidate,
+            scope.prior_session,
+            scope.prior_session,
+            now,
+            phase="prior_daily",
         )
-        if collected.get("status") != "collected" or collected.get("readback_verified") is not True:
-            return preparation_unavailable("prior_daily", "collect", "COLLECTION_UNAVAILABLE")
-        imported = await preparation_call(
-            "prior_daily",
-            "import",
-            import_adjusted_authority(
-                settings,
-                instrument_id=scope.instrument_id,
-                collection_dir=output_dir,
-                purpose="agent-paper-decision",
-            ),
-        )
-        if imported.get("status") != "stored_authority":
-            raise preparation_unknown("prior_daily", "import", "IMPORT_RESULT_INVALID")
+        if status != "prepared":
+            return status
     except ValueError as error:
         return preparation_rejected("prior_daily", "window", error)
     verified = await preparation_call(
@@ -1243,29 +1257,44 @@ async def _inspect_macro_scope(
     now: datetime,
     expected_calendar_authority_id: UUID,
     candidate: CandidateInstrumentIdentity,
+    preopen: bool = False,
 ) -> MacroScope:
     require_utc(now)
-    prior = await _inspect_prior_daily_scope(
-        settings,
-        account_id=account_id,
-        now=now,
-        expected_calendar_authority_id=expected_calendar_authority_id,
-        candidate=candidate,
-    )
-    if not settings.database_url:
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    engine = create_async_engine(settings.database_url)
+    engine = create_async_engine(_loop_database_url(settings.database_url))
     try:
         factory = async_sessionmaker(engine, expire_on_commit=False)
         async with factory() as session:
             database_now = await session.scalar(select(func.clock_timestamp()))
             if not isinstance(database_now, datetime):
                 raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-            await load_agent_paper_service_calendar_authority(
+            calendar = await load_agent_paper_service_calendar_authority(
                 session,
                 now=database_now,
                 expected_calendar_authority_id=expected_calendar_authority_id,
             )
+            await _check_preparation_candidate(
+                session, account_id=account_id, calendar=calendar, candidate=candidate
+            )
+            if preopen:
+                # The prior calendar day can be a Sunday. Project only, never bind here.
+                vintage = calendar.session - timedelta(days=1)
+                observations = await inspect_persisted_fred_vintage_for_slot(
+                    session,
+                    now=database_now,
+                    decision_at=_portfolio_slot(calendar.decision_window_start_at),
+                    series=_PAPER_MACRO_SERIES,
+                    vintage=vintage,
+                )
+                return MacroScope(
+                    instrument_id=candidate.instrument_id,
+                    vintage=vintage,
+                    ready_series=frozenset(row.series for row in observations.values()),
+                    snapshot_ready=False,
+                    attempt_session=calendar.session,
+                    observation_ids=frozenset(
+                        str(row.observation_id) for row in observations.values()
+                    ),
+                )
             vintage = await latest_visible_macro_vintage(
                 session,
                 now=database_now,
@@ -1287,7 +1316,7 @@ async def _inspect_macro_scope(
             if ready_series == _PAPER_MACRO_SERIES:
                 snapshot = await select_authoritative_snapshot(
                     session,
-                    instrument_id=prior.instrument_id,
+                    instrument_id=candidate.instrument_id,
                     as_of=database_now,
                 )
                 if snapshot is not None:
@@ -1296,7 +1325,7 @@ async def _inspect_macro_scope(
                             select(AgentDataSnapshotEvidenceRecord.evidence_ref_id).where(
                                 AgentDataSnapshotEvidenceRecord.data_snapshot_id == snapshot.id,
                                 AgentDataSnapshotEvidenceRecord.instrument_id
-                                == prior.instrument_id,
+                                == candidate.instrument_id,
                                 AgentDataSnapshotEvidenceRecord.authority_kind == "research",
                             )
                         )
@@ -1306,11 +1335,11 @@ async def _inspect_macro_scope(
                         bound_ids=bound_ids,
                     )
             return MacroScope(
-                instrument_id=prior.instrument_id,
+                instrument_id=candidate.instrument_id,
                 vintage=vintage,
                 ready_series=ready_series,
                 snapshot_ready=snapshot_ready,
-                attempt_session=prior.decision_session,
+                attempt_session=calendar.session,
             )
     finally:
         await engine.dispose()
@@ -1343,6 +1372,7 @@ async def prepare_macro_once(
     now: datetime,
     expected_calendar_authority_id: UUID,
     candidate: CandidateInstrumentIdentity,
+    preopen: bool = False,
 ) -> str:
     """Best-effort daily macro preparation; unavailable macro does not block a cycle."""
     scope = await preparation_call(
@@ -1354,11 +1384,78 @@ async def prepare_macro_once(
             now=now,
             expected_calendar_authority_id=expected_calendar_authority_id,
             candidate=candidate,
+            preopen=preopen,
         ),
     )
-    if scope.ready_series == _PAPER_MACRO_SERIES:
-        if scope.snapshot_ready:
-            return "ready"
+    if scope.ready_series == _PAPER_MACRO_SERIES and (preopen or scope.snapshot_ready):
+        return "ready"
+    imported_ids: set[str] = set()
+    missing = _PAPER_MACRO_SERIES - scope.ready_series
+    if missing:
+        try:
+            validate_local_import(settings)
+        except ValueError:
+            return preparation_unavailable("macro", "configuration", "VALIDATION_REJECTED")
+        parent = repo_root / ".secrets" / "nexus-agent-paper" / "macro"
+        with preparation_step("macro", "archive"):
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        attempt_session = getattr(scope, "attempt_session", None)
+        if not isinstance(attempt_session, date):
+            attempt_session = now.astimezone(ZoneInfo("America/New_York")).date()
+        output_dir = parent / attempt_session.isoformat()
+        try:
+            with preparation_step("macro", "archive"):
+                output_dir.mkdir(mode=0o700)
+        except FileExistsError:
+            return preparation_unavailable("macro", "archive", "ATTEMPT_EXISTS")
+        for series in sorted(missing):
+            series_dir = output_dir / series
+            with preparation_step("macro", "archive"):
+                series_dir.mkdir(mode=0o700)
+            try:
+                collected = await preparation_call(
+                    "macro",
+                    "collect",
+                    collect_fred(
+                        _macro_request(series, scope.vintage),
+                        key=fred_key,
+                        directory=series_dir,
+                    ),
+                )
+            except TimeoutError:
+                if has_archived_timeout_failure(series_dir):
+                    return preparation_unavailable("macro", "collect", "ARCHIVED_TIMEOUT")
+                raise
+            except (HttpPolicyError, ValueError) as error:
+                return preparation_rejected("macro", "collect", error)
+            if collected.get("status") != "collected" or not collected.get("observation_count"):
+                return preparation_unavailable("macro", "collect", "COLLECTION_UNAVAILABLE")
+            with preparation_step("macro", "archive"):
+                collection = load_fred_collection(series_dir)
+            imported = await preparation_call(
+                "macro",
+                "import",
+                import_fred_collection(
+                    settings,
+                    collection=collection,
+                ),
+            )
+            if imported.get("status") != "imported":
+                raise preparation_unknown("macro", "import", "IMPORT_RESULT_INVALID")
+            if preopen:
+                ids = imported.get("observation_ids")
+                if (
+                    not isinstance(ids, list)
+                    or not ids
+                    or not all(isinstance(i, str) for i in ids)
+                    or len(set(ids)) != len(ids)
+                    or len(ids) != collected["observation_count"]
+                ):
+                    raise preparation_unknown("macro", "import", "IMPORT_RESULT_INVALID")
+                imported_ids.update(ids)
+            elif not imported.get("visible_observation_count"):
+                raise preparation_unknown("macro", "import", "IMPORT_RESULT_INVALID")
+    if not preopen:
         await preparation_call(
             "macro",
             "snapshot",
@@ -1369,86 +1466,6 @@ async def prepare_macro_once(
                 macro_vintage=scope.vintage,
             ),
         )
-        verified = await preparation_call(
-            "macro",
-            "readback",
-            _inspect_macro_scope(
-                settings,
-                account_id=account_id,
-                now=datetime.now(UTC),
-                expected_calendar_authority_id=expected_calendar_authority_id,
-                candidate=candidate,
-            ),
-        )
-        if (
-            verified.instrument_id != scope.instrument_id
-            or verified.vintage != scope.vintage
-            or verified.ready_series != _PAPER_MACRO_SERIES
-            or not verified.snapshot_ready
-        ):
-            raise preparation_unknown("macro", "readback", "READBACK_MISMATCH")
-        return "prepared"
-    try:
-        validate_local_import(settings)
-    except ValueError:
-        return preparation_unavailable("macro", "configuration", "VALIDATION_REJECTED")
-    parent = repo_root / ".secrets" / "nexus-agent-paper" / "macro"
-    with preparation_step("macro", "archive"):
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    attempt_session = getattr(scope, "attempt_session", None)
-    if not isinstance(attempt_session, date):
-        attempt_session = now.astimezone(ZoneInfo("America/New_York")).date()
-    output_dir = parent / attempt_session.isoformat()
-    try:
-        with preparation_step("macro", "archive"):
-            output_dir.mkdir(mode=0o700)
-    except FileExistsError:
-        return preparation_unavailable("macro", "archive", "ATTEMPT_EXISTS")
-    missing = _PAPER_MACRO_SERIES - scope.ready_series
-    for series in sorted(missing):
-        series_dir = output_dir / series
-        with preparation_step("macro", "archive"):
-            series_dir.mkdir(mode=0o700)
-        try:
-            collected = await preparation_call(
-                "macro",
-                "collect",
-                collect_fred(
-                    _macro_request(series, scope.vintage),
-                    key=fred_key,
-                    directory=series_dir,
-                ),
-            )
-        except TimeoutError:
-            if has_archived_timeout_failure(series_dir):
-                return preparation_unavailable("macro", "collect", "ARCHIVED_TIMEOUT")
-            raise
-        except (HttpPolicyError, ValueError) as error:
-            return preparation_rejected("macro", "collect", error)
-        if collected.get("status") != "collected" or not collected.get("observation_count"):
-            return preparation_unavailable("macro", "collect", "COLLECTION_UNAVAILABLE")
-        with preparation_step("macro", "archive"):
-            collection = load_fred_collection(series_dir)
-        imported = await preparation_call(
-            "macro",
-            "import",
-            import_fred_collection(
-                settings,
-                collection=collection,
-            ),
-        )
-        if imported.get("status") != "imported" or not imported.get("visible_observation_count"):
-            raise preparation_unknown("macro", "import", "IMPORT_RESULT_INVALID")
-    await preparation_call(
-        "macro",
-        "snapshot",
-        _prepare_current_trends_research_snapshot(
-            settings,
-            instrument_id=scope.instrument_id,
-            now=datetime.now(UTC),
-            macro_vintage=scope.vintage,
-        ),
-    )
     verified = await preparation_call(
         "macro",
         "readback",
@@ -1458,16 +1475,44 @@ async def prepare_macro_once(
             now=datetime.now(UTC),
             expected_calendar_authority_id=expected_calendar_authority_id,
             candidate=candidate,
+            preopen=preopen,
         ),
     )
     if (
         verified.instrument_id != scope.instrument_id
         or verified.vintage != scope.vintage
         or verified.ready_series != _PAPER_MACRO_SERIES
-        or not verified.snapshot_ready
+        or (preopen and not imported_ids.issubset(verified.observation_ids))
+        or (not preopen and not verified.snapshot_ready)
     ):
         raise preparation_unknown("macro", "readback", "READBACK_MISMATCH")
     return "prepared"
+
+
+async def _trend_start(session: AsyncSession, calendar_id: UUID, day: date, now: datetime) -> date:
+    required_start = day - timedelta(days=366)
+    authority_range_start = await session.scalar(
+        select(ExchangeCalendarAuthorityRecord.range_start).where(
+            ExchangeCalendarAuthorityRecord.id == calendar_id,
+            ExchangeCalendarAuthorityRecord.range_start <= required_start,
+        )
+    )
+    if not isinstance(authority_range_start, date):
+        raise ValueError("AGENT_PAPER_CALENDAR_UNAVAILABLE")
+    start_session = await session.scalar(
+        select(ExchangeCalendarSessionRecord.session)
+        .where(
+            ExchangeCalendarSessionRecord.calendar_authority_id == calendar_id,
+            ExchangeCalendarSessionRecord.session >= required_start,
+            ExchangeCalendarSessionRecord.session <= day,
+            ExchangeCalendarSessionRecord.created_at <= now,
+        )
+        .order_by(ExchangeCalendarSessionRecord.session.asc())
+        .limit(1)
+    )
+    if not isinstance(start_session, date):
+        raise ValueError("AGENT_PAPER_CALENDAR_UNAVAILABLE")
+    return start_session
 
 
 async def _inspect_current_trends_scope(
@@ -1479,27 +1524,26 @@ async def _inspect_current_trends_scope(
     candidate: CandidateInstrumentIdentity,
 ) -> CurrentTrendsScope:
     require_utc(now)
-    prior = await _inspect_prior_daily_scope(
-        settings,
-        account_id=account_id,
-        now=now,
-        expected_calendar_authority_id=expected_calendar_authority_id,
-        candidate=candidate,
-    )
-    if not settings.database_url:
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    engine = create_async_engine(settings.database_url)
+    engine = create_async_engine(_loop_database_url(settings.database_url))
     try:
         factory = async_sessionmaker(engine, expire_on_commit=False)
         async with factory() as session:
             database_now = await session.scalar(select(func.clock_timestamp()))
             if not isinstance(database_now, datetime):
                 raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-            await load_agent_paper_service_calendar_authority(
+            calendar = await load_agent_paper_service_calendar_authority(
                 session,
                 now=database_now,
                 expected_calendar_authority_id=expected_calendar_authority_id,
             )
+            await _check_preparation_candidate(
+                session, account_id=account_id, calendar=calendar, candidate=candidate
+            )
+            prior_session = await last_completed_session(
+                session, as_of=database_now, calendar=calendar
+            )
+            if prior_session is None:
+                raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
             macro_vintage = await latest_visible_macro_vintage(
                 session,
                 now=database_now,
@@ -1507,23 +1551,16 @@ async def _inspect_current_trends_scope(
             )
             documents = await read_current_price_trends(
                 session,
-                instrument_id=prior.instrument_id,
+                instrument_id=candidate.instrument_id,
                 as_of=database_now,
             )
-            evidence_ready = len(documents) == 1 and all(
-                document.last_observed_on == prior.prior_session
-                and all(
-                    document.features[name] is not None
-                    for name in ("sma_20", "sma_200", "rsi_14", "volatility_20")
-                )
-                for document in documents.values()
-            )
+            evidence_ready = trends_ready(documents, prior_session)
             snapshot_ready = False
             if evidence_ready:
                 evidence_ref_id = next(iter(documents))
                 snapshot = await select_authoritative_snapshot(
                     session,
-                    instrument_id=prior.instrument_id,
+                    instrument_id=candidate.instrument_id,
                     as_of=database_now,
                 )
                 if snapshot is not None:
@@ -1536,7 +1573,7 @@ async def _inspect_current_trends_scope(
                                 ).where(
                                     AgentDataSnapshotEvidenceRecord.data_snapshot_id == snapshot.id,
                                     AgentDataSnapshotEvidenceRecord.instrument_id
-                                    == prior.instrument_id,
+                                    == candidate.instrument_id,
                                     AgentDataSnapshotEvidenceRecord.authority_kind == "research",
                                 )
                             )
@@ -1564,33 +1601,13 @@ async def _inspect_current_trends_scope(
                         )
             start_session = None
             if not evidence_ready:
-                required_start = prior.prior_session - timedelta(days=366)
-                authority_range_start = await session.scalar(
-                    select(ExchangeCalendarAuthorityRecord.range_start).where(
-                        ExchangeCalendarAuthorityRecord.id == expected_calendar_authority_id,
-                        ExchangeCalendarAuthorityRecord.range_start <= required_start,
-                    )
+                start_session = await _trend_start(
+                    session, expected_calendar_authority_id, prior_session, database_now
                 )
-                if not isinstance(authority_range_start, date):
-                    raise ValueError("AGENT_PAPER_CALENDAR_UNAVAILABLE")
-                start_session = await session.scalar(
-                    select(ExchangeCalendarSessionRecord.session)
-                    .where(
-                        ExchangeCalendarSessionRecord.calendar_authority_id
-                        == expected_calendar_authority_id,
-                        ExchangeCalendarSessionRecord.session >= required_start,
-                        ExchangeCalendarSessionRecord.session <= prior.prior_session,
-                        ExchangeCalendarSessionRecord.created_at <= database_now,
-                    )
-                    .order_by(ExchangeCalendarSessionRecord.session.asc())
-                    .limit(1)
-                )
-                if not isinstance(start_session, date):
-                    raise ValueError("AGENT_PAPER_CALENDAR_UNAVAILABLE")
             return CurrentTrendsScope(
-                instrument_id=prior.instrument_id,
+                instrument_id=candidate.instrument_id,
                 start_session=start_session,
-                prior_session=prior.prior_session,
+                prior_session=prior_session,
                 evidence_ready=evidence_ready,
                 snapshot_ready=snapshot_ready,
                 macro_vintage=macro_vintage,
@@ -1607,16 +1624,7 @@ async def _prepare_current_trends_research_snapshot(
     macro_vintage: date | None = None,
 ) -> UUID:
     """Bind already-persisted trends into the normal authoritative research snapshot."""
-    if not settings.database_url:
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    database = make_url(settings.database_url)
-    if (
-        database.drivername != "postgresql+asyncpg"
-        or database.host not in {"localhost", "127.0.0.1", "::1"}
-        or bool(set(database.query) & {"host", "hostaddr", "port", "dsn", "database", "dbname"})
-    ):
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    engine = create_async_engine(settings.database_url)
+    engine = create_async_engine(_loop_database_url(settings.database_url))
     try:
         factory = async_sessionmaker(
             engine, expire_on_commit=False, info={"engine_settings": settings}
@@ -1645,6 +1653,106 @@ async def _prepare_current_trends_research_snapshot(
         await engine.dispose()
 
 
+async def _prepare_price_input(
+    settings: AgentPaperTriggerSettings,
+    repo_root: Path,
+    candidate: CandidateInstrumentIdentity,
+    start: date | None,
+    day: date,
+    now: datetime,
+    *,
+    phase: Literal["prior_daily", "current_trends"],
+) -> str:
+    """Import one exact published archive or collect once in an unused directory."""
+    if start is None:
+        raise preparation_unknown(phase, "scope", "SCOPE_UNAVAILABLE")
+    daily = phase == "prior_daily"
+    parent = repo_root / ".secrets" / "nexus-agent-paper" / ("daily" if daily else "trends")
+    iid = candidate.instrument_id
+    output_dir = parent / f"{day.isoformat()}-{iid}"
+    with preparation_step(phase, "archive"):
+        if any(p.is_symlink() for p in (parent.parent.parent, parent.parent, parent)):
+            return preparation_unavailable(phase, "archive", "VALIDATION_REJECTED")
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if candidate.symbol == "AAPL" and os.path.lexists(parent / day.isoformat()):
+            return preparation_unavailable(phase, "archive", "ATTEMPT_EXISTS")
+        # Never retry an incomplete attempt. A completed response may predate import.
+        archive = None
+        if os.path.lexists(output_dir):
+            try:
+                archive = load_price_collection(output_dir, instrument_id=iid, now=now)
+            except ValueError:
+                return preparation_unavailable(phase, "archive", "ATTEMPT_EXISTS")
+    try:
+        with preparation_step(phase, "window"):
+            request, calendar = collection_window(
+                iid, start, day, "all" if daily else "split", now=now
+            )
+    except ValueError:
+        return preparation_unavailable(phase, "window", "VALIDATION_REJECTED")
+    if archive is not None:
+        if (
+            archive.request != request
+            or archive.symbol != candidate.symbol
+            or archive.identity_asof != day
+        ):
+            return preparation_unavailable(phase, "archive", "VALIDATION_REJECTED")
+    else:
+        try:
+            with preparation_step(phase, "archive"):
+                output_dir.mkdir(mode=0o700)
+        except FileExistsError:
+            return preparation_unavailable(phase, "archive", "ATTEMPT_EXISTS")
+        collected = await preparation_call(
+            phase,
+            "collect",
+            collect_prices(
+                request,
+                symbol=candidate.symbol,
+                calendar=calendar,
+                resolved_at=now,
+                key_id=settings.alpaca_key,
+                secret=settings.alpaca_secret,
+                output_dir=output_dir,
+                max_pages=10,
+                identity_asof=day,
+            ),
+        )
+        if collected.get("status") != "collected" or collected.get("readback_verified") is not True:
+            return preparation_unavailable(phase, "collect", "COLLECTION_UNAVAILABLE")
+    expected = archive.manifest_content_hash if archive is not None else None
+    if daily:
+        imported = await preparation_call(
+            phase,
+            "import",
+            import_adjusted_authority(
+                settings,
+                instrument_id=iid,
+                collection_dir=output_dir,
+                purpose="agent-paper-decision",
+                expected_manifest_hash=expected,
+            ),
+        )
+        if imported.get("status") != "stored_authority":
+            raise preparation_unknown(phase, "import", "IMPORT_RESULT_INVALID")
+    else:
+        imported = await preparation_call(
+            phase,
+            "import",
+            import_trends(
+                settings,
+                instrument_id=iid,
+                collection_dir=output_dir,
+                expected_manifest_hash=expected,
+            ),
+        )
+        if imported.get("status") != "stored_context":
+            raise preparation_unknown(phase, "import", "IMPORT_RESULT_INVALID")
+        if imported.get("last_observed_on") != day.isoformat():
+            return preparation_unavailable(phase, "import", "OBSERVATION_SESSION_MISMATCH")
+    return "prepared"
+
+
 async def prepare_current_trends_once(
     settings: AgentPaperTriggerSettings,
     *,
@@ -1653,6 +1761,7 @@ async def prepare_current_trends_once(
     now: datetime,
     expected_calendar_authority_id: UUID,
     candidate: CandidateInstrumentIdentity,
+    preopen: bool = False,
 ) -> str:
     """Create at most one current-trends evidence record for the prior session."""
     scope = await preparation_call(
@@ -1666,9 +1775,21 @@ async def prepare_current_trends_once(
             candidate=candidate,
         ),
     )
-    if scope.snapshot_ready:
+    if scope.snapshot_ready or (preopen and scope.evidence_ready):
         return "ready"
-    if scope.evidence_ready:
+    if not scope.evidence_ready:
+        status = await _prepare_price_input(
+            settings,
+            repo_root,
+            candidate,
+            scope.start_session,
+            scope.prior_session,
+            now,
+            phase="current_trends",
+        )
+        if status != "prepared":
+            return status
+    if not preopen:
         await preparation_call(
             "current_trends",
             "snapshot",
@@ -1679,90 +1800,6 @@ async def prepare_current_trends_once(
                 macro_vintage=scope.macro_vintage,
             ),
         )
-        verified = await preparation_call(
-            "current_trends",
-            "readback",
-            _inspect_current_trends_scope(
-                settings,
-                account_id=account_id,
-                now=datetime.now(UTC),
-                expected_calendar_authority_id=expected_calendar_authority_id,
-                candidate=candidate,
-            ),
-        )
-        if (
-            not verified.evidence_ready
-            or not verified.snapshot_ready
-            or verified.instrument_id != scope.instrument_id
-            or verified.prior_session != scope.prior_session
-            or verified.macro_vintage != scope.macro_vintage
-        ):
-            raise preparation_unknown("current_trends", "readback", "READBACK_MISMATCH")
-        return "prepared"
-    if scope.start_session is None:
-        raise preparation_unknown("current_trends", "scope", "SCOPE_UNAVAILABLE")
-    parent = repo_root / ".secrets" / "nexus-agent-paper" / "trends"
-    with preparation_step("current_trends", "archive"):
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if candidate.symbol == "AAPL" and (parent / scope.prior_session.isoformat()).exists():
-        return preparation_unavailable("current_trends", "archive", "ATTEMPT_EXISTS")
-    output_dir = parent / f"{scope.prior_session.isoformat()}-{scope.instrument_id}"
-    try:
-        with preparation_step("current_trends", "archive"):
-            output_dir.mkdir(mode=0o700)
-    except FileExistsError:
-        return preparation_unavailable("current_trends", "archive", "ATTEMPT_EXISTS")
-    try:
-        with preparation_step("current_trends", "window"):
-            request, calendar = collection_window(
-                scope.instrument_id,
-                scope.start_session,
-                scope.prior_session,
-                "split",
-                now=now,
-            )
-    except ValueError:
-        return preparation_unavailable("current_trends", "window", "VALIDATION_REJECTED")
-    collected = await preparation_call(
-        "current_trends",
-        "collect",
-        collect_prices(
-            request,
-            symbol=candidate.symbol,
-            calendar=calendar,
-            resolved_at=now,
-            key_id=settings.alpaca_key,
-            secret=settings.alpaca_secret,
-            output_dir=output_dir,
-            max_pages=10,
-            identity_asof=scope.prior_session,
-        ),
-    )
-    if collected.get("status") != "collected" or collected.get("readback_verified") is not True:
-        return preparation_unavailable("current_trends", "collect", "COLLECTION_UNAVAILABLE")
-    imported = await preparation_call(
-        "current_trends",
-        "import",
-        import_trends(
-            settings,
-            instrument_id=scope.instrument_id,
-            collection_dir=output_dir,
-        ),
-    )
-    if imported.get("status") != "stored_context":
-        raise preparation_unknown("current_trends", "import", "IMPORT_RESULT_INVALID")
-    if imported.get("last_observed_on") != scope.prior_session.isoformat():
-        return preparation_unavailable("current_trends", "import", "OBSERVATION_SESSION_MISMATCH")
-    await preparation_call(
-        "current_trends",
-        "snapshot",
-        _prepare_current_trends_research_snapshot(
-            settings,
-            instrument_id=scope.instrument_id,
-            now=datetime.now(UTC),
-            macro_vintage=scope.macro_vintage,
-        ),
-    )
     verified = await preparation_call(
         "current_trends",
         "readback",
@@ -1776,10 +1813,10 @@ async def prepare_current_trends_once(
     )
     if (
         not verified.evidence_ready
-        or not verified.snapshot_ready
+        or (not preopen and not verified.snapshot_ready)
         or verified.instrument_id != scope.instrument_id
         or verified.prior_session != scope.prior_session
-        or verified.macro_vintage != scope.macro_vintage
+        or (not preopen and verified.macro_vintage != scope.macro_vintage)
     ):
         raise preparation_unknown("current_trends", "readback", "READBACK_MISMATCH")
     return "prepared"
@@ -1990,6 +2027,30 @@ def snapshot_from_cycle_view(
     )
 
 
+def pending_monitor_window_open(snapshot: AgentPaperLoopSnapshot) -> bool:
+    """New increment admission shares the exchange session, including early closes."""
+    return (
+        snapshot.market_open_at is not None
+        and snapshot.decision_window_end_at is not None
+        and snapshot.market_open_at <= snapshot.now < snapshot.decision_window_end_at
+    )
+
+
+def _preparation_at(snapshot: AgentPaperLoopSnapshot) -> datetime | None:
+    """One completion marker per phase. A late start can just use opening preparation."""
+    start, opening = snapshot.decision_window_start_at, snapshot.market_open_at
+    if (
+        start is None
+        or opening is None
+        or not start <= opening < _portfolio_slot(start)
+        or not start <= snapshot.now < _portfolio_slot(start)
+    ):
+        return None
+    if snapshot.now < opening:
+        return start if snapshot.now + timedelta(minutes=5) < opening else None
+    return opening
+
+
 def choose_loop_action(
     snapshot: AgentPaperLoopSnapshot, *, prepared_market_open_at: datetime | None = None
 ) -> AgentPaperLoopAction:
@@ -2034,7 +2095,9 @@ def choose_loop_action(
                     INCREMENT_ACTION_HEADROOM_SECONDS,
                 )
 
-                if snapshot.decision_window_start_at is None or snapshot.market_open_at is None:
+                if snapshot.decision_window_start_at is None or not pending_monitor_window_open(
+                    snapshot
+                ):
                     return ordinary
                 # Preserve the daily slot: existing bounded preclaim + Worker plus
                 # 90 seconds for admission, persisted closeout and reinspection.
@@ -2047,8 +2110,6 @@ def choose_loop_action(
                     )
                 )
                 daily_slot = _portfolio_slot(snapshot.decision_window_start_at)
-                if snapshot.now < snapshot.market_open_at:
-                    return ordinary
                 if snapshot.now < daily_slot < snapshot.now + headroom:
                     # Material collection is independently bounded and grants no
                     # child admission. Preserve the full increment's original margin.
@@ -2209,12 +2270,8 @@ def choose_loop_action(
 
     decision_slot = _portfolio_slot(snapshot.decision_window_start_at)
     if snapshot.now < decision_slot:
-        if (
-            snapshot.market_open_at is not None
-            and snapshot.market_open_at <= snapshot.now
-            and snapshot.market_open_at < decision_slot
-            and prepared_market_open_at != snapshot.market_open_at
-        ):
+        phase = _preparation_at(snapshot)
+        if phase is not None and prepared_market_open_at != phase:
             return AgentPaperLoopAction.PREPARE_INPUTS
         return AgentPaperLoopAction.WAIT_FOR_SESSION
     if snapshot.now >= snapshot.decision_window_end_at:
@@ -2253,6 +2310,8 @@ def _normal_wait_until(
         return None
     if snapshot.now < _portfolio_slot(snapshot.decision_window_start_at):
         wait_until = _portfolio_slot(snapshot.decision_window_start_at)
+        if snapshot.now < snapshot.decision_window_start_at < wait_until:
+            wait_until = snapshot.decision_window_start_at
         if (
             snapshot.market_open_at is not None
             and snapshot.now < snapshot.market_open_at < wait_until
@@ -2260,6 +2319,8 @@ def _normal_wait_until(
             wait_until = snapshot.market_open_at
     else:
         wait_until = _portfolio_slot(snapshot.next_decision_window_start_at)
+        if snapshot.now < snapshot.next_decision_window_start_at < wait_until:
+            wait_until = snapshot.next_decision_window_start_at
         if (
             snapshot.next_market_open_at is not None
             and snapshot.now < snapshot.next_market_open_at < wait_until
@@ -2321,6 +2382,10 @@ def _deadline_fields(deadline: ReadProbeDeadline) -> dict[str, str | int]:
         "stage_ms": deadline.stage_ms,
         "elapsed_ms": deadline.elapsed_ms,
     }
+    if type(deadline.reader_drain_ms) is int and 0 <= deadline.reader_drain_ms <= 500:
+        fields["reader_drain_ms"] = deadline.reader_drain_ms
+    if type(deadline.cleanup_ms) is int and deadline.cleanup_ms >= 0:
+        fields["cleanup_ms"] = deadline.cleanup_ms
     proof = deadline.independent_proof_step
     terminal = deadline.terminal_proof_step
     if (
@@ -2334,8 +2399,17 @@ def _deadline_fields(deadline: ReadProbeDeadline) -> dict[str, str | int]:
     return fields
 
 
+def _attempt_fields(attempt: UUID | None) -> dict[str, str]:
+    if type(attempt) is not UUID:
+        return {}
+    return {"attempt_tag": hashlib.sha256(attempt.bytes).hexdigest()[:12]}
+
+
 def _emit_pending_read_deadline(
-    deadline: ReadProbeDeadline, pause: PauseDiagnostic | None = None
+    deadline: ReadProbeDeadline,
+    pause: PauseDiagnostic | None = None,
+    *,
+    attempt: UUID | None = None,
 ) -> None:
     """Record completed read timing even when the durable pause keeps the host running."""
     try:
@@ -2358,7 +2432,13 @@ def _emit_pending_read_deadline(
                         "event": "agent_paper_pending_read_deadline",
                         "occurred_at": datetime.now(UTC).isoformat(),
                         **fields,
+                        **_attempt_fields(attempt),
                         "read_phase_ms": timings,
+                        **(
+                            {"pause_first_failure": pause.first_failure}
+                            if pause is not None and pause.first_failure is not None
+                            else {}
+                        ),
                     },
                     sort_keys=True,
                 ),
@@ -2370,16 +2450,85 @@ def _emit_pending_read_deadline(
         return
 
 
+def _research_action_failure_fields(error: BaseException | None) -> dict[str, str]:
+    """Deny arbitrary exception strings, payloads, identifiers, or provider details."""
+    from nexus.agents.budget import ResearchAccountingBusy
+    from nexus.agents.portfolio_synthesis_worker import SynthesisHandlerResultUnknown
+    from nexus.agents.research_stages.executor import (
+        StagedCommitUnconfirmed,
+        StagedFinalizationFailed,
+    )
+    from nexus.agents.research_stages.formal_defer import FormalGrantLockBusy
+    from nexus.jobs.repository import LeaseLostError
+    from nexus.worker import CapacityPreclaimTimeout
+
+    payload: dict[str, str] = {}
+    if isinstance(error, CapacityPreclaimTimeout):
+        payload.update(
+            failure_phase="research_preclaim",
+            failure_code="CODEX_CAPACITY_PRECLAIM_TIMEOUT",
+            failure_kind="timeout",
+        )
+    elif isinstance(error, SynthesisHandlerResultUnknown):
+        payload.update(
+            failure_phase="portfolio_synthesis_handler",
+            failure_code="PORTFOLIO_SYNTHESIS_HANDLER_RESULT_UNKNOWN",
+            failure_kind="timeout",
+        )
+    elif isinstance(error, FormalGrantLockBusy):
+        payload.update(
+            failure_phase="research_authorization",
+            failure_code=(
+                "FORMAL_GRANT_ACCOUNT_BUSY"
+                if error.lock == "account"
+                else "FORMAL_GRANT_BUDGET_BUSY"
+            ),
+            failure_kind="lock_busy",
+        )
+    elif isinstance(error, StagedCommitUnconfirmed | StagedFinalizationFailed):
+        # These are BaseException signals. Never promote an unconfirmed
+        # commit to a refusal, or include arbitrary exception text.
+        commits = {
+            "AUTHORIZATION_COMMIT_UNCONFIRMED": "research_authorization",
+            "TERMINAL_COMMIT_UNCONFIRMED": "research_finalization",
+            "UNCALLED_COMMIT_UNCONFIRMED": "research_uncalled",
+        }
+        if isinstance(error, StagedFinalizationFailed):
+            payload.update(
+                failure_phase="research_finalization",
+                failure_code="TERMINAL_TRANSACTION_FAILED",
+            )
+        elif len(error.args) == 1 and type(error.args[0]) is str and error.args[0] in commits:
+            payload.update(failure_phase=commits[error.args[0]], failure_code=error.args[0])
+        cause = error.__cause__
+        if isinstance(cause, LeaseLostError):
+            payload["failure_kind"] = "lease_lost"
+        elif isinstance(cause, SQLAlchemyError):
+            payload["failure_kind"] = "database"
+        elif isinstance(cause, TimeoutError):
+            payload["failure_kind"] = "timeout"
+    elif isinstance(error, ResearchAccountingBusy):
+        payload.update(failure_code="RESEARCH_ACCOUNTING_BUSY", failure_kind="lock_busy")
+    elif isinstance(error, LeaseLostError):
+        payload.update(failure_code="RESEARCH_LEASE_LOST", failure_kind="lease_lost")
+    elif isinstance(error, TimeoutError):
+        payload.update(failure_code="RESEARCH_ACTION_TIMEOUT", failure_kind="timeout")
+    elif isinstance(error, SQLAlchemyError):
+        payload.update(failure_code="RESEARCH_DATABASE_ERROR", failure_kind="database")
+    return payload
+
+
 def _emit_agent_paper_unknown_failure(
     stage: str,
     occurred_at: datetime,
     *,
     action: AgentPaperLoopAction | None = None,
-    error: Exception | None = None,
+    error: BaseException | None = None,
     inspection_site: str | None = None,
     pending_probe_step: _PendingProbeStep | None = None,
     pending_read_deadline: ReadProbeDeadline | None = None,
     pending_pause: PauseDiagnostic | None = None,
+    attempt: UUID | None = None,
 ) -> None:
     """Best-effort safe stage evidence for one fail-closed unknown result."""
     if stage not in {"execute", "heartbeat", "inspect", "planner"}:
@@ -2388,6 +2537,7 @@ def _emit_agent_paper_unknown_failure(
         payload: dict[str, object] = {
             "error_code": "AGENT_PAPER_LOOP_RESULT_UNKNOWN",
             "event": "agent_paper_loop_failure",
+            **_attempt_fields(attempt),
             "failure_stage": stage,
             "occurred_at": occurred_at.isoformat(),
         }
@@ -2400,12 +2550,27 @@ def _emit_agent_paper_unknown_failure(
         if stage == "inspect" and inspection_site == "pending_work":
             if isinstance(pending_probe_step, _PendingProbeStep):
                 payload["pending_probe_step"] = pending_probe_step.value
-            from nexus.ops.manual_paper_host import (
-                PENDING_WORK_CODES,
-                PENDING_WORK_KINDS,
-                PENDING_WORK_PHASES,
-            )
-
+            timeout = getattr(error, "_nexus_probe_timeout", None)
+            if type(timeout) is ProbeTimeout:
+                payload["pending_probe_timeout"] = {
+                    "timer_expired": timeout.timer_expired is True,
+                    "cleanup_confirmed": timeout.cleanup_confirmed is True,
+                    "same_cancel": timeout.same_cancel is True,
+                    "interrupted": timeout.interrupted is True,
+                    "active_readers": timeout.active_readers is True,
+                    "cleanup_ms": timeout.cleanup_ms
+                    if type(timeout.cleanup_ms) is int and timeout.cleanup_ms >= 0
+                    else None,
+                    "pool_idle": timeout.pool_idle if type(timeout.pool_idle) is bool else None,
+                    "drain_ms": timeout.drain_ms
+                    if type(timeout.drain_ms) is int and timeout.drain_ms >= 0
+                    else None,
+                    "read_phase_ms": {
+                        key: ms
+                        for key, ms in timeout.read_phase_ms
+                        if type(key) is str and key in READ_PHASES and type(ms) is int and ms >= 0
+                    },
+                }
             if (
                 pending_read_deadline is not None
                 and pending_read_deadline.stage in STAGES
@@ -2428,6 +2593,13 @@ def _emit_agent_paper_unknown_failure(
             ):
                 payload["pending_probe_code"] = "HOST_READ_PROBE_STATE_INVALID"
 
+        if stage == "inspect" and inspection_site in {"snapshot", "pending_work"}:
+            from nexus.ops.manual_paper_host import (
+                PENDING_WORK_CODES,
+                PENDING_WORK_KINDS,
+                PENDING_WORK_PHASES,
+            )
+
             candidate: BaseException | None = error
             seen: set[int] = set()
             while candidate is not None and id(candidate) not in seen:
@@ -2435,6 +2607,29 @@ def _emit_agent_paper_unknown_failure(
                 pending_phase = getattr(candidate, "_nexus_pending_work_phase", None)
                 if isinstance(pending_phase, str) and pending_phase in PENDING_WORK_PHASES:
                     payload["pending_work_phase"] = pending_phase
+                    if inspection_site == "snapshot":
+                        hint = getattr(candidate, "_nexus_queue_poll", None)
+                        if type(hint) is str and hint in {
+                            "cold",
+                            "changed",
+                            "queued",
+                            "inconclusive",
+                            "local_timeout",
+                        }:
+                            payload["wake_reason"] = hint
+                        times = getattr(candidate, "_nexus_queue_ms", None)
+                        if (
+                            type(times) is tuple
+                            and len(times) == 3
+                            and all(type(ms) is int and ms >= 0 for ms in times)
+                        ):
+                            payload["queue_ms"] = dict(
+                                zip(
+                                    ("wake_signal", "history_transaction", "engine_dispose"),
+                                    times,
+                                    strict=True,
+                                )
+                            )
                     for attribute, key, allowed in (
                         ("_nexus_pending_work_kind", "pending_work_kind", PENDING_WORK_KINDS),
                         ("_nexus_pending_work_code", "pending_work_code", PENDING_WORK_CODES),
@@ -2490,31 +2685,15 @@ def _emit_agent_paper_unknown_failure(
         kind = getattr(error, "_nexus_agent_paper_failure_kind", None)
         if phase in MANUAL_TRIGGER_PHASES and kind in MANUAL_TRIGGER_KINDS:
             payload["failure_kind"] = kind
-        from nexus.worker import CapacityPreclaimTimeout
-
-        if (
-            stage == "execute"
-            and action == AgentPaperLoopAction.RUN_RESEARCH_JOB
-            and isinstance(error, CapacityPreclaimTimeout)
-        ):
-            payload.update(
-                failure_phase="research_preclaim",
-                failure_code="CODEX_CAPACITY_PRECLAIM_TIMEOUT",
-                failure_kind="timeout",
-            )
-        from nexus.agents.portfolio_synthesis_worker import SynthesisHandlerResultUnknown
-
-        if (
-            stage == "execute"
-            and action == AgentPaperLoopAction.RUN_RESEARCH_JOB
-            and isinstance(error, SynthesisHandlerResultUnknown)
-        ):
-            payload.update(
-                failure_phase="portfolio_synthesis_handler",
-                failure_code="PORTFOLIO_SYNTHESIS_HANDLER_RESULT_UNKNOWN",
-                failure_kind="timeout",
-            )
-        payload.update(preparation_failure_fields(error))
+        if stage == "execute" and action == AgentPaperLoopAction.RUN_RESEARCH_JOB:
+            payload.update(_research_action_failure_fields(error))
+        details = preparation_failure_fields(error)
+        if details and payload.get("failure_code") == "AGENT_PAPER_TRIGGER_FAILED":
+            # Keep the terminal trigger code and distinguish the failed input.
+            payload["preparation_phase"] = details["failure_phase"]
+            payload["preparation_point"] = details["failure_point"]
+        else:
+            payload.update(details)
         print(
             json.dumps(payload, sort_keys=True),
             file=sys.stderr,
@@ -2527,7 +2706,11 @@ def _emit_agent_paper_unknown_failure(
 
 async def run_foreground_loop(
     *,
+    managed_attempt: UUID | None = None,
+    intake: Intake | None = None,
     inspect: Callable[[], Awaitable[AgentPaperLoopSnapshot]],
+    staged_inspect: Callable[[Callable[[], Awaitable[None]]], Awaitable[AgentPaperLoopSnapshot]]
+    | None = None,
     execute: Callable[
         [AgentPaperLoopAction, AgentPaperLoopSnapshot],
         Awaitable[AgentPaperLoopAction | None],
@@ -2535,6 +2718,8 @@ async def run_foreground_loop(
     sleep: Callable[[float], Awaitable[None]],
     wait_sleep: Callable[[float], Awaitable[None]] | None = None,
     wake_for_pending_work: Callable[[], Awaitable[bool]] | None = None,
+    recheck_paused_work: Callable[[], Awaitable[bool]] | None = None,
+    idle_manual_queue: Callable[[], bool] = lambda: False,
     monitor_busy: Callable[[], bool] = lambda: False,
     note_busy_monitor: Callable[[datetime], None] = lambda _: None,
     kick_monitor: Callable[[datetime], None] = lambda _: None,
@@ -2557,11 +2742,16 @@ async def run_foreground_loop(
         Awaitable[bool],
     ] = lambda _action, _snapshot, _result: asyncio.sleep(0, result=False),
     heartbeat_interval: timedelta = timedelta(seconds=15),
+    supervised: bool = False,
     clock: Callable[[], datetime] = _utc_now,
     monotonic: Callable[[], float] = monotonic_clock,
 ) -> AgentPaperLoopAction:
     """Run persisted one-step actions until a fail-closed stop condition is reached."""
     from nexus.agents.research_maintenance import require_research_open
+    from nexus.agents.research_stages.executor import (
+        StagedCommitUnconfirmed,
+        StagedFinalizationFailed,
+    )
 
     require_research_open()
     interval_seconds = heartbeat_interval.total_seconds()
@@ -2576,17 +2766,43 @@ async def run_foreground_loop(
 
     last_heartbeat_at: datetime | None = None
     last_heartbeat_start: float | None = None
+    last_pulse: float | None = None
     prepared_market_open_at: datetime | None = None
 
     async def persist_heartbeat() -> datetime:
-        nonlocal last_heartbeat_at, last_heartbeat_start
+        nonlocal last_heartbeat_at, last_heartbeat_start, last_pulse
         started = monotonic()
         seen_at = clock()
-        async with asyncio.timeout(interval_seconds):
-            await heartbeat(seen_at)
+        with progress_interval(ProgressStage.HEARTBEAT, supervised=supervised):
+            async with asyncio.timeout(interval_seconds):
+                await heartbeat(seen_at)
         last_heartbeat_at = seen_at
         last_heartbeat_start = started
+        if supervised:
+            last_pulse = monotonic()
         return seen_at
+
+    class InspectionStopped(Exception):
+        pass
+
+    class ProgressExpired(Exception):
+        pass
+
+    async def read_boundary() -> None:
+        # Only called after an independent read and its connection cleanup.
+        # Never run a second task that could mask a stalled inspection.
+        if shutdown_requested():
+            raise InspectionStopped
+        if last_pulse is None:
+            return
+        remaining = _PULSE_LIMIT - (monotonic() - last_pulse)
+        if not 0 < remaining <= _PULSE_LIMIT:
+            raise ProgressExpired
+        if remaining > max(interval_seconds, _PULSE_LIMIT - interval_seconds / 2):
+            return
+        await persist_heartbeat()
+        if shutdown_requested():
+            raise InspectionStopped
 
     def stop_unknown(
         stage: str,
@@ -2605,6 +2821,7 @@ async def run_foreground_loop(
             pending_probe_step=pending_probe_step,
             pending_read_deadline=pending_read_deadline,
             pending_pause=pending_pause,
+            attempt=managed_attempt,
         )
         return AgentPaperLoopAction.STOP_RESULT_UNKNOWN
 
@@ -2612,6 +2829,27 @@ async def run_foreground_loop(
     paused = False
     restricted_hold_confirmed = False
     synthesis_held = False
+
+    def pulse_due(wake_at: float) -> float:
+        # Only a completed supervised heartbeat renews liveness. Allow for
+        # another full write inside the 23 s supervisor budget.
+        if last_pulse is None:
+            return wake_at
+        return min(wake_at, last_pulse + interval_seconds / 2)
+
+    async def wait_with_pulses(wake_at: float, delay: float) -> bool:
+        # Keep the original business deadline. Mid-wait heartbeats do not
+        # poll intake, check a lease, or signal a new monitoring opportunity.
+        while (due := pulse_due(wake_at)) < wake_at:
+            await (wait_sleep or sleep)(max(0.0, due - monotonic()))
+            if shutdown_requested():
+                return False
+            await persist_heartbeat()
+            if shutdown_requested():
+                return False
+            delay = max(0.0, wake_at - monotonic())
+        await (wait_sleep or sleep)(delay)
+        return not shutdown_requested()
 
     async def wait_before_reinspection(
         *,
@@ -2627,14 +2865,28 @@ async def run_foreground_loop(
         wall_started_at = last_heartbeat_at
         while remaining > 0 or must_probe:
             duration = interval_seconds if must_probe else min(remaining, interval_seconds)
+            # Only a verified idle research queue can poll at the half-pulse.
+            # Busy, held and recovery probes keep their original cadence.
+            if (
+                not must_probe
+                and not restricted_hold_confirmed
+                and idle_manual_queue()
+                and not monitor_busy()
+            ):
+                duration = min(duration, interval_seconds / 2)
             # A heartbeat write and pending-work check can together cost a
             # full interval. Renew only the heartbeat before another long
             # sleep, keeping the original business wake and probe cadence.
             delay = duration
             before_wait = monotonic()
+            # The supervisor measures completed writes. Reserve half an
+            # interval for a slow write on either side of a long sleep.
+            renew_after = interval_seconds
+            if supervised and duration > interval_seconds / 2:
+                renew_after /= 2
             if (
                 last_heartbeat_start is not None
-                and before_wait - last_heartbeat_start >= interval_seconds
+                and before_wait - last_heartbeat_start >= renew_after
             ):
                 if shutdown_requested():
                     return AgentPaperLoopAction.STOP_REQUESTED
@@ -2645,10 +2897,9 @@ async def run_foreground_loop(
                 if shutdown_requested():
                     return AgentPaperLoopAction.STOP_REQUESTED
                 delay = max(0.0, before_wait + duration - monotonic())
-            await (wait_sleep or sleep)(delay)
-            if shutdown_requested():
-                return AgentPaperLoopAction.STOP_REQUESTED
             try:
+                if not await wait_with_pulses(before_wait + duration, delay):
+                    return AgentPaperLoopAction.STOP_REQUESTED
                 seen_at = await persist_heartbeat()
             except Exception as error:
                 return stop_unknown("heartbeat", error=error)
@@ -2677,9 +2928,13 @@ async def run_foreground_loop(
                 read_deadline = None
                 pause = None
                 try:
-                    result = await bounded_probe(
-                        wake_for_pending_work, asyncio.timeout(interval_seconds)
-                    )
+                    with progress_interval(ProgressStage.PENDING, supervised=supervised):
+                        result = await bounded_probe(
+                            recheck_paused_work
+                            if paused and recheck_paused_work is not None
+                            else wake_for_pending_work,
+                            asyncio.timeout(interval_seconds),
+                        )
                     if isinstance(result, ReadProbeSaturation):
                         probe_step = _PendingProbeStep.SATURATION_HOLD_RECORD
                         if record_saturation_hold is None or not monitor_confirmed():
@@ -2713,7 +2968,7 @@ async def run_foreground_loop(
                             pause_diagnostic.reset(token)
                         probe_step = _PendingProbeStep.PAUSE_HEARTBEAT
                         await persist_heartbeat()
-                        _emit_pending_read_deadline(result, pause)
+                        _emit_pending_read_deadline(result, pause, attempt=managed_attempt)
                         paused = must_probe = True
                         continue
                     if paused:
@@ -2730,10 +2985,18 @@ async def run_foreground_loop(
                         return None
                     kick_monitor(seen_at)
                     if result or must_probe:
+                        if supervised:
+                            # Do not charge the next snapshot to a slow probe.
+                            try:
+                                await read_boundary()
+                            except InspectionStopped:
+                                return AgentPaperLoopAction.STOP_REQUESTED
+                            except Exception as error:
+                                return stop_unknown("heartbeat", error=error)
                         break
                 except Exception as error:
                     if read_deadline is not None:
-                        _emit_pending_read_deadline(read_deadline, pause)
+                        _emit_pending_read_deadline(read_deadline, pause, attempt=managed_attempt)
                     return stop_unknown(
                         "inspect",
                         error=error,
@@ -2775,15 +3038,51 @@ async def run_foreground_loop(
         )
         if stopped is not None:
             return stopped
+    stale_inspection = False
     deferred: FormalStageGrantBusy | None = None
+    checked_slot: datetime | None = None
     while True:
         if shutdown_requested():
             return AgentPaperLoopAction.STOP_REQUESTED
+        if intake is not None and intake.held is not None:
+            # No polling of the queue, SDK or a failed request while held.
+            # Only a fresh operator observation can qualify a later *new* slot.
+            try:
+                if not await wait_with_pulses(monotonic() + interval_seconds, interval_seconds):
+                    return AgentPaperLoopAction.STOP_REQUESTED
+                seen_at = await persist_heartbeat()
+                kick_monitor(seen_at)
+                slot = floor_decision_slot(seen_at)
+                if checked_slot == slot or not intake.new_observation(slot):
+                    continue
+                checked_slot = slot
+            except Exception as error:
+                return stop_unknown("heartbeat", error=error)
         try:
-            snapshot = await inspect()
+            if supervised and staged_inspect is not None:
+                await read_boundary()
+                snapshot = await staged_inspect(read_boundary)
+                if not snapshot.enabled:
+                    return AgentPaperLoopAction.STOP_DISABLED
+                await read_boundary()
+                # A new bucket invalidates an old selection. Read again
+                # without dispatching or extending a lease from the old one.
+                current = floor_decision_slot(clock())
+                selected = floor_decision_slot(snapshot.now)
+                if current < selected or (current > selected and stale_inspection):
+                    return stop_unknown("inspect", inspection_site="snapshot")
+                stale_inspection = current > selected
+                if stale_inspection:
+                    continue
+            else:
+                snapshot = await inspect()
+        except InspectionStopped:
+            return AgentPaperLoopAction.STOP_REQUESTED
+        except ProgressExpired as error:
+            return stop_unknown("heartbeat", error=error)
         except Exception as error:
             _emit_agent_paper_unknown_failure(
-                "inspect", clock(), error=error, inspection_site="snapshot"
+                "inspect", clock(), error=error, inspection_site="snapshot", attempt=managed_attempt
             )
             raise
         if shutdown_requested():
@@ -2821,6 +3120,9 @@ async def run_foreground_loop(
             snapshot = resume
             deferred = None
         action = choose_loop_action(snapshot)
+        rechecking = intake is not None and intake.held is not None
+        if rechecking and action == AgentPaperLoopAction.HOLD_MANUAL_UNKNOWN:
+            return stop_unknown("planner")
         if action == AgentPaperLoopAction.HOLD_MANUAL_UNKNOWN:
             if record_manual_unknown_hold is None or snapshot.manual_pending_request_id is None:
                 return stop_unknown("planner")
@@ -2849,6 +3151,11 @@ async def run_foreground_loop(
             if action == AgentPaperLoopAction.STOP_RESULT_UNKNOWN:
                 return stop_unknown("planner")
             return action
+        if rechecking and (
+            action not in {AgentPaperLoopAction.PREPARE_INPUTS, AgentPaperLoopAction.TRIGGER}
+            or floor_decision_slot(snapshot.now) != checked_slot
+        ):
+            continue
         if recovery_inspect:
             # A live original lease keeps intake paused. Only the final action
             # selected after claim identity and lease readback may reopen it.
@@ -2866,64 +3173,40 @@ async def run_foreground_loop(
                     pending_probe_step=_PendingProbeStep.RESUME_RECORD,
                 )
             recovery_inspect = paused = False
-        if action == AgentPaperLoopAction.WAIT_FOR_SLOT:
-            next_slot = floor_decision_slot(snapshot.now) + timedelta(minutes=5)
-            stopped = await wait_before_reinspection(
-                snapshot_now=snapshot.now,
-                wait_until=next_slot,
-                elapsed_by_monotonic=False,
-            )
-            if stopped is not None:
-                return stopped
-            continue
-        if action == AgentPaperLoopAction.WAIT_FOR_EVALUATION:
-            assert snapshot.evaluation_slot_at is not None
-            stopped = await wait_before_reinspection(
-                snapshot_now=snapshot.now,
-                wait_until=snapshot.evaluation_slot_at,
-                elapsed_by_monotonic=True,
-            )
-            if stopped is not None:
-                return stopped
-            continue
-        if action == AgentPaperLoopAction.WAIT_FOR_EVALUATION_JOB:
-            assert snapshot.research_job_lease_expires_at is not None
-            stopped = await wait_before_reinspection(
-                snapshot_now=snapshot.now,
-                wait_until=snapshot.research_job_lease_expires_at,
-                elapsed_by_monotonic=True,
-            )
-            if stopped is not None:
-                return stopped
-            continue
-        if action == AgentPaperLoopAction.WAIT_FOR_SESSION:
-            wait_until = _normal_wait_until(snapshot, action)
+        if action in {
+            AgentPaperLoopAction.WAIT_FOR_SLOT,
+            AgentPaperLoopAction.WAIT_FOR_MARKET,
+            AgentPaperLoopAction.WAIT_FOR_SESSION,
+            AgentPaperLoopAction.WAIT_FOR_EVALUATION,
+            AgentPaperLoopAction.WAIT_FOR_EVALUATION_JOB,
+        }:
+            if action == AgentPaperLoopAction.WAIT_FOR_EVALUATION:
+                wait_until = snapshot.evaluation_slot_at
+            elif action == AgentPaperLoopAction.WAIT_FOR_EVALUATION_JOB:
+                wait_until = snapshot.research_job_lease_expires_at
+            else:
+                wait_until = _normal_wait_until(snapshot, action)
             assert wait_until is not None
             if (
-                prepared_market_open_at == snapshot.market_open_at
+                action == AgentPaperLoopAction.WAIT_FOR_SESSION
+                and prepared_market_open_at == snapshot.market_open_at
                 and snapshot.decision_window_start_at is not None
             ):
                 wait_until = max(wait_until, _portfolio_slot(snapshot.decision_window_start_at))
             stopped = await wait_before_reinspection(
                 snapshot_now=snapshot.now,
                 wait_until=wait_until,
-                elapsed_by_monotonic=True,
-            )
-            if stopped is not None:
-                return stopped
-            continue
-        if action == AgentPaperLoopAction.WAIT_FOR_MARKET:
-            assert snapshot.market_window_end_at is not None
-            stopped = await wait_before_reinspection(
-                snapshot_now=snapshot.now,
-                wait_until=snapshot.market_window_end_at,
-                elapsed_by_monotonic=False,
+                elapsed_by_monotonic=action
+                not in {
+                    AgentPaperLoopAction.WAIT_FOR_SLOT,
+                    AgentPaperLoopAction.WAIT_FOR_MARKET,
+                },
             )
             if stopped is not None:
                 return stopped
             continue
         action_task: asyncio.Future[AgentPaperLoopAction | None] = asyncio.ensure_future(
-            execute(action, snapshot)
+            intake.recheck() if intake is not None and rechecking else execute(action, snapshot)
         )
         heartbeat_task: asyncio.Future[AgentPaperLoopAction | None] | None = None
         heartbeat_error: Exception | None = None
@@ -2932,8 +3215,9 @@ async def run_foreground_loop(
             await asyncio.sleep(0)
             next_heartbeat_at = monotonic() + interval_seconds
             while not action_task.done():
+                due = pulse_due(next_heartbeat_at)
                 heartbeat_task = asyncio.ensure_future(
-                    wait_for_heartbeat_interval(max(0.0, next_heartbeat_at - monotonic()))
+                    wait_for_heartbeat_interval(max(0.0, due - monotonic()))
                 )
                 done, _ = await asyncio.wait(
                     {action_task, heartbeat_task},
@@ -2944,13 +3228,21 @@ async def run_foreground_loop(
                 await heartbeat_task
                 heartbeat_task = None
                 try:
-                    kick_monitor(await persist_heartbeat())
+                    seen_at = await persist_heartbeat()
+                    if due < next_heartbeat_at:
+                        continue
+                    kick_monitor(seen_at)
                 except Exception as error:
                     heartbeat_error = error
                     break
                 next_heartbeat_at += interval_seconds
             try:
                 stop = await action_task
+            except (StagedCommitUnconfirmed, StagedFinalizationFailed) as error:
+                _emit_agent_paper_unknown_failure(
+                    "execute", clock(), action=action, error=error, attempt=managed_attempt
+                )
+                raise
             except Exception as error:
                 action_error = error
                 stop = AgentPaperLoopAction.STOP_RESULT_UNKNOWN
@@ -2960,6 +3252,8 @@ async def run_foreground_loop(
                     heartbeat_task.cancel()
                 await asyncio.gather(heartbeat_task, return_exceptions=True)
         if shutdown_requested():
+            if rechecking and action_error is None and heartbeat_error is None:
+                return AgentPaperLoopAction.STOP_REQUESTED
             try:
                 confirmed = await confirm_shutdown(action, snapshot, stop)
             except Exception:
@@ -2971,7 +3265,10 @@ async def run_foreground_loop(
             isinstance(action_error, FormalStageGrantBusy)
             and action == AgentPaperLoopAction.RUN_RESEARCH_JOB
             and action_error.scope_id == snapshot.cycle_id
-            and action_error.claim.job_id == snapshot.research_job_id
+            and (
+                action_error.claim.job_id == snapshot.research_job_id
+                or (action_error.run_id, action_error.claim.job_id) in _formal_claim_pairs(snapshot)
+            )
             and deferred_lease_remaining is not None
             and heartbeat_error is None
         ):
@@ -3000,7 +3297,8 @@ async def run_foreground_loop(
                     # the ordinary pending-work dispatcher while the hold is current.
                     delay = min(interval_seconds, max(0.0, (expiry - seen_at).total_seconds()))
                     if delay > 0:
-                        await (wait_sleep or sleep)(delay)
+                        if not await wait_with_pulses(monotonic() + delay, delay):
+                            return AgentPaperLoopAction.STOP_REQUESTED
                         seen_at = await persist_heartbeat()
                     if seen_at >= expiry:
                         async with asyncio.timeout(interval_seconds):
@@ -3036,13 +3334,36 @@ async def run_foreground_loop(
             )
             assert stopped is not None
             return stopped
+        if (
+            intake is not None
+            and heartbeat_error is None
+            and (
+                (rechecking and action_error is None)
+                or (not rechecking and isinstance(action_error, AdmissionDenied))
+            )
+        ):
+            try:
+                async with asyncio.timeout(interval_seconds):
+                    if isinstance(action_error, AdmissionDenied):
+                        await intake.change(
+                            reason=str(action_error),
+                            new_slot=action == AgentPaperLoopAction.TRIGGER,
+                        )
+                    elif intake.verified is not None:
+                        await intake.change(reason=None)
+                kick_monitor(await persist_heartbeat())
+            except Exception as error:
+                return stop_unknown("execute", error=error)
+            continue
         if action_error is not None:
-            _emit_agent_paper_unknown_failure("execute", clock(), action=action, error=action_error)
+            _emit_agent_paper_unknown_failure(
+                "execute", clock(), action=action, error=action_error, attempt=managed_attempt
+            )
             raise action_error
         if heartbeat_error is not None:
             return stop_unknown("heartbeat", error=heartbeat_error)
         if action == AgentPaperLoopAction.PREPARE_INPUTS and stop is None:
-            prepared_market_open_at = snapshot.market_open_at
+            prepared_market_open_at = _preparation_at(snapshot)
         try:
             kick_monitor(await persist_heartbeat())
         except Exception as error:
@@ -3051,6 +3372,24 @@ async def run_foreground_loop(
             if stop == AgentPaperLoopAction.STOP_RESULT_UNKNOWN:
                 return stop_unknown("execute")
             return stop
+
+
+def _formal_claim_pairs(snapshot: AgentPaperLoopSnapshot) -> set[tuple[UUID, UUID]]:
+    from nexus.agents.research_dispatch import ResearchDispatch
+
+    manifest = snapshot.research_manifest
+    if manifest is None or manifest.manifest_id != snapshot.cycle_id:
+        return set()
+    members = ResearchDispatch(
+        manifest.manifest_id,
+        manifest,
+        by_manifest=True,
+        formal=True,
+        formal_by_count=snapshot.formal_by_count,
+    ).claim_members
+    if not members or members[0].job_id != snapshot.research_job_id:
+        return set()
+    return {(member.run_id, member.job_id) for member in members}
 
 
 def _shutdown_postcondition_matches(
@@ -3076,6 +3415,20 @@ def _shutdown_postcondition_matches(
             }
         )
     if action == AgentPaperLoopAction.RUN_RESEARCH_JOB:
+        selected = _formal_claim_pairs(before)
+        if selected:
+            manifest = after.research_manifest
+            return (
+                manifest is not None
+                and before.cycle_id == after.cycle_id == manifest.manifest_id
+                and before.formal_by_count == after.formal_by_count
+                and selected
+                <= {
+                    (m.run_id, m.job_id)
+                    for m in manifest.members
+                    if m.status in _TERMINAL_JOB_STATUSES
+                }
+            )
         return (
             before.cycle_id is not None
             and after.cycle_id == before.cycle_id
@@ -3346,6 +3699,7 @@ async def run_local_agent_paper_loop(
                 await asyncio.gather(sleeper, stopper, return_exceptions=True)
 
         event_loop = asyncio.get_running_loop()
+        supervisor: Supervisor | None = None
         installed_signals: list[signal.Signals] = []
         try:
             for item in (signal.SIGINT, signal.SIGTERM):
@@ -3376,6 +3730,19 @@ async def run_local_agent_paper_loop(
                     **({"replacement": replacement} if replacement is not None else {}),
                     **(
                         {
+                            "verify_witnessed_readback": getattr(
+                                recovery_guard, "verify_witnessed_readback", None
+                            )
+                        }
+                        if replacement is not None
+                        and (
+                            replacement.idle_split is not None
+                            or replacement.idle_successor is not None
+                        )
+                        else {}
+                    ),
+                    **(
+                        {
                             "verify_synthesis_ancestry": getattr(
                                 recovery_guard, "verify_monitor_synthesis_ancestry", None
                             )
@@ -3383,7 +3750,10 @@ async def run_local_agent_paper_loop(
                         if replacement is not None
                         and (
                             replacement.synthesis_ancestry is not None
+                            or replacement.clean_synthesis is not None
                             or replacement.sealed_monitor_exit
+                            or replacement.unpublished_monitor is not None
+                            or replacement.sdk_research_exit(settings)
                         )
                         else {}
                     ),
@@ -3411,562 +3781,768 @@ async def run_local_agent_paper_loop(
                     raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
                 worker_id = f"agent-paper-loop-{attempt}"
                 research_operation_id = UUID(attempt)
+                from nexus.ops.agent_paper_recovery_activation import RecoveryActivation
+
+                if isinstance(recovery_guard, RecoveryActivation) and sdk_configured(settings):
+                    supervisor = Supervisor(
+                        Spec(
+                            recovery_guard,
+                            settings,
+                            account_id,
+                            calendar_authority_id,
+                            started_at,
+                            os.getpid(),
+                        )
+                    )
+                    await supervisor.launch()
                 await start_research_only(
                     settings,
                     account_id=account_id,
                     worker_id=worker_id,
                     started_at=started_at,
                     seen_at=clock(),
+                    split_identity=supervisor.identity if supervisor else None,
                     attempt=research_operation_id,
                     source=source,
                     verify_activation=verify_research_activation,
+                    verify_synthesis_ancestry=getattr(
+                        recovery_guard, "verify_monitor_synthesis_ancestry", None
+                    ),
                 )
 
-            from nexus.monitoring.host import PriceMonitorCoordinator
-            from nexus.ops.research_monitor import (
-                load_host_settings,
-                prepare_host_first_bucket_research,
-                refresh_host_observations,
-                scan_host_once,
+            if supervisor is not None:
+                supervisor.start()
+            result = await _run_activated(
+                settings,
+                account_id=account_id,
+                calendar_authority_id=calendar_authority_id,
+                repo_root=repo_root,
+                env_file=env_file,
+                worker_id=worker_id,
+                started_at=started_at,
+                runtime_mode=runtime_mode,
+                research_operation_id=research_operation_id,
+                shutdown=shutdown,
+                sleep=sleep,
+                wait_sleep=wait_sleep,
+                clock=clock,
+                monotonic=monotonic,
+                verify_research_activation=verify_research_activation,
+                supervisor=supervisor,
             )
-
-            # The process lock and initial calendar belong to this database. A
-            # later config reload must never silently move the running host.
-            host_database = database
-            monitor_host_scope: (
-                tuple[UUID, UUID, UUID | None, UUID | None, AgentRuntimeMode | None] | None
-            ) = (
-                (
-                    account_id,
-                    calendar_authority_id,
-                    settings.agent_paper_candidate_batch_id,
-                    settings.agent_paper_formal_model_config_id,
-                    settings.agent_runtime_mode,
-                )
-                if settings.agent_paper_formal_model_config_id is not None
-                else None
-            )
-
-            host_prepared_market_open_at: datetime | None = None
-
-            async def scan_monitor() -> object:
-                scheduled_at = monitor.scan_bucket
-                if scheduled_at is None:
-                    raise ValueError("MONITOR_SCAN_BUCKET_UNAVAILABLE")
-                return await scan_host_once(
-                    settings,
-                    scheduled_at=scheduled_at,
-                    account_id=account_id,
-                    calendar_authority_id=calendar_authority_id,
-                    repo_root=repo_root,
-                    env_file=env_file,
-                )
-
-            async def prepare_monitor(scheduled_at: datetime) -> object:
-                return await refresh_host_observations(
-                    settings,
-                    account_id=account_id,
-                    calendar_authority_id=calendar_authority_id,
-                    scheduled_at=scheduled_at,
-                    repo_root=repo_root,
-                    env_file=env_file,
-                )
-
-            async def prepare_first_bucket(scheduled_at: datetime, observations: object) -> None:
-                await prepare_host_first_bucket_research(
-                    settings,
-                    scheduled_at=scheduled_at,
-                    account_id=account_id,
-                    calendar_authority_id=calendar_authority_id,
-                    repo_root=repo_root,
-                    env_file=env_file,
-                    observations=observations,
-                )
-
-            from nexus.paper.account_transaction_turn import account_transaction_turn
-
-            monitor = PriceMonitorCoordinator(
-                scan_monitor,
-                prepare=prepare_monitor,
-                after_scan=prepare_first_bucket,
-                on_diagnostic=report_monitor_diagnostic,
-                scan_turn=lambda: account_transaction_turn(settings, account_id=account_id),
-            )
-
-            async def inspect() -> AgentPaperLoopSnapshot:
-                nonlocal account_id, calendar_authority_id, settings, monitor_host_scope
-                environment = load_agent_paper_service_environment(
-                    repo_root,
-                    {} if env_file is not None else os.environ,
-                    **({"env_file": env_file} if env_file is not None else {}),
-                )
-                if environment.get("NEXUS_AGENT_PAPER_CYCLE_ENABLED", "false").lower() in {
-                    "",
-                    "0",
-                    "false",
-                    "no",
-                    "off",
-                }:
-                    return AgentPaperLoopSnapshot(now=clock(), enabled=False)
-                from nexus.ops.formal_budget_protection import bind_runtime_environment
-
-                if make_url(environment.get("DATABASE_URL", "")) != host_database:
-                    raise ValueError("MONITOR_HOST_SCOPE_CHANGED")
-                environment, pinned_calendar = await bind_runtime_environment(settings, environment)
-                current_account_id = (
-                    account_id
-                    if pinned_calendar is None
-                    else UUID(environment["NEXUS_AGENT_PAPER_ACCOUNT_ID"])
-                )
-                current_calendar_id = (
-                    calendar_authority_id if pinned_calendar is None else UUID(pinned_calendar)
-                )
-                current = (
-                    _FileEngineSettings.model_validate(environment)
-                    if env_file is not None
-                    else EngineSettings.model_validate(environment)
-                )
-                if not current.agent_paper_cycle_enabled:
-                    return AgentPaperLoopSnapshot(now=clock(), enabled=False)
-                current_scope = (
-                    current_account_id,
-                    current_calendar_id,
-                    current.agent_paper_candidate_batch_id,
-                    current.agent_paper_formal_model_config_id,
-                    current.agent_runtime_mode,
-                )
-                if (
-                    make_url(current.database_url or "") != host_database
-                    or (monitor_host_scope is not None and current_scope != monitor_host_scope)
-                    or (
-                        current.agent_paper_formal_model_config_id is not None
-                        and current.agent_paper_account_id != current_account_id
-                    )
-                ):
-                    raise ValueError("MONITOR_HOST_SCOPE_CHANGED")
-                if (
-                    monitor_host_scope is None
-                    and current.agent_paper_formal_model_config_id is not None
-                ):
-                    monitor_host_scope = current_scope
-                account_id, calendar_authority_id = current_account_id, current_calendar_id
-                # Release identity belongs to the running process, not the reloaded
-                # business configuration or its frozen budget binding.
-                current = current.model_copy(update={"release_revision": settings.release_revision})
-                settings = current
-                evaluation = await inspect_agent_version_evaluation_loop(
-                    current,
-                    expected_calendar_authority_id=calendar_authority_id,
-                )
-                if evaluation is not None and evaluation.cycle_status != "evaluation_waiting":
-                    return evaluation
-                evaluation_wait_at = None if evaluation is None else evaluation.evaluation_slot_at
-                if evaluation is not None and evaluation_wait_at is None:
-                    return evaluation
-                normal = await inspect_agent_paper_loop(
-                    current,
-                    account_id=account_id,
-                    expected_calendar_authority_id=calendar_authority_id,
-                )
-                from nexus.ops.manual_paper_host import inspect_manual_close, inspect_manual_queue
-
-                normal = await inspect_manual_close(current, account_id=account_id, snapshot=normal)
-                normal = await inspect_manual_queue(current, account_id=account_id, snapshot=normal)
-                if host_prepared_market_open_at is not None:
-                    normal = replace(
-                        normal, host_prepared_market_open_at=host_prepared_market_open_at
-                    )
-                from nexus.monitoring.host import INCREMENT_ACTION_HEADROOM_SECONDS
-                from nexus.ops.monitor_dispatch import inspect_monitor_queue
-
-                # Upcoming evaluation work also needs its full execution window.
-                if evaluation_wait_at is None or evaluation_wait_at > normal.now + timedelta(
-                    seconds=INCREMENT_ACTION_HEADROOM_SECONDS
-                ):
-                    normal = await inspect_monitor_queue(
-                        current, account_id=account_id, snapshot=normal
-                    )
-                if evaluation is None:
-                    return normal
-                assert evaluation_wait_at is not None
-                normal_wait_until = _normal_wait_until(normal, choose_loop_action(normal))
-                if normal_wait_until is not None and evaluation_wait_at <= normal_wait_until:
-                    return evaluation
-                return normal
-
-            async def execute(
-                action: AgentPaperLoopAction, snapshot: AgentPaperLoopSnapshot
-            ) -> AgentPaperLoopAction | None:
-                nonlocal host_prepared_market_open_at
-                result = await execute_agent_paper_loop_action(
-                    settings,
-                    account_id=account_id,
-                    repo_root=repo_root,
-                    action=action,
-                    snapshot=snapshot,
-                    **({"env_file": env_file} if env_file is not None else {}),
-                )
-                if action == AgentPaperLoopAction.PREPARE_INPUTS and result is None:
-                    host_prepared_market_open_at = snapshot.market_open_at
-                return result
-
-            confirmed_hold: ProbeState | None = None
-            first_restricted_bucket: datetime | None = None
-            restricted_write_unconfirmed = False
-
-            from nexus.ops.monitor_disclosure_refresh import (
-                OBSERVATION_WRITE_UNCONFIRMED,
-                _bucket,
-                refresh_disclosure_observations,
-            )
-            from nexus.paper.host_probe_state import (
-                ResearchOnlyState,
-                SettledSynthesisResearchHold,
-                SynthesisTimeoutResearchHold,
-                publish_and_confirm_probe_state,
-                publish_and_confirm_saturation_hold,
-            )
-            from nexus.paper.manual_entry import manual_host_scope
-            from nexus.persistence.session import session_factory
-
-            async def prepare_restricted_monitor(scheduled_at: datetime) -> object:
-                nonlocal restricted_write_unconfirmed
-                hold = confirmed_hold
-                if (
-                    not isinstance(hold, ResearchOnlyState)
-                    or verify_research_activation is None
-                    or env_file is None
-                ):
-                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-                await asyncio.to_thread(verify_research_activation)
-                environment: dict[str, str] = {}
-                current = await load_host_settings(
-                    settings,
-                    account_id=account_id,
-                    calendar_authority_id=calendar_authority_id,
-                    repo_root=repo_root,
-                    env_file=env_file,
-                    private_context=environment,
-                )
-                if (
-                    manual_host_scope(current) != manual_host_scope(settings)
-                    or current.agent_daily_budget_usd != settings.agent_daily_budget_usd
-                ):
-                    raise ValueError("MONITOR_HOST_SCOPE_CHANGED")
-                result = await refresh_disclosure_observations(
-                    current,
-                    account_id=account_id,
-                    calendar_authority_id=calendar_authority_id,
-                    scheduled_at=scheduled_at,
-                    environment=environment,
-                    repo_root=repo_root,
-                    restricted_worker=hold.worker,
-                    expected_probe=hold,
-                )
-                if result.get("reason") == OBSERVATION_WRITE_UNCONFIRMED:
-                    restricted_write_unconfirmed = True
-                return result
-
-            restricted_monitor = sec_only_coordinator(prepare_restricted_monitor)
-
-            def kick_restricted_monitor(seen_at: datetime) -> None:
-                if (
-                    first_restricted_bucket is not None
-                    and seen_at >= first_restricted_bucket
-                    and not restricted_write_unconfirmed
-                    and not monitor.busy
-                    and not shutdown.is_set()
-                ):
-                    restricted_monitor.kick(seen_at, dispatched_at=clock())
-
-            async def heartbeat(seen_at: datetime) -> None:
-                if verify_research_activation is not None:
-                    with heartbeat_phase(HeartbeatPhase.ACTIVATION):
-                        await asyncio.to_thread(verify_research_activation)
-                await heartbeat_agent_paper_loop(
-                    settings,
-                    worker_id=worker_id,
-                    account_id=account_id,
-                    started_at=started_at,
-                    seen_at=seen_at,
-                    **({"expected_hold": confirmed_hold} if confirmed_hold is not None else {}),
-                )
-
-            def kick_monitor(seen_at: datetime) -> None:
-                if settings.agent_paper_cycle_enabled and not shutdown.is_set():
-                    monitor.kick(seen_at, dispatched_at=clock())
-
-            def note_busy_monitor(seen_at: datetime) -> None:
-                # Keep the first observed bounds even when the pending-work
-                # probe must wait. No task can start before that probe.
-                if monitor.busy:
-                    kick_monitor(seen_at)
-
-            observed_monitor_bucket: datetime | None = None
-
-            async def wake_for_pending_work() -> bool:
-                nonlocal observed_monitor_bucket
-                from nexus.ops.manual_paper_host import manual_work_pending
-
-                if settings.agent_paper_manual_enabled and await manual_work_pending(
-                    settings, account_id=account_id
-                ):
-                    return True
-                if not monitor.busy and monitor.last_bucket != observed_monitor_bucket:
-                    observed_monitor_bucket = monitor.last_bucket
-                    return True
-                return False
-
-            async def record_probe(deadline: ReadProbeDeadline | None) -> bool:
-                nonlocal confirmed_hold, first_restricted_bucket
-                if account_id is None:
-                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-                worker, version = agent_paper_host_identity(
-                    settings, worker_id=worker_id, account_id=account_id
-                )
-                factory = session_factory(settings)
-                try:
-                    confirmed_hold = await publish_and_confirm_probe_state(
-                        factory,
-                        account_id=account_id,
-                        worker=worker,
-                        started=started_at,
-                        version=version,
-                        deadline=deadline,
-                        **({"allow_denial": True} if runtime_mode == "research_only" else {}),
-                    )
-                    if isinstance(confirmed_hold, ResearchOnlyState):
-                        first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
-                    return confirmed_hold is not None
-                finally:
-                    await factory.kw["bind"].dispose()
-
-            async def record_saturation_hold(proof: ReadProbeSaturation) -> None:
-                nonlocal confirmed_hold, first_restricted_bucket
-                if account_id is None or research_operation_id is None:
-                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-                worker, version = agent_paper_host_identity(
-                    settings, worker_id=worker_id, account_id=account_id
-                )
-                factory = session_factory(settings)
-                try:
-                    confirmed_hold = await publish_and_confirm_saturation_hold(
-                        factory,
-                        account_id=account_id,
-                        worker=worker,
-                        started=started_at,
-                        version=version,
-                        operation_id=research_operation_id,
-                        proof=proof,
-                    )
-                finally:
-                    await factory.kw["bind"].dispose()
-                first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
-
-            async def record_manual_unknown_hold(request_id: UUID) -> None:
-                nonlocal confirmed_hold, first_restricted_bucket
-                from nexus.paper.manual_unknown_hold import publish_manual_unknown_hold
-
-                if (
-                    account_id is None
-                    or research_operation_id is None
-                    or verify_research_activation is None
-                    or env_file is None
-                ):
-                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-                await asyncio.to_thread(verify_research_activation)
-                worker, _ = agent_paper_host_identity(
-                    settings, worker_id=worker_id, account_id=account_id
-                )
-                factory = session_factory(settings)
-                try:
-                    confirmed_hold = await publish_manual_unknown_hold(
-                        factory,
-                        account_id=account_id,
-                        request_id=request_id,
-                        operation_id=research_operation_id,
-                        worker=worker,
-                        repo_root=repo_root,
-                    )
-                finally:
-                    await factory.kw["bind"].dispose()
-                first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
-
-            async def record_synthesis_hold(cycle_id: UUID) -> None:
-                nonlocal confirmed_hold
-                from nexus.paper.synthesis_live_hold import publish_synthesis_timeout_hold
-
-                if (
-                    account_id is None
-                    or research_operation_id is None
-                    or verify_research_activation is None
-                    or env_file is None
-                ):
-                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-                await asyncio.to_thread(verify_research_activation)
-                worker, _ = agent_paper_host_identity(
-                    settings, worker_id=worker_id, account_id=account_id
-                )
-                factory = session_factory(settings)
-                try:
-                    confirmed_hold = await publish_synthesis_timeout_hold(
-                        factory,
-                        account_id=account_id,
-                        cycle_id=cycle_id,
-                        operation_id=research_operation_id,
-                        worker=worker,
-                    )
-                finally:
-                    await factory.kw["bind"].dispose()
-
-            async def advance_synthesis_hold(seen_at: datetime) -> bool:
-                nonlocal confirmed_hold, first_restricted_bucket
-                from nexus.paper.synthesis_live_hold import publish_synthesis_sec_ready
-
-                if (
-                    account_id is None
-                    or verify_research_activation is None
-                    or not isinstance(confirmed_hold, SynthesisTimeoutResearchHold)
-                ):
-                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-                if confirmed_hold.phase == "sec_ready":
-                    return True
-                if monitor.busy or seen_at < datetime.fromisoformat(
-                    confirmed_hold.lease_expires_at
-                ):
-                    return False
-                await asyncio.to_thread(verify_research_activation)
-                factory = session_factory(settings)
-                try:
-                    ready = await publish_synthesis_sec_ready(
-                        factory, account_id=account_id, waiting=confirmed_hold, repo_root=repo_root
-                    )
-                finally:
-                    await factory.kw["bind"].dispose()
-                if ready is None:
-                    return False
-                confirmed_hold = ready
-                first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
-                return True
-
-            async def record_settled_hold(proof: "SettledSynthesisOutputFailure") -> bool:
-                nonlocal confirmed_hold
-                from nexus.paper.settled_synthesis_hold import publish_settled_synthesis_wait
-
-                if (
-                    account_id is None
-                    or research_operation_id is None
-                    or verify_research_activation is None
-                    or env_file is None
-                    or confirmed_hold is not None
-                ):
-                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-                await asyncio.to_thread(verify_research_activation)
-                worker, _ = agent_paper_host_identity(
-                    settings, worker_id=worker_id, account_id=account_id
-                )
-                factory = session_factory(settings)
-                try:
-                    confirmed_hold = await publish_settled_synthesis_wait(
-                        factory,
-                        account_id=account_id,
-                        proof=proof,
-                        operation_id=research_operation_id,
-                        worker=worker,
-                    )
-                finally:
-                    await factory.kw["bind"].dispose()
-                return confirmed_hold is not None
-
-            async def release_settled_hold() -> bool:
-                nonlocal confirmed_hold
-                from nexus.paper.settled_synthesis_hold import release_settled_synthesis_wait
-
-                if (
-                    account_id is None
-                    or verify_research_activation is None
-                    or not isinstance(confirmed_hold, SettledSynthesisResearchHold)
-                ):
-                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-                if monitor.busy:
-                    return False
-                await asyncio.to_thread(verify_research_activation)
-                factory = session_factory(settings)
-                try:
-                    released = await release_settled_synthesis_wait(
-                        factory, account_id=account_id, waiting=confirmed_hold, repo_root=repo_root
-                    )
-                finally:
-                    await factory.kw["bind"].dispose()
-                if released:
-                    confirmed_hold = None
-                return released
-
-            async def confirm_shutdown(
-                action: AgentPaperLoopAction,
-                before_snapshot: AgentPaperLoopSnapshot,
-                action_result: AgentPaperLoopAction | None,
-            ) -> bool:
-                return await confirm_agent_paper_shutdown(
-                    settings,
-                    account_id=account_id,
-                    expected_calendar_authority_id=calendar_authority_id,
-                    action=action,
-                    before_snapshot=before_snapshot,
-                    action_result=action_result,
-                )
-
-            try:
-                return await run_foreground_loop(
-                    inspect=inspect,
-                    monitor_busy=lambda: settings.agent_paper_manual_enabled and monitor.busy,
-                    note_busy_monitor=note_busy_monitor,
-                    kick_monitor=kick_monitor,
-                    kick_restricted_monitor=kick_restricted_monitor,
-                    record_probe=record_probe,
-                    record_saturation_hold=record_saturation_hold,
-                    record_manual_unknown_hold=record_manual_unknown_hold
-                    if runtime_mode == "research_only"
-                    else None,
-                    record_synthesis_hold=record_synthesis_hold
-                    if runtime_mode == "research_only"
-                    else None,
-                    advance_synthesis_hold=advance_synthesis_hold
-                    if runtime_mode == "research_only"
-                    else None,
-                    record_settled_synthesis_hold=record_settled_hold
-                    if runtime_mode == "research_only"
-                    else None,
-                    release_settled_synthesis_hold=release_settled_hold
-                    if runtime_mode == "research_only"
-                    else None,
-                    read_initial_pause=lambda: read_initial_probe_pause(settings, account_id),
-                    monitor_confirmed=lambda: monitor.pause_confirmed,
-                    execute=execute,
-                    sleep=sleep,
-                    wait_sleep=wait_sleep,
-                    heartbeat=heartbeat,
-                    shutdown_requested=shutdown.is_set,
-                    confirm_shutdown=confirm_shutdown,
-                    clock=clock,
-                    monotonic=monotonic,
-                    wake_for_pending_work=wake_for_pending_work,
-                    deferred_lease_remaining=lambda notice: read_deferred_lease(settings, notice),
-                )
-            except ValueError as error:
-                if str(error) == "AGENT_PAPER_CALENDAR_UNAVAILABLE":
-                    return AgentPaperLoopAction.STOP_CALENDAR_UNAVAILABLE
-                if str(error) == "AGENT_PAPER_CALENDAR_AUTHORITY_MISMATCH":
-                    return AgentPaperLoopAction.STOP_CALENDAR_AUTHORITY_MISMATCH
-                raise
-            finally:
-                try:
-                    await monitor.close()
-                finally:
-                    await restricted_monitor.close()
+            if supervisor is not None:
+                if not await supervisor.stop():
+                    return AgentPaperLoopAction.STOP_UNCONFIRMED
+            return result
         finally:
+            if supervisor is not None and supervisor.pid and not supervisor.closed:
+                await supervisor.stop()
             for installed_signal in installed_signals:
                 event_loop.remove_signal_handler(installed_signal)
+
+
+async def run_research_child(spec: Spec, remote: ResearchLink) -> AgentPaperLoopAction:
+    async def wait_sleep(seconds: float) -> None:
+        try:
+            await asyncio.wait_for(remote.shutdown.wait(), timeout=seconds)
+        except TimeoutError:
+            pass
+
+    return await _run_activated(
+        spec.settings,
+        account_id=spec.account,
+        calendar_authority_id=spec.calendar,
+        repo_root=spec.activation.root,
+        env_file=spec.activation.env_file,
+        worker_id=f"agent-paper-loop-{spec.activation.attempt_id}",
+        started_at=spec.started,
+        runtime_mode="research_only",
+        research_operation_id=UUID(spec.activation.attempt_id),
+        shutdown=remote.shutdown,
+        sleep=asyncio.sleep,
+        wait_sleep=wait_sleep,
+        clock=_utc_now,
+        monotonic=monotonic_clock,
+        verify_research_activation=spec.activation.verify_research_runtime,
+        remote=remote,
+    )
+
+
+async def _run_activated(
+    settings: EngineSettings,
+    *,
+    account_id: UUID,
+    calendar_authority_id: UUID,
+    repo_root: Path,
+    env_file: Path | None,
+    worker_id: str,
+    started_at: datetime,
+    runtime_mode: Literal["research_only", "monitor_only"] | None,
+    research_operation_id: UUID | None,
+    shutdown: asyncio.Event,
+    sleep: Callable[[float], Awaitable[None]],
+    wait_sleep: Callable[[float], Awaitable[None]],
+    clock: Callable[[], datetime],
+    monotonic: Callable[[], float],
+    verify_research_activation: Callable[[], None] | None,
+    supervisor: Supervisor | None = None,
+    remote: ResearchLink | None = None,
+) -> AgentPaperLoopAction:
+    database = make_url(settings.database_url or "")
+    from nexus.monitoring.host import PriceMonitorCoordinator
+    from nexus.ops.research_monitor import (
+        load_host_settings,
+        prepare_host_first_bucket_research,
+        refresh_host_observations,
+        scan_host_once,
+    )
+
+    # The process lock and initial calendar belong to this database. A
+    # later config reload must never silently move the running host.
+    host_database = database
+    monitor_host_scope: (
+        tuple[UUID, UUID, UUID | None, UUID | None, AgentRuntimeMode | None] | None
+    ) = (
+        (
+            account_id,
+            calendar_authority_id,
+            settings.agent_paper_candidate_batch_id,
+            settings.agent_paper_formal_model_config_id,
+            settings.agent_runtime_mode,
+        )
+        if settings.agent_paper_formal_model_config_id is not None
+        else None
+    )
+
+    intake: Intake | None = None
+    if research_operation_id is not None and account_id is not None and sdk_configured(settings):
+        worker, version = agent_paper_host_identity(
+            settings, worker_id=worker_id, account_id=account_id
+        )
+        intake = Intake(account_id, worker, started_at, version, settings)
+
+    monitor_activation_verified = False
+    host_prepared_market_open_at: datetime | None = None
+
+    async def scan_monitor() -> object:
+        scheduled_at = monitor.scan_bucket
+        if scheduled_at is None or not monitor_activation_verified:
+            raise ValueError("MONITOR_HOST_SCOPE_CHANGED")
+        return await scan_host_once(
+            settings,
+            scheduled_at=scheduled_at,
+            account_id=account_id,
+            calendar_authority_id=calendar_authority_id,
+            repo_root=repo_root,
+            env_file=env_file,
+        )
+
+    async def prepare_monitor(scheduled_at: datetime) -> object:
+        nonlocal monitor_activation_verified
+        monitor_activation_verified = False
+        if verify_research_activation is not None:
+            await asyncio.to_thread(verify_research_activation)
+        monitor_activation_verified = True
+        return await refresh_host_observations(
+            settings,
+            account_id=account_id,
+            calendar_authority_id=calendar_authority_id,
+            scheduled_at=scheduled_at,
+            repo_root=repo_root,
+            env_file=env_file,
+            managed_attempt=research_operation_id,
+        )
+
+    async def prepare_first_bucket(scheduled_at: datetime, observations: object) -> None:
+        await prepare_host_first_bucket_research(
+            settings,
+            scheduled_at=scheduled_at,
+            account_id=account_id,
+            calendar_authority_id=calendar_authority_id,
+            repo_root=repo_root,
+            env_file=env_file,
+            observations=observations,
+        )
+
+    from nexus.ops.manual_paper_host import ManualWake
+
+    # Idle queue changes matter to both managed runtimes. Intake itself is SDK-only.
+    wake = (
+        ManualWake()
+        if intake is not None
+        or (
+            runtime_mode == "research_only"
+            and research_operation_id is not None
+            and settings.agent_runtime_mode is AgentRuntimeMode.RESPONSES
+        )
+        else None
+    )
+
+    async def inspect(
+        boundary: Callable[[], Awaitable[None]] | None = None,
+    ) -> AgentPaperLoopSnapshot:
+        nonlocal account_id, calendar_authority_id, settings, monitor_host_scope
+        if wake is not None:
+            wake.reset()
+        environment = load_agent_paper_service_environment(
+            repo_root,
+            {} if env_file is not None else os.environ,
+            **({"env_file": env_file} if env_file is not None else {}),
+        )
+        if environment.get("NEXUS_AGENT_PAPER_CYCLE_ENABLED", "false").lower() in {
+            "",
+            "0",
+            "false",
+            "no",
+            "off",
+        }:
+            return AgentPaperLoopSnapshot(now=clock(), enabled=False)
+        from nexus.ops.formal_budget_protection import bind_runtime_environment
+
+        if make_url(environment.get("DATABASE_URL", "")) != host_database:
+            raise ValueError("MONITOR_HOST_SCOPE_CHANGED")
+        environment, pinned_calendar = await bind_runtime_environment(settings, environment)
+        current_account_id = (
+            account_id
+            if pinned_calendar is None
+            else UUID(environment["NEXUS_AGENT_PAPER_ACCOUNT_ID"])
+        )
+        current_calendar_id = (
+            calendar_authority_id if pinned_calendar is None else UUID(pinned_calendar)
+        )
+        current = (
+            _FileEngineSettings.model_validate(environment)
+            if env_file is not None
+            else EngineSettings.model_validate(environment)
+        )
+        if not current.agent_paper_cycle_enabled:
+            return AgentPaperLoopSnapshot(now=clock(), enabled=False)
+        current_scope = (
+            current_account_id,
+            current_calendar_id,
+            current.agent_paper_candidate_batch_id,
+            current.agent_paper_formal_model_config_id,
+            current.agent_runtime_mode,
+        )
+        if (
+            make_url(current.database_url or "") != host_database
+            or (monitor_host_scope is not None and current_scope != monitor_host_scope)
+            or (
+                current.agent_paper_formal_model_config_id is not None
+                and current.agent_paper_account_id != current_account_id
+            )
+        ):
+            raise ValueError("MONITOR_HOST_SCOPE_CHANGED")
+        if monitor_host_scope is None and current.agent_paper_formal_model_config_id is not None:
+            monitor_host_scope = current_scope
+        account_id, calendar_authority_id = current_account_id, current_calendar_id
+        # Release identity belongs to the running process, not the reloaded
+        # business configuration or its frozen budget binding.
+        current = current.model_copy(update={"release_revision": settings.release_revision})
+        settings = current
+        if boundary is not None:
+            await boundary()
+        with progress_interval(ProgressStage.EVALUATIONS, supervised=boundary is not None):
+            evaluation = await inspect_agent_version_evaluation_loop(
+                current,
+                expected_calendar_authority_id=calendar_authority_id,
+            )
+        if evaluation is not None and evaluation.cycle_status != "evaluation_waiting":
+            return evaluation
+        evaluation_wait_at = None if evaluation is None else evaluation.evaluation_slot_at
+        if evaluation is not None and evaluation_wait_at is None:
+            return evaluation
+        if boundary is not None:
+            await boundary()
+        with progress_interval(ProgressStage.SNAPSHOT, supervised=boundary is not None):
+            normal = await inspect_agent_paper_loop(
+                current,
+                account_id=account_id,
+                expected_calendar_authority_id=calendar_authority_id,
+            )
+        from nexus.ops.manual_paper_host import inspect_manual_close, inspect_manual_queue
+
+        if boundary is not None:
+            await boundary()
+        with progress_interval(ProgressStage.CLOSE, supervised=boundary is not None):
+            normal = await inspect_manual_close(current, account_id=account_id, snapshot=normal)
+        if boundary is not None:
+            await boundary()
+        with progress_interval(ProgressStage.MANUAL, supervised=boundary is not None):
+            normal = await inspect_manual_queue(
+                current,
+                account_id=account_id,
+                snapshot=normal,
+                **({"wake": wake} if wake is not None else {}),
+            )
+        if host_prepared_market_open_at is not None:
+            normal = replace(normal, host_prepared_market_open_at=host_prepared_market_open_at)
+        from nexus.monitoring.host import INCREMENT_ACTION_HEADROOM_SECONDS
+        from nexus.ops.monitor_dispatch import inspect_monitor_queue
+
+        # Upcoming evaluation work also needs its full execution window.
+        if evaluation_wait_at is None or evaluation_wait_at > normal.now + timedelta(
+            seconds=INCREMENT_ACTION_HEADROOM_SECONDS
+        ):
+            if boundary is not None:
+                await boundary()
+            with progress_interval(ProgressStage.MONITOR, supervised=boundary is not None):
+                normal = await inspect_monitor_queue(
+                    current, account_id=account_id, snapshot=normal
+                )
+        if evaluation is None:
+            return normal
+        assert evaluation_wait_at is not None
+        normal_wait_until = _normal_wait_until(normal, choose_loop_action(normal))
+        if normal_wait_until is not None and evaluation_wait_at <= normal_wait_until:
+            return evaluation
+        return normal
+
+    async def execute(
+        action: AgentPaperLoopAction, snapshot: AgentPaperLoopSnapshot
+    ) -> AgentPaperLoopAction | None:
+        nonlocal host_prepared_market_open_at
+        if research_operation_id is not None:
+            assert verify_research_activation is not None
+            await asyncio.to_thread(verify_research_activation)
+        result = await execute_agent_paper_loop_action(
+            settings,
+            account_id=account_id,
+            repo_root=repo_root,
+            action=action,
+            snapshot=snapshot,
+            env_file=env_file,
+            managed_attempt=research_operation_id,
+            isolate_admission=research_operation_id is not None and intake is not None,
+        )
+        if action == AgentPaperLoopAction.PREPARE_INPUTS and result is None:
+            host_prepared_market_open_at = _preparation_at(snapshot)
+        return result
+
+    confirmed_hold: ProbeState | None = None
+    first_restricted_bucket: datetime | None = None
+    restricted_write_unconfirmed = False
+
+    from nexus.ops.monitor_disclosure_refresh import (
+        OBSERVATION_WRITE_UNCONFIRMED,
+        _bucket,
+        refresh_disclosure_observations,
+    )
+    from nexus.paper.host_probe_state import (
+        ResearchOnlyState,
+        SettledSynthesisResearchHold,
+        SynthesisTimeoutResearchHold,
+        publish_and_confirm_probe_state,
+        publish_and_confirm_saturation_hold,
+    )
+    from nexus.paper.manual_entry import manual_host_scope
+    from nexus.persistence.session import session_factory
+
+    async def prepare_restricted_monitor(scheduled_at: datetime) -> object:
+        nonlocal restricted_write_unconfirmed
+        hold = confirmed_hold
+        if (
+            not isinstance(hold, ResearchOnlyState)
+            or verify_research_activation is None
+            or env_file is None
+        ):
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+        await asyncio.to_thread(verify_research_activation)
+        environment: dict[str, str] = {}
+        current = await load_host_settings(
+            settings,
+            account_id=account_id,
+            calendar_authority_id=calendar_authority_id,
+            repo_root=repo_root,
+            env_file=env_file,
+            private_context=environment,
+        )
+        if (
+            manual_host_scope(current) != manual_host_scope(settings)
+            or current.agent_daily_budget_usd != settings.agent_daily_budget_usd
+        ):
+            raise ValueError("MONITOR_HOST_SCOPE_CHANGED")
+        result = await refresh_disclosure_observations(
+            current,
+            account_id=account_id,
+            calendar_authority_id=calendar_authority_id,
+            scheduled_at=scheduled_at,
+            environment=environment,
+            repo_root=repo_root,
+            restricted_worker=hold.worker,
+            expected_probe=hold,
+            first_restricted_bucket=(
+                first_restricted_bucket
+                if type(hold) is ResearchOnlyState and hold.pause_outcome == "rejected"
+                else None
+            ),
+        )
+        if result.get("reason") == OBSERVATION_WRITE_UNCONFIRMED:
+            restricted_write_unconfirmed = True
+        return result
+
+    # A supervised research child sends kicks to the owning monitor process.
+    if remote is None:
+        from nexus.paper.account_transaction_turn import (
+            account_transaction_turn,
+            begin_disclosure_scan,
+        )
+
+        monitor = PriceMonitorCoordinator(
+            scan_monitor,
+            prepare=prepare_monitor,
+            after_scan=prepare_first_bucket,
+            on_diagnostic=report_monitor_diagnostic,
+            begin_scan_priority=lambda: begin_disclosure_scan(settings, account_id=account_id),
+            scan_turn=lambda: account_transaction_turn(settings, account_id=account_id),
+        )
+        restricted_monitor = sec_only_coordinator(prepare_restricted_monitor)
+    elif supervisor is not None:
+        raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+    observed = remote if remote is not None else monitor
+
+    def kick_restricted_monitor(seen_at: datetime) -> None:
+        if (
+            first_restricted_bucket is not None
+            and seen_at >= first_restricted_bucket
+            and not restricted_write_unconfirmed
+            and not observed.busy
+            and not shutdown.is_set()
+        ):
+            if remote is not None:
+                remote.link.send(b"D", int(seen_at.timestamp() * 1_000_000))
+            else:
+                restricted_monitor.kick(seen_at, dispatched_at=clock())
+
+    async def heartbeat(seen_at: datetime) -> None:
+        if verify_research_activation is not None:
+            with heartbeat_phase(HeartbeatPhase.ACTIVATION):
+                await asyncio.to_thread(verify_research_activation)
+        hold = confirmed_hold or (intake.held if intake else None)
+        await heartbeat_agent_paper_loop(
+            settings,
+            worker_id=worker_id,
+            account_id=account_id,
+            started_at=started_at,
+            seen_at=seen_at,
+            expected_hold=hold,
+            verify_held_activation=verify_research_activation,
+        )
+
+        if remote is not None:
+            remote.require(remote.identity)
+            remote.link.send(b"H")
+            if hold is not None and first_restricted_bucket is not None:
+                # Let the owner independently witness the new floor in this
+                # bucket. It cannot use this hint as a collection request.
+                remote.link.send(b"F", int(seen_at.timestamp() * 1_000_000))
+
+    def kick_monitor(seen_at: datetime) -> None:
+        if settings.agent_paper_cycle_enabled and not shutdown.is_set():
+            if remote is not None:
+                remote.link.send(b"K", int(seen_at.timestamp() * 1_000_000))
+            else:
+                monitor.kick(seen_at, dispatched_at=clock())
+
+    def note_busy_monitor(seen_at: datetime) -> None:
+        # Keep the first observed bounds even when the pending-work
+        # probe must wait. No task can start before that probe.
+        if observed.busy:
+            kick_monitor(seen_at)
+
+    observed_monitor_bucket: datetime | None = None
+
+    async def recheck_paused_work() -> bool:
+        from nexus.ops.manual_paper_host import manual_work_pending
+
+        return await manual_work_pending(settings, account_id=account_id)
+
+    async def wake_for_pending_work() -> bool:
+        nonlocal observed_monitor_bucket
+
+        if settings.agent_paper_manual_enabled and (
+            await wake.poll(settings, account_id)
+            if wake is not None
+            else await recheck_paused_work()
+        ):
+            return True
+        if not observed.busy and observed.last_bucket != observed_monitor_bucket:
+            observed_monitor_bucket = observed.last_bucket
+            return True
+        return False
+
+    async def record_probe(deadline: ReadProbeDeadline | None) -> bool:
+        nonlocal confirmed_hold, first_restricted_bucket
+        if wake is not None:
+            wake.reset()
+        if account_id is None:
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+        worker, version = agent_paper_host_identity(
+            settings, worker_id=worker_id, account_id=account_id
+        )
+        factory = session_factory(settings)
+        try:
+            confirmed_hold = await publish_and_confirm_probe_state(
+                factory,
+                account_id=account_id,
+                worker=worker,
+                started=started_at,
+                version=version,
+                deadline=deadline,
+                allow_denial=runtime_mode == "research_only",
+                repo_root=repo_root if runtime_mode == "research_only" else None,
+            )
+            if isinstance(confirmed_hold, ResearchOnlyState):
+                first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
+            return confirmed_hold is not None
+        finally:
+            await factory.kw["bind"].dispose()
+
+    async def record_saturation_hold(proof: ReadProbeSaturation) -> None:
+        nonlocal confirmed_hold, first_restricted_bucket
+        if account_id is None or research_operation_id is None:
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+        worker, version = agent_paper_host_identity(
+            settings, worker_id=worker_id, account_id=account_id
+        )
+        factory = session_factory(settings)
+        try:
+            confirmed_hold = await publish_and_confirm_saturation_hold(
+                factory,
+                account_id=account_id,
+                worker=worker,
+                started=started_at,
+                version=version,
+                operation_id=research_operation_id,
+                proof=proof,
+            )
+        finally:
+            await factory.kw["bind"].dispose()
+        first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
+
+    async def record_manual_unknown_hold(request_id: UUID) -> None:
+        nonlocal confirmed_hold, first_restricted_bucket
+        from nexus.paper.manual_unknown_hold import publish_manual_unknown_hold
+
+        if (
+            account_id is None
+            or research_operation_id is None
+            or verify_research_activation is None
+            or env_file is None
+        ):
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+        await asyncio.to_thread(verify_research_activation)
+        worker, _ = agent_paper_host_identity(settings, worker_id=worker_id, account_id=account_id)
+        factory = session_factory(settings)
+        try:
+            confirmed_hold = await publish_manual_unknown_hold(
+                factory,
+                account_id=account_id,
+                request_id=request_id,
+                operation_id=research_operation_id,
+                worker=worker,
+                repo_root=repo_root,
+            )
+        finally:
+            await factory.kw["bind"].dispose()
+        first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
+
+    async def record_synthesis_hold(cycle_id: UUID) -> None:
+        nonlocal confirmed_hold
+        from nexus.paper.synthesis_live_hold import publish_synthesis_timeout_hold
+
+        if (
+            account_id is None
+            or research_operation_id is None
+            or verify_research_activation is None
+            or env_file is None
+        ):
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+        await asyncio.to_thread(verify_research_activation)
+        worker, _ = agent_paper_host_identity(settings, worker_id=worker_id, account_id=account_id)
+        factory = session_factory(settings)
+        try:
+            confirmed_hold = await publish_synthesis_timeout_hold(
+                factory,
+                account_id=account_id,
+                cycle_id=cycle_id,
+                operation_id=research_operation_id,
+                worker=worker,
+            )
+        finally:
+            await factory.kw["bind"].dispose()
+
+    async def advance_synthesis_hold(seen_at: datetime) -> bool:
+        nonlocal confirmed_hold, first_restricted_bucket
+        from nexus.paper.synthesis_live_hold import publish_synthesis_sec_ready
+
+        if (
+            account_id is None
+            or verify_research_activation is None
+            or not isinstance(confirmed_hold, SynthesisTimeoutResearchHold)
+        ):
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+        if confirmed_hold.phase == "sec_ready":
+            return True
+        if observed.busy or seen_at < datetime.fromisoformat(confirmed_hold.lease_expires_at):
+            return False
+        await asyncio.to_thread(verify_research_activation)
+        factory = session_factory(settings)
+        try:
+            ready = await publish_synthesis_sec_ready(
+                factory, account_id=account_id, waiting=confirmed_hold, repo_root=repo_root
+            )
+        finally:
+            await factory.kw["bind"].dispose()
+        if ready is None:
+            return False
+        confirmed_hold = ready
+        first_restricted_bucket = _bucket(clock()) + timedelta(minutes=5)
+        return True
+
+    async def record_settled_hold(proof: "SettledSynthesisOutputFailure") -> bool:
+        nonlocal confirmed_hold
+        from nexus.paper.settled_synthesis_hold import publish_settled_synthesis_wait
+
+        if (
+            account_id is None
+            or research_operation_id is None
+            or verify_research_activation is None
+            or env_file is None
+            or confirmed_hold is not None
+        ):
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+        await asyncio.to_thread(verify_research_activation)
+        worker, _ = agent_paper_host_identity(settings, worker_id=worker_id, account_id=account_id)
+        factory = session_factory(settings)
+        try:
+            confirmed_hold = await publish_settled_synthesis_wait(
+                factory,
+                account_id=account_id,
+                proof=proof,
+                operation_id=research_operation_id,
+                worker=worker,
+            )
+        finally:
+            await factory.kw["bind"].dispose()
+        return confirmed_hold is not None
+
+    async def release_settled_hold() -> bool:
+        nonlocal confirmed_hold
+        from nexus.paper.settled_synthesis_hold import release_settled_synthesis_wait
+
+        if (
+            account_id is None
+            or verify_research_activation is None
+            or not isinstance(confirmed_hold, SettledSynthesisResearchHold)
+        ):
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+        if observed.busy:
+            return False
+        await asyncio.to_thread(verify_research_activation)
+        factory = session_factory(settings)
+        try:
+            released = await release_settled_synthesis_wait(
+                factory, account_id=account_id, waiting=confirmed_hold, repo_root=repo_root
+            )
+        finally:
+            await factory.kw["bind"].dispose()
+        if released:
+            confirmed_hold = None
+        return released
+
+    async def confirm_shutdown(
+        action: AgentPaperLoopAction,
+        before_snapshot: AgentPaperLoopSnapshot,
+        action_result: AgentPaperLoopAction | None,
+    ) -> bool:
+        return await confirm_agent_paper_shutdown(
+            settings,
+            account_id=account_id,
+            expected_calendar_authority_id=calendar_authority_id,
+            action=action,
+            before_snapshot=before_snapshot,
+            action_result=action_result,
+        )
+
+    try:
+        if supervisor is not None:
+            from nexus.ops.split_observation import observe_independently
+
+            if intake is None:
+                raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+
+            def restricted(hold: ResearchOnlyState, first: datetime, seen: datetime) -> None:
+                nonlocal confirmed_hold, first_restricted_bucket
+                confirmed_hold = hold
+                first_restricted_bucket = first
+                kick_restricted_monitor(seen)
+
+            clean = await observe_independently(
+                supervisor, intake, monitor, restricted_monitor, restricted, shutdown, worker_id
+            )
+            return (
+                AgentPaperLoopAction.STOP_REQUESTED
+                if clean
+                else AgentPaperLoopAction.STOP_UNCONFIRMED
+            )
+
+        return await run_foreground_loop(
+            managed_attempt=research_operation_id,
+            intake=intake,
+            inspect=inspect,
+            monitor_busy=lambda: settings.agent_paper_manual_enabled and observed.busy,
+            note_busy_monitor=note_busy_monitor,
+            kick_monitor=kick_monitor,
+            kick_restricted_monitor=kick_restricted_monitor,
+            record_probe=record_probe,
+            record_saturation_hold=record_saturation_hold,
+            record_manual_unknown_hold=record_manual_unknown_hold
+            if runtime_mode == "research_only"
+            else None,
+            record_synthesis_hold=record_synthesis_hold
+            if runtime_mode == "research_only"
+            else None,
+            advance_synthesis_hold=advance_synthesis_hold
+            if runtime_mode == "research_only"
+            else None,
+            record_settled_synthesis_hold=record_settled_hold
+            if runtime_mode == "research_only"
+            else None,
+            release_settled_synthesis_hold=release_settled_hold
+            if runtime_mode == "research_only"
+            else None,
+            read_initial_pause=lambda: read_initial_probe_pause(settings, account_id),
+            monitor_confirmed=lambda: observed.pause_confirmed,
+            execute=execute,
+            sleep=sleep,
+            wait_sleep=wait_sleep,
+            heartbeat=heartbeat,
+            supervised=remote is not None,
+            staged_inspect=inspect if remote is not None else None,
+            shutdown_requested=shutdown.is_set,
+            confirm_shutdown=confirm_shutdown,
+            clock=clock,
+            monotonic=monotonic,
+            wake_for_pending_work=wake_for_pending_work,
+            recheck_paused_work=recheck_paused_work,
+            idle_manual_queue=lambda: runtime_mode == "research_only"
+            and wake is not None
+            and wake.idle,
+            deferred_lease_remaining=lambda notice: read_deferred_lease(settings, notice),
+        )
+    except ValueError as error:
+        if str(error) == "AGENT_PAPER_CALENDAR_UNAVAILABLE":
+            return AgentPaperLoopAction.STOP_CALENDAR_UNAVAILABLE
+        if str(error) == "AGENT_PAPER_CALENDAR_AUTHORITY_MISMATCH":
+            return AgentPaperLoopAction.STOP_CALENDAR_AUTHORITY_MISMATCH
+        raise
+    finally:
+        if remote is None:
+            try:
+                await monitor.close()
+            finally:
+                await restricted_monitor.close()
 
 
 async def _load_bound_loop_environment(
@@ -4088,8 +4664,57 @@ async def execute_agent_paper_loop_action(
     action: AgentPaperLoopAction,
     snapshot: AgentPaperLoopSnapshot,
     env_file: Path | None = None,
+    managed_attempt: UUID | None = None,
+    isolate_admission: bool = False,
 ) -> AgentPaperLoopAction | None:
     """Execute exactly one planner-approved action through existing product services."""
+    closeout = None
+    if (
+        settings.agent_runtime_mode is AgentRuntimeMode.CODEX_SDK
+        and SDK_ASTRA_MODEL in (settings.openai_reasoning_model, settings.openai_extraction_model)
+        and action
+        in {
+            AgentPaperLoopAction.TRIGGER,
+            AgentPaperLoopAction.TRIGGER_MANUAL,
+            AgentPaperLoopAction.RESUME,
+            AgentPaperLoopAction.RUN_RESEARCH_JOB,
+            AgentPaperLoopAction.RUN_MONITOR_INCREMENT,
+            AgentPaperLoopAction.ADMIT_FORMAL_INTENT,
+        }
+    ):
+        if (
+            managed_attempt is None
+            or not sdk_configured(settings)
+            or settings.agent_paper_account_id != account_id
+            or choose_loop_action(snapshot) != action
+        ):
+            return AgentPaperLoopAction.STOP_PREREQUISITE_UNAVAILABLE
+        if (
+            action == AgentPaperLoopAction.RUN_MONITOR_INCREMENT
+            and snapshot.monitor_trigger_status == "admitted"
+        ):
+            closeout = snapshot.monitor_closeout
+        if closeout is not None or (
+            action == AgentPaperLoopAction.RESUME
+            and not (
+                snapshot.synthesis_admission_pending
+                and snapshot.cycle_status == "researching"
+                and snapshot.research_job_status == "succeeded"
+            )
+        ):
+            # Readback, failure closure and risk accounting do not need a new
+            # reservation and must not borrow the parent's launch-time grant.
+            from nexus.agents.astra_sdk_runtime import invalidate_allowance
+
+            invalidate_allowance()
+        else:
+            # Refresh in the action task, outside the budget transaction.
+            try:
+                await check_admission(settings, refresh_subscription)
+            except AdmissionDenied:
+                if isolate_admission:
+                    raise
+                return AgentPaperLoopAction.STOP_PREREQUISITE_UNAVAILABLE
     if action in {
         AgentPaperLoopAction.RUN_MONITOR_INCREMENT,
         AgentPaperLoopAction.PREPARE_MONITOR_MATERIALS,
@@ -4111,6 +4736,8 @@ async def execute_agent_paper_loop_action(
             env_file=env_file,
             prepared_market_open_at=snapshot.host_prepared_market_open_at,
             prepare_materials_only=action == AgentPaperLoopAction.PREPARE_MONITOR_MATERIALS,
+            closeout=closeout,
+            managed_attempt=managed_attempt,
         )
         return (
             AgentPaperLoopAction.STOP_RESULT_UNKNOWN
@@ -4128,6 +4755,35 @@ async def execute_agent_paper_loop_action(
             raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
         await consume_intent(settings, intent_id=snapshot.formal_intent_id)
         return None
+
+    bound_environment: dict[str, str] = {}
+    pinned_calendar: str | None = None
+
+    def action_environment() -> dict[str, str]:
+        if pinned_calendar is not None:
+            return bound_environment
+        if env_file is not None:
+            return load_agent_paper_service_environment(repo_root, {}, env_file=env_file)
+        return load_agent_paper_service_environment(repo_root, os.environ)
+
+    def action_settings[T: EngineSettings](model: type[T], values: Mapping[str, object]) -> T:
+        # Historical worker keys use the running process revision, even after a reload.
+        return model.model_validate(values).model_copy(
+            update={"release_revision": settings.release_revision}
+        )
+
+    def registered_worker_settings(*, native: bool) -> EngineSettings:
+        return action_settings(
+            _FileEngineSettings,
+            {
+                **action_environment(),
+                **({} if native else {"OPENAI_API_KEY": None}),
+                "NEXUS_PROVIDER_JOBS_ENABLED": "false",
+            },
+        )
+
+    trigger_type = _FileTriggerSettings if env_file is not None else AgentPaperTriggerSettings
+    daily_type = _FileDailySettings if env_file is not None else DailyOnceSettings
     if action == AgentPaperLoopAction.TRIGGER_MANUAL:
         from nexus.ops.manual_paper_host import dispatch_manual_request
 
@@ -4138,14 +4794,8 @@ async def execute_agent_paper_loop_action(
             or account_id != settings.agent_paper_account_id
         ):
             raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-        environment = load_agent_paper_service_environment(
-            repo_root,
-            {} if env_file is not None else os.environ,
-            **({"env_file": env_file} if env_file is not None else {}),
-        )
-        trigger_settings = (
-            _FileTriggerSettings if env_file is not None else AgentPaperTriggerSettings
-        ).model_validate(environment)
+        environment = action_environment()
+        trigger_settings = action_settings(trigger_type, environment)
         require_formal_host_configuration_match(settings, trigger_settings)
         await require_formal_host_trigger_profile(trigger_settings, now=snapshot.now)
         await dispatch_manual_request(
@@ -4158,7 +4808,10 @@ async def execute_agent_paper_loop_action(
         )
         return None
     if action == AgentPaperLoopAction.FINISH_MANUAL:
-        from nexus.ops.manual_paper_host import finish_configured_manual_request
+        from nexus.ops.manual_paper_host import (
+            finish_configured_manual_request,
+            reconcile_completed_research,
+        )
         from nexus.persistence.session import session_factory
 
         if (
@@ -4181,9 +4834,9 @@ async def execute_agent_paper_loop_action(
                     raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
         finally:
             await factory.kw["bind"].dispose()
+        if snapshot.manual_research_only:
+            await reconcile_completed_research(settings, view)
         return None
-    bound_environment: dict[str, str] = {}
-    pinned_calendar = None
     if settings.formal_budget_protection_enabled:
         bound_environment, pinned_calendar = await _load_bound_loop_environment(
             settings,
@@ -4228,9 +4881,7 @@ async def execute_agent_paper_loop_action(
             snapshot.calendar_authority_id is None
             or snapshot.market_open_at is None
             or snapshot.decision_window_start_at is None
-            or not snapshot.market_open_at
-            <= snapshot.now
-            < _portfolio_slot(snapshot.decision_window_start_at)
+            or _preparation_at(snapshot) is None
         ):
             _emit_agent_paper_unknown_failure(
                 "execute",
@@ -4240,29 +4891,13 @@ async def execute_agent_paper_loop_action(
             )
             return AgentPaperLoopAction.STOP_RESULT_UNKNOWN
         try:
-            environment = (
-                (
-                    bound_environment
-                    if pinned_calendar is not None
-                    else load_agent_paper_service_environment(repo_root, {}, env_file=env_file)
-                )
-                if env_file is not None
-                else (
-                    bound_environment
-                    if pinned_calendar is not None
-                    else load_agent_paper_service_environment(repo_root, os.environ)
-                )
-            )
-            trigger_settings = (
-                _FileTriggerSettings if env_file is not None else AgentPaperTriggerSettings
-            ).model_validate(environment)
+            environment = action_environment()
+            trigger_settings = action_settings(trigger_type, environment)
             require_formal_host_configuration_match(settings, trigger_settings)
             await require_formal_host_trigger_profile(trigger_settings, now=snapshot.now)
             if env_file is not None:
                 _require_explicit_schwab_config(environment)
-            macro_settings = (
-                _FileDailySettings if env_file is not None else DailyOnceSettings
-            ).model_validate(environment)
+            macro_settings = action_settings(daily_type, environment)
         except Exception as error:
             _annotate_agent_paper_failure(error, phase="configuration")
             raise
@@ -4273,7 +4908,19 @@ async def execute_agent_paper_loop_action(
                 batch_id=_candidate_batch_setting(environment),
                 expected_calendar_authority_id=snapshot.calendar_authority_id,
             )
+        preopen = snapshot.now < snapshot.market_open_at
+
+        def preopen_finished() -> bool:
+            # A laptop may wake after the open. Finish each existing attempt atomically.
+            return (
+                preopen
+                and _preparation_at(replace(snapshot, now=_utc_now()))
+                != snapshot.decision_window_start_at
+            )
+
         for candidate in candidates:
+            if preopen_finished():
+                return None
             try:
                 daily = await prepare_prior_daily_once(
                     trigger_settings,
@@ -4294,27 +4941,31 @@ async def execute_agent_paper_loop_action(
                     error=preparation_unknown("prior_daily", "readback", "READBACK_MISMATCH"),
                 )
                 return AgentPaperLoopAction.STOP_RESULT_UNKNOWN
-        try:
-            identity_status = await prepare_agent_paper_identity_once(
-                trigger_settings,
-                account_id=account_id,
-                batch_id=_candidate_batch_setting(environment),
-                expected_calendar_authority_id=snapshot.calendar_authority_id,
-                repo_root=repo_root,
-                contact=environment.get("SEC_CONTACT", ""),
-            )
-        except Exception as error:
-            _annotate_agent_paper_failure(error, phase="research_identity")
-            raise
-        if identity_status not in {"ready", "prepared", "unavailable"}:
-            _emit_agent_paper_unknown_failure(
-                "execute",
-                snapshot.now,
-                action=action,
-                error=preparation_unknown("research_identity", "readback", "READBACK_MISMATCH"),
-            )
-            return AgentPaperLoopAction.STOP_RESULT_UNKNOWN
-        for candidate in candidates:
+        if not preopen:
+            try:
+                identity_status = await prepare_agent_paper_identity_once(
+                    trigger_settings,
+                    account_id=account_id,
+                    batch_id=_candidate_batch_setting(environment),
+                    expected_calendar_authority_id=snapshot.calendar_authority_id,
+                    repo_root=repo_root,
+                    contact=environment.get("SEC_CONTACT", ""),
+                )
+            except Exception as error:
+                _annotate_agent_paper_failure(error, phase="research_identity")
+                raise
+            if identity_status not in {"ready", "prepared", "unavailable"}:
+                _emit_agent_paper_unknown_failure(
+                    "execute",
+                    snapshot.now,
+                    action=action,
+                    error=preparation_unknown("research_identity", "readback", "READBACK_MISMATCH"),
+                )
+                return AgentPaperLoopAction.STOP_RESULT_UNKNOWN
+        # The originals are shared. Only visible research snapshots are per instrument.
+        for candidate in candidates[:1] if preopen else candidates:
+            if preopen_finished():
+                return None
             try:
                 macro = await prepare_macro_once(
                     macro_settings,
@@ -4324,6 +4975,7 @@ async def execute_agent_paper_loop_action(
                     now=snapshot.now,
                     expected_calendar_authority_id=snapshot.calendar_authority_id,
                     candidate=candidate,
+                    preopen=preopen,
                 )
             except Exception as error:
                 _annotate_agent_paper_failure(error, phase="macro")
@@ -4337,6 +4989,8 @@ async def execute_agent_paper_loop_action(
                 )
                 return AgentPaperLoopAction.STOP_RESULT_UNKNOWN
         for candidate in candidates:
+            if preopen_finished():
+                return None
             try:
                 trends = await prepare_current_trends_once(
                     trigger_settings,
@@ -4345,6 +4999,7 @@ async def execute_agent_paper_loop_action(
                     now=snapshot.now,
                     expected_calendar_authority_id=snapshot.calendar_authority_id,
                     candidate=candidate,
+                    preopen=preopen,
                 )
             except Exception as error:
                 _annotate_agent_paper_failure(error, phase="current_trends")
@@ -4357,6 +5012,27 @@ async def execute_agent_paper_loop_action(
                     error=preparation_unknown("current_trends", "readback", "READBACK_MISMATCH"),
                 )
                 return AgentPaperLoopAction.STOP_RESULT_UNKNOWN
+        if not preopen and managed_attempt is not None:
+            from nexus.ops.provider_worker_local import (
+                LocalProviderWorkerConfigurationError,
+                prepare_opening_prices,
+            )
+
+            try:
+                await prepare_opening_prices(
+                    repo_root,
+                    database_url=_loop_database_url(trigger_settings.database_url),
+                    account_id=account_id,
+                    batch_id=_candidate_batch_setting(environment),
+                    calendar_id=snapshot.calendar_authority_id,
+                    market_open=snapshot.market_open_at,
+                    decision_slot=_portfolio_slot(snapshot.decision_window_start_at),
+                    instruments=tuple(item.instrument_id for item in candidates),
+                )
+            except LocalProviderWorkerConfigurationError as error:
+                preparation_unavailable(
+                    "prior_daily", "collect", "COLLECTION_UNAVAILABLE", error=error
+                )
         return None
     if action == AgentPaperLoopAction.ADVANCE_EVALUATION:
         if (
@@ -4366,27 +5042,11 @@ async def execute_agent_paper_loop_action(
         ):
             raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
         try:
-            environment = (
-                (
-                    bound_environment
-                    if pinned_calendar is not None
-                    else load_agent_paper_service_environment(repo_root, {}, env_file=env_file)
-                )
-                if env_file is not None
-                else (
-                    bound_environment
-                    if pinned_calendar is not None
-                    else load_agent_paper_service_environment(repo_root, os.environ)
-                )
-            )
-            trigger_settings = (
-                _FileTriggerSettings if env_file is not None else AgentPaperTriggerSettings
-            ).model_validate(environment)
+            environment = action_environment()
+            trigger_settings = action_settings(trigger_type, environment)
             if env_file is not None:
                 _require_explicit_schwab_config(environment)
-            macro_settings = (
-                _FileDailySettings if env_file is not None else DailyOnceSettings
-            ).model_validate(environment)
+            macro_settings = action_settings(daily_type, environment)
         except Exception as error:
             _annotate_agent_paper_failure(error, phase="configuration")
             raise
@@ -4537,17 +5197,7 @@ async def execute_agent_paper_loop_action(
             await asyncio.sleep(5)
             return None
         research_settings = (
-            _FileEngineSettings.model_validate(
-                {
-                    **(
-                        bound_environment
-                        if pinned_calendar is not None
-                        else load_agent_paper_service_environment(repo_root, {}, env_file=env_file)
-                    ),
-                    "OPENAI_API_KEY": None,
-                    "NEXUS_PROVIDER_JOBS_ENABLED": "false",
-                }
-            )
+            registered_worker_settings(native=False)
             if pinned_calendar is not None or env_file is not None
             else local_settings(repo_root, backend="codex_sdk")
         )
@@ -4562,29 +5212,13 @@ async def execute_agent_paper_loop_action(
         if snapshot.calendar_authority_id is None:
             return AgentPaperLoopAction.STOP_CALENDAR_UNAVAILABLE
         expected_calendar_authority_id = snapshot.calendar_authority_id
-        environment = (
-            (
-                bound_environment
-                if pinned_calendar is not None
-                else load_agent_paper_service_environment(repo_root, {}, env_file=env_file)
-            )
-            if env_file is not None
-            else (
-                bound_environment
-                if pinned_calendar is not None
-                else load_agent_paper_service_environment(repo_root, os.environ)
-            )
-        )
-        trigger_settings = (
-            _FileTriggerSettings if env_file is not None else AgentPaperTriggerSettings
-        ).model_validate(environment)
+        environment = action_environment()
+        trigger_settings = action_settings(trigger_type, environment)
         require_formal_host_configuration_match(settings, trigger_settings)
         await require_formal_host_trigger_profile(trigger_settings, now=snapshot.now)
         if env_file is not None:
             _require_explicit_schwab_config(environment)
-        macro_settings = (
-            _FileDailySettings if env_file is not None else DailyOnceSettings
-        ).model_validate(environment)
+        macro_settings = action_settings(daily_type, environment)
         batch_id = _candidate_batch_setting(environment)
         if trigger_settings.agent_paper_formal_model_config_id is None:
             candidates = await _load_loop_candidates(
@@ -4678,31 +5312,48 @@ async def execute_agent_paper_loop_action(
         native = native_runtime_matches(settings)
         if settings.agent_runtime_mode is AgentRuntimeMode.RESPONSES and not native:
             raise ValueError("AGENT_PAPER_MODEL_RUNTIME_MISMATCH")
-        if not native and await _codex_sdk_preflight_blocker_async():
+        if (
+            not native
+            and not sdk_configured(settings)
+            and await _codex_sdk_preflight_blocker_async()
+        ):
             await asyncio.sleep(5)
             return None
         research_settings = (
-            _FileEngineSettings.model_validate(
-                {
-                    **(
-                        bound_environment
-                        if pinned_calendar is not None
-                        else load_agent_paper_service_environment(repo_root, {}, env_file=env_file)
-                    ),
-                    **({} if native else {"OPENAI_API_KEY": None}),
-                    "NEXUS_PROVIDER_JOBS_ENABLED": "false",
-                }
-            )
+            registered_worker_settings(native=native)
             if pinned_calendar is not None or env_file is not None
             else (
                 settings.model_copy(update={"provider_jobs_enabled": False})
-                if native
+                if native or sdk_configured(settings)
                 else local_settings(repo_root, backend="codex_sdk")
             )
         )
         if formal_stage_capacity or settings.agent_paper_formal_model_config_id is not None:
             require_formal_host_configuration_match(settings, research_settings)
         try:
+            if (
+                native
+                and formal_stage_capacity
+                and snapshot.research_manifest is not None
+                and snapshot.research_job_status == "queued"
+            ):
+                from nexus.agents.research_dispatch import ResearchDispatch
+                from nexus.ops.manual_paper_host import dispatch_research_members
+
+                state = ResearchDispatch(
+                    snapshot.cycle_id,
+                    snapshot.research_manifest,
+                    by_manifest=True,
+                    formal=True,
+                    formal_by_count=snapshot.formal_by_count,
+                )
+                if (
+                    not state.claim_members
+                    or state.claim_members[0].job_id != snapshot.research_job_id
+                ):
+                    raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
+                await dispatch_research_members(research_settings, state)
+                return None
             worked = await run_cycle_job_once(
                 research_settings,
                 job_id=snapshot.research_job_id,
@@ -4758,6 +5409,21 @@ async def execute_agent_paper_loop_action(
                 formal_stage_capacity=formal_stage_capacity,
             ),
         )
+        manifest = snapshot.research_manifest
+        if (
+            formal_stage_capacity
+            and snapshot.synthesis_admission_pending
+            and manifest is not None
+            and resumed is not None
+            and resumed.cycle_id == snapshot.cycle_id == manifest.manifest_id
+            and resumed.research_run_ids
+            and resumed.research_run_ids == tuple(m.run_id for m in manifest.members)
+            and len(set(resumed.research_run_ids)) == len(manifest.members)
+            and all(m.status == "succeeded" for m in manifest.members)
+        ):
+            from nexus.ops.research_monitor import reconcile_completed_runs
+
+            await reconcile_completed_runs(settings, frozenset(resumed.research_run_ids))
         if (
             resumed is not None
             and resumed.status == "researching"
@@ -4787,24 +5453,12 @@ async def execute_agent_paper_loop_action(
     if action == AgentPaperLoopAction.COLLECT_WINDOW:
         if snapshot.instrument_id is None:
             raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-        environment = (
-            (
-                bound_environment
-                if pinned_calendar is not None
-                else load_agent_paper_service_environment(repo_root, {}, env_file=env_file)
-            )
-            if env_file is not None
-            else (
-                bound_environment
-                if pinned_calendar is not None
-                else load_agent_paper_service_environment(repo_root, os.environ)
-            )
-        )
+        environment = action_environment()
         if env_file is not None:
             _require_explicit_schwab_config(environment)
-        market_settings = (
-            _FileMarketSettings if env_file is not None else AgentPaperMarketSettings
-        ).model_validate(environment)
+        market_settings = action_settings(
+            _FileMarketSettings if env_file is not None else AgentPaperMarketSettings, environment
+        )
         require_formal_host_configuration_match(settings, market_settings)
         await collect_window_once(
             market_settings,
@@ -4848,16 +5502,7 @@ async def publish_due_performance_once(
     enqueue_session_summary: bool = True,
 ) -> bool:
     """Publish one exact close, stopping cleanly when its price facts are incomplete."""
-    if not settings.database_url:
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    database = make_url(settings.database_url)
-    if (
-        database.drivername != "postgresql+asyncpg"
-        or database.host not in {"localhost", "127.0.0.1", "::1"}
-        or bool(set(database.query) & {"host", "hostaddr", "port", "dsn", "database", "dbname"})
-    ):
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    engine = create_async_engine(settings.database_url)
+    engine = create_async_engine(_loop_database_url(settings.database_url))
     try:
         factory = async_sessionmaker(engine, expire_on_commit=False)
         try:
@@ -4883,25 +5528,13 @@ async def inspect_agent_version_evaluation_loop(
     expected_calendar_authority_id: UUID,
 ) -> AgentPaperLoopSnapshot | None:
     """Return the next exact persisted evaluation action, if one is due."""
-    if not settings.database_url:
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    database = make_url(settings.database_url)
-    if (
-        database.drivername != "postgresql+asyncpg"
-        or database.host not in {"localhost", "127.0.0.1", "::1"}
-        or bool(set(database.query) & {"host", "hostaddr", "port", "dsn", "database", "dbname"})
-    ):
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    engine = create_async_engine(settings.database_url)
+    engine = create_async_engine(_loop_database_url(settings.database_url))
     try:
         factory = async_sessionmaker(engine, expire_on_commit=False)
         async with factory() as session:
-            now = await session.scalar(select(func.clock_timestamp()))
-            if not isinstance(now, datetime):
-                raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-            evaluations = tuple(
-                await session.scalars(
-                    select(AgentVersionEvaluationRecord)
+            evaluations = (
+                await session.execute(
+                    select(AgentVersionEvaluationRecord, func.clock_timestamp())
                     .outerjoin(
                         AgentVersionEvaluationDecisionRecord,
                         AgentVersionEvaluationDecisionRecord.evaluation_id
@@ -4911,12 +5544,14 @@ async def inspect_agent_version_evaluation_loop(
                     .order_by(AgentVersionEvaluationRecord.created_at)
                     .limit(2)
                 )
-            )
+            ).all()
             if not evaluations:
                 return None
             if len(evaluations) != 1:
                 raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-            evaluation = evaluations[0]
+            evaluation, now = evaluations[0]
+            if not isinstance(now, datetime):
+                raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
             if evaluation.calendar_authority_id != expected_calendar_authority_id:
                 raise RuntimeError("AGENT_PAPER_CALENDAR_AUTHORITY_MISMATCH")
             paired_slots = set(
@@ -5304,10 +5939,14 @@ async def inspect_agent_version_evaluation_loop(
         await engine.dispose()
 
 
-async def _read_portfolio_security_job(session: AsyncSession, cycle: AgentPaperCycleRecord) -> Job:
+async def _read_portfolio_security_job(
+    session: AsyncSession, cycle: AgentPaperCycleRecord
+) -> tuple[Job, "ResearchManifestView", bool]:
+    from nexus.agents.research_dispatch import formal_dispatch_by_count
     from nexus.agents.research_job_identity import research_run_job_input_hash
     from nexus.paper.agent_cycle_models import candidate_manifest_hash, parse_candidate_manifest
     from nexus.paper.candidate_batch import validate_agent_paper_candidate_batch
+    from nexus.paper.manual_request import ResearchManifestView, ResearchMemberView
     from nexus.persistence.models.agents import AgentResearchRunRecord
 
     assert cycle.candidate_batch_id is not None
@@ -5333,6 +5972,9 @@ async def _read_portfolio_security_job(session: AsyncSession, cycle: AgentPaperC
         or tuple(item.instrument_id for item in manifest) != batch.instrument_ids
         or candidate_manifest_hash(manifest) != cycle.candidate_hash
     ):
+        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
+    by_count = formal_dispatch_by_count(events[0].fact_ids)
+    if by_count and events[0].sequence != 2:
         raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
     raw_ids = events[0].fact_ids.get("research_run_ids")
     if not isinstance(raw_ids, list) or len(raw_ids) != len(batch.instrument_ids):
@@ -5381,13 +6023,30 @@ async def _read_portfolio_security_job(session: AsyncSession, cycle: AgentPaperC
     resolved = resolve_cycle_research_job(events=events, jobs=jobs)
     if resolved is None:
         raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    return next(job for job in jobs if job.id == resolved[0])
+    by_id = {UUID(str(job.payload["run_id"])): job for job in jobs}
+    view = ResearchManifestView(
+        manifest_id=cycle.id,
+        research_as_of=cycle.decision_time,
+        manifest_hash=cycle.candidate_hash,
+        members=[
+            ResearchMemberView(
+                instrument_id=run.instrument_id,
+                run_id=run.id,
+                job_id=by_id[run.id].id,
+                status=by_id[run.id].status,
+                quality=None,
+                usage_known=False,
+            )
+            for run in runs
+        ],
+    )
+    return next(job for job in jobs if job.id == resolved[0]), view, by_count
 
 
 async def _inspect_portfolio_batch(
     session: AsyncSession,
     *,
-    account_id: UUID,
+    cycle: AgentPaperCycleRecord,
     now: datetime,
     calendar: ServiceCalendarAuthority,
     performance_due_at: datetime | None,
@@ -5397,18 +6056,7 @@ async def _inspect_portfolio_batch(
     from nexus.agents.portfolio_synthesis_worker import read_synthesis_job
     from nexus.persistence.models.agents import AgentPortfolioSynthesisRunRecord
 
-    cycle = await session.scalar(
-        select(AgentPaperCycleRecord)
-        .where(
-            AgentPaperCycleRecord.account_id == account_id,
-            AgentPaperCycleRecord.decision_time <= now,
-            AgentPaperCycleRecord.created_at <= now,
-        )
-        .order_by(AgentPaperCycleRecord.decision_slot_at.desc(), AgentPaperCycleRecord.id.desc())
-        .limit(1)
-    )
-    if cycle is None or cycle.candidate_batch_id is None:
-        return None
+    account_id = cycle.account_id
     event = await session.scalar(
         select(AgentPaperCycleEventRecord)
         .where(AgentPaperCycleEventRecord.cycle_id == cycle.id)
@@ -5441,7 +6089,7 @@ async def _inspect_portfolio_batch(
     if job is None:
         if legacy_policy_block or activation_pending or proposal_unavailable:
             raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-        job = await _read_portfolio_security_job(session, cycle)
+        job, research_manifest, by_count = await _read_portfolio_security_job(session, cycle)
         lease = None
         status = job.status
         if status == "running":
@@ -5465,6 +6113,11 @@ async def _inspect_portfolio_batch(
             research_job_status=status,
             research_job_lease_expires_at=None if lease is None else lease.expires_at,
             performance_due_at=performance_due_at,
+            # No synthesis Job exists and the complete security set resolved
+            # successfully. Admission still rechecks the frozen runs in SQL.
+            synthesis_admission_pending=status == "succeeded",
+            research_manifest=research_manifest,
+            formal_by_count=by_count,
         )
     run = await session.get(AgentPortfolioSynthesisRunRecord, UUID(str(job.payload["run_id"])))
     assert run is not None
@@ -5751,16 +6404,7 @@ async def _load_persisted_trigger_failure(
     account_id: UUID,
     decision_slot_at: datetime,
 ) -> str | None:
-    if not database_url:
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    database = make_url(database_url)
-    if (
-        database.drivername != "postgresql+asyncpg"
-        or database.host not in {"localhost", "127.0.0.1", "::1"}
-        or bool(set(database.query) & {"host", "hostaddr", "port", "dsn", "database", "dbname"})
-    ):
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    engine = create_async_engine(database_url)
+    engine = create_async_engine(_loop_database_url(database_url))
     try:
         factory = async_sessionmaker(engine, expire_on_commit=False)
         async with factory() as session:
@@ -5780,16 +6424,7 @@ async def inspect_agent_paper_loop(
     expected_calendar_authority_id: UUID,
 ) -> AgentPaperLoopSnapshot:
     """Read one bounded scheduler snapshot without starting or replaying work."""
-    if not settings.database_url:
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    database = make_url(settings.database_url)
-    if (
-        database.drivername != "postgresql+asyncpg"
-        or database.host not in {"localhost", "127.0.0.1", "::1"}
-        or bool(set(database.query) & {"host", "hostaddr", "port", "dsn", "database", "dbname"})
-    ):
-        raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
-    engine = create_async_engine(settings.database_url)
+    engine = create_async_engine(_loop_database_url(settings.database_url))
     try:
         factory = async_sessionmaker(engine, expire_on_commit=False)
         async with factory() as session:
@@ -5840,17 +6475,8 @@ async def inspect_agent_paper_loop(
                 )
                 if existing_performance is None:
                     performance_due_at = latest_completed_close
-            synthesis = await _inspect_portfolio_batch(
-                session,
-                account_id=account_id,
-                now=now,
-                calendar=calendar,
-                performance_due_at=performance_due_at,
-            )
-            if synthesis is not None:
-                return synthesis
-            view = await service.latest_agent_cycle()
-            if view is None:
+            cycle_record = await service._latest_agent_cycle_record(account_id)
+            if cycle_record is None:
                 return AgentPaperLoopSnapshot(
                     now=now,
                     calendar_authority_id=calendar.calendar_authority_id,
@@ -5864,8 +6490,20 @@ async def inspect_agent_paper_loop(
                     trigger_failure_code=trigger_failure_code,
                 )
 
-            cycle_record = await session.get(AgentPaperCycleRecord, view.cycle_id)
-            if cycle_record is None or cycle_record.account_id != account_id:
+            if cycle_record.candidate_batch_id is not None:
+                synthesis = await _inspect_portfolio_batch(
+                    session,
+                    cycle=cycle_record,
+                    now=now,
+                    calendar=calendar,
+                    performance_due_at=performance_due_at,
+                )
+                if synthesis is not None:
+                    if settings.agent_runtime_mode is not AgentRuntimeMode.RESPONSES:
+                        return replace(synthesis, research_manifest=None)
+                    return synthesis
+            view = await service._agent_cycle(cycle_record)
+            if view.cycle_id != cycle_record.id or cycle_record.account_id != account_id:
                 raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
 
             events: tuple[object, ...] = ()
@@ -6173,6 +6811,35 @@ async def read_agent_paper_service_heartbeat(
         return {"status": "unavailable"}
 
 
+def _research_process_precheck(
+    environment: Mapping[str, str], env_file: Path, checked_config_hash: str
+) -> dict[str, object]:
+    """Check only the process boundary before a planned stop. Never authorize startup."""
+    from nexus.ops.agent_paper_recovery import require_research_bark_disabled
+    from nexus.paper.history_seal import (
+        ResearchProcessDiagnosticError,
+        require_research_intake_processes_quiescent,
+    )
+
+    result: dict[str, object] = {
+        "status": "blocked",
+        "execution_locked": True,
+        "external_requests": 0,
+    }
+    try:
+        settings = _FileEngineSettings.model_validate(environment)
+        require_research_bark_disabled(env_file)
+        require_research_intake_processes_quiescent(settings)
+        if hashlib.sha256(env_file.read_bytes()).hexdigest() == checked_config_hash:
+            result.update(status="processes_checked", checked_config_hash=checked_config_hash)
+    except ResearchProcessDiagnosticError as error:
+        result.update(error.safe_diagnostics())
+    except Exception:
+        # Configuration and subprocess exceptions may carry private values.
+        return result
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="nexus-engine-agent-paper-loop")
     parser.add_argument("--account-id")
@@ -6181,6 +6848,7 @@ def main(argv: list[str] | None = None) -> int:
     diagnostics.add_argument("--service-startup-preflight", action="store_true")
     diagnostics.add_argument("--service-recovery-check", action="store_true")
     diagnostics.add_argument("--service-research-only-check", action="store_true")
+    diagnostics.add_argument("--service-research-process-check", action="store_true")
     diagnostics.add_argument("--service-status", action="store_true")
     diagnostics.add_argument("--service-exit-reconciliation", choices=("check", "apply"))
     parser.add_argument("--report-readiness-stage", action="store_true", help=argparse.SUPPRESS)
@@ -6188,6 +6856,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-model-config-id", type=UUID)
     parser.add_argument("--record-original-nvda-proof")
     parser.add_argument("--monitor-research-exit-attempt-id", type=UUID)
+    parser.add_argument("--quiesce-sec-capture-id", type=UUID)
     parser.add_argument("--repo-root", type=Path)
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--recovery-generation")
@@ -6207,6 +6876,8 @@ def main(argv: list[str] | None = None) -> int:
         or args.record_original_nvda_proof is not None
     ):
         parser.error("--monitor-research-exit-attempt-id requires uncombined service exit")
+    if args.quiesce_sec_capture_id is not None and args.monitor_research_exit_attempt_id is None:
+        parser.error("--quiesce-sec-capture-id requires a research service exit")
     if (
         (
             args.service_exit_reconciliation is not None
@@ -6222,6 +6893,7 @@ def main(argv: list[str] | None = None) -> int:
                 or args.service_startup_preflight
                 or args.service_recovery_check
                 or args.service_research_only_check
+                or args.service_research_process_check
                 or args.service_status
                 or args.service_exit_reconciliation
             )
@@ -6242,6 +6914,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.service_status
         or args.service_recovery_check
         or args.service_research_only_check
+        or args.service_research_process_check
         or args.service_exit_reconciliation
     ):
         try:
@@ -6268,7 +6941,11 @@ def main(argv: list[str] | None = None) -> int:
                 for name in ("NEXUS_RELEASE_REVISION",)
                 if (value := os.environ.get(name))
             }
-            if args.service_research_only_check or args.recovery_generation is not None:
+            if (
+                args.service_research_only_check
+                or args.service_research_process_check
+                or args.recovery_generation is not None
+            ):
                 env_contents = env_file.read_bytes()
         checked_config_hash = (
             hashlib.sha256(env_contents).hexdigest() if env_contents is not None else None
@@ -6283,6 +6960,11 @@ def main(argv: list[str] | None = None) -> int:
                 ),
             )
         )
+        if args.service_research_process_check:
+            assert env_file is not None and checked_config_hash is not None
+            report = _research_process_precheck(environment, env_file, checked_config_hash)
+            print(json.dumps(report, sort_keys=True))
+            return 0 if report["status"] == "processes_checked" else 1
         if args.service_exit_reconciliation:
             from nexus.ops.managed_exit_reconciliation import reconcile_managed_exit
 
@@ -6295,6 +6977,11 @@ def main(argv: list[str] | None = None) -> int:
                     env_file=env_file,
                     project=args.service_project_name,
                     check_only=args.service_exit_reconciliation == "check",
+                    **(
+                        {"quiesce_sec_capture_id": args.quiesce_sec_capture_id}
+                        if args.quiesce_sec_capture_id is not None
+                        else {}
+                    ),
                     **(
                         {"monitor_research_exit_attempt_id": args.monitor_research_exit_attempt_id}
                         if args.monitor_research_exit_attempt_id is not None
@@ -6323,11 +7010,20 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, sort_keys=True))
             return (
                 0
-                if result["status"] in {"eligible_at_check", "reconciled", "already_reconciled"}
+                if result["status"]
+                in {
+                    "eligible_at_check",
+                    "reconciled",
+                    "already_reconciled",
+                    "capture_quiescence_eligible",
+                    "capture_quiesced",
+                    "original_capture_result_confirmed",
+                }
                 else 1
             )
         if args.service_recovery_check or args.service_research_only_check:
             from nexus.ops.agent_paper_recovery import (
+                _database_rejection,
                 inspect_monitor_replacement,
                 inspect_published_monitor_replacement,
                 inspect_recovery_readiness,
@@ -6349,21 +7045,21 @@ def main(argv: list[str] | None = None) -> int:
                     try:
                         print(f"nexus-readiness-stage={name}", file=sys.stderr, flush=True)
                     except (OSError, ValueError):
-                        pass  # A closed diagnostic stream cannot decide admission.
+                        pass  # Diagnostic output cannot decide admission.
                 return name, monotonic_clock()
 
             failure_code = "AGENT_PAPER_RECOVERY_SCOPE_INVALID"
             research_only = args.service_research_only_check
-            stage, started = checkpoint("configuration")
+            subscription_probe = False
+            stage, since = checkpoint("configuration")
             try:
                 recovery_settings = _FileEngineSettings.model_validate(environment)
                 failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
-                stage, started = checkpoint("host_lock")
+                stage, since = checkpoint("engine_lock")
                 with acquire_agent_paper_lock():
                     assert env_file is not None
-                    stage, started = checkpoint("monitor_origin")
+                    stage, since = checkpoint("clean_stop_proof")
                     origin = published_monitor_replacement(recovery_settings, root, env_file)
-                    stage, started = checkpoint("clean_stop_proof")
                     clean_stop = (
                         read_clean_monitor_stop(
                             root,
@@ -6382,14 +7078,15 @@ def main(argv: list[str] | None = None) -> int:
                     if clean_stop is not None:
                         if research_only:
                             failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
-                            stage, started = checkpoint("bark_isolation")
+                            stage, since = checkpoint("bark")
                             require_research_bark_disabled(env_file)
                             failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
-                            stage, started = checkpoint("research_processes")
+                            stage, since = checkpoint("research_processes")
                             require_research_intake_processes_quiescent(recovery_settings)
                         else:
+                            stage, since = checkpoint("research_processes")
                             require_monitor_replacement_process_quiescence()
-                        stage, started = checkpoint("monitor_replacement")
+                        stage, since = checkpoint("monitor_replacement")
                         clean_replacement = asyncio.run(
                             inspect_monitor_replacement(
                                 recovery_settings,
@@ -6400,20 +7097,31 @@ def main(argv: list[str] | None = None) -> int:
                             )
                         )
                     elif origin is None:
+                        stage, since = checkpoint("research_processes")
                         require_recovery_process_quiescence()
                     else:
                         if len(origin) > 2:
                             failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
+                            stage, since = checkpoint("bark")
                             require_research_bark_disabled(env_file)
                             failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
+                        stage, since = checkpoint("research_processes")
                         require_monitor_replacement_process_quiescence()
+                        stage, since = checkpoint("monitor_replacement")
                         published_replacement = asyncio.run(
                             inspect_published_monitor_replacement(recovery_settings, origin)
                         )
                     failure_code = "AGENT_PAPER_RECOVERY_UNAVAILABLE"
-                    stage, started = checkpoint("recovery_readiness")
-                    result = asyncio.run(
-                        inspect_recovery_readiness(
+                    subscription = research_only and sdk_configured(recovery_settings)
+
+                    async def inspect_selected_channel() -> dict[str, object]:
+                        nonlocal subscription_probe
+                        if subscription:
+                            if clean_replacement is None or not clean_replacement.sealed_history:
+                                raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                            subscription_probe = True
+                            await refresh_subscription(recovery_settings)
+                        report = await inspect_recovery_readiness(
                             recovery_settings,
                             sealed_monitor=(
                                 published_replacement
@@ -6424,12 +7132,29 @@ def main(argv: list[str] | None = None) -> int:
                             ),
                             **({"research_only": True} if research_only else {}),
                         )
-                    )
+                        if subscription:
+                            if (
+                                type(report.get("external_requests")) is not int
+                                or report["external_requests"] != 0
+                                or "subscription_probe" in report
+                            ):
+                                raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                            report = {
+                                **report,
+                                "external_requests": 1,
+                                "subscription_probe": "account_limits_only",
+                            }
+                        return report
+
+                    stage, since = checkpoint("readiness")
+                    result = asyncio.run(inspect_selected_channel())
                     if origin is not None:
                         if len(origin) > 2 and result.get("status") == "monitor_only":
                             failure_code = "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED"
+                            stage, since = checkpoint("bark")
                             require_research_bark_disabled(env_file)
                             failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
+                            stage, since = checkpoint("research_processes")
                             require_monitor_replacement_process_quiescence()
                         if (
                             result.get("status") != "monitor_only"
@@ -6441,7 +7166,7 @@ def main(argv: list[str] | None = None) -> int:
                         result["monitor_only_origin"] = origin[1]
                     if clean_stop is not None:
                         failure_code = "AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"
-                        stage, started = checkpoint("clean_stop_recheck")
+                        stage, since = checkpoint("clean_stop_recheck")
                         if (
                             read_clean_monitor_stop(
                                 root,
@@ -6456,18 +7181,31 @@ def main(argv: list[str] | None = None) -> int:
                         if (
                             result.get("status")
                             == ("research_only" if research_only else "monitor_only")
-                            and result.get("paid_dispatch_ready") is research_only
+                            and result.get("paid_dispatch_ready")
+                            is (research_only and not subscription)
+                            and result.get("subscription_dispatch_ready", False) is subscription
                         ):
                             assert clean_replacement is not None
                             result["clean_monitor_stop"] = clean_stop[0]
                             result["clean_monitor_stop_hold"] = clean_replacement.digest
+                            if clean_replacement.clean_synthesis is not None:
+                                result["clean_synthesis_parent"] = (
+                                    clean_replacement.clean_synthesis.source["next_parent"]
+                                )
                             if checked_config_hash is not None:
                                 result["checked_config_hash"] = checked_config_hash
                                 if clean_stop[1].get("profile_transition") is not None:
                                     result["profile_transition"] = True
+                                    transition = clean_stop[1]["profile_transition"]
+                                    if getattr(transition, "sdk_astra", False) is True:
+                                        result["sdk_astra_transition"] = True
+                                        renewal = getattr(transition, "renewal_from", None)
+                                        if renewal is not None:
+                                            result["renewal_from"] = renewal
                             if clean_replacement.sealed_history is not None:
                                 result["clean_monitor_seal"] = clean_replacement.sealed_history
                         elif result.get("status") == "ready":
+                            stage, since = checkpoint("research_processes")
                             require_recovery_process_quiescence()
             except Exception as error:
                 if (
@@ -6478,19 +7216,24 @@ def main(argv: list[str] | None = None) -> int:
                 result = {
                     "status": "blocked",
                     "blocking_codes": [failure_code],
+                    "failed_stage": stage,
+                    "stage_elapsed_ms": int((monotonic_clock() - since) * 1000),
+                    "safe_code": _database_rejection(error, failure_code),
                     "checked_at": _utc_now().isoformat(),
                     "execution_locked": True,
-                    "external_requests": 0,
+                    "external_requests": int(subscription_probe),
                 }
-                if research_only:
-                    result["failed_stage"] = stage
-                    result["stage_elapsed_ms"] = int((monotonic_clock() - started) * 1000)
-                    if stage == "research_processes" and isinstance(
-                        error, ResearchProcessDiagnosticError
+                if research_only and result["safe_code"] == failure_code:
+                    result.pop("safe_code")
+                if isinstance(error, ResearchProcessDiagnosticError):
+                    details = error.safe_diagnostics()
+                    result.update(details)
+                    if (
+                        research_only
+                        and stage == "research_processes"
+                        and "diagnostic_code" in details
                     ):
-                        process_code = error.safe_diagnostics().get("diagnostic_code")
-                        if process_code is not None:
-                            result["safe_code"] = process_code
+                        result["safe_code"] = details["diagnostic_code"]
             print(json.dumps(result, sort_keys=True))
             return 0 if result["status"] in {"ready", "monitor_only", "research_only"} else 1
         if args.service_startup_preflight:
@@ -6547,7 +7290,14 @@ def main(argv: list[str] | None = None) -> int:
                         "status": "blocked",
                         "blocking_codes": [
                             *(existing_codes if isinstance(existing_codes, list) else []),
-                            "HOST_READ_PROBE_PAUSED",
+                            heartbeat["dispatch_reason"]
+                            if heartbeat.get("dispatch_reason")
+                            in (
+                                "ASTRA_NO_RELOAD_UNCONFIRMED",
+                                "ASTRA_SUBSCRIPTION_UNCONFIRMED",
+                                "RESEARCH_PROCESS_UNAVAILABLE",
+                            )
+                            else "HOST_READ_PROBE_PAUSED",
                         ],
                     }
                 print(

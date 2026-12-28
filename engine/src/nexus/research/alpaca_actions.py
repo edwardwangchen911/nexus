@@ -2,10 +2,11 @@
 
 import json
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -16,6 +17,26 @@ SOURCE = "alpaca_action_observation"
 SCHEMA = "alpaca_action_observation_v1"
 MAX_RAW_BYTES = 32 * 1024 * 1024
 MAX_EVENTS = 10000
+
+
+def action_window(as_of: datetime) -> tuple[date, date]:
+    # The provider filters process dates, which can follow the ex-date by weeks.
+    day = require_utc(as_of).astimezone(ZoneInfo("America/New_York")).date()
+    return day - timedelta(days=40), day + timedelta(days=31)
+
+
+def action_status(doc: "AlpacaActionObservationDocument | None", as_of: datetime) -> str:
+    if doc is None:
+        return "not_observed"
+    start, end = action_window(as_of)
+    if (
+        doc.available_at > as_of
+        or action_window(doc.available_at) != (start, end)
+        or doc.query_start > start
+        or doc.query_end < end
+    ):
+        return "stale_or_short_window"
+    return "queried"
 
 
 class _Frozen(BaseModel):

@@ -10,14 +10,15 @@ export type NexusBffOptions = {
   requireIdempotencyKey?: boolean;
   requireVersion?: boolean;
   responseKind?: "json" | "audit-export";
-  diagnosePortfolioRead?: true;
+  diagnoseRead?: "nexus_portfolio_read_failed" | "nexus_workbench_read_failed";
+  noStore?: true;
 };
 type NexusBffHandler = (request: Request, actor: NexusActor) => Promise<Response>;
 type MarkedRoute = ((request: Request) => Promise<Response>) & { [BFF_ROUTE]?: true };
 
 export function withNexusBff(handler: NexusBffHandler, options: NexusBffOptions = {}): MarkedRoute {
   const wrapped: MarkedRoute = async (request) => {
-    const started = options.diagnosePortfolioRead && request.method === "GET" ? performance.now() : null;
+    const started = options.diagnoseRead && request.method === "GET" ? performance.now() : null;
     let phase: "prepare" | "bff_response" | null = "prepare";
     let result: Response;
     try {
@@ -30,17 +31,20 @@ export function withNexusBff(handler: NexusBffHandler, options: NexusBffOptions 
         ? await sanitizeAuditExportResponse(response, safeRequest.url, undefined, safeRequest.method)
         : await sanitizeEngineResponse(response, safeRequest.url, undefined, safeRequest.method);
     } catch (error) {
-      if (error instanceof NexusApiAuthError) return safeBffErrorResponse(new NexusBffError(error.status, error.status === 401 ? "UNAUTHENTICATED" : "FORBIDDEN", error.message));
-      result = safeBffErrorResponse(error);
+      if (error instanceof NexusApiAuthError) {
+        phase = null;
+        result = safeBffErrorResponse(new NexusBffError(error.status, error.status === 401 ? "UNAUTHENTICATED" : "FORBIDDEN", error.message));
+      } else result = safeBffErrorResponse(error);
     }
     if (started !== null && phase !== null && result.status >= 500) {
       console.warn(JSON.stringify({
-        event: "nexus_portfolio_read_failed",
+        event: options.diagnoseRead,
         phase,
         elapsed_ms: Math.round(performance.now() - started),
         upstream_status: null,
       }));
     }
+    if (options.noStore) result.headers.set("Cache-Control", "no-store");
     return result;
   };
   Object.defineProperty(wrapped, BFF_ROUTE, { value: true });

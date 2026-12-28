@@ -45,7 +45,7 @@ def _validate_request(
     if (
         as_of.tzinfo is None
         or as_of.utcoffset() != UTC.utcoffset(as_of)
-        or not 2 <= len(instrument_ids) <= 5
+        or len(instrument_ids) < 2
         or len(set(instrument_ids)) != len(instrument_ids)
         or effective_from < as_of.date()
     ):
@@ -165,7 +165,7 @@ async def publish_reviewed_research_universe(
     effective_from: date,
     as_of: datetime,
 ) -> UniverseSnapshot:
-    """Admit 2–5 stocks with point-in-time research and reviewed sector evidence."""
+    """Admit reviewed stocks with point-in-time research and reviewed sector evidence."""
     ordered = _validate_request(
         instrument_ids=instrument_ids, effective_from=effective_from, as_of=as_of
     )
@@ -186,9 +186,7 @@ async def publish_reviewed_research_universe(
         "effective_from": effective_from.isoformat(),
         "members": evidence,
     }
-    digest = sha256(
-        json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    digest = sha256(json.dumps(content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     version = f"reviewed_v1_{digest[:16]}"
     existing = await session.scalar(
         select(UniverseSnapshot).where(

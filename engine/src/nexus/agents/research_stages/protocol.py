@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -20,7 +21,7 @@ from sqlalchemy.sql.elements import TextClause
 
 from nexus.agents.execution import _persist_terminal, _settle_or_hold_usage
 from nexus.agents.persistence import require_reserved_daily_budget
-from nexus.agents.research_dispatch import dispatch_failure_boundary
+from nexus.agents.research_dispatch import current_dispatch, dispatch_failure_boundary
 from nexus.agents.research_stages.formal_defer import FormalGrantLockBusy, FormalStageGrantBusy
 from nexus.agents.responses_budget import UsageSnapshot
 from nexus.agents.synthesis import observed_usage_cost
@@ -179,10 +180,13 @@ class StagedProtocol:
         factory: async_sessionmaker[AsyncSession],
         *,
         native_settings: Any = None,
+        sdk_astra: bool = False,
         clock: Callable[[], datetime] | None = None,
         on_failure: Callable[[BaseException], None] | None = None,
     ) -> None:
         self.native_settings = native_settings
+        self._turn_settings = native_settings
+        self.sdk_astra = sdk_astra
         self.factory = factory
         self.on_failure = on_failure
         # Primitive matrix drivers supply explicit logical instants. The real
@@ -213,6 +217,11 @@ class StagedProtocol:
             raise ProtocolRejected("COMPARISON_SINGLE_CHAIN_REQUIRED")
         async with self.factory.begin() as session:
             await ensure_schema(session)
+            # SDK claims have no native API settings. Use the installing
+            # session's account solely to queue with its same-host monitor.
+            turn_settings = (
+                session.info.get("engine_settings") if self.sdk_astra else self.native_settings
+            )
             if comparison:
                 if (
                     await session.scalar(
@@ -265,18 +274,27 @@ class StagedProtocol:
                 )
         # Only this first in-process native-claim owner may authorize. A newly
         # constructed reader does not acquire send rights by loading old rows.
+        self._turn_settings = turn_settings
         self.claims = {claim.job_id: claim for claim in claims}
         self.comparison_stop_binding = (
             (scope_id, UUID(str(claims[0].payload["run_id"]))) if comparison else None
         )
 
-    async def _member(self, session: AsyncSession, claim: ClaimedJob) -> Mapping[str, Any]:
+    async def _member(
+        self, session: AsyncSession, claim: ClaimedJob, *, pre_send: bool = False
+    ) -> Mapping[str, Any]:
+        # Only the read-only pre-send check may coexist with a peer's
+        # header fence. Every writer still takes UPDATE first, including stops.
+        lock = " FOR SHARE OF s" if pre_send else " FOR UPDATE OF s"
         row = (
             (
                 await session.execute(
-                    text("""SELECT m.*,s.stopped
+                    text(
+                        """SELECT m.*,s.stopped
             FROM research_stage_member m JOIN research_stage_scope s ON s.id=m.scope_id
-            WHERE m.job_id=:job FOR UPDATE OF s"""),
+            WHERE m.job_id=:job"""
+                        + lock
+                    ),
                     {"job": claim.job_id},
                 )
             )
@@ -295,12 +313,17 @@ class StagedProtocol:
         not_after: datetime | None = None,
         platform_wire: Any = None,
     ) -> Ticket:
+        from nexus.agents.platform_wire import PlatformStageWire
         from nexus.paper.account_transaction_turn import account_transaction_turn
 
+        if isinstance(platform_wire, PlatformStageWire):
+            async with dispatch_failure_boundary():
+                # Parse before queueing. Rebind the exact bytes under the account lock.
+                _ = platform_wire.authorization_fields
         # The monitor may own the account lock for its complete scan. Queue
         # before opening a transaction or holding scope/claim locks; the normal
         # authorization rechecks origin, deadlines and every DB gate afterward.
-        async with account_transaction_turn(self.native_settings):
+        async with account_transaction_turn(self._turn_settings):
             return await self._authorize(
                 claim,
                 stage=stage,
@@ -325,8 +348,22 @@ class StagedProtocol:
         require_research_open()
         if self.local_stopped or self.claims.get(claim.job_id) != claim:
             raise ProtocolRejected("ORIGIN_STOPPED_OR_UNAVAILABLE")
-        async with self.factory() as session, dispatch_failure_boundary(session):
+        async with (
+            self.factory() as session,
+            dispatch_failure_boundary(session),
+            AsyncExitStack() as reads,
+        ):
             await session.begin()
+            if self.native_settings is not None and current_dispatch() is not None:
+                from nexus.market.current_identity import identity_parse_scope
+                from nexus.paper.manual_request import account_history_evidence_scope
+
+                # Share only immutable route and history inputs for this ticket.
+                # Live claims and budget are still checked under their own locks.
+                reads.enter_context(
+                    identity_parse_scope(reuse_active=True, reuse_cover_parses=True)
+                )
+                reads.enter_context(account_history_evidence_scope(session, registration_limit=512))
             from nexus.monitoring.original_occupancy import BLOCKED as OCCUPANCY_BLOCKED
             from nexus.monitoring.original_occupancy import require_for_send
 
@@ -334,7 +371,7 @@ class StagedProtocol:
                 await require_for_send(
                     session,
                     UUID(str(claim.payload["run_id"])),
-                    fenced_transport=self.native_settings is not None,
+                    fenced_transport=self.native_settings is not None or self.sdk_astra,
                 )
             except ValueError as error:
                 if str(error) == OCCUPANCY_BLOCKED:
@@ -376,7 +413,13 @@ class StagedProtocol:
                     except ValueError as error:
                         # No authorization was inserted. A policy refusal has a known outcome.
                         raise ProtocolRejected("SINGLE_SOL_GRANT_BLOCKED") from error
-            if route is not None and route.get("platform_binding") is not None:
+            if self.sdk_astra and (
+                route is None
+                or route["kind"] not in {"formal", "increment"}
+                or route.get("platform_binding") is not None
+            ):
+                raise ProtocolRejected("SDK_MODEL_BINDING_INVALID")
+            if route is not None and (route.get("platform_binding") is not None or self.sdk_astra):
                 from nexus.paper.independent_unknown_acceptance import (
                     require_single_sol_successor_history,
                 )
@@ -384,7 +427,11 @@ class StagedProtocol:
                 try:
                     await require_single_sol_successor_history(
                         session,
-                        account_id=getattr(self.native_settings, "agent_paper_account_id", None),
+                        account_id=getattr(
+                            self.native_settings or session.info.get("engine_settings"),
+                            "agent_paper_account_id",
+                            None,
+                        ),
                         now=self._now(now),
                     )
                 except ValueError as error:
@@ -401,7 +448,7 @@ class StagedProtocol:
             if (
                 route is not None
                 and route["kind"] == "formal"
-                and route.get("platform_binding") is not None
+                and (route.get("platform_binding") is not None or self.sdk_astra)
             ):
                 from nexus.paper.preparation_unknown_ack import require_formal_grant_history
 
@@ -471,16 +518,11 @@ class StagedProtocol:
                 from nexus.agents.comparison_concurrency import require_comparison_exclusive
 
                 await require_comparison_exclusive(session, route["scope_id"])
-            prior = await session.scalar(
-                text(
-                    "SELECT response_hash FROM research_stage_observation WHERE run_id=:run AND "
-                    "stage=:prior"
-                ),
-                {"run": run.id, "prior": stage - 1},
-            )
-
+            from nexus.agents.astra_sdk_profile import sdk_astra_model_matches
             from nexus.agents.platform_profile import sol_business_model_matches
 
+            if self.sdk_astra != sdk_astra_model_matches(model):
+                raise ProtocolRejected("SDK_MODEL_BINDING_INVALID")
             native_sol = sol_business_model_matches(model)
 
             def current_authority() -> datetime:
@@ -502,11 +544,19 @@ class StagedProtocol:
             if is_platform_stage_model(model):
                 from nexus.agents.platform_stage_accounting import platform_authorization_binding
 
-                binding = await platform_authorization_binding(
+                binding, prior = await platform_authorization_binding(
                     session, run, stage=stage, wire=wire, compiled=platform_wire
                 )
             elif platform_wire is not None:
                 raise ProtocolRejected("PLATFORM_AUTHORIZATION_BINDING_INVALID")
+            else:
+                prior = await session.scalar(
+                    text(
+                        "SELECT response_hash FROM research_stage_observation WHERE run_id=:run "
+                        "AND stage=:prior"
+                    ),
+                    {"run": run.id, "prior": stage - 1},
+                )
             columns = (
                 "run_id,stage,job_id,attempt_no,worker_id,lease_token,fence_token,"
                 "reserved_id,wire_hash,schema_hash,prior_hash,authorized_at"
@@ -522,8 +572,23 @@ class StagedProtocol:
 
             try:
                 account_id = await stage_send_account(session, run.id)
+                if (
+                    (native_sol or self.sdk_astra)
+                    and route is not None
+                    and route["kind"] in {"formal", "increment"}
+                ):
+                    from nexus.paper.sdk_crossday import require_dispatch_clear
+
+                    if account_id is None:
+                        raise ProtocolRejected("STAGED_BINDING_MISSING")
+                    try:
+                        await require_dispatch_clear(session, account=account_id)
+                    except ValueError as error:
+                        raise ProtocolRejected("FORMAL_SUCCESSOR_HISTORY_BLOCKED") from error
                 if account_id is not None:
-                    await require_host_send(session, account_id, native_research=native_sol)
+                    await require_host_send(
+                        session, account_id, native_research=native_sol or self.sdk_astra
+                    )
             except HostSendBlocked as error:
                 raise ProtocolRejected(str(error)) from error
             if native_sol:

@@ -10,6 +10,7 @@ import sysconfig
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 from uuid import UUID
 
 import pytest
@@ -95,153 +96,6 @@ def test_reconciliation_check_does_not_rewrite_old_activation_or_start(tmp_path)
     assert state_path.read_bytes() == original_state
     assert receipt_path.read_bytes() == original_activation
     assert not list(receipt_path.parent.glob("recovery-reconciliation-*.json"))
-    assert starts(root) == []
-
-
-def test_research_exit_proof_binds_original_timestamp_and_forbids_paid_start(tmp_path, monkeypatch):
-    import copy
-    import os
-    from uuid import uuid4
-
-    from nexus.ops.managed_exit_reconciliation import _load_service
-
-    root, env, state_path, receipt_path = ended_activated_host(tmp_path)
-    for name in ("HOME", "PATH"):
-        monkeypatch.setenv(name, env[name])
-    original = json.loads(state_path.read_text())
-    old = original["active_attempt"]
-    old.update(
-        runtime_mode="research_only",
-        clean_monitor_stop="a" * 64,
-        clean_monitor_stop_hold="b" * 64,
-        clean_monitor_seal="c" * 64,
-    )
-    original["attempts"][-1] = old
-    state_path.write_text(json.dumps(original))
-    receipt = json.loads(receipt_path.read_text())
-    receipt.update(phase="exited", reason="unclassified")
-    receipt_path.write_text(json.dumps(receipt))
-    original_receipt = receipt_path.read_bytes()
-    service = _load_service(root)
-    manager = service._recovery_module()
-    helper = service._reconciliation_module()
-    env_file = root / "infra/.env.test"
-    capture = helper.capture_exit(service, manager, root, env_file, "nexus-test")
-    with pytest.raises(ValueError, match="BINDING_CHANGED"):
-        helper.monitor_replacement_exited_at(root, capture)
-    exited_at = helper.monitor_replacement_exited_at(root, capture, research_exit=True)
-    readiness = {
-        "status": "monitor_only",
-        "paid_dispatch_ready": False,
-        "blocking_codes": [],
-        "execution_locked": True,
-        "external_requests": 0,
-        "migration_head": CURRENT_MIGRATION_HEAD,
-        "scope_hash": "e" * 64,
-        "monitor_only_origin": "d" * 64,
-    }
-    for check_only in (True, False):
-        proof = helper.publish_exit(
-            service,
-            manager,
-            root,
-            env_file,
-            "nexus-test",
-            capture=capture,
-            readiness=readiness,
-            check_only=check_only,
-            monitor_only_origin="d" * 64,
-            monitor_research_exit_at=exited_at,
-        )
-        assert proof["status"] == ("eligible_at_check" if check_only else "reconciled")
-        if check_only:
-            assert json.loads(state_path.read_text()) == original
-    state = manager.read(root)
-    assert state["active_attempt"] == old
-    assert receipt_path.read_bytes() == original_receipt
-    assert helper.monitor_replacement_origin(root, state, capture["reconciliation_revision"]) == (
-        old,
-        "d" * 64,
-        exited_at,
-    )
-    helper.validate_target_readiness(service, root, state, readiness)
-    with pytest.raises(ValueError, match="BUSINESS_BLOCKED"):
-        helper.validate_target_readiness(
-            service, root, state, readiness | {"status": "ready", "paid_dispatch_ready": True}
-        )
-    pointer = state["exit_reconciliation"]
-    attempt = {
-        "id": str(uuid4()),
-        "generation": str(uuid4()),
-        "boot": state["boot"],
-        "old_instance": state["instance"],
-        "runtime_mode": "monitor_only",
-        "revision": capture["reconciliation_revision"],
-        "exit_reconciliation_sha256": pointer["evidence_sha256"],
-    }
-    pointer.update(consumed_by=attempt["id"], enable_generation=attempt["generation"])
-    assert helper.monitor_replacement_origin(root, state, attempt["revision"], attempt=attempt) == (
-        old,
-        "d" * 64,
-        exited_at,
-    )
-    for changed in ({"runtime_mode": "research_only"}, {"revision": "9" * 40}):
-        with pytest.raises(ValueError, match="BINDING_CHANGED"):
-            helper.monitor_replacement_origin(
-                root, state, attempt["revision"], attempt=attempt | changed
-            )
-    instance = {"pid": 1024, "started": "Mon Oct 12 10:00:00 2026"}
-    stopped = copy.deepcopy(state)
-    stopped["attempts"].append(attempt)
-    helper.archive_consumed(
-        root,
-        stopped,
-        attempt,
-        reason="SUCCESSOR_ACTIVATED",
-        observed_at=exited_at + 1,
-        confirmed_instance=instance,
-    )
-    stopped.update(active_attempt=attempt, instance=instance)
-    frozen_archive = copy.deepcopy(stopped)
-    check = helper.archived_v6_monitor_seal
-    assert check(root, stopped, attempt, state["boot"]) == old["clean_monitor_seal"]
-    assert stopped == frozen_archive
-    for field, value in (
-        ("archive_reason", "SUCCESSOR_STOPPED"),
-        ("confirmed_instance", {"pid": 1025, "started": instance["started"]}),
-        ("evidence_sha256", "0" * 64),
-        ("consumer_attempt", attempt | {"revision": "9" * 40}),
-    ):
-        wrong = copy.deepcopy(stopped)
-        wrong["exit_reconciliation_history"][-1][field] = value
-        with pytest.raises(ValueError):
-            check(root, wrong, attempt, state["boot"])
-    with pytest.raises(ValueError):
-        check(root, stopped, attempt, str(uuid4()))
-    for changed_state in (
-        {"config_hash": "0" * 64},
-        {"schema": "other-schema"},
-        {"exit_reconciliation_history": []},
-    ):
-        with pytest.raises(ValueError):
-            check(root, stopped | changed_state, attempt, state["boot"])
-    wrong_parent = attempt | {"old_instance": instance}
-    wrong = copy.deepcopy(stopped)
-    wrong["active_attempt"] = wrong_parent
-    wrong["attempts"][-1] = wrong_parent
-    wrong["exit_reconciliation_history"][-1]["consumer_attempt"] = wrong_parent
-    with pytest.raises(ValueError):
-        check(root, wrong, wrong_parent, state["boot"])
-    duplicate = copy.deepcopy(stopped)
-    duplicate["exit_reconciliation_history"].append(duplicate["exit_reconciliation_history"][-1])
-    with pytest.raises(ValueError):
-        check(root, duplicate, attempt, state["boot"])
-    os.utime(receipt_path, (exited_at, exited_at - 1))
-    with pytest.raises(ValueError, match="BINDING_CHANGED"):
-        helper.monitor_replacement_origin(root, state, attempt["revision"], attempt=attempt)
-    with pytest.raises(ValueError, match="BINDING_CHANGED"):
-        check(root, stopped, attempt, state["boot"])
-    assert receipt_path.read_bytes() == original_receipt
     assert starts(root) == []
 
 
@@ -371,7 +225,7 @@ def test_reconcile_rejects_unsupported_archived_successor(tmp_path, monkeypatch,
         _service_control_lock=nullcontext,
     )
     monkeypatch.setattr(command, "_load_service", lambda _: service)
-    monkeypatch.setattr(command.agent_paper_loop, "acquire_agent_paper_lock", nullcontext)
+    monkeypatch.setattr(command, "acquire_agent_paper_lock", nullcontext)
 
     def reached_business_gate(*_args, **_kwargs):
         pytest.fail("invalid archive reached ordinary recovery")
@@ -544,11 +398,9 @@ def test_child_activation_rechecks_consumed_original_proof(tmp_path, monkeypatch
 
 
 def test_orphan_proof_requires_revalidation_before_pointer_link(
-    tmp_path, monkeypatch, *, target_schema=None
+    tmp_path, monkeypatch, *, schema=CURRENT_MIGRATION_HEAD
 ):
     import importlib.util
-
-    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 
     root, env, state_path, receipt_path = ended_activated_host(tmp_path)
     for name in ("HOME", "PATH"):
@@ -567,7 +419,7 @@ def test_orphan_proof_requires_revalidation_before_pointer_link(
         "blocking_codes": [],
         "execution_locked": True,
         "external_requests": 0,
-        "migration_head": CURRENT_MIGRATION_HEAD if target_schema is None else target_schema,
+        "migration_head": schema,
         "scope_hash": "a" * 64,
         "checked_at": "2026-10-27T14:00:00Z",
     }
@@ -1235,6 +1087,295 @@ def test_archived_sealed_exit_carries_seal_only_for_proven_stop_instance(tmp_pat
         helper["_verify_monitor_activation_instance"](tmp_path, attempt, instance)
 
 
+@pytest.mark.parametrize(
+    ("source_schema", "reader_schema", "fault"),
+    [
+        ("0154_sec_daily_filing_transport", "0155_sec_manual_unknown_hold", None),
+        ("0154_sec_daily_filing_transport", "0155_sec_manual_unknown_hold", "receipt_changed"),
+        ("0154_sec_daily_filing_transport", "0155_sec_manual_unknown_hold", "wrong_consumer"),
+        ("0154_sec_daily_filing_transport", "0155_sec_manual_unknown_hold", "wrong_schema"),
+        ("0154_sec_daily_filing_transport", "0156_bark_standing_permits", None),
+        ("0155_sec_manual_unknown_hold", "0156_bark_standing_permits", None),
+        ("0154_sec_daily_filing_transport", "0158_astra_budget", None),
+        ("0155_sec_manual_unknown_hold", "0158_astra_budget", None),
+        ("0156_bark_standing_permits", "0158_astra_budget", None),
+        ("0158_astra_budget", "0159_pricing_context", None),
+        ("0158_astra_budget", "0159_pricing_context", "receipt_changed"),
+        ("0158_astra_budget", "0159_pricing_context", "wrong_consumer"),
+        ("0158_astra_budget", "0159_pricing_context", "wrong_schema"),
+        ("0156_bark_standing_permits", "0159_pricing_context", "unverified"),
+        ("0159_pricing_context", "0158_astra_budget", "unverified"),
+        ("0154_sec_daily_filing_transport", "0156_bark_standing_permits", "receipt_changed"),
+        ("0154_sec_daily_filing_transport", "0156_bark_standing_permits", "wrong_consumer"),
+        ("0154_sec_daily_filing_transport", "0156_bark_standing_permits", "wrong_schema"),
+        ("0154_sec_daily_filing_transport", "other-schema", "unverified"),
+        ("0153_routine_shared_sol_owner", "0156_bark_standing_permits", "unverified"),
+        ("0156_bark_standing_permits", "0154_sec_daily_filing_transport", "unverified"),
+    ],
+)
+def test_consumed_monitor_archive_retains_producer_schema(
+    tmp_path, monkeypatch, source_schema, reader_schema, fault
+):
+    """A later failed migration must not invalidate an already consumed old receipt."""
+    source = Path(__file__).resolve().parents[4]
+    helper = runpy.run_path(str(source / "scripts/macos/agent-paper-reconciliation.py"))
+    archive = helper["archived_monitor_seal"]
+    original = {
+        "id": str(UUID(int=1)),
+        "boot": str(UUID(int=3)),
+        "runtime_mode": "research_only",
+        "clean_monitor_seal": "b" * 64,
+    }
+    old_instance = {"pid": 1000, "started": "original-process"}
+    current_instance = {"pid": 1001, "started": "consumer-process"}
+    directory = tmp_path / ".secrets/nexus-agent-paper"
+    directory.mkdir(parents=True, mode=0o700)
+    receipt_path = directory / f"recovery-activation-{original['id']}.json"
+    helper["_publish"](receipt_path, {"phase": "exited", "reason": "unclassified"})
+    _, receipt_hash = helper["_read"](receipt_path)
+    producer = {
+        "active_attempt": original,
+        "instance": old_instance,
+        "root": str(tmp_path),
+        "env_file": str(tmp_path / "env"),
+        "project": "nexus-fosun-live",
+        "boot": original["boot"],
+        "schema": source_schema,
+        "config_hash": "c" * 64,
+        "receipt_sha256": receipt_hash,
+    }
+    proof = {
+        "version": 6,
+        "historical_effects": "not_determined",
+        "business_disposition": "unchanged",
+        "execution_locked": True,
+        "replay_authorized": False,
+        "monitor_only_origin": "d" * 64,
+        "monitor_research_exit_at": 1700000000.0,
+        "capture": {"producer": producer, "exit_code": 1, "reconciliation_revision": "a" * 40},
+        "observed_readiness": {
+            "status": "monitor_only",
+            "paid_dispatch_ready": False,
+            "migration_head": producer["schema"],
+            "blocking_codes": [],
+            "execution_locked": True,
+            "external_requests": 0,
+        },
+    }
+    if fault == "wrong_schema":
+        proof["observed_readiness"]["migration_head"] = "0155_sec_manual_unknown_hold"
+    proof_path = helper["_proof_path"](tmp_path, original["id"])
+    helper["_publish"](proof_path, proof)
+    _, digest = helper["_read"](proof_path)
+    attempt = {
+        "id": str(UUID(int=2)),
+        "generation": str(UUID(int=4)),
+        "boot": original["boot"],
+        "revision": "a" * 40,
+        "runtime_mode": "monitor_only",
+        "old_instance": old_instance,
+        "exit_reconciliation_sha256": digest,
+    }
+    pointer = {
+        "attempt_id": original["id"],
+        "consumed_by": attempt["id"],
+        "evidence_sha256": digest,
+        "archive_reason": "SUCCESSOR_ACTIVATED",
+        "consumer_attempt": attempt,
+        "confirmed_instance": current_instance,
+        "enable_generation": attempt["generation"],
+    }
+    state = {
+        **producer,
+        "schema": reader_schema,
+        "active_attempt": attempt,
+        "instance": current_instance,
+        "attempts": [original, attempt],
+        "exit_reconciliation_history": [pointer],
+    }
+    frozen = json.dumps(state, sort_keys=True)
+    monkeypatch.setitem(
+        archive.__globals__, "monitor_replacement_exited_at", lambda *_a, **_k: 1700000000.0
+    )
+    read = Mock(wraps=helper["_read"])
+    parse = Mock(wraps=helper["_target"])
+    monkeypatch.setitem(archive.__globals__, "_read", read)
+    monkeypatch.setitem(archive.__globals__, "_target", parse)
+    if fault == "receipt_changed":
+        receipt_path.write_text('{"phase":"changed"}')
+    if fault == "wrong_consumer":
+        pointer["confirmed_instance"] = old_instance
+    if fault is None:
+        assert archive(tmp_path, state, attempt, original["boot"]) == original["clean_monitor_seal"]
+        assert read.call_args_list == [call(proof_path), call(receipt_path)]
+        parse.assert_called_once_with(proof)
+        assert (
+            helper["archived_sealed_exit_monitor_seal"](tmp_path, state, attempt, original["boot"])
+            is None
+        )
+        assert json.dumps(state, sort_keys=True) == frozen
+        assert helper["_read"](receipt_path)[1] == receipt_hash
+        proof_path.write_text("{}")
+        with pytest.raises(ValueError, match="BINDING_CHANGED"):
+            archive(tmp_path, state, attempt, original["boot"])
+    else:
+        with pytest.raises(ValueError, match="BINDING_CHANGED|PROOF_INVALID"):
+            archive(tmp_path, state, attempt, original["boot"])
+
+
+def test_research_exit_proof_binds_original_timestamp_and_forbids_paid_start(tmp_path, monkeypatch):
+    import copy
+    import os
+    from uuid import uuid4
+
+    from nexus.ops.managed_exit_reconciliation import _load_service
+
+    root, env, state_path, receipt_path = ended_activated_host(tmp_path)
+    for name in ("HOME", "PATH"):
+        monkeypatch.setenv(name, env[name])
+    original = json.loads(state_path.read_text())
+    old = original["active_attempt"]
+    old.update(
+        runtime_mode="research_only",
+        clean_monitor_stop="a" * 64,
+        clean_monitor_stop_hold="b" * 64,
+        clean_monitor_seal="c" * 64,
+    )
+    original["attempts"][-1] = old
+    state_path.write_text(json.dumps(original))
+    receipt = json.loads(receipt_path.read_text())
+    receipt.update(phase="exited", reason="unclassified")
+    receipt_path.write_text(json.dumps(receipt))
+    original_receipt = receipt_path.read_bytes()
+    service = _load_service(root)
+    manager = service._recovery_module()
+    helper = service._reconciliation_module()
+    env_file = root / "infra/.env.test"
+    capture = helper.capture_exit(service, manager, root, env_file, "nexus-test")
+    with pytest.raises(ValueError, match="BINDING_CHANGED"):
+        helper.monitor_replacement_exited_at(root, capture)
+    exited_at = helper.monitor_replacement_exited_at(root, capture, research_exit=True)
+    readiness = {
+        "status": "monitor_only",
+        "paid_dispatch_ready": False,
+        "blocking_codes": [],
+        "execution_locked": True,
+        "external_requests": 0,
+        "migration_head": CURRENT_MIGRATION_HEAD,
+        "scope_hash": "e" * 64,
+        "monitor_only_origin": "d" * 64,
+    }
+    for check_only in (True, False):
+        proof = helper.publish_exit(
+            service,
+            manager,
+            root,
+            env_file,
+            "nexus-test",
+            capture=capture,
+            readiness=readiness,
+            check_only=check_only,
+            monitor_only_origin="d" * 64,
+            monitor_research_exit_at=exited_at,
+        )
+        assert proof["status"] == ("eligible_at_check" if check_only else "reconciled")
+        if check_only:
+            assert json.loads(state_path.read_text()) == original
+    state = manager.read(root)
+    assert state["active_attempt"] == old
+    assert receipt_path.read_bytes() == original_receipt
+    assert helper.monitor_replacement_origin(root, state, capture["reconciliation_revision"]) == (
+        {**old, "verified_exit_hash": capture["producer"]["receipt_sha256"]},
+        "d" * 64,
+        exited_at,
+    )
+    helper.validate_target_readiness(service, root, state, readiness)
+    with pytest.raises(ValueError, match="BUSINESS_BLOCKED"):
+        helper.validate_target_readiness(
+            service, root, state, readiness | {"status": "ready", "paid_dispatch_ready": True}
+        )
+    pointer = state["exit_reconciliation"]
+    attempt = {
+        "id": str(uuid4()),
+        "generation": str(uuid4()),
+        "boot": state["boot"],
+        "old_instance": state["instance"],
+        "runtime_mode": "monitor_only",
+        "revision": capture["reconciliation_revision"],
+        "exit_reconciliation_sha256": pointer["evidence_sha256"],
+    }
+    pointer.update(consumed_by=attempt["id"], enable_generation=attempt["generation"])
+    assert helper.monitor_replacement_origin(root, state, attempt["revision"], attempt=attempt) == (
+        {**old, "verified_exit_hash": capture["producer"]["receipt_sha256"]},
+        "d" * 64,
+        exited_at,
+    )
+    for changed in ({"runtime_mode": "research_only"}, {"revision": "9" * 40}):
+        with pytest.raises(ValueError, match="BINDING_CHANGED"):
+            helper.monitor_replacement_origin(
+                root, state, attempt["revision"], attempt=attempt | changed
+            )
+    instance = {"pid": 1024, "started": "Mon Oct 12 10:00:00 2026"}
+    stopped = copy.deepcopy(state)
+    stopped["attempts"].append(attempt)
+    helper.archive_consumed(
+        root,
+        stopped,
+        attempt,
+        reason="SUCCESSOR_ACTIVATED",
+        observed_at=exited_at + 1,
+        confirmed_instance=instance,
+    )
+    stopped.update(active_attempt=attempt, instance=instance)
+    frozen_archive = copy.deepcopy(stopped)
+    check = helper.archived_monitor_seal
+    assert check(root, stopped, attempt, state["boot"]) == old["clean_monitor_seal"]
+    assert stopped == frozen_archive
+    for field, value in (
+        ("archive_reason", "SUCCESSOR_STOPPED"),
+        ("confirmed_instance", {"pid": 1025, "started": instance["started"]}),
+        ("evidence_sha256", "0" * 64),
+        ("consumer_attempt", attempt | {"revision": "9" * 40}),
+    ):
+        wrong = copy.deepcopy(stopped)
+        wrong["exit_reconciliation_history"][-1][field] = value
+        with pytest.raises(ValueError):
+            check(root, wrong, attempt, state["boot"])
+    with pytest.raises(ValueError):
+        check(root, stopped, attempt, str(uuid4()))
+    # A deployed schema may be newer. Tampering with the producer's
+    # original schema must still be rejected by the archive reader.
+    proof = helper._bound_proof(root, state)
+    changed = copy.deepcopy(proof)
+    changed["capture"]["producer"]["schema"] = "other-schema"
+    with pytest.raises(ValueError, match="PROOF_INVALID"):
+        helper._target(changed)
+    for changed_state in (
+        {"config_hash": "0" * 64},
+        {"exit_reconciliation_history": []},
+    ):
+        with pytest.raises(ValueError):
+            check(root, stopped | changed_state, attempt, state["boot"])
+    wrong_parent = attempt | {"old_instance": instance}
+    wrong = copy.deepcopy(stopped)
+    wrong["active_attempt"] = wrong_parent
+    wrong["attempts"][-1] = wrong_parent
+    wrong["exit_reconciliation_history"][-1]["consumer_attempt"] = wrong_parent
+    with pytest.raises(ValueError):
+        check(root, wrong, wrong_parent, state["boot"])
+    duplicate = copy.deepcopy(stopped)
+    duplicate["exit_reconciliation_history"].append(duplicate["exit_reconciliation_history"][-1])
+    with pytest.raises(ValueError):
+        check(root, duplicate, attempt, state["boot"])
+    os.utime(receipt_path, (exited_at, exited_at - 1))
+    with pytest.raises(ValueError, match="BINDING_CHANGED"):
+        helper.monitor_replacement_origin(root, state, attempt["revision"], attempt=attempt)
+    with pytest.raises(ValueError, match="BINDING_CHANGED"):
+        check(root, stopped, attempt, state["boot"])
+    assert receipt_path.read_bytes() == original_receipt
+    assert starts(root) == []
+
+
 def _build_sealed_exit_history(tmp_path):
     script = Path(__file__).resolve().parents[4] / "scripts/macos/agent-paper-reconciliation.py"
     helper = runpy.run_path(str(script))
@@ -1318,6 +1459,15 @@ def _build_sealed_exit_history(tmp_path):
             "replay_authorized": False,
         }
         assert helper["_target"](proof) is None
+        if index > 1:
+            assert helper["_sealed_repeat"](proof) and not helper["_pending_monitor"](proof)
+            for conflict in (
+                {"kind": "pending_monitor_exit"},
+                {"monitor_research_exit_at": at},
+                {"monitor_sealed_exit": {"exit_at": at, "seal": seal}},
+            ):
+                with pytest.raises(ValueError, match="PROOF_INVALID"):
+                    helper["_target"]({**proof, **conflict})
         path = helper["_proof_path"](tmp_path, source["id"])
         helper["_publish"](path, proof)
         original = source
@@ -1430,123 +1580,3 @@ def test_sealed_exit_successor_checks_each_ancestor_and_preserves_clean_stop(tmp
     )
     with pytest.raises(ValueError, match="BINDING_CHANGED"):
         successor(tmp_path, state, current, 400.0)
-
-
-@pytest.mark.parametrize(
-    ("source_schema", "reader_schema", "fault"),
-    [
-        ("0154_sec_daily_filing_transport", "0155_sec_manual_unknown_hold", None),
-        ("0154_sec_daily_filing_transport", "0156_bark_standing_permits", None),
-        ("0155_sec_manual_unknown_hold", "0156_bark_standing_permits", None),
-        ("0154_sec_daily_filing_transport", "0158_astra_budget", None),
-        ("0155_sec_manual_unknown_hold", "0158_astra_budget", None),
-        ("0156_bark_standing_permits", "0158_astra_budget", None),
-        ("0158_astra_budget", "0159_pricing_context", None),
-        ("0158_astra_budget", "0159_pricing_context", "receipt_changed"),
-        ("0158_astra_budget", "0159_pricing_context", "wrong_consumer"),
-        ("0158_astra_budget", "0159_pricing_context", "wrong_schema"),
-        ("0156_bark_standing_permits", "0159_pricing_context", "unverified"),
-        ("0159_pricing_context", "0158_astra_budget", "unverified"),
-        ("0154_sec_daily_filing_transport", "0156_bark_standing_permits", "receipt_changed"),
-        ("0154_sec_daily_filing_transport", "0156_bark_standing_permits", "wrong_consumer"),
-        ("0154_sec_daily_filing_transport", "0156_bark_standing_permits", "wrong_schema"),
-        ("0154_sec_daily_filing_transport", "other-schema", "unverified"),
-        ("0153_routine_shared_sol_owner", "0156_bark_standing_permits", "unverified"),
-        ("0156_bark_standing_permits", "0154_sec_daily_filing_transport", "unverified"),
-    ],
-)
-def test_consumed_monitor_archive_retains_producer_schema(
-    tmp_path, monkeypatch, source_schema, reader_schema, fault
-):
-    """A later failed migration must not invalidate an already consumed old receipt."""
-    source = Path(__file__).resolve().parents[4]
-    helper = runpy.run_path(str(source / "scripts/macos/agent-paper-reconciliation.py"))
-    archive = helper["archived_v6_monitor_seal"]
-    original = {
-        "id": str(UUID(int=1)),
-        "boot": str(UUID(int=3)),
-        "runtime_mode": "research_only",
-        "clean_monitor_seal": "b" * 64,
-    }
-    old_instance = {"pid": 1000, "started": "original-process"}
-    current_instance = {"pid": 1001, "started": "consumer-process"}
-    directory = tmp_path / ".secrets/nexus-agent-paper"
-    directory.mkdir(parents=True, mode=0o700)
-    receipt_path = directory / f"recovery-activation-{original['id']}.json"
-    helper["_publish"](receipt_path, {"phase": "exited", "reason": "unclassified"})
-    _, receipt_hash = helper["_read"](receipt_path)
-    producer = {
-        "active_attempt": original,
-        "instance": old_instance,
-        "root": str(tmp_path),
-        "env_file": str(tmp_path / "env"),
-        "project": "nexus-fosun-live",
-        "boot": original["boot"],
-        "schema": source_schema,
-        "config_hash": "c" * 64,
-        "receipt_sha256": receipt_hash,
-    }
-    proof = {
-        "version": 6,
-        "historical_effects": "not_determined",
-        "business_disposition": "unchanged",
-        "execution_locked": True,
-        "replay_authorized": False,
-        "monitor_only_origin": "d" * 64,
-        "monitor_research_exit_at": 1700000000.0,
-        "capture": {"producer": producer, "exit_code": 1, "reconciliation_revision": "a" * 40},
-        "observed_readiness": {
-            "status": "monitor_only",
-            "paid_dispatch_ready": False,
-            "migration_head": producer["schema"],
-            "blocking_codes": [],
-            "execution_locked": True,
-            "external_requests": 0,
-        },
-    }
-    if fault == "wrong_schema":
-        proof["observed_readiness"]["migration_head"] = "0155_sec_manual_unknown_hold"
-    proof_path = helper["_proof_path"](tmp_path, original["id"])
-    helper["_publish"](proof_path, proof)
-    _, digest = helper["_read"](proof_path)
-    attempt = {
-        "id": str(UUID(int=2)),
-        "generation": str(UUID(int=4)),
-        "boot": original["boot"],
-        "revision": "a" * 40,
-        "runtime_mode": "monitor_only",
-        "old_instance": old_instance,
-        "exit_reconciliation_sha256": digest,
-    }
-    pointer = {
-        "attempt_id": original["id"],
-        "consumed_by": attempt["id"],
-        "evidence_sha256": digest,
-        "archive_reason": "SUCCESSOR_ACTIVATED",
-        "consumer_attempt": attempt,
-        "confirmed_instance": current_instance,
-        "enable_generation": attempt["generation"],
-    }
-    state = {
-        **producer,
-        "schema": reader_schema,
-        "active_attempt": attempt,
-        "instance": current_instance,
-        "attempts": [original, attempt],
-        "exit_reconciliation_history": [pointer],
-    }
-    frozen = json.dumps(state, sort_keys=True)
-    monkeypatch.setitem(
-        archive.__globals__, "monitor_replacement_exited_at", lambda *_a, **_k: 1700000000.0
-    )
-    if fault == "receipt_changed":
-        receipt_path.write_text('{"phase":"changed"}')
-    if fault == "wrong_consumer":
-        pointer["confirmed_instance"] = old_instance
-    if fault is None:
-        assert archive(tmp_path, state, attempt, original["boot"]) == original["clean_monitor_seal"]
-        assert json.dumps(state, sort_keys=True) == frozen
-        assert helper["_read"](receipt_path)[1] == receipt_hash
-    else:
-        with pytest.raises(ValueError, match="BINDING_CHANGED|PROOF_INVALID"):
-            archive(tmp_path, state, attempt, original["boot"])

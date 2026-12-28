@@ -228,14 +228,12 @@ def test_frozen_proof_policy_decoding_is_exact(version, source, target, policy, 
     spec.loader.exec_module(helper)
     evidence = {
         "version": version,
-        "kind": "pending_consumer_exit",
-        "parent_health_observed": False,
         "historical_effects": "not_determined",
         "business_disposition": "unchanged",
         "execution_locked": True,
         "replay_authorized": False,
         "capture": {
-            "producer": {"schema": source, "pending_attempt": {}},
+            "producer": {"schema": source},
             "reconciliation_revision": "a" * 40,
         },
         "recovery_target": {"schema": target, "revision": "a" * 40, "policy": policy},
@@ -247,8 +245,17 @@ def test_frozen_proof_policy_decoding_is_exact(version, source, target, policy, 
             "external_requests": 0,
         },
     }
+    # Only v3 describes a pending consumer. The v2 proof is the ordinary
+    # producer's exit, which must reject a pending identity even on a valid edge.
+    if version == 3:
+        evidence.update(kind="pending_consumer_exit", parent_health_observed=False)
+        evidence["capture"]["producer"]["pending_attempt"] = {}
     if valid:
         assert helper._target(evidence) == evidence["recovery_target"]
+        if version == 2:
+            evidence["capture"]["producer"]["pending_attempt"] = {}
+            with pytest.raises(ValueError, match="AGENT_PAPER_EXIT_RECONCILIATION_PROOF_INVALID"):
+                helper._target(evidence)
     else:
         with pytest.raises(ValueError, match="AGENT_PAPER_EXIT_RECONCILIATION_PROOF_INVALID"):
             helper._target(evidence)

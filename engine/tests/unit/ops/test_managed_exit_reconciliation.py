@@ -84,12 +84,7 @@ def boundaries(monkeypatch, tmp_path):
             "private": "must-not-leak",
         }
 
-    helper = SimpleNamespace(
-        capture_exit=capture,
-        publish_exit=publish,
-        synthesis_successor=service._reconciliation_module().synthesis_successor,
-        SAFE_CODES=frozenset(),
-    )
+    helper = SimpleNamespace(capture_exit=capture, publish_exit=publish, SAFE_CODES=frozenset())
     monkeypatch.setattr(service, "_recovery_module", lambda: object())
     monkeypatch.setattr(service, "_reconciliation_module", lambda: helper, raising=False)
     monkeypatch.setattr(adapter, "_load_service", lambda _: service)
@@ -116,6 +111,65 @@ def test_reconciliation_keeps_both_locks_through_capture_canonical_check_and_pub
     assert "private" not in result
 
 
+@pytest.mark.parametrize("check_only", [True, False])
+def test_capture_quiescence_uses_old_exit_without_publishing_recovery(
+    boundaries, monkeypatch, tmp_path, check_only
+):
+    from nexus.ops import quiesced_sec_capture
+
+    adapter, service, helper, config, _, events = boundaries
+    config = config.model_copy(update={"agent_runtime_mode": AgentRuntimeMode.RESPONSES})
+    attempt = {"id": str(UUID(int=7)), "runtime_mode": "research_only", "revision": "a" * 40}
+    original = UUID(int=8)
+    old_receipt = {
+        "producer": {
+            "active_attempt": attempt,
+            "schema": CURRENT_MIGRATION_HEAD,
+            "receipt_sha256": "b" * 64,
+        },
+        "reconciliation_revision": "a" * 40,
+    }
+    env = tmp_path / "env"
+    env.write_text("NEXUS_BARK_ENABLED=false\n")
+    manager = SimpleNamespace(read=lambda _: {"attempt": None, "active_attempt": attempt})
+    monkeypatch.setattr(service, "_recovery_module", lambda: manager)
+    monkeypatch.setattr(helper, "capture_exit", lambda *_: old_receipt)
+    monkeypatch.setattr(
+        helper, "monitor_replacement_exited_at", lambda *_, **__: 500.0, raising=False
+    )
+    monkeypatch.setattr(recovery, "require_research_bark_disabled", lambda _: None)
+    monkeypatch.setattr(recovery, "require_monitor_replacement_process_quiescence", lambda: None)
+    monkeypatch.setattr(quiesced_sec_capture, "require_capture_processes_quiescent", lambda: None)
+
+    async def close(_settings, _root, operation, *, revalidate, **kwargs):
+        assert operation == original
+        assert kwargs["attempt"] == attempt and kwargs["exit_hash"] == "b" * 64
+        assert kwargs["check_only"] is check_only
+        revalidate()
+        with pytest.raises(RuntimeError, match="AGENT_PAPER_SERVICE_CONTROL_BUSY"):
+            with service._service_control_lock():
+                pytest.fail("capture was outside the maintenance lock")
+        with pytest.raises(RuntimeError, match="AGENT_PAPER_LOOP_ALREADY_RUNNING"):
+            with loop.acquire_agent_paper_lock():
+                pytest.fail("capture was outside the lifetime lock")
+        return {"status": "capture_quiescence_eligible" if check_only else "capture_quiesced"}
+
+    monkeypatch.setattr(quiesced_sec_capture, "quiesce_capture", close)
+    result = adapter.reconcile_managed_exit(
+        config,
+        repo_root=tmp_path,
+        env_file=env,
+        project="nexus-fosun-live",
+        check_only=check_only,
+        monitor_research_exit_attempt_id=UUID(attempt["id"]),
+        quiesce_sec_capture_id=original,
+    )
+    assert result["status"] == ("capture_quiescence_eligible" if check_only else "capture_quiesced")
+    assert result["current_eligible"] is False
+    assert result["external_requests"] == 0
+    assert events == []
+
+
 @pytest.mark.parametrize("fault", [None, "ready", "changed_origin", "unquiet"])
 def test_monitor_replacement_requires_the_same_origin_and_denied_readiness(
     boundaries, monkeypatch, tmp_path, fault
@@ -129,12 +183,16 @@ def test_monitor_replacement_requires_the_same_origin_and_denied_readiness(
         "producer": {"active_attempt": attempt, "schema": CURRENT_MIGRATION_HEAD},
         "reconciliation_revision": "a" * 40,
     }
-    manager = SimpleNamespace(
-        read=lambda _: {"attempt": None, "active_attempt": attempt, "boot": str(UUID(int=8))}
-    )
+    manager = SimpleNamespace(read=lambda _: {"attempt": None, "active_attempt": attempt})
     monkeypatch.setattr(service, "_recovery_module", lambda: manager)
     monkeypatch.setattr(helper, "capture_exit", lambda *_: capture)
     monkeypatch.setattr(helper, "monitor_replacement_exited_at", lambda *_: 500, raising=False)
+
+    def no_successor(root, state, old, exited_at):
+        assert root == tmp_path and state["active_attempt"] == old == attempt and exited_at == 500
+        return None, None
+
+    monkeypatch.setattr(helper, "synthesis_successor", no_successor, raising=False)
 
     async def origin(
         _settings,
@@ -143,12 +201,13 @@ def test_monitor_replacement_requires_the_same_origin_and_denied_readiness(
         expected=None,
         exited_at=None,
         research_exit=False,
+        source_exit_hash=None,
         source_schema=None,
         sealed_monitor_exit=False,
     ):
+        assert not research_exit and not sealed_monitor_exit
+        assert source_exit_hash is None and source_schema is None
         assert prior == attempt and exited_at == datetime.fromtimestamp(500, tz=UTC)
-        assert research_exit is False and source_schema is None
-        assert sealed_monitor_exit is False
         events.append("old_origin")
         if fault == "changed_origin" and expected is not None:
             raise ValueError("private-origin-detail")
@@ -260,7 +319,7 @@ def test_actual_canonical_entry_is_read_only_and_commits_before_publish(
     # readers use isolated doubles. The adapter cannot substitute a weaker check.
     monkeypatch.setattr(recovery, "inspect_recovery_readiness", _CANONICAL)
     at = datetime(2026, 10, 27, 14, tzinfo=UTC)
-    values = iter([at, CURRENT_MIGRATION_HEAD, None, None])
+    values = iter([at, CURRENT_MIGRATION_HEAD, None, False, None])
     statements = []
 
     class Session:
@@ -281,16 +340,11 @@ def test_actual_canonical_entry_is_read_only_and_commits_before_publish(
                 return SimpleNamespace(mappings=lambda: SimpleNamespace(one_or_none=lambda: None))
 
         async def scalar(self, statement, parameters=None):
-            sql = str(statement)
-            if "FROM public.audit_events fact" in sql and "restricted_probe_total" in sql:
-                assert parameters["account"] == str(config.agent_paper_account_id)
-                events.append("canonical_sec_closeout")
-                return False  # All observations under the hold have persisted checks.
-            if "formal_intraday_intents" in sql:
+            if "formal_intraday_intents" in str(statement):
                 assert parameters["account"] == config.agent_paper_account_id
                 assert parameters["model"] == config.agent_paper_formal_model_config_id
                 return None  # No live frozen intent.
-            if "to_regclass('research_stage_terminal')" in sql:
+            if "to_regclass('research_stage_terminal')" in str(statement):
                 events.append("canonical_accounting")
                 return "research_stage_terminal"
             return next(values)
@@ -351,7 +405,6 @@ def test_actual_canonical_entry_is_read_only_and_commits_before_publish(
         config, repo_root=tmp_path, env_file=tmp_path / "env", project="nexus", check_only=True
     )
     assert "SET TRANSACTION READ ONLY" in statements
-    assert events.index("canonical_sec_closeout") < events.index("canonical_budget_scope")
     assert events.index("canonical_budget_scope") < events.index("canonical_account_admission")
     assert events.index("canonical_account_admission") < events.index("canonical_accounting")
     assert result["status"] == ("blocked" if commit_fails else "eligible_at_check")
@@ -597,109 +650,6 @@ def test_clean_stop_accepts_only_the_exact_durable_bark_disable():
 
 
 @pytest.mark.parametrize(
-    "previous,addition,ok",
-    [
-        (b"A=old", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n", True),
-        (b"A=old\n", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=65535\n", True),
-        (b"A=old\n", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=65536\n", False),
-        (b"A=old\n", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=08080\n", False),
-        (b"A=old\n", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\nB=new\n", False),
-        (
-            b"export NEXUS_NASDAQ_PUBLIC_PROXY_PORT = \n",
-            b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n",
-            False,
-        ),
-        (
-            b"'NEXUS_NASDAQ_PUBLIC_PROXY_PORT'=9090\n",
-            b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n",
-            False,
-        ),
-    ],
-)
-def test_first_nasdaq_port_append_preserves_the_original_config(previous, addition, ok):
-    import hashlib
-
-    from nexus.ops.managed_exit_reconciliation import _is_first_nasdaq_port_append
-
-    digest = hashlib.sha256(previous).hexdigest()
-    assert _is_first_nasdaq_port_append(previous + addition, digest) is ok
-    assert not _is_first_nasdaq_port_append(previous + addition, "0" * 64)
-    bark_old = b"NEXUS_BARK_ENABLED=true\n"
-    assert not _is_first_nasdaq_port_append(
-        bark_old.replace(b"true", b"false") + addition, hashlib.sha256(bark_old).hexdigest()
-    )
-
-
-@pytest.mark.parametrize(
-    "fault",
-    [
-        None,
-        "other_project",
-        "pending",
-        "active",
-        "older_boot",
-        "symlink",
-        "changed_after_load",
-        "unsafe_mode",
-        "no_checked_hash",
-        "missing_stop",
-    ],
-)
-def test_first_nasdaq_append_requires_the_current_formal_clean_stop(tmp_path, monkeypatch, fault):
-    from hashlib import sha256
-    from types import SimpleNamespace
-
-    from nexus.ops import managed_exit_reconciliation as adapter
-
-    control = tmp_path / ".secrets/nexus-agent-paper"
-    control.mkdir(parents=True)
-    (control / "recovery.json").touch()
-    env = tmp_path / "infra/.env.local"
-    env.parent.mkdir()
-    previous = b"OTHER_VALUE=old\n"
-    candidate = previous + b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n"
-    data_file = env.with_name("linked") if fault == "symlink" else env
-    data_file.write_bytes(candidate)
-    data_file.chmod(0o644 if fault == "unsafe_mode" else 0o600)
-    if fault == "symlink":
-        env.symlink_to(data_file)
-    state = {
-        "root": str(tmp_path),
-        "env_file": str(env),
-        "project": "other" if fault == "other_project" else "nexus-fosun-live",
-        "desired": "enabled" if fault == "active" else "disabled",
-        "boot": "old" if fault == "older_boot" else "current",
-        "attempt": {"stale": True} if fault == "pending" else None,
-        "active_attempt": {"revision": "e" * 40},
-        "config_hash": sha256(previous).hexdigest(),
-    }
-    proof = None if fault == "missing_stop" else ("b" * 64, 1_000_000_000)
-    manager = SimpleNamespace(
-        read=lambda root: state,
-        boot_id=lambda: "current",
-        stopped_monitor_proof=lambda *_: proof,
-    )
-    service = SimpleNamespace(
-        _recovery_module=lambda: manager,
-        _launchctl_inspection=lambda *_: ("stopped", None),
-    )
-    monkeypatch.setattr(adapter, "_load_service", lambda _: service)
-    monkeypatch.setattr(adapter.subprocess, "run", lambda *_, **__: SimpleNamespace(returncode=0))
-    monkeypatch.setattr(
-        adapter.subprocess, "check_output", lambda *_, **__: 'CURRENT_MIGRATION_HEAD = "fixture"'
-    )
-    checked_hash = "0" * 64 if fault == "changed_after_load" else sha256(candidate).hexdigest()
-    result = adapter.read_clean_monitor_stop(
-        tmp_path,
-        env,
-        same_boot=True,
-        checked_config_hash=None if fault == "no_checked_hash" else checked_hash,
-    )
-    assert (result is not None) == (fault is None)
-    assert state["config_hash"] == sha256(previous).hexdigest()
-
-
-@pytest.mark.parametrize(
     "old_flag,running,restart,allowed",
     [
         ("false", False, "no", True),
@@ -716,7 +666,7 @@ def test_clean_research_handoff_checks_existing_bark_container(
 
     def docker(args, **kwargs):
         if args[1] == "ps":
-            return "abcdef123456\n" if args[-1].endswith("=bark-notifications") else ""
+            return "abcdef123456\n"
         return json.dumps(
             [
                 {
@@ -733,69 +683,6 @@ def test_clean_research_handoff_checks_existing_bark_container(
     else:
         with pytest.raises(ValueError, match="BARK_NOT_DISABLED"):
             recovery.require_research_bark_disabled(env)
-
-
-@pytest.mark.parametrize("simulated_legacy", [False, True])
-def test_research_handoff_recognizes_exact_independent_bark_consumer(
-    tmp_path, monkeypatch, simulated_legacy
-):
-    env = tmp_path / "locked.env"
-    env.write_text("NEXUS_BARK_ENABLED=false\n")
-    image = "sha256:" + "a" * 64
-    server = "b" * 64
-    dedicated = {
-        "Id": "c" * 64,
-        "Image": image,
-        "Config": {
-            "Image": image,
-            "Cmd": (
-                ["nexus-engine-bark-notifications"]
-                if simulated_legacy
-                else ["nexus-engine-bark-sec", "--config", "/run/nexus/bark-sec/worker.json", "run"]
-            ),
-            "Entrypoint": [],
-            "Env": [],
-            "User": "501:20",
-            "Labels": {
-                "com.docker.compose.project": "nexus-fosun-live",
-                "com.docker.compose.service": "bark-sec-notifications",
-                "org.nexus.bark-sec-contract": "v1",
-            },
-        },
-        "HostConfig": {
-            "NetworkMode": "container:" + server,
-            "ReadonlyRootfs": True,
-            "RestartPolicy": {"Name": "no"},
-        },
-        "State": {"Running": True},
-        "Mounts": [{"Type": "bind", "Destination": "/run/nexus/bark-sec", "RW": False}],
-    }
-
-    def docker(args, **kwargs):
-        if args[1] == "ps":
-            return "c" * 12 if args[-1].endswith("=bark-sec-notifications") else ""
-        if args[-1] == server:
-            return json.dumps(
-                [
-                    {
-                        "Id": server,
-                        "Config": {
-                            "Labels": {
-                                "com.docker.compose.project": "nexus-fosun-live",
-                                "com.docker.compose.service": "bark-server",
-                            }
-                        },
-                    }
-                ]
-            )
-        return json.dumps([dedicated])
-
-    monkeypatch.setattr(recovery.subprocess, "check_output", docker)
-    if simulated_legacy:
-        with pytest.raises(ValueError, match="BARK_NOT_DISABLED"):
-            recovery.require_research_bark_disabled(env)
-    else:
-        recovery.require_research_bark_disabled(env)
 
 
 @pytest.mark.parametrize("recheck_passes", [True, False])
@@ -841,6 +728,11 @@ def test_unpublished_monitor_source_requires_successful_recheck(
     )
     monkeypatch.setattr(service, "_recovery_module", lambda: manager)
     monkeypatch.setattr(
+        service,
+        "_reconciliation_module",
+        lambda: SimpleNamespace(clean_synthesis_lineage=lambda *_: None),
+    )
+    monkeypatch.setattr(
         adapter.subprocess,
         "check_output",
         lambda *args, **kwargs: f"CURRENT_MIGRATION_HEAD = {CURRENT_MIGRATION_HEAD!r}",
@@ -853,6 +745,61 @@ def test_unpublished_monitor_source_requires_successful_recheck(
     else:
         assert result is None
     assert "unpublished_monitor_attempt" not in active
+
+
+@pytest.mark.parametrize("same_boot", [False, True])
+@pytest.mark.parametrize("valid_lineage", [False, True])
+def test_clean_monitor_source_keeps_lineage_for_research_handoff(
+    monkeypatch, tmp_path, same_boot, valid_lineage
+):
+    import hashlib
+
+    from nexus.ops import managed_exit_reconciliation as adapter
+
+    env = tmp_path / "env"
+    env.write_bytes(b"test")
+    registry = tmp_path / ".secrets/nexus-agent-paper/recovery.json"
+    registry.parent.mkdir(parents=True)
+    registry.touch()
+    active = {"id": "active", "revision": "a" * 40, "runtime_mode": "monitor_only"}
+    state = {
+        "root": str(tmp_path),
+        "env_file": str(env),
+        "boot": "boot",
+        "config_hash": hashlib.sha256(env.read_bytes()).hexdigest(),
+        "active_attempt": active,
+    }
+    lineage = {"original": "verified"}
+
+    def verify_lineage(root, observed, attempt):
+        assert (root, observed, attempt) == (tmp_path, state, active)
+        if not valid_lineage:
+            raise ValueError("ORIGINAL_LINEAGE_INVALID")
+        return lineage
+
+    service = SimpleNamespace(
+        _recovery_module=lambda: SimpleNamespace(
+            read=lambda _: state,
+            boot_id=lambda: "boot",
+            stopped_monitor_proof=lambda *_: ("d" * 64, 500_000_000_000),
+        ),
+        _reconciliation_module=lambda: SimpleNamespace(clean_synthesis_lineage=verify_lineage),
+        _launchctl_inspection=lambda *_: ("stopped", None),
+    )
+    monkeypatch.setattr(adapter, "_load_service", lambda _: service)
+    monkeypatch.setattr(adapter.subprocess, "run", lambda *_a, **_k: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(
+        adapter.subprocess,
+        "check_output",
+        lambda *_a, **_k: f"CURRENT_MIGRATION_HEAD = {CURRENT_MIGRATION_HEAD!r}",
+    )
+    if valid_lineage:
+        result = adapter.read_clean_monitor_stop(tmp_path, env, same_boot=same_boot)
+        assert result is not None and result[1]["verified_clean_synthesis"] == lineage
+        assert "verified_clean_synthesis" not in active
+    else:
+        with pytest.raises(ValueError, match="ORIGINAL_LINEAGE_INVALID"):
+            adapter.read_clean_monitor_stop(tmp_path, env, same_boot=same_boot)
 
 
 @pytest.mark.parametrize("verified_seal", [True, False])
@@ -983,6 +930,353 @@ def test_sealed_monitor_exit_proof_format_rejects_omitted_or_changed_authority(f
     else:
         with pytest.raises(ValueError, match="AGENT_PAPER_EXIT_RECONCILIATION_PROOF_INVALID"):
             proof._target(evidence)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "after_ack",
+        "final_write",
+        "late",
+        "paid",
+        "changed",
+        "quiescence",
+        "revision",
+        "receipt",
+    ],
+)
+def test_pending_monitor_keeps_original_research_seal_and_checks_twice(
+    boundaries, monkeypatch, tmp_path, fault
+):
+    adapter, service, helper, config, ready, events = boundaries
+    # This historical recovery path only admitted unconsumed proofs on 0158.
+    monkeypatch.setattr(adapter, "CURRENT_MIGRATION_HEAD", "0158_astra_budget")
+    ready["migration_head"] = adapter.CURRENT_MIGRATION_HEAD
+    config = config.model_copy(update={"agent_runtime_mode": AgentRuntimeMode.RESPONSES})
+    active = {"id": str(UUID(int=7)), "runtime_mode": "research_only", "revision": "c" * 40}
+    pending = {"id": str(UUID(int=8)), "runtime_mode": "monitor_only", "revision": "c" * 40}
+    capture = {
+        "producer": {
+            "active_attempt": active,
+            "schema": adapter.CURRENT_MIGRATION_HEAD,
+            "pending_attempt": pending,
+            "pending_receipt_sha256": "e" * 64,
+            "pending_exit_at": 700.0,
+        },
+        "reconciliation_revision": "a" * 40 if fault != "revision" else "f" * 40,
+    }
+    manager = SimpleNamespace(
+        read=lambda _: {
+            "attempt": pending if fault != "after_ack" else None,
+            "attempts": [active, pending],
+            "exit_reconciliation": {"attempt_id": pending["id"], "consumed_by": None},
+            "active_attempt": active,
+            "schema": adapter.CURRENT_MIGRATION_HEAD,
+        }
+    )
+    monkeypatch.setattr(service, "_recovery_module", lambda: manager)
+    monkeypatch.setattr(helper, "capture_exit", lambda *_: capture)
+
+    def origin(_root, value):
+        assert value == capture
+        events.append("origin")
+        return (
+            {
+                **active,
+                "verified_pending_monitor": pending,
+                "verified_pending_exit_at": 700.0,
+                "verified_pending_exit_hash": "f" * 64 if fault == "receipt" else "e" * 64,
+            },
+            "b" * 64 if fault != "changed" or events.count("origin") == 1 else "f" * 64,
+            500.0,
+        )
+
+    def quiet():
+        events.append("quiet")
+        if fault == "quiescence":
+            raise ValueError("private-process-detail")
+
+    sealed = object()
+
+    async def inspect_origin(_settings, data):
+        assert data[0]["verified_pending_monitor"] == pending
+        events.append("checked")
+        if events.count("checked") == 2 and fault == "late":
+            raise ValueError("private-late-commit")
+        return sealed
+
+    async def inspect(_settings, *, sealed_monitor):
+        assert sealed_monitor is sealed
+        events.append("canonical")
+        ready.update(
+            status="monitor_only",
+            paid_dispatch_ready=fault == "paid",
+            scope_hash=adapter.manual_host_scope(config),
+        )
+        return ready
+
+    def publish(*_args, **kwargs):
+        assert kwargs["monitor_only_origin"] == "b" * 64
+        assert kwargs["monitor_research_exit_at"] == 500.0
+        events.append("publish")
+        return {"status": "eligible_at_check"}
+
+    from unittest.mock import AsyncMock, MagicMock
+
+    from nexus.ops import monitor_unpublished
+
+    factory = MagicMock()
+    factory.kw = {"bind": SimpleNamespace(dispose=AsyncMock())}
+
+    async def fenced(session, *, attempt_id, started_at):
+        events.append("fence")
+        if fault == "final_write":
+            raise ValueError("private-racing-commit")
+
+    monkeypatch.setattr(adapter, "session_factory", lambda _: factory)
+    monkeypatch.setattr(monitor_unpublished, "require_unpublished_monitor", fenced)
+    monkeypatch.setattr(recovery, "_unpublished_identity", lambda *_a, **_kw: (UUID(int=8), 0))
+    monkeypatch.setattr(
+        helper,
+        "_bound_proof",
+        lambda *_: {"version": 9, "kind": "pending_monitor_exit"},
+        raising=False,
+    )
+    monkeypatch.setattr(helper, "pending_monitor_origin", origin, raising=False)
+    monkeypatch.setattr(helper, "publish_exit", publish)
+    monkeypatch.setattr(recovery, "require_research_bark_disabled", lambda _: events.append("bark"))
+    monkeypatch.setattr(recovery, "require_monitor_replacement_process_quiescence", quiet)
+    monkeypatch.setattr(recovery, "inspect_published_monitor_replacement", inspect_origin)
+    monkeypatch.setattr(recovery, "inspect_recovery_readiness", inspect)
+    result = adapter.reconcile_managed_exit(
+        config,
+        repo_root=tmp_path,
+        env_file=tmp_path / "env",
+        project="nexus-fosun-live",
+        check_only=True,
+    )
+    if fault in (None, "after_ack"):
+        assert events == [
+            "bark",
+            "quiet",
+            "origin",
+            "checked",
+            "canonical",
+            "bark",
+            "quiet",
+            "origin",
+            "checked",
+            "fence",
+            "publish",
+        ]
+        assert result["status"] == "eligible_at_check"
+    else:
+        assert "publish" not in events and result["current_eligible"] is False
+        assert "private" not in str(result)
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "same", "boot", "revision", "mode", "prior_day", "future", "receipt"]
+)
+def test_pending_monitor_time_and_identity(fault, monkeypatch):
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 16, 5, 0, tzinfo=UTC)
+    pending = {
+        "id": str(UUID(int=1 if fault == "same" else 2)),
+        "runtime_mode": "research_only" if fault == "mode" else "monitor_only",
+        "at": now.timestamp() - (86400 if fault == "prior_day" else 120),
+        "boot": "other" if fault == "boot" else "original",
+        "revision": "bad" if fault == "revision" else "source",
+    }
+    active = {
+        "id": str(UUID(int=1)),
+        "runtime_mode": "research_only",
+        "boot": "original",
+        "revision": "source",
+        "verified_pending_monitor": pending,
+        "verified_pending_exit_at": now.timestamp() + (1 if fault == "future" else -2),
+        "verified_pending_exit_hash": None if fault == "receipt" else "e" * 64,
+    }
+    if fault is None:
+        with pytest.raises(ValueError, match="SCOPE_INVALID"):
+            recovery._unpublished_identity(active, now=now)
+    monkeypatch.setattr(recovery, "CURRENT_MIGRATION_HEAD", "0158_astra_budget")
+    if fault is None:
+        assert recovery._unpublished_identity(active, now=now) == (
+            UUID(int=2),
+            datetime.fromtimestamp(pending["at"], tz=UTC),
+        )
+    else:
+        with pytest.raises(ValueError, match="SCOPE_INVALID"):
+            recovery._unpublished_identity(active, now=now)
+
+
+@pytest.mark.parametrize(
+    "previous,addition,ok",
+    [
+        (b"A=old", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n", True),
+        (b"A=old\n", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=65535\n", True),
+        (b"A=old\n", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=65536\n", False),
+        (b"A=old\n", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=08080\n", False),
+        (b"A=old\n", b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\nB=new\n", False),
+        (
+            b"export NEXUS_NASDAQ_PUBLIC_PROXY_PORT = \n",
+            b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n",
+            False,
+        ),
+        (
+            b"'NEXUS_NASDAQ_PUBLIC_PROXY_PORT'=9090\n",
+            b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n",
+            False,
+        ),
+    ],
+)
+def test_first_nasdaq_port_append_preserves_the_original_config(previous, addition, ok):
+    import hashlib
+
+    from nexus.ops.managed_exit_reconciliation import _is_first_nasdaq_port_append
+
+    digest = hashlib.sha256(previous).hexdigest()
+    assert _is_first_nasdaq_port_append(previous + addition, digest) is ok
+    assert not _is_first_nasdaq_port_append(previous + addition, "0" * 64)
+    bark_old = b"NEXUS_BARK_ENABLED=true\n"
+    assert not _is_first_nasdaq_port_append(
+        bark_old.replace(b"true", b"false") + addition, hashlib.sha256(bark_old).hexdigest()
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "other_project",
+        "pending",
+        "active",
+        "older_boot",
+        "symlink",
+        "changed_after_load",
+        "unsafe_mode",
+        "no_checked_hash",
+        "missing_stop",
+    ],
+)
+def test_first_nasdaq_append_requires_the_current_formal_clean_stop(tmp_path, monkeypatch, fault):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from nexus.ops import managed_exit_reconciliation as adapter
+
+    control = tmp_path / ".secrets/nexus-agent-paper"
+    control.mkdir(parents=True)
+    (control / "recovery.json").touch()
+    env = tmp_path / "infra/.env.local"
+    env.parent.mkdir()
+    previous = b"OTHER_VALUE=old\n"
+    candidate = previous + b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n"
+    data_file = env.with_name("linked") if fault == "symlink" else env
+    data_file.write_bytes(candidate)
+    data_file.chmod(0o644 if fault == "unsafe_mode" else 0o600)
+    if fault == "symlink":
+        env.symlink_to(data_file)
+    state = {
+        "root": str(tmp_path),
+        "env_file": str(env),
+        "project": "other" if fault == "other_project" else "nexus-fosun-live",
+        "desired": "enabled" if fault == "active" else "disabled",
+        "boot": "old" if fault == "older_boot" else "current",
+        "attempt": {"stale": True} if fault == "pending" else None,
+        "active_attempt": {"revision": "e" * 40},
+        "config_hash": sha256(previous).hexdigest(),
+    }
+    proof = None if fault == "missing_stop" else ("b" * 64, 1_000_000_000)
+    manager = SimpleNamespace(
+        read=lambda root: state,
+        boot_id=lambda: "current",
+        stopped_monitor_proof=lambda *_: proof,
+    )
+    service = SimpleNamespace(
+        _recovery_module=lambda: manager,
+        _launchctl_inspection=lambda *_: ("stopped", None),
+    )
+    monkeypatch.setattr(adapter, "_load_service", lambda _: service)
+    monkeypatch.setattr(adapter.subprocess, "run", lambda *_, **__: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(
+        adapter.subprocess, "check_output", lambda *_, **__: 'CURRENT_MIGRATION_HEAD = "fixture"'
+    )
+    checked_hash = "0" * 64 if fault == "changed_after_load" else sha256(candidate).hexdigest()
+    result = adapter.read_clean_monitor_stop(
+        tmp_path,
+        env,
+        same_boot=True,
+        checked_config_hash=None if fault == "no_checked_hash" else checked_hash,
+    )
+    assert (result is not None) == (fault is None)
+    assert state["config_hash"] == sha256(previous).hexdigest()
+
+
+@pytest.mark.parametrize("simulated_legacy", [False, True])
+def test_research_handoff_recognizes_exact_independent_bark_consumer(
+    tmp_path, monkeypatch, simulated_legacy
+):
+    env = tmp_path / "locked.env"
+    env.write_text("NEXUS_BARK_ENABLED=false\n")
+    image = "sha256:" + "a" * 64
+    server = "b" * 64
+    dedicated = {
+        "Id": "c" * 64,
+        "Image": image,
+        "Config": {
+            "Image": image,
+            "Cmd": (
+                ["nexus-engine-bark-notifications"]
+                if simulated_legacy
+                else ["nexus-engine-bark-sec", "--config", "/run/nexus/bark-sec/worker.json", "run"]
+            ),
+            "Entrypoint": [],
+            "Env": [],
+            "User": "501:20",
+            "Labels": {
+                "com.docker.compose.project": "nexus-fosun-live",
+                "com.docker.compose.service": "bark-sec-notifications",
+                "org.nexus.bark-sec-contract": "v1",
+            },
+        },
+        "HostConfig": {
+            "NetworkMode": "container:" + server,
+            "ReadonlyRootfs": True,
+            "RestartPolicy": {"Name": "no"},
+        },
+        "State": {"Running": True},
+        "Mounts": [{"Type": "bind", "Destination": "/run/nexus/bark-sec", "RW": False}],
+    }
+
+    def docker(args, **kwargs):
+        if args[1] == "ps":
+            return "c" * 12 if args[-1].endswith("=bark-sec-notifications") else ""
+        if args[-1] == server:
+            return json.dumps(
+                [
+                    {
+                        "Id": server,
+                        "Config": {
+                            "Labels": {
+                                "com.docker.compose.project": "nexus-fosun-live",
+                                "com.docker.compose.service": "bark-server",
+                            }
+                        },
+                    }
+                ]
+            )
+        return json.dumps([dedicated])
+
+    monkeypatch.setattr(recovery.subprocess, "check_output", docker)
+    if simulated_legacy:
+        with pytest.raises(ValueError, match="BARK_NOT_DISABLED"):
+            recovery.require_research_bark_disabled(env)
+    else:
+        recovery.require_research_bark_disabled(env)
 
 
 def test_abnormal_exit_of_v8_successor_preserves_restricted_recovery(

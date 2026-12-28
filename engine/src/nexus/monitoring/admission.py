@@ -68,9 +68,7 @@ async def _require_increment_bound_context(
 ) -> tuple[
     MonitorIncrement, tuple[MonitorResearchContext | MixedMonitorContext, ResearchEvidenceRef]
 ]:
-    """Return the original context validated by this binding check."""
-    from nexus.agents.codex_formal_stage import _formal_stage_job_hash
-
+    """Return the context checked by this invocation; never a cached qualification."""
     invalid = "MONITOR_INCREMENT_BINDING_INVALID"
     member = await session.scalar(select(MonitorIncrement).where(MonitorIncrement.run_id == run.id))
     if member is None:
@@ -83,6 +81,27 @@ async def _require_increment_bound_context(
         instrument_id=run.instrument_id,
         as_of=run.decision_time,
     )
+    if bound is None:
+        raise ValueError(invalid)
+    verified = await _require_increment_binding_identity(
+        session, run, member=member, job=job, trigger=trigger, bound=bound
+    )
+    return verified, bound
+
+
+async def _require_increment_binding_identity(
+    session: AsyncSession,
+    run: AgentResearchRunRecord,
+    *,
+    member: MonitorIncrement,
+    job: Job | None,
+    trigger: MonitorTrigger | None,
+    bound: tuple[MonitorResearchContext | MixedMonitorContext, ResearchEvidenceRef] | None,
+) -> MonitorIncrement:
+    """Exact persisted execution links; the caller separately validates source use."""
+    from nexus.agents.codex_formal_stage import _formal_stage_job_hash
+
+    invalid = "MONITOR_INCREMENT_BINDING_INVALID"
     if (
         job is None
         or trigger is None
@@ -134,11 +153,15 @@ async def _require_increment_bound_context(
         )
     ):
         raise ValueError(invalid)
-    return member, bound
+    return member
 
 
 async def require_monitor_account_available(
-    session: AsyncSession, *, account_id: UUID, now: datetime
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    now: datetime,
+    scheduled: bool = False,
 ) -> None:
     """Shared by manual, scheduled, and monitor admission; unknown remains occupied."""
 
@@ -151,7 +174,12 @@ async def require_monitor_account_available(
         )
     )
     for member in members:
-        await _require_monitor_member_available(session, member=member, now=now)
+        if scheduled and member.batch_id is not None:
+            from nexus.agents.research_stages.public import _member_available
+
+            await _member_available(session, member=member, now=now, scheduled=True)
+        else:
+            await _require_monitor_member_available(session, member=member, now=now)
 
 
 async def _legacy_require_monitor_member_available(
@@ -359,7 +387,11 @@ async def _admit_trigger(
     if not await plan_covered(session, plan=plan, now=now):
         raise ValueError("MONITOR_TRIGGER_SUPERSEDED_OR_EXPIRED")
     batch, _identities = await validate_agent_paper_candidate_batch(
-        session, batch_id=candidate_batch_id, account_id=account_id, as_of=now
+        session,
+        batch_id=candidate_batch_id,
+        account_id=account_id,
+        as_of=now,
+        independent_research=True,
     )
     if trigger.instrument_id not in batch.instrument_ids:
         raise ValueError("MONITOR_SCOPE_INVALID")
@@ -601,6 +633,23 @@ async def _freeze_increment_snapshot(
         for row in rows
     ):
         raise ValueError("MONITOR_CURRENT_INPUTS_UNAVAILABLE")
+    from nexus.paper.agent_cycle_authority import last_completed_session
+    from nexus.research.current_price_trends import SOURCE as TREND_SOURCE
+    from nexus.research.current_price_trends import trends_ready
+    from nexus.research.current_price_trends_storage import read_current_price_trends
+
+    trend_ids = tuple(row.evidence_ref_id for row in rows if row.source == TREND_SOURCE)
+    if trend_ids:
+        trends = await read_current_price_trends(
+            session,
+            instrument_id=context.instrument_id,
+            as_of=context.decision_time,
+            evidence_ids=trend_ids,
+        )
+        if not trends_ready(
+            trends, await last_completed_session(session, as_of=context.decision_time)
+        ):
+            raise ValueError("MONITOR_CURRENT_INPUTS_UNAVAILABLE")
     raw = content(context)
     digest = hashlib.sha256(raw).hexdigest()
     evidence = ResearchEvidenceRef(

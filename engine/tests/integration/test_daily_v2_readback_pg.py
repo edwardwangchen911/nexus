@@ -42,7 +42,9 @@ from nexus.worker import run_agent_worker_once
 from sqlalchemy import func, select, text
 
 
-async def close_daily_cycle(factory, settings, captured, pointer, result, now, monkeypatch):
+async def close_daily_cycle(
+    factory, settings, captured, pointer, result, now, monkeypatch, *, first_target=False
+):
     # Research settlement alone leaves the cycle researching. Use its normal
     # portfolio Worker and resume boundary before admitting an independent cycle.
     from integration.test_portfolio_synthesis_persistence_pg import synthesis_intent
@@ -238,13 +240,19 @@ async def close_daily_cycle(factory, settings, captured, pointer, result, now, m
         activation = TargetActivationResult.model_validate(activation_row.response_payload)
         assert activation.account_id == pointer.account_id
         assert activation.strategy_decision_id == decision.id
-        assert (
-            activation.target_version_id == active_target.id == persisted.active_target_version_id
-        )
-        assert activation.target_created is False
+        assert activation.target_version_id == active_target.id
         assert activation.batch_id is None and activation.result_code == "NO_ORDER_REQUIRED"
-        assert activation.activated_at == active_target.activated_at < captured["clock"][0]
-        assert active_target.strategy_decision_id != decision.id
+        assert activation.activated_at == active_target.activated_at
+        if first_target:
+            assert persisted.active_target_version_id is None
+            assert activation.target_created is True and active_target.version_seq == 1
+            assert active_target.strategy_decision_id == decision.id
+            assert active_target.activated_at == captured["clock"][0]
+        else:
+            assert active_target.id == persisted.active_target_version_id
+            assert activation.target_created is False
+            assert active_target.activated_at < captured["clock"][0]
+            assert active_target.strategy_decision_id != decision.id
         assert (
             await session.scalar(
                 select(func.count())

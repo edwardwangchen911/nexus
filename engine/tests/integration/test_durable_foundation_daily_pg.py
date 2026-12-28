@@ -475,7 +475,7 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                         market_open_at=session.replace(hour=14, minute=30),
                         market_close_at=session.replace(hour=21),
                     )
-                    for session in (*sessions, following_open)
+                    for session in (*sessions[1:], following_open)
                 )
         day = (sessions[-1] if collected else at) + timedelta(minutes=20)
         captured["clock"][0] = day

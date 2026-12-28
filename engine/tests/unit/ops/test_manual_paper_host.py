@@ -9,7 +9,8 @@ from nexus.ops.manual_paper_host import bind_manual_close, bind_manual_queue
 from nexus.paper.manual_request import ManualRequestView
 
 
-def test_waiting_host_reinspects_pending_work_after_one_heartbeat():
+@pytest.mark.parametrize("idle, due", [(False, 15.0), (True, 7.5)])
+def test_waiting_host_reinspects_pending_work_after_one_heartbeat(idle, due):
     at = datetime(2026, 10, 12, 15, tzinfo=UTC)
     state = loop.AgentPaperLoopSnapshot(
         now=at,
@@ -46,12 +47,13 @@ def test_waiting_host_reinspects_pending_work_after_one_heartbeat():
             sleep=sleep,
             heartbeat=heartbeat,
             wake_for_pending_work=pending,
+            idle_manual_queue=lambda: idle,
             clock=lambda: at + timedelta(seconds=elapsed[0]),
             monotonic=lambda: elapsed[0],
         )
     )
     assert result == loop.AgentPaperLoopAction.STOP_DISABLED
-    assert inspected == [0.0, 15.0]
+    assert inspected == [0.0, due]
 
 
 def test_pending_inspection_error_stops_without_retry_or_execution():

@@ -82,7 +82,7 @@ async def _legacy_cancel_unused_manual_research(
         actor, prefix = "local-agent-paper-cycle", "agent-paper"
     else:
         raise ValueError("MANUAL_RESULT_UNKNOWN")
-    if len(run_ids) > 5:
+    if research_request is None and len(run_ids) > 5:
         raise ValueError("MANUAL_RESULT_UNKNOWN")
     query = (
         select(Job)

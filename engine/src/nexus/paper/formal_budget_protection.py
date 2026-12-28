@@ -601,6 +601,8 @@ async def require_protected_admission(
 ) -> bool:
     """Shared native gate, called after the existing UTC-day lock.
 
+    True includes the shared ledger check for this reservation only. Routine
+    and single-Sol capacity already read the total before recording a credit.
     Return False for unprotected days so the legacy gate retains its behavior.
     No caller may declare a formal credit: only an exactly pinned stored run
     can consume its own future obligation.
@@ -731,6 +733,12 @@ async def require_protected_admission(
     )
     if proposed > daily_limit_usd:
         raise BudgetExhausted("FORMAL_BUDGET_PROTECTED")
+    if allocation is None:
+        # Formal demand uses its own ledger calculation. Keep the additional
+        # native integrity check here, after the formal decision as before.
+        from nexus.agents.persistence import _shared_daily_budget_used
+
+        await _shared_daily_budget_used(session, business_date=now.date())
     return True
 
 

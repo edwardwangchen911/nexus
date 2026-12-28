@@ -119,7 +119,6 @@ from nexus.risk.query_authority_producer import (
     persist_query_authorities,
 )
 from nexus.settings import AgentRuntimeMode, EngineSettings
-from nexus.worker import run_agent_worker_once, run_portfolio_synthesis_worker_once
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _SAFE_SCHWAB_FAILURE_CODES = frozenset(
@@ -347,12 +346,6 @@ class AgentPaperMarketSettings(EngineSettings):
 class AgentPaperTriggerSettings(EngineSettings):
     alpaca_key: SecretStr = Field(validation_alias="ALPACA_API_KEY_ID")
     alpaca_secret: SecretStr = Field(validation_alias="ALPACA_API_SECRET_KEY")
-    intraday_max_symbols: int = Field(
-        default=10,
-        ge=1,
-        le=30,
-        validation_alias="NEXUS_INTRADAY_MAX_SYMBOLS",
-    )
 
 
 def parser() -> argparse.ArgumentParser:
@@ -412,15 +405,8 @@ def parser() -> argparse.ArgumentParser:
 
 
 def _require_local_database(settings: EngineSettings) -> str:
-    if not settings.database_url:
-        raise ValueError("AGENT_PAPER_DATABASE_UNCONFIGURED")
-    url = make_url(settings.database_url)
-    if (
-        url.drivername != "postgresql+asyncpg"
-        or url.host not in _LOCAL_HOSTS
-        or bool(set(url.query) & {"host", "hostaddr", "port", "dsn", "database", "dbname"})
-    ):
-        raise ValueError("AGENT_PAPER_DATABASE_NOT_LOCAL")
+    _validate_local_database(settings.database_url)
+    assert settings.database_url is not None
     return settings.database_url
 
 
@@ -1627,31 +1613,43 @@ async def run_research_once(
 
 
 async def run_cycle_job_once(
-    settings: EngineSettings, *, job_id: UUID, formal_stage_capacity: bool = False
+    settings: EngineSettings,
+    *,
+    job_id: UUID,
+    formal_stage_capacity: bool = False,
+    research_only: bool = False,
 ) -> bool:
-    """Route only this persisted Job type through its dedicated fenced worker."""
-    from nexus.persistence.session import session_factory
+    """Dispatch a single bound Job. Only a cycle may select portfolio synthesis."""
+    from nexus import worker
 
-    if type(formal_stage_capacity) is not bool or not isinstance(job_id, UUID):
+    if (
+        type(formal_stage_capacity) is not bool
+        or type(research_only) is not bool
+        or (research_only and not formal_stage_capacity)
+        or not isinstance(job_id, UUID)
+    ):
         raise ValueError("CODEX_FORMAL_WORKER_ARGUMENT_INVALID")
     if formal_stage_capacity:
         _validate_local_database(settings.database_url)
-    async with session_factory(settings)() as session:
-        job = await session.get(Job, job_id)
-        kind = None if job is None else job.job_type
+    kind: str | None = JobType.AGENT_PAPER_RESEARCH.value
+    if not research_only:
+        if settings.database_url is None:
+            raise ValueError("database_url is required")
+        engine = create_async_engine(settings.database_url)
+        try:
+            async with engine.connect() as connection:
+                kind = await connection.scalar(select(Job.job_type).where(Job.id == job_id))
+        finally:
+            await engine.dispose()
     if kind == JobType.AGENT_PORTFOLIO_SYNTHESIS.value:
-        if formal_stage_capacity:
-            return await run_portfolio_synthesis_worker_once(
-                settings, job_ids=(job_id,), formal_stage_capacity=True
-            )
-        return await run_portfolio_synthesis_worker_once(settings, job_ids=(job_id,))
-    if kind == JobType.AGENT_PAPER_RESEARCH.value:
-        if formal_stage_capacity:
-            return await run_agent_worker_once(
-                settings, job_ids=(job_id,), formal_stage_capacity=True
-            )
-        return await run_agent_worker_once(settings, job_ids=(job_id,))
-    raise ValueError("AGENT_PAPER_RESULT_UNKNOWN")
+        return await worker.run_portfolio_synthesis_worker_once(
+            settings, job_ids=(job_id,), formal_stage_capacity=formal_stage_capacity
+        )
+    if kind != JobType.AGENT_PAPER_RESEARCH.value:
+        raise ValueError("AGENT_PAPER_RESULT_UNKNOWN")
+    return await worker.run_agent_worker_once(
+        settings, job_ids=(job_id,), formal_stage_capacity=formal_stage_capacity
+    )
 
 
 class _FrozenMarketSymbols:

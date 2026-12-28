@@ -31,6 +31,19 @@ async def ready_trigger(database_url, monkeypatch, *, monitoring_lifetime_days=N
 
     async def capture_clock(settings, sessions, authority, manifest, clock):
         captured["clock"] = clock
+        # Both freezes need the next session to verify the same prior close.
+        async with sessions.begin() as session:
+            following_session = AT + MONITOR_FOLLOWING_SESSION_OFFSET
+            session.add(
+                ExchangeCalendarSessionRecord(
+                    calendar_authority_id=CALENDAR_ID,
+                    session=following_session.date(),
+                    decision_at=following_session.replace(hour=21),
+                    market_open_at=following_session.replace(hour=13, minute=30),
+                    market_close_at=following_session.replace(hour=20),
+                    created_at=AT - timedelta(days=1),
+                )
+            )
 
     await normal_cycle(
         database_url,
@@ -78,17 +91,6 @@ async def ready_trigger(database_url, monkeypatch, *, monitoring_lifetime_days=N
             scheduled_at=AT,
             checked_at=at,
             observation=await read_latest_price(session, instrument_id=run.instrument_id, now=at),
-        )
-        following_session = AT + MONITOR_FOLLOWING_SESSION_OFFSET
-        session.add(
-            ExchangeCalendarSessionRecord(
-                calendar_authority_id=CALENDAR_ID,
-                session=following_session.date(),
-                decision_at=following_session.replace(hour=21),
-                market_open_at=following_session.replace(hour=13, minute=30),
-                market_close_at=following_session.replace(hour=20),
-                created_at=AT - timedelta(days=1),
-            )
         )
     settings = EngineSettings(
         database_url=database_url,
@@ -550,7 +552,9 @@ async def test_normal_trigger_admission_is_single_stock_idempotent_and_blocks_co
                 await connection.run_sync(original_downgrade)
 
 
-async def append_fresh_inputs(factory, instrument_id, at, *, midpoint=None, decision_session=None):
+async def append_fresh_inputs(
+    factory, instrument_id, at, *, midpoint=None, decision_session=None, quote_only=False
+):
     from nexus.market.intraday_ingestion import canonical_quote_observation
     from nexus.persistence.models.data import DataArtifact
     from nexus.persistence.models.market import LatestQuote
@@ -608,6 +612,8 @@ async def append_fresh_inputs(factory, instrument_id, at, *, midpoint=None, deci
             revision=artifact.sha256,
         )
         session.add(LatestQuote(**values, content_hash=sha256(raw).hexdigest(), created_at=at))
+        if quote_only:
+            return
         risks = tuple(
             await session.scalars(
                 select(RiskQueryAuthorityRecord).where(

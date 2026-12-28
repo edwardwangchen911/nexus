@@ -13,7 +13,7 @@ from nexus.api.dependencies import get_session_factory, get_settings, require_se
 from nexus.api.errors import ErrorCode, NexusError
 from nexus.api.routes.portfolios import _utc_now
 from nexus.api.schemas.integrations import NexusErrorEnvelope, SuccessMetaResponse
-from nexus.api.schemas.workbench import WorkbenchEnvelope
+from nexus.api.schemas.workbench import WorkbenchEnvelope, WorkbenchReviewEnvelope
 from nexus.paper.history_seal import terminal_proof_read_scope
 from nexus.settings import EngineSettings
 from nexus.workbench.history_versions import history_inputs
@@ -102,4 +102,33 @@ async def _project(
     return WorkbenchEnvelope(
         data=data,
         meta=SuccessMetaResponse(request_id=actor.request_id, as_of=now),
+    )
+
+
+@router.get(
+    "/internal/v1/workbench/review",
+    operation_id="reviewInternalPaperActivity",
+    response_model=WorkbenchReviewEnvelope,
+    responses=_ERROR_RESPONSES,
+)
+async def review_internal_paper_activity(
+    request: Request,
+    response: Response,
+    actor: VerifiedServiceActor = Depends(require_service_actor),
+    session: AsyncSession = Depends(workbench_read_session),
+    now: datetime = Depends(_utc_now),
+    settings: EngineSettings = Depends(get_settings),
+) -> WorkbenchReviewEnvelope:
+    if request.url.query:
+        raise NexusError(
+            ErrorCode.VALIDATION_ERROR, "The workbench query is invalid.", status_code=422
+        )
+    started = perf_counter()
+    data = await WorkbenchReadService(
+        session, now, expected_release_revision=settings.release_revision
+    ).review()
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Server-Timing"] = f"workbench;dur={(perf_counter() - started) * 1000:.1f}"
+    return WorkbenchReviewEnvelope(
+        data=data, meta=SuccessMetaResponse(request_id=actor.request_id, as_of=now)
     )

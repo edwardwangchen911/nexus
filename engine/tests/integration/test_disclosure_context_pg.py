@@ -346,3 +346,40 @@ async def test_latest_invalid_never_falls_back_to_older_valid_capture(
         assert not context.ready and context.gap_reason == "SEC_BASELINE_INVALID"
         assert not await validate_disclosure_baseline(session, good)
     await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("candidate", ["newer", "tie", "only"])
+async def test_payload_only_broken_candidate_cannot_be_skipped(
+    migrated_database_url, tmp_path, candidate
+):
+    settings, store, identity, first = await fixture(migrated_database_url, tmp_path)
+    factory = session_factory(settings)
+    try:
+        async with factory.begin() as session:
+            session.info["sec_exhibit_store"] = store
+            row = await session.get(DataSnapshot, UUID(first["snapshot_id"]))
+            instrument = uuid4() if candidate == "only" else identity.instrument_id
+            payload = deepcopy(row.payload)
+            payload["index"]["instrument_id"] = str(instrument)
+            cutoff = datetime.now(UTC)
+            session.add(
+                DataSnapshot(
+                    source=row.source,
+                    provider_object_id=f"{uuid4()}:invalid",
+                    revision="b" * 64,
+                    schema_version="broken",
+                    payload=payload,
+                    observed_at=row.observed_at if candidate == "tie" else cutoff,
+                    received_at=cutoff,
+                    available_at=cutoff,
+                    created_at=cutoff,
+                )
+            )
+            await session.flush()
+            result = await freeze_disclosure_baseline(
+                session, instrument_id=instrument, as_of=cutoff
+            )
+            assert result.gap_reason == "SEC_BASELINE_INVALID" and not result.ready
+    finally:
+        await factory.kw["bind"].dispose()

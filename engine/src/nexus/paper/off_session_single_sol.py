@@ -13,7 +13,14 @@ from nexus.monitoring.host import (
 )
 from nexus.paper import preparation_unknown_ack, scheduled_unknown_acceptance
 from nexus.paper.native_budget import native_budget_settings_match
-from nexus.paper.routine_budget import ensure_scope, remaining, require_capacity, scope
+from nexus.paper.routine_budget import (
+    ensure_scope,
+    off_session_scope_matches,
+    off_session_window,
+    remaining,
+    require_capacity,
+    scope,
+)
 from nexus.paper.single_sol_budget import has_guard
 from nexus.paper.single_sol_owner import (
     OFF_SESSION_ACTOR,
@@ -26,15 +33,7 @@ from nexus.settings import EngineSettings
 
 
 async def _require_window(session: AsyncSession, now: datetime) -> RowMapping:
-    window = (
-        (
-            await session.execute(
-                text("SELECT * FROM public.off_session_sol_window(:checked)"), {"checked": now}
-            )
-        )
-        .mappings()
-        .one_or_none()
-    )
+    window = await off_session_window(session, now)
     if window is None:
         raise ValueError("OFF_SESSION_SOL_WINDOW_CLOSED")
     return window
@@ -80,14 +79,14 @@ async def offer(
     )
     if ((initialize_budget or request_id is not None) and guard is None) or (
         guard is not None
-        and (
-            guard["day_is_session"] is not window["day_is_session"]
-            or guard["calendar_id"] != window["calendar_id"]
-            or guard["model_id"] != settings.agent_paper_formal_model_config_id
-            or guard["account_id"] != settings.agent_paper_account_id
-            or guard["batch_id"] != settings.agent_paper_candidate_batch_id
-            or guard["daily_limit"] != selection.daily_limit_usd
-            or guard["maximum"] != selection.single_maximum_usd
+        and not off_session_scope_matches(
+            guard,
+            window,
+            account_id=settings.agent_paper_account_id,
+            batch_id=settings.agent_paper_candidate_batch_id,
+            model_id=settings.agent_paper_formal_model_config_id,
+            daily_limit=selection.daily_limit_usd,
+            maximum=selection.single_maximum_usd,
         )
     ):
         raise ValueError("SINGLE_SOL_BUDGET_SCOPE_INVALID")

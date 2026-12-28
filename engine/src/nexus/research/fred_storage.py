@@ -17,6 +17,11 @@ from nexus.domain.time import require_utc
 from nexus.jobs.provider_collection import RawEvidenceStore
 from nexus.persistence.models.data import DataArtifact, DataSnapshot, MacroObservation
 from nexus.persistence.models.research import ResearchEvidenceRef
+from nexus.research.artifact_read_scope import (
+    cached_artifacts,
+    prefetch_artifact_rows,
+    read_artifact,
+)
 from nexus.research.fred_collection import capture_receipt, json_bytes
 from nexus.research.fred_observations import (
     SCHEMA,
@@ -335,9 +340,15 @@ async def _read_one(
     originals = canonical["captures"]
     if not isinstance(originals, list) or not 2 <= len(originals) <= 5:
         raise ValueError("FRED_ORIGINAL_INVALID")
+    # Only the digest registrations are immutable. Keep the live snapshot,
+    # calendar and all tied candidates in every stock's full verification.
+    pages = [entry["raw_text"].encode("utf-8") for entry in originals]
+    raw_digests = [sha256(raw).hexdigest() for raw in pages]
+    if registrations is None:
+        await prefetch_artifact_rows(session, [digest, *raw_digests])
     captures = []
     for index, entry in enumerate(originals):
-        raw = entry["raw_text"].encode("utf-8")
+        raw = pages[index]
         receipt = entry["receipt"]
         capture = FredCapture(
             "series" if index == 0 else "observations",
@@ -345,13 +356,17 @@ async def _read_one(
             raw,
             datetime.fromisoformat(receipt["received_at"]),
         )
-        artifact = await session.get(DataArtifact, UUID(entry["artifact_id"]))
+        artifact_id = UUID(entry["artifact_id"])
+        raw_digest = raw_digests[index]
+        artifact = cached_artifacts(session, (raw_digest,)).get(raw_digest)
+        if artifact is None or artifact.id != artifact_id:
+            artifact = await session.get(DataArtifact, artifact_id)
         if (
             receipt != capture_receipt(request, capture)
             or artifact is None
             or artifact.source != "fred"
             or artifact.schema_version != "fred_http_json_v1"
-            or artifact.sha256 != sha256(raw).hexdigest()
+            or artifact.sha256 != raw_digest
             or artifact.byte_size != len(raw)
             or artifact.received_at > capture.received_at
             or artifact.available_at > capture.received_at
@@ -389,7 +404,7 @@ async def _read_one(
         raise ValueError("FRED_CALENDAR_INVALID")
     artifact = registrations.get(digest) if registrations else None
     if artifact is None or artifact.sha256 != digest:
-        artifact = await session.scalar(select(DataArtifact).where(DataArtifact.sha256 == digest))
+        artifact = await read_artifact(session, digest)
     observed = row.observed_at.date()
     revision = f"local-{request.vintage}:{observed}:{digest}"
     if (
@@ -502,6 +517,11 @@ async def read_fred_observations(
         stream = await session.stream(query.execution_options(yield_per=512))
         try:
             async for row, ref, snapshot in stream:
+                # Only a verified observation can exclude older dates. Still
+                # check every revision and possible conflict on the winning day.
+                best = ranks.get(row.series)
+                if best is not None and row.observed_at.date() < best[0]:
+                    continue
                 try:
                     item = await _read_one(session, row, ref, snapshot, as_of)
                 except (

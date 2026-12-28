@@ -74,17 +74,16 @@ def _audit_payloads(row: AuditEvent) -> tuple[dict, dict]:
     return row.payload, payload
 
 
+AUDIT_CANDIDATE = or_(
+    AuditEvent.action == ACTION,
+    AuditEvent.actor_id == ACTOR,
+    AuditEvent.schema_version == SCHEMA,
+)
+
+
 async def _audits(session: AsyncSession, account_id: UUID) -> list[AuditEvent]:
     rows = await session.scalars(
-        select(AuditEvent)
-        .where(
-            or_(
-                AuditEvent.action == ACTION,
-                AuditEvent.actor_id == ACTOR,
-                AuditEvent.schema_version == SCHEMA,
-            )
-        )
-        .execution_options(populate_existing=True)
+        select(AuditEvent).where(AUDIT_CANDIDATE).execution_options(populate_existing=True)
     )
     result = []
     for row in rows:
@@ -257,11 +256,17 @@ async def _validate(session: AsyncSession, row: AuditEvent, *, now: datetime) ->
 
 
 async def accepted_scheduled_claim_ids(session: AsyncSession, account_id: UUID) -> set[UUID]:
+    return await _accepted_claims(session, account_id)
+
+
+async def _accepted_claims(
+    session: AsyncSession, account_id: UUID, rows: list[AuditEvent] | None = None
+) -> set[UUID]:
     from nexus.paper.current_preparation_recovery import _now
 
     now = await _now(session)
     result: set[UUID] = set()
-    for audit in await _audits(session, account_id):
+    for audit in rows if rows is not None else await _audits(session, account_id):
         proof = await _validate(session, audit, now=now)
         claim_id = UUID(str(proof["claim_id"]))
         if claim_id in result:

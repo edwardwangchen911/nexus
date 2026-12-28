@@ -4,6 +4,7 @@ This projection neither settles nor releases anything. Terminal membership stays
 frozen; pre-terminal verified stages remain visible even if finalization rolls back.
 """
 
+from datetime import date
 from decimal import Decimal
 from uuid import UUID
 
@@ -86,9 +87,6 @@ async def research_reserved_occupancy(
         return reservation.reserved_usd
     if tokens[0] is None or tokens[1] is None:
         raise ValueError("RESEARCH_USAGE_EVIDENCE_INVALID")
-    from nexus.agents.platform_stage_accounting import read_stage_accounting_model
-
-    model = await read_stage_accounting_model(session, run.model_config_id)
     if (
         model is None
         or run.model_hash != model.config_hash
@@ -124,7 +122,9 @@ async def require_unspent_research_reservation(session: AsyncSession, *, run_id:
         raise ValueError("RESEARCH_USAGE_RELEASE_FORBIDDEN")
 
 
-async def require_research_accounting_clear(session: AsyncSession) -> None:
+async def require_research_accounting_clear(
+    session: AsyncSession, *, total_day: date | None = None
+) -> Decimal:
     """New money admission cannot waive a prior-day unsettled accounting fact.
 
     Ordinary in-flight reservations and unknown prefixes within their original
@@ -137,14 +137,20 @@ async def require_research_accounting_clear(session: AsyncSession) -> None:
     from nexus.agents.budget import BudgetExhausted
     from nexus.persistence.models.agents import AgentResearchOutputRecord
 
+    # Sum only this day's reservations while checking every open day. Never
+    # carry the amount to another check or derive it from an unverified status.
+    total = Decimal(0)
     staged = await session.scalar(text("SELECT to_regclass('research_stage_terminal')"))
     for reservation in await session.scalars(
         select(AgentDailyBudgetReservationRecord).where(
             AgentDailyBudgetReservationRecord.state == "reserved"
         )
     ):
-        if await research_reserved_occupancy(session, reservation) > reservation.reserved_usd:
+        occupied = await research_reserved_occupancy(session, reservation)
+        if occupied > reservation.reserved_usd:
             raise BudgetExhausted("RESEARCH_ACCOUNTING_UNSETTLED")
+        if total_day is not None and reservation.business_date == total_day:
+            total += occupied
         status = await session.scalar(
             select(AgentResearchRunRecord.status).where(
                 AgentResearchRunRecord.id == reservation.run_id
@@ -182,3 +188,4 @@ async def require_research_accounting_clear(session: AsyncSession) -> None:
     ):
         if await portfolio_reserved_overrun(session, hold) is not None:
             raise BudgetExhausted("RESEARCH_ACCOUNTING_UNSETTLED")
+    return total

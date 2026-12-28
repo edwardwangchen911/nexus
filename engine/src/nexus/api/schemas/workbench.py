@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Literal
+from typing import Literal, Self
 from uuid import UUID
 
 from nexus.api.schemas.integrations import SuccessMetaResponse
@@ -14,7 +14,7 @@ from nexus.api.schemas.paper import (
 )
 from nexus.domain.decimal import DecimalString
 from nexus.workbench.activity_schema import WorkbenchActivityResponse
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class _StrictSchema(BaseModel):
@@ -36,12 +36,31 @@ class WorkbenchLoopResponse(_StrictSchema):
             "SYNTHESIS_TIMEOUT_WAITING",
             "SYNTHESIS_TIMEOUT_SEC_ONLY",
             "SYNTHESIS_TIMEOUT_STOPPED",
+            "RESEARCH_PROCESS_UNAVAILABLE",
+            "ASTRA_NO_RELOAD_UNCONFIRMED",
+            "ASTRA_SUBSCRIPTION_UNCONFIRMED",
         ]
         | None
     )
     started_at: AwareDatetime | None
     last_seen_at: AwareDatetime | None
     stale_after_seconds: Literal[30]
+
+    @model_validator(mode="after")
+    def _astra_pause_requires_heartbeat(self) -> Self:
+        if self.reason_code in {
+            "RESEARCH_PROCESS_UNAVAILABLE",
+            "ASTRA_NO_RELOAD_UNCONFIRMED",
+            "ASTRA_SUBSCRIPTION_UNCONFIRMED",
+        }:
+            if (
+                self.status != "degraded"
+                or self.started_at is None
+                or self.last_seen_at is None
+                or self.started_at > self.last_seen_at
+            ):
+                raise ValueError("Astra admission hold requires a degraded heartbeat")
+        return self
 
 
 class WorkbenchAttentionResponse(_StrictSchema):
@@ -133,13 +152,20 @@ class SavedRequestSummary(_StrictSchema):
 
 
 class ResearchBudgetPreview(_StrictSchema):
+    billing_mode: Literal["codex_sdk", "responses"] | None = None
     budget_day: date
-    symbols: tuple[str, ...] = Field(min_length=1, max_length=5)
+    symbols: tuple[str, ...] = Field(min_length=1)
     model: str = Field(min_length=1, max_length=80)
     research_max_usd: DecimalString
     with_synthesis_max_usd: DecimalString
     daily_limit_usd: DecimalString
     ledger_remaining_usd: DecimalString | None
+
+    @model_validator(mode="after")
+    def candidate_scope(self) -> Self:
+        if self.billing_mode != "responses" and len(self.symbols) > 5:
+            raise ValueError("CANDIDATE_BATCH_INVALID")
+        return self
 
 
 class WorkbenchResponse(_StrictSchema):
@@ -160,4 +186,43 @@ class WorkbenchResponse(_StrictSchema):
 
 class WorkbenchEnvelope(_StrictSchema):
     data: WorkbenchResponse
+    meta: SuccessMetaResponse
+
+
+class WorkbenchReviewScope(_StrictSchema):
+    mode: Literal["research_and_paper", "research_only", "research_and_monitor"]
+    selection: Literal[
+        "active", "historical_unresolved", "today", "historical", "none", "ambiguous", "unavailable"
+    ]
+    occupancy: Literal["unresolved", "released", "not_indicated", "unverified"]
+
+
+class WorkbenchReviewResponse(_StrictSchema):
+    """Current activity and a reference to a prior check, never startup authority."""
+
+    portfolio_id: UUID
+    mode: Literal["incremental", "full_required"]
+    observed_at: AwareDatetime
+    originals_verified_at: AwareDatetime | None
+    historical_originals_rechecked: Literal[False]
+    execution_locked: Literal[True]
+    can_start: Literal[False]
+    scopes: tuple[WorkbenchReviewScope, ...] = Field(max_length=3)
+
+    @model_validator(mode="after")
+    def require_matched_history(self) -> Self:
+        if self.mode == "full_required":
+            if self.originals_verified_at is not None or self.scopes:
+                raise ValueError("WORKBENCH_REVIEW_INVALID")
+        elif (
+            self.originals_verified_at is None
+            or self.originals_verified_at > self.observed_at
+            or len({s.mode for s in self.scopes}) != 3
+        ):
+            raise ValueError("WORKBENCH_REVIEW_INVALID")
+        return self
+
+
+class WorkbenchReviewEnvelope(_StrictSchema):
+    data: WorkbenchReviewResponse
     meta: SuccessMetaResponse

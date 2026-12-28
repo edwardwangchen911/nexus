@@ -28,14 +28,24 @@ async def read_astra_pricing_status(
     session: AsyncSession, model: AgentModelConfigRecord, *, now: datetime
 ) -> AstraPricingStatus:
     """Separate the last public observation from the immutable paid profile's deadline."""
+    from nexus.agents.astra_sdk_profile import sdk_astra_model_matches
     from nexus.agents.platform_profile import sol_business_model_matches
 
-    if model.model_id != ASTRA_MODEL or not sol_business_model_matches(model):
+    if model.model_id != ASTRA_MODEL:
         return AstraPricingStatus(status="unavailable")
-    result = await session.scalar(
-        text("SELECT public.nexus_sol_paid_price_status(:model,:at,NULL)"),
-        {"model": model.id, "at": now},
-    )
+    # A selected SDK profile identifies the model for the public quote only.
+    # Its contract lifetime and zero internal rates are not an API price binding.
+    # Never guess a fallback profile by selecting the newest historical API row.
+    expires_at = None
+    result = None
+    if sol_business_model_matches(model):
+        expires_at = model.pricing_expires_at
+        result = await session.scalar(
+            text("SELECT public.nexus_sol_paid_price_status(:model,:at,NULL)"),
+            {"model": model.id, "at": now},
+        )
+    elif not sdk_astra_model_matches(model):
+        return AstraPricingStatus(status="unavailable")
     # Precomputed rates are for Sol only. On a transport failure show the
     # last authoritative publication, never skip a contradictory document.
     quote = (
@@ -69,10 +79,10 @@ async def read_astra_pricing_status(
     base = AstraPricingStatus(
         status="unavailable" if quote else "not_checked",
         last_check_failed=bool(quote and quote["failed"]),
-        configured_price_expires_at=model.pricing_expires_at,
+        configured_price_expires_at=expires_at,
         configured_price_status=(
             "expired"
-            if now >= model.pricing_expires_at
+            if expires_at is not None and now >= expires_at
             else "changed"
             if result == "PLATFORM_PRICE_CHANGED"
             else "valid"

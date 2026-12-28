@@ -150,3 +150,31 @@ async def test_portfolio_native_transport_rejects_committed_disposition_at_final
     await normal_research(
         migrated_database_url, monkeypatch, tmp_path, "late_disposition", exercise
     )
+
+
+@pytest.mark.asyncio
+async def test_damaged_disposition_action_still_blocks_replay_and_send(migrated_database_url):
+    from nexus.paper import synthesis_usage_acceptance
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    account, run = uuid4(), uuid4()
+    engine = create_async_engine(migrated_database_url)
+    factory = async_sessionmaker(engine)
+    try:
+        async with factory.begin() as session:
+            now = await session.scalar(select(func.clock_timestamp()))
+            await append_audit_event(
+                session,
+                actor_id=disposition.ACTOR,
+                action=disposition.ACTION + ".invalid",
+                schema_version=disposition.SCHEMA,
+                payload={"account_id": str(account), "run_id": str(run)},
+                occurred_at=now,
+            )
+        async with factory.begin() as session:
+            with pytest.raises(ValueError, match=synthesis_usage_acceptance.BLOCKED):
+                await synthesis_usage_acceptance.require_synthesis_not_accepted(session, run)
+            with pytest.raises(ValueError, match=disposition.BLOCKED):
+                await disposition.require_prepared_dispositions_for_send(session, account, now=now)
+    finally:
+        await engine.dispose()

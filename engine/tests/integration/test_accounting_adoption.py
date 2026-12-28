@@ -180,7 +180,7 @@ async def seed_case(session, tmp_path):
     data["facts"][0].update(
         binding=binding, original_source_sha256=sha256(raw).hexdigest(), context_sha256=ch
     )
-    now = datetime.now(UTC)
+    now = await session.scalar(select(func.clock_timestamp()))
     material = build_material(data, source_root=tmp_path, now=now)
     opinion_data = submission(material)
     opinion_data["reviewed_at"] = now.isoformat()

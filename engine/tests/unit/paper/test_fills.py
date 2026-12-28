@@ -3,6 +3,7 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
+from nexus.paper.execution_service import canonical_paper_advance_result, paper_advance_request_hash
 from nexus.paper.fills import (
     EXECUTION_MODEL_V1,
     ExecutionBar,
@@ -357,3 +358,28 @@ def test_calendar_uses_authoritative_utc_instants_across_dst() -> None:
             market_open_at=datetime(2026, 11, 30, 14, 30, tzinfo=UTC),
             market_close_at=datetime(2026, 11, 30, 21, tzinfo=UTC),
         )
+
+
+def test_persisted_advance_hashes_keep_utc_microseconds_and_fixed_scale() -> None:
+    at = datetime.fromisoformat("2026-12-22T23:45:01.012345-05:00")
+    order = UUID(int=1)
+    assert paper_advance_request_hash(order_id=order, evaluated_at=at) == (
+        "43256854dc15305c8178ac1558f0678ed276480ab9ce6f9a73cdfafac6771865"
+    )
+    assert (
+        paper_advance_request_hash(
+            order_id=order, evaluated_at=at, expected_agent_market_window_id=UUID(int=2)
+        )
+        == "7b7250621fa2df7b4981b545754c40d3bf0f6f3a68ebc866b97dcfffd4e0f37c"
+    )
+    result = canonical_paper_advance_result(
+        order_id=order,
+        account_id=UUID(int=3),
+        action="partially_filled",
+        status="partially_filled",
+        filled_quantity=Decimal(2),
+        total_quantity=Decimal(5),
+        result_event_seq=4,
+        fill_id=UUID(int=4),
+    )
+    assert result.result_hash == "6ca226558b10d4dc81fbf18aa2f55743650fd171a38335cf5489f0cbe4c4c7b5"

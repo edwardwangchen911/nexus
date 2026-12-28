@@ -12,6 +12,7 @@ from uuid import UUID
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.agents.astra_sdk_profile import sdk_astra_model_matches
 from nexus.agents.budget import BudgetExhausted
 from nexus.agents.codex_candidate import require_candidate_consumer_profile
 from nexus.agents.paper_context import read_agent_paper_research_context
@@ -39,7 +40,7 @@ from nexus.agents.portfolio_synthesis_prompts import (
     ORDINARY_SYNTHESIS_PROMPT_VERSIONS,
     select_ordinary_synthesis_prompt,
 )
-from nexus.agents.synthesis import usage_cost
+from nexus.agents.synthesis import observed_usage_cost, usage_cost
 from nexus.agents.synthesis_lifecycle import BOUNDED_SYNTHESIS_JOB, LEGACY_SYNTHESIS_JOB
 from nexus.domain.time import require_utc
 from nexus.jobs.models import JobKeyV1, JobType, QueueName, RetryPolicy
@@ -162,7 +163,7 @@ async def load_frozen_synthesis_authority(
 
 
 async def require_frozen_sol_sources(
-    session: AsyncSession, frozen: PortfolioSynthesisInputV1
+    session: AsyncSession, frozen: PortfolioSynthesisInputV1, *, closed_execution: bool = False
 ) -> None:
     """Prove the original admitted sources for readback or fenced orphan closure."""
     from nexus.agents.actionable_research import frozen_source_matches
@@ -191,7 +192,34 @@ async def require_frozen_sol_sources(
             or research.idempotency_key != f"agent-paper:{frozen.cycle_id}:{source.instrument_id}"
         ):
             raise ValueError("PORTFOLIO_SYNTHESIS_AUTHORITY_CONFLICT")
-        proof = await read_terminal_proof(session, run_id=research.id, now=frozen.admitted_at)
+        if closed_execution:
+            from nexus.agents.research_stages.closed_formal import read_closed_formal_execution
+
+            job_id = await session.scalar(
+                text(
+                    "SELECT job_id FROM research_stage_member WHERE run_id=:run AND scope_id=:cycle"
+                ),
+                {"run": research.id, "cycle": frozen.cycle_id},
+            )
+            if job_id is None or research.status != "completed":
+                raise ValueError("PORTFOLIO_SYNTHESIS_AUTHORITY_CONFLICT")
+            await read_closed_formal_execution(
+                session,
+                account_id=frozen.account_id,
+                cycle_id=frozen.cycle_id,
+                run_id=research.id,
+                job_id=job_id,
+                now=frozen.admitted_at,
+            )
+        else:
+            proof = await read_terminal_proof(session, run_id=research.id, now=frozen.admitted_at)
+            if (
+                proof is None
+                or not proof.budget_settled
+                or not proof.known
+                or not proof.cleanup_confirmed
+            ):
+                raise ValueError("PORTFOLIO_SYNTHESIS_AUTHORITY_CONFLICT")
         bindings = (
             await session.scalars(
                 select(AgentResearchOutputEvidenceRecord).where(
@@ -199,15 +227,10 @@ async def require_frozen_sol_sources(
                 )
             )
         ).all()
-        if (
-            proof is None
-            or not proof.budget_settled
-            or not proof.known
-            or not proof.cleanup_confirmed
-            or any(binding.created_at > frozen.admitted_at for binding in bindings)
-            or not frozen_source_matches(
-                output, source.intent, source.intent_hash, source.evidence_ref_ids, bindings
-            )
+        if any(
+            binding.created_at > frozen.admitted_at for binding in bindings
+        ) or not frozen_source_matches(
+            output, source.intent, source.intent_hash, source.evidence_ref_ids, bindings
         ):
             raise ValueError("PORTFOLIO_SYNTHESIS_AUTHORITY_CONFLICT")
 
@@ -255,9 +278,10 @@ async def reserve_portfolio_synthesis_budget(
         daily_limit_usd=daily_limit_usd,
         amount=worst_case_usd,
     )
-    used = await _shared_daily_budget_used(session, business_date=now.date())
-    if not protected and used + worst_case_usd > daily_limit_usd:
-        raise BudgetExhausted("daily research budget exhausted")
+    if not protected:
+        used = await _shared_daily_budget_used(session, business_date=now.date())
+        if used + worst_case_usd > daily_limit_usd:
+            raise BudgetExhausted("daily research budget exhausted")
     reservation = AgentPortfolioSynthesisBudgetReservationRecord(
         business_date=now.date(),
         run_id=run_id,
@@ -718,6 +742,24 @@ async def admit_portfolio_synthesis(
     return PortfolioSynthesisAdmission(run, False)
 
 
+def _sdk_synthesis_usage_cost(
+    model: AgentModelConfigRecord,
+    status: str,
+    input_tokens: int,
+    output_tokens: int,
+) -> Decimal:
+    if not sdk_astra_model_matches(model):
+        return usage_cost(model, input_tokens, output_tokens)
+    # An overrun can be accounted for but can never admit a decision.
+    from nexus.agents.codex_sdk import MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS
+
+    if status != "failed" and (
+        input_tokens > MAX_INPUT_TOKENS or output_tokens > MAX_OUTPUT_TOKENS
+    ):
+        raise ValueError("PORTFOLIO_SYNTHESIS_USAGE_INVALID")
+    return observed_usage_cost(model, input_tokens, output_tokens)
+
+
 async def persist_portfolio_synthesis_terminal(
     session: AsyncSession,
     *,
@@ -869,7 +911,7 @@ async def persist_portfolio_synthesis_terminal(
         cost = (
             None
             if input_tokens is None or output_tokens is None
-            else usage_cost(model, input_tokens, output_tokens)
+            else _sdk_synthesis_usage_cost(model, status, input_tokens, output_tokens)
         )
     await _lock_budget_day(session, reservation.business_date.isoformat())
     async with session.begin_nested():

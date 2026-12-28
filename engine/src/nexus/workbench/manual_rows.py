@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import select
@@ -21,6 +22,7 @@ from nexus.persistence.models.manual_paper import (
 )
 from nexus.persistence.models.paper import AgentPaperCandidateBatchRecord
 from nexus.persistence.models.runtime import Job
+from nexus.workbench.history_inputs import prefetch_history
 
 
 @dataclass(slots=True)
@@ -70,6 +72,31 @@ def current_manual_rows(session: AsyncSession, request: ManualPaperRequest) -> _
             if related is not None and not _loaded(session, related):
                 return None
     return rows
+
+
+async def prefetch_manual_history(
+    session: AsyncSession, inputs: dict[UUID, _Rows], *, before: datetime, released: set[UUID]
+) -> None:
+    """Only suggest snapshot IDs after a cold manual proof was actually requested."""
+    runs = []
+    for key, rows in inputs.items():
+        if key in released:
+            continue
+        with use_manual_rows(rows):
+            if current_manual_rows(session, rows.request) is None:
+                return
+        if (
+            rows.request.requested_at >= before
+            or not rows.events
+            or rows.events[-1].status not in {"completed", "unavailable", "unknown"}
+        ):
+            continue
+        for member, run, job, _, _ in rows.members:
+            if run is None or job is None or member.data_snapshot_id != run.data_snapshot_id:
+                return
+            runs.append(run)
+    if len(runs) > 1:
+        await prefetch_history(session, runs)
 
 
 async def load_manual_rows(

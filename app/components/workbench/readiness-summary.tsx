@@ -1,3 +1,4 @@
+import { astraPause } from "../../lib/astra-research-pause";
 import { CalendarClock, ChevronDown, CircleAlert, Gauge, ShieldCheck } from "lucide-react";
 import { formatDisplayTime } from "../../lib/display-format";
 import { loopPresentation } from "../../lib/product-status";
@@ -43,13 +44,16 @@ export function ReadinessSummary({ workbench }: { workbench: Workbench }): React
   const stage = runStage(workbench);
   const blocker = readiness ? blockers[readiness.blocker] : "原因尚不能确定";
   const loopStatus = loopPresentation(loop, session);
-  const showLoopWarning = loop.reason_code === "RESEARCH_SETTLEMENT_HOLD"
+  const pause = astraPause(loop);
+  const showLoopWarning = !!pause || loop.reason_code === "RESEARCH_SETTLEMENT_HOLD"
     || loop.reason_code === "SYNTHESIS_TIMEOUT_WAITING"
     || loop.reason_code === "SYNTHESIS_TIMEOUT_SEC_ONLY"
     || loop.reason_code === "SYNTHESIS_TIMEOUT_STOPPED";
   const quoteFailure = !workbench.latest_cycle && readiness?.reason_code === "SCHWAB_L1_INCOMPLETE";
   const warnings = [
     showLoopWarning && loopStatus.detail,
+    pause?.detail,
+    pause?.action,
     incompatible && (compatibility.release_status === "mismatching" ? "服务运行的代码提交与当前 API 不一致" : "服务 / 版本不兼容"),
     loop.reason_code === "READ_PROBE_PAUSE_UNCONFIRMED" && "宿主仍有心跳。暂停写入未获确认，付费研究和通知已禁止。SEC 五分钟检查以对应股票的已保存记录为准。",
     loop.reason_code === "READ_PROBE_OBJECT_SATURATED" && "对象读取名额暂满。宿主保持心跳，付费研究和通知已暂停。请查看各股票的五分钟 SEC 检查记录。",

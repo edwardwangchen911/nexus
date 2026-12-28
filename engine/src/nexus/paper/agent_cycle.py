@@ -404,7 +404,7 @@ async def reserve_schwab_agent_paper_trigger(
     if candidate_batch_id is None:
         raise ValueError("CANDIDATE_BATCH_REQUIRED")
     batch = await load_agent_paper_candidate_batch(session, batch_id=candidate_batch_id)
-    if batch is None or batch.account_id != account_id:
+    if batch is None or batch.account_id != account_id or len(batch.instrument_ids) > 5:
         raise ValueError("CANDIDATE_BATCH_INVALID")
     formal_model = None
     if formal_stage_capacity:
@@ -893,6 +893,7 @@ async def start_schwab_agent_paper_cycle(
         frozen_batch = await load_agent_paper_candidate_batch(session, batch_id=candidate_batch_id)
         if (
             frozen_batch is None
+            or len(frozen_batch.instrument_ids) > 5
             or frozen_batch.account_id != authority.account_id
             or frozen_batch.universe_snapshot_id != authority.universe_snapshot_id
             or frozen_batch.instrument_ids != requested_instrument_ids
@@ -1306,7 +1307,7 @@ async def advance_agent_paper_cycle(
     }
     if candidate_batch_id is not None:
         batch = await load_agent_paper_candidate_batch(session, batch_id=candidate_batch_id)
-        if batch is None or batch.account_id != account_id:
+        if batch is None or batch.account_id != account_id or len(batch.instrument_ids) > 5:
             raise ValueError("CANDIDATE_BATCH_INVALID")
         request_payload.update(
             candidate_batch_id=str(batch.batch_id), candidate_batch_hash=batch.batch_hash
@@ -2075,13 +2076,18 @@ async def _admit_cycle_research(
                 failure_phase = "pool_capacity"
                 failure_instrument_id = None
             failure_phase = "reservation_commit"
+            facts: dict[str, object] = {"research_run_ids": [str(value) for value in run_ids]}
+            if formal_stage_capacity and platform_credential is not None:
+                from nexus.agents.research_dispatch import manifest_policy
+
+                facts["execution_policy"] = manifest_policy()
             await _append_event(
                 session,
                 cycle,
                 "prepared",
                 "researching",
                 "RESEARCH_JOBS_PREPARED",
-                {"research_run_ids": [str(value) for value in run_ids]},
+                facts,
             )
             if formal_stage_capacity:
                 failure_phase = "stage_registration"

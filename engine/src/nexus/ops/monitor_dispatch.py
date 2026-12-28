@@ -17,7 +17,9 @@ from nexus.monitoring.original_occupancy import accepted, active_monitor_runs
 from nexus.ops.agent_paper_loop import (
     AgentPaperLoopAction,
     AgentPaperLoopSnapshot,
+    MonitorCloseout,
     choose_loop_action,
+    pending_monitor_window_open,
 )
 from nexus.ops.monitor_dispatch_sec import (
     SEC_DEFERRED_ACTION as SEC_DEFERRED_ACTION,
@@ -59,6 +61,16 @@ def unchecked(now: datetime) -> ColumnElement[bool]:
             AuditEvent.occurred_at >= bucket,
         )
     )
+
+
+def _terminal_closeout(member: MonitorIncrement, job: Job | None) -> MonitorCloseout | None:
+    if job is None or job.id != member.job_id:
+        return None
+    if job.status in {"succeeded", "failed"} or (
+        job.status == "skipped" and member.batch_id is not None
+    ):
+        return MonitorCloseout(member.trigger_id, member.run_id, job.id, job.status)
+    return None
 
 
 async def inspect_monitor_queue(
@@ -146,9 +158,18 @@ async def inspect_monitor_queue(
                     snapshot,
                     monitor_trigger_id=trigger.id,
                     monitor_trigger_status=status,
+                    monitor_closeout=_terminal_closeout(member, job)
+                    if status == "admitted"
+                    else None,
                     monitor_batch_id=member.batch_id,
                 )
-            if settings.agent_paper_candidate_batch_id is None or ordinary not in IDLE_ACTIONS:
+            # Read active originals above even outside the session. Unadmitted
+            # triggers must not start collection or a subscription check there.
+            if (
+                settings.agent_paper_candidate_batch_id is None
+                or ordinary not in IDLE_ACTIONS
+                or not pending_monitor_window_open(snapshot)
+            ):
                 return snapshot
             batch = await load_agent_paper_candidate_batch(
                 session, batch_id=settings.agent_paper_candidate_batch_id
@@ -247,6 +268,8 @@ async def dispatch_configured_once(
     environment: dict[str, str] | None = None,
     prepare_materials_only: bool = False,
     refresh_not_after: datetime | None = None,
+    managed_attempt: UUID | None = None,
+    closeout: MonitorCloseout | None = None,
 ) -> dict[str, object]:
     """Persist a bounded eligibility check, then consume only the original native Job.
 
@@ -258,11 +281,10 @@ async def dispatch_configured_once(
     require_research_open()
     from nexus.audit.service import append_audit_event
     from nexus.monitoring.admission import require_increment_binding
-    from nexus.ops.agent_paper_once import _validate_local_database
+    from nexus.ops.agent_paper_once import _validate_local_database, run_cycle_job_once
     from nexus.ops.research_monitor import run
     from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD, SCHEMA_ADMISSION_LOCK_KEY
     from nexus.persistence.models.agents import AgentResearchRunRecord
-    from nexus.worker import run_agent_worker_once
 
     if not settings.agent_paper_cycle_enabled or settings.agent_paper_account_id is None:
         raise ValueError("MONITOR_HOST_DISABLED")
@@ -293,6 +315,13 @@ async def dispatch_configured_once(
                 or trigger.account_id != settings.agent_paper_account_id
             ):
                 raise ValueError("MONITOR_TRIGGER_UNAVAILABLE")
+            if closeout is not None and (
+                prepare_materials_only
+                or trigger.id != closeout.trigger_id
+                or trigger.status != "admitted"
+                or trigger.research_run_id != closeout.run_id
+            ):
+                return {"status": "unconfirmed", "execution_locked": True}
             covered = await daily_receipt(session, trigger.id)
             if covered is not None:
                 return {
@@ -326,6 +355,8 @@ async def dispatch_configured_once(
                 member = await require_increment_binding(session, original)
                 trigger_id = member.trigger_id
                 job = await session.get(Job, member.job_id)
+                if closeout is not None and _terminal_closeout(member, job) != closeout:
+                    return {"status": "unconfirmed", "execution_locked": True}
                 assert job is not None
                 if trigger.status in {"completed", "failed", "unknown"} and member.batch_id is None:
                     return {
@@ -377,6 +408,10 @@ async def dispatch_configured_once(
                     payload={"trigger_id": str(trigger.id)},
                     occurred_at=now,
                 )
+        # A no-grant closeout can only read back this original after rechecking
+        # its binding, terminal job and any skipped preclaim proof above.
+        if closeout is not None:
+            return await _finish_original(settings, trigger_id)
         if trigger.research_run_id is None:
             if trigger.batch_id is not None:
                 prepared = await run(
@@ -468,6 +503,7 @@ async def dispatch_configured_once(
                         environment=environment or {},
                         repo_root=repo_root,
                         only_instrument=instrument_id,
+                        managed_attempt=managed_attempt,
                     )
                     status = observation["status"]
                     stale = await record_dispatch(
@@ -486,7 +522,9 @@ async def dispatch_configured_once(
             from nexus.ops.agent_capacity_rejection import dispatch_preclaim_code
 
             try:
-                await run_agent_worker_once(settings, job_ids=(job_id,), formal_stage_capacity=True)
+                await run_cycle_job_once(
+                    settings, job_id=job_id, formal_stage_capacity=True, research_only=True
+                )
             except ValueError as error:
                 code = dispatch_preclaim_code(error, settings)
                 if code is None:
@@ -502,19 +540,23 @@ async def dispatch_configured_once(
                 )
                 await run(settings, argparse.Namespace(action="reconcile"))
                 return rejected
-        finished = await run(settings, argparse.Namespace(action="finish", trigger_id=trigger_id))
-        # Reconciliation only reads the terminal native result and original audit.
-        await run(settings, argparse.Namespace(action="reconcile"))
-        if finished["status"] == "admitted":
-            return {"status": "unconfirmed", "execution_locked": True}
-        if "unresolved_event_count" in finished:
-            # Only reread immutable receipts after reconciliation; no worker/source call.
-            finished = await run(
-                settings, argparse.Namespace(action="finish", trigger_id=trigger_id)
-            )
-        return finished
+        return await _finish_original(settings, trigger_id)
     finally:
         await factory.kw["bind"].dispose()
+
+
+async def _finish_original(settings: EngineSettings, trigger_id: UUID) -> dict[str, object]:
+    from nexus.ops.research_monitor import run
+
+    finished = await run(settings, argparse.Namespace(action="finish", trigger_id=trigger_id))
+    # Reconciliation only reads the terminal native result and original audit.
+    await run(settings, argparse.Namespace(action="reconcile"))
+    if finished["status"] == "admitted":
+        return {"status": "unconfirmed", "execution_locked": True}
+    if "unresolved_event_count" in finished:
+        # Only reread immutable receipts after reconciliation; no worker/source call.
+        finished = await run(settings, argparse.Namespace(action="finish", trigger_id=trigger_id))
+    return finished
 
 
 async def dispatch_host_once(
@@ -527,6 +569,8 @@ async def dispatch_host_once(
     env_file: Path | None = None,
     prepared_market_open_at: datetime | None = None,
     prepare_materials_only: bool = False,
+    managed_attempt: UUID | None = None,
+    closeout: MonitorCloseout | None = None,
 ) -> dict[str, object]:
     from nexus.agents.research_maintenance import require_research_open
 
@@ -583,6 +627,10 @@ async def dispatch_host_once(
         else AgentPaperLoopAction.RUN_MONITOR_INCREMENT
     ):
         return {"status": "deferred", "execution_locked": True}
+    if closeout is not None and (
+        selected.monitor_trigger_status != "admitted" or selected.monitor_closeout != closeout
+    ):
+        return {"status": "unconfirmed", "execution_locked": True}
     if (
         selected.monitor_batch_id is not None
         and selected.monitor_trigger_status == "pending"
@@ -624,6 +672,8 @@ async def dispatch_host_once(
         environment=private_context,
         prepare_materials_only=prepare_materials_only,
         refresh_not_after=refresh_not_after,
+        managed_attempt=managed_attempt,
+        closeout=closeout,
     )
 
 

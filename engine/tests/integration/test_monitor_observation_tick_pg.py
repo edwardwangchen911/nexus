@@ -2,9 +2,11 @@
 
 import argparse
 import json
+import shutil
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID
 
 import httpx
@@ -64,6 +66,13 @@ async def test_observe_cli_to_real_persisted_checks_preserves_research_and_dedup
         sec_index_local,
     )
     from nexus.providers.market import schwab_oauth
+
+    # Use the real service lock under a private home inherited by the host children.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert Path.home() == tmp_path
+    service = Path("scripts/macos/agent-paper-loop-service.py")
+    (tmp_path / service).parent.mkdir(parents=True)
+    shutil.copyfile(Path(__file__).resolve().parents[3] / service, tmp_path / service)
 
     factory, settings, sec_store, captured, pointer = await installed(
         migrated_database_url,

@@ -148,7 +148,7 @@ async def test_formal_research_orphan_preserves_completed_and_unknown(
             async with sessions() as session:
                 snapshot = await loop._inspect_portfolio_batch(
                     session,
-                    account_id=cycle.account_id,
+                    cycle=cycle,
                     now=now,
                     calendar=calendar,
                     performance_due_at=None,

@@ -79,7 +79,7 @@ async def test_scan_uses_post_reconciliation_clock_without_moving_original_bucke
         yield
 
     monkeypatch.setattr("nexus.paper.account_transaction_turn.account_transaction_turn", turn)
-    monkeypatch.setattr("nexus.paper.host_probe_state.require_host_admitting", AsyncMock())
+    monkeypatch.setattr("nexus.paper.host_probe_state.require_observation_host", AsyncMock())
     factory = Factory()
     monkeypatch.setattr(research_monitor, "session_factory", lambda _: factory)
     batch = SimpleNamespace(account_id=account, created_at=before, instrument_ids=(instrument,))

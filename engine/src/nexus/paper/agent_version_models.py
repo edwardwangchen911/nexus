@@ -110,15 +110,6 @@ class AgentVersionEvaluationRegistration(BaseModel):
     execution_locked: Literal[True] = True
 
 
-class AgentVersionEvaluationProgress(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    evaluation_id: UUID
-    train_pairs_completed: int = Field(ge=0, le=TRAIN_SLOT_COUNT)
-    oos_pairs_completed: int = Field(ge=0, le=OOS_SLOT_COUNT)
-    status: Literal["training", "evaluating", "finalized"]
-
-
 class AgentVersionSlotResult(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 

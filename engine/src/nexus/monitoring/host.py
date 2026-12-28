@@ -15,12 +15,14 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from math import isfinite
+from uuid import UUID
 
 from nexus.agents.codex_versions import (
     BOUNDED_RESEARCH_HANDLER_TIMEOUT_SECONDS,
     CAPACITY_PRECLAIM_TIMEOUT_SECONDS,
 )
 from nexus.domain.time import require_utc
+from nexus.monitoring.scan_withdrawal import INVALID, WITHDRAWN, LocalScan
 
 # Preserve an existing scheduled research slot without changing Worker deadlines.
 INCREMENT_ACTION_HEADROOM_SECONDS = (
@@ -31,11 +33,12 @@ INCREMENT_ACTION_HEADROOM_SECONDS = (
 # One exact filing (60s), one bounded market preparation (300s), short
 # transactions and durable closeout (60s). Worker/model deadlines stay unchanged.
 BATCH_PREPARATION_HEADROOM_SECONDS = 420
-# A reused SEC capture may already be 15s old in its 300s freshness window.
+# Reused captures may be 15s old; all remaining work keeps their 300s window.
 MONITOR_WORK_BUDGET_SECONDS = 285.0
 _MAX_PREPARATION_SECONDS = 240.0
 _MAX_SCAN_SECONDS = 90.0
 _OBSERVATION_SOURCES = ("disclosure", "research_bridge", "price")
+CLOSED_RECONCILIATION_DEFERRED = "MONITOR_CLOSED_RECONCILIATION_DEFERRED"
 
 
 preparation_deadline: ContextVar[float | None] = ContextVar(
@@ -53,6 +56,22 @@ def confirm_scan_rollback() -> None:
     value = _scan_rollback.get()
     if value is not None and value[0] is current_task():
         _scan_rollback.set((value[0], True))
+
+
+def _verified_market_close(result: object) -> bool:
+    """Exact no-work result from the host's authoritative calendar check."""
+    return (
+        type(result) is dict
+        and len(result) == 5
+        and type(result.get("status")) is str
+        and result["status"] == "market_closed"
+        and result.get("execution_locked") is True
+        and result.get("job_created") is False
+        and all(
+            type(result.get(key)) is int and result[key] == 0
+            for key in ("model_requests", "provider_requests")
+        )
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,10 +94,15 @@ class PriceMonitorCoordinator:
         self,
         scan: Callable[[], Awaitable[object]],
         *,
+        # Full persisted-account reconciliation precedes discovery. The current
+        # complete-data path takes 24-59s under observed load. Allow 90s,
+        # capped below by the remaining whole-turn budget. No retry or
+        # catch-up is introduced.
         timeout_seconds: float = _MAX_SCAN_SECONDS,
         prepare: Callable[[datetime], Awaitable[object]] | None = None,
         after_scan: Callable[[datetime, object], Awaitable[None]] | None = None,
         preparation_timeout_seconds: float = _MAX_PREPARATION_SECONDS,
+        begin_scan_priority: Callable[[], Callable[[], None]] | None = None,
         scan_turn: Callable[[], AbstractAsyncContextManager[None]] | None = None,
         on_diagnostic: Callable[[datetime, str, tuple[str, ...]], None] | None = None,
     ) -> None:
@@ -98,6 +122,7 @@ class PriceMonitorCoordinator:
             raise ValueError("MONITOR_OBSERVATION_TIMEOUT_INVALID")
         self._on_diagnostic = on_diagnostic
         self._deferred: _DeferredBucket | None = None
+        self._begin_scan_priority = begin_scan_priority
         self._scan_turn = scan_turn
         self._prepare = prepare
         self._after_scan = after_scan
@@ -107,6 +132,7 @@ class PriceMonitorCoordinator:
         self._scan = scan
         self._timeout_seconds = min(float(timeout_seconds), _MAX_SCAN_SECONDS)
         self._task: Task[None] | None = None
+        self._local_scan: LocalScan | None = None
         self._closed = False
         self._scan_rollback_confirmed = False
         self._preparation_unconfirmed = False
@@ -125,6 +151,7 @@ class PriceMonitorCoordinator:
         """Execution is quiet; a failed scan is not a successful business check."""
         return not self.busy and (
             self._last_diagnostic is None
+            or self._last_diagnostic == CLOSED_RECONCILIATION_DEFERRED  # No scan started.
             or (self._last_diagnostic == "MONITOR_SCAN_TIMEOUT" and self._scan_rollback_confirmed)
         )
 
@@ -155,7 +182,28 @@ class PriceMonitorCoordinator:
         if self._on_diagnostic is not None:
             self._on_diagnostic(bucket, code, sources)
 
-    def kick(self, now: datetime, *, dispatched_at: datetime | None = None) -> bool:
+    async def withdraw_for_loss(self, account: UUID) -> None:
+        """Request a rollback, never cancel a task or release its bucket."""
+        scope = self._local_scan
+        if scope is None or not scope.request(account, self._task, self._scan_bucket):
+            return
+        await shield(scope.task)
+        if (
+            self._task is not scope.task
+            or scope.task.cancelling()
+            or not scope.released
+            or self._last_diagnostic != WITHDRAWN
+            or self._diagnostic_bucket != scope.bucket
+        ):
+            raise ValueError(INVALID)
+
+    def kick(
+        self,
+        now: datetime,
+        *,
+        dispatched_at: datetime | None = None,
+        confirmed_research_loss: bool = False,
+    ) -> bool:
         """Synchronously start at most one scan, returning whether one started."""
         if self._closed:
             return False
@@ -201,24 +249,40 @@ class PriceMonitorCoordinator:
         self._diagnostic_bucket = None
         self._incomplete_sources = ()
         self._task = create_task(
-            self._run_scan(bucket, deadline_at, work_deadline), name="nexus-price-monitor"
+            self._run_scan(
+                bucket, deadline_at, work_deadline, started + bucket_left, confirmed_research_loss
+            ),
+            name="nexus-price-monitor",
         )
         return True
 
-    async def _run_scan(self, bucket: datetime, deadline_at: float, work_deadline: float) -> None:
+    async def _run_scan(
+        self,
+        bucket: datetime,
+        deadline_at: float,
+        work_deadline: float,
+        bucket_end: float,
+        confirmed_research_loss: bool,
+    ) -> None:
+        self._scan_bucket = bucket
         clock = get_running_loop().time
         phase = "observations" if self._prepare is not None else "scan"
         prepared: object = None
-        # A busy kick still consumes last_bucket but cannot retarget this scan.
-        self._scan_bucket = bucket
+        local: LocalScan | None = None
+        release_priority: Callable[[], None] | None = None
         try:
             if clock() >= work_deadline:
                 self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
                 return
             if self._prepare is not None:
+                # Local preparation verifies activation. A task still queued at
+                # that deadline cannot start the scan without that check.
+                if clock() >= deadline_at:
+                    self._last_diagnostic = "MONITOR_OBSERVATIONS_TIMEOUT"
+                    return
+                if self._begin_scan_priority is not None and self._scan_turn is not None:
+                    release_priority = self._begin_scan_priority()
                 try:
-                    if clock() >= deadline_at:
-                        raise TimeoutError
                     async with timeout_at(deadline_at):
                         token = preparation_deadline.set(deadline_at)
                         try:
@@ -246,8 +310,24 @@ class PriceMonitorCoordinator:
                     self._last_diagnostic = "MONITOR_OBSERVATIONS_FAILED"
             # Keep the account turn through scan transaction cleanup. Optional
             # preparation after a committed scan reacquires its own short turns.
-            if clock() >= work_deadline:
+            ready = clock()
+            if ready >= work_deadline:
                 self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
+                return
+            # Reconciliation can own the account lock for the entire scan.
+            # After losing the research child the parent's next held heartbeat
+            # needs that same lock. Leave this no-capture turn for the next
+            # ordinary or open bucket. Do not carry a loss flag between kicks.
+            closed = (
+                self._scan_turn is not None
+                and self._last_diagnostic is None
+                and _verified_market_close(prepared)
+            )
+            late_close = closed and bucket_end <= work_deadline
+            if (closed and confirmed_research_loss is True) or (
+                late_close and ready + self._timeout_seconds > bucket_end
+            ):
+                self._last_diagnostic = CLOSED_RECONCILIATION_DEFERRED
                 return
             async with AsyncExitStack() as stack:
                 if self._scan_turn is not None:
@@ -259,6 +339,11 @@ class PriceMonitorCoordinator:
                     except TimeoutError:
                         self._last_diagnostic = "MONITOR_OBSERVATIONS_TIMEOUT"
                         return
+                # The account turn now protects the scan through transaction
+                # cleanup. No optional post-scan work can hold up the trigger.
+                if release_priority is not None:
+                    release_priority()
+                    release_priority = None
                 phase = "scan"
                 scan_start = clock()
                 # An expired asyncio timeout cancels only at the next suspension.
@@ -266,20 +351,31 @@ class PriceMonitorCoordinator:
                 if scan_start >= work_deadline:
                     self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
                     return
-                scan_timeout = timeout_at(min(scan_start + self._timeout_seconds, work_deadline))
-                rollback_token = _scan_rollback.set((current_task(), False))
+                if late_close and scan_start + self._timeout_seconds > bucket_end:
+                    self._last_diagnostic = CLOSED_RECONCILIATION_DEFERRED
+                    return
+                scan_end = min(scan_start + self._timeout_seconds, work_deadline)
+                scan_timeout = timeout_at(scan_end)
+                task = current_task()
+                if task is None:
+                    raise ValueError(INVALID)
+                self._local_scan = local = LocalScan(task, bucket, scan_end)
+                rollback_token = _scan_rollback.set((task, False))
                 try:
                     async with scan_timeout:
-                        result = await self._scan()
+                        with local.bind():
+                            result = await self._scan()
+                        if local.requested:
+                            raise ValueError(INVALID)
                 finally:
                     proof = _scan_rollback.get()
+                    cleaned = proof is not None and proof[0] is task and proof[1]
                     self._scan_rollback_confirmed = (
-                        scan_timeout.expired()
-                        and proof is not None
-                        and proof[0] is current_task()
-                        and proof[1]
+                        not local.requested and scan_timeout.expired() and cleaned
                     )
+                    local.rolled_back = local.requested and not scan_timeout.expired() and cleaned
                     _scan_rollback.reset(rollback_token)
+                    self._local_scan = None
             if isinstance(result, dict) and result.get("status") == "missed_bucket":
                 self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
             if (
@@ -304,7 +400,15 @@ class PriceMonitorCoordinator:
             # A scan rollback says nothing about an earlier incomplete capture.
             self._preparation_unconfirmed = self._last_diagnostic is not None
             self._last_diagnostic = "MONITOR_SCAN_TIMEOUT"
-        except CancelledError:
+        except CancelledError as exc:
+            if local is not None and local.requested:
+                local.acknowledge(exc)
+                if local.released:
+                    if self._last_diagnostic is not None:
+                        self._preparation_unconfirmed = True
+                        self._report(bucket, self._last_diagnostic, self.diagnostic_sources)
+                    self._last_diagnostic = WITHDRAWN
+                    return
             self._last_diagnostic = (
                 "MONITOR_OBSERVATIONS_CANCELLED"
                 if phase == "observations"
@@ -314,6 +418,8 @@ class PriceMonitorCoordinator:
             # Never retain or expose provider/DB exception text or callback data.
             self._last_diagnostic = "MONITOR_SCAN_FAILED"
         finally:
+            if release_priority is not None:
+                release_priority()
             self._scan_bucket = None
             if self._last_diagnostic is not None:
                 self._diagnostic_bucket = bucket

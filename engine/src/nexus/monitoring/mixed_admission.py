@@ -182,7 +182,11 @@ async def _admit_batch(
     if plan.kind == "price" and not await plan_covered(session, plan=plan, now=now):
         raise ValueError("MONITOR_TRIGGER_SUPERSEDED_OR_EXPIRED")
     batch, _identities = await validate_agent_paper_candidate_batch(
-        session, batch_id=candidate_batch_id, account_id=account_id, as_of=now
+        session,
+        batch_id=candidate_batch_id,
+        account_id=account_id,
+        as_of=now,
+        independent_research=True,
     )
     if trigger.instrument_id not in batch.instrument_ids:
         raise ValueError("MONITOR_SCOPE_INVALID")

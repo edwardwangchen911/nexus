@@ -89,6 +89,30 @@ async def _original(store: ExhibitStore, binding: IndexArchiveBinding) -> bytes:
     return raw
 
 
+async def _prefetch_index_originals(
+    session: AsyncSession,
+    store: ExhibitStore,
+    bindings: tuple[IndexArchiveBinding, ...],
+    registrations: dict[UUID, ArtifactRegistration],
+    available_at: datetime,
+) -> None:
+    if not registrations:
+        return
+    from nexus.workbench.evidence_read_scope import can_group_originals, prefetch_bound_originals
+
+    if can_group_originals(session, store) and all(
+        (row := registrations.get(item.artifact_id)) is not None
+        and row.id == item.artifact_id
+        and row.source == "sec"
+        and (row.uri, row.sha256, row.byte_size) == (item.uri, item.sha256, item.byte_size)
+        and max(row.created_at, row.available_at, row.received_at, row.observed_at) <= available_at
+        for item in bindings
+    ):
+        await prefetch_bound_originals(
+            session, store, tuple((b.uri, b.sha256, b.byte_size) for b in bindings)
+        )
+
+
 async def _archive(
     session: AsyncSession,
     store: ExhibitStore,
@@ -246,6 +270,9 @@ async def read_index_capture(
     baseline_observed_too_late = False
     artifact_values = await read_archive_registrations(
         session, ((binding.artifact_id, binding.sha256) for binding in capture.originals)
+    )
+    await _prefetch_index_originals(
+        session, store, capture.originals, artifact_values, row.available_at
     )
     for binding in capture.originals:
         artifact: DataArtifact | ArtifactRegistration | None

@@ -624,3 +624,171 @@ async def test_refresh_uuid_keeps_only_other_positive_identities(temporary_datab
                 await session.execute(a.execution_options(populate_existing=True))
                 await session.scalar(b)
                 assert len(reads) == 6
+
+
+@pytest.mark.asyncio
+async def test_history_refresh_keeps_complete_pk_but_rereads_database_and_misses(
+    temporary_database_url,
+):
+    import gc
+
+    from nexus.agents.paper_context import verified_paper_context_scope
+    from nexus.persistence.models.agents import AgentResearchOutputRecord as Output
+    from nexus.workbench.history_versions import history_inputs
+    from sqlalchemy import Column, MetaData, Table
+
+    key, missing = uuid4(), uuid4()
+    async with database(temporary_database_url) as (factory, _):
+        rows = Table(
+            Output.__tablename__,
+            MetaData(),
+            *(Column(c.name, c.type) for c in Output.__table__.columns),
+        )
+        async with factory.begin() as db:
+            await db.run_sync(lambda s: rows.create(s.connection()))
+            await db.execute(rows.insert().values(id=key, payload={"answer": 1}))
+        reads = []
+
+        @event.listens_for(factory.kw["bind"].sync_engine, "before_cursor_execute")
+        def count(_conn, _cursor, statement, *_):
+            if rows.name in statement and statement.startswith("SELECT"):
+                reads.append(statement)
+
+        async with factory.begin() as db:
+            await readonly(db)
+            async with (
+                history_inputs(db),
+                snapshot_rows(db),
+                verified_paper_context_scope(db, reuse_daily_sec_parses=True),
+            ):
+                assert (await db.get(Output, key, populate_existing=True)).payload == {"answer": 1}
+                gc.collect()
+                row = await db.get(Output, key)
+                assert len(reads) == 1
+                row.payload["answer"] = 2  # An untracked local JSON mutation.
+                assert (await db.get(Output, key, populate_existing=True)).payload == {"answer": 1}
+                assert len(reads) == 2
+                assert await db.get(Output, missing, populate_existing=True) is None
+                assert await db.get(Output, missing) is None
+                assert len(reads) == 4
+                db.expunge(row)
+                assert (await db.get(Output, key)).payload == {"answer": 1}
+                assert len(reads) == 5
+        async with factory.begin() as db:
+            await db.execute(rows.update().values(payload={"answer": 3}))
+        async with factory.begin() as db:
+            await readonly(db)
+            async with (
+                history_inputs(db),
+                snapshot_rows(db, max_bytes=1),
+                verified_paper_context_scope(db, reuse_daily_sec_parses=True),
+            ):
+                assert (await db.get(Output, key, populate_existing=True)).payload == {"answer": 3}
+                gc.collect()
+                assert (await db.get(Output, key)).payload == {"answer": 3}
+                assert len(reads) == 7
+
+
+@pytest.mark.asyncio
+async def test_run_identity_projection_independent_of_entity_refresh_only(temporary_database_url):
+    from datetime import UTC, datetime
+
+    from nexus.agents.paper_context import verified_paper_context_scope
+    from nexus.persistence.models.agents import AgentResearchRunRecord as Run
+    from nexus.workbench.history_versions import history_inputs
+    from sqlalchemy import Column, MetaData, Table
+
+    key, instrument, snapshot = uuid4(), uuid4(), uuid4()
+    when = datetime.now(UTC)
+    lookup = select(Run.id, Run.data_snapshot_id, Run.instrument_id, Run.decision_time).where(
+        Run.id == key
+    )
+    async with database(temporary_database_url) as (factory, _):
+        rows = Table(
+            Run.__tablename__,
+            MetaData(),
+            *(Column(c.name, c.type) for c in Run.__table__.columns),
+        )
+        async with factory.begin() as db:
+            await db.run_sync(lambda s: rows.create(s.connection()))
+            await db.execute(
+                rows.insert().values(
+                    id=key, data_snapshot_id=snapshot, instrument_id=instrument, decision_time=when
+                )
+            )
+        reads = []
+
+        @event.listens_for(factory.kw["bind"].sync_engine, "before_cursor_execute")
+        def count(_conn, _cursor, statement, *_):
+            if rows.name in statement and statement.startswith("SELECT"):
+                reads.append(statement)
+
+        async with factory.begin() as db:
+            await readonly(db)
+            async with (
+                history_inputs(db),
+                snapshot_rows(db),
+                verified_paper_context_scope(db, reuse_daily_sec_parses=True),
+            ):
+                expected = (key, snapshot, instrument, when)
+                assert (await db.execute(lookup)).one() == expected
+                assert (await db.get(Run, key, populate_existing=True)).instrument_id == instrument
+                assert (await db.execute(lookup)).one() == expected
+                assert len(reads) == 2
+                await db.execute(lookup.execution_options(populate_existing=True))
+                assert (await db.execute(lookup)).one() == expected
+                assert len(reads) == 4
+
+
+@pytest.mark.asyncio
+async def test_history_model_join_always_refreshes_and_only_keeps_the_model(temporary_database_url):
+    import gc
+
+    from nexus.agents.paper_context import verified_paper_context_scope
+    from nexus.persistence.models.agents import AgentModelConfigRecord as Model
+    from nexus.persistence.models.runtime import JobAttempt
+    from nexus.workbench.history_versions import history_inputs
+    from sqlalchemy import Column, MetaData, Table
+
+    model_key, job_key, attempt_key = uuid4(), uuid4(), uuid4()
+    rows = MetaData()
+    models, attempts = (
+        Table(cls.__tablename__, rows, *(Column(c.name, c.type) for c in cls.__table__.columns))
+        for cls in (Model, JobAttempt)
+    )
+    check = (
+        select(Model, JobAttempt)
+        .join(JobAttempt, JobAttempt.job_id == job_key)
+        .where(Model.id == model_key)
+        .execution_options(populate_existing=True)
+    )
+    async with database(temporary_database_url) as (factory, _):
+        async with factory.begin() as db:
+            await db.run_sync(lambda s: rows.create_all(s.connection()))
+            await db.execute(models.insert().values(id=model_key))
+            await db.execute(attempts.insert().values(id=attempt_key, job_id=job_key))
+        reads = []
+
+        @event.listens_for(factory.kw["bind"].sync_engine, "before_cursor_execute")
+        def count(_conn, _cursor, statement, *_):
+            if statement.startswith("SELECT") and any(
+                t.name in statement for t in (models, attempts)
+            ):
+                reads.append(statement)
+
+        async with factory.begin() as db:
+            await readonly(db)
+            async with (
+                history_inputs(db),
+                snapshot_rows(db),
+                verified_paper_context_scope(db, reuse_daily_sec_parses=True),
+            ):
+                for _ in range(2):
+                    assert (await db.execute(check)).one()[0].id == model_key
+                gc.collect()
+                assert (await db.get(Model, model_key)).id == model_key
+                assert len(reads) == 2
+                assert (await db.get(JobAttempt, attempt_key)).job_id == job_key
+                assert len(reads) == 3
+                assert (await db.execute(check.where(JobAttempt.id != attempt_key))).all() == []
+                assert len(reads) == 4

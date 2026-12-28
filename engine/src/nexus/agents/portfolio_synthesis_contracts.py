@@ -41,7 +41,6 @@ _UNSAFE = re.compile(
     r"\b(?:raise|change|override|bypass|disable|relax)\b[^.;\n]{0,40}"
     r"\b(?:risk|limit|guard)s?\b|\brisk[_ -]?override\b|"
     r"(?:买入|卖出|增持|减持)[^。；\n]{0,30}(?:\d|[一二两三四五六七八九十百千]+)\s*股|"
-    r"(?:配置|分配|投入)[^。；\n]{0,30}(?:资金|现金|仓位)|"
     r"(?:仓位|权重|股数|数量)[^。；\n]{0,12}(?:设为|设置为|上调|下调|减至|增至)|"
     r"(?:设置|设定|调整)[^。；\n]{0,12}(?:仓位|权重|股数|数量)|"
     r"(?:提交|发送|执行|撤销|修改)[^。；\n]{0,12}(?:买单|卖单|订单|交易)|"
@@ -50,6 +49,28 @@ _UNSAFE = re.compile(
     r"(?:绕过|修改|放宽|关闭)[^。；\n]{0,12}(?:风控|风险限额))",
     re.IGNORECASE,
 )
+
+
+# Inspect overlapping starts. A noun may end a negated statement immediately
+# before an explicitly unresolved cash conclusion. Only that match is exempt.
+_ALLOCATION = re.compile(r"(?:配置|分配|投入)[^。；\n]{0,30}(?:资金|现金|仓位)")
+_DENIED_HOLD = re.compile(
+    r"(?:^|[。；\n])\s*(?:(?:全部|均|全部选择)?暂缓不代表确认|没有确认)"
+    r"(?:应持有现金或)?维持(?:原|现有)\Z"
+)
+_UNRESOLVED_CASH = re.compile(r"配置[，,]\s*(?:暂不形成|不能得出)现金配置结论(?:[。；\n]|$)")
+
+
+def _contains_instructions(text: str) -> bool:
+    if _UNSAFE.search(text):
+        return True
+    for candidate in re.finditer(r"配置|分配|投入", text):
+        pos = candidate.start()
+        if _ALLOCATION.match(text, pos) and not (
+            _DENIED_HOLD.search(text, 0, pos) and _UNRESOLVED_CASH.match(text, pos)
+        ):
+            return True
+    return False
 
 
 def _reject_float(value: object) -> None:
@@ -85,7 +106,7 @@ class PortfolioEvidenceStatementV1(_Frozen):
     @field_validator("text")
     @classmethod
     def _safe_text(cls, value: str) -> str:
-        if not value.strip() or _UNSAFE.search(value):
+        if not value.strip() or _contains_instructions(value):
             raise ValueError("portfolio choices cannot contain sizing or trading instructions")
         return value.strip()
 

@@ -4501,18 +4501,17 @@ async def test_current_trends_rejects_short_bound_calendar_before_provider_call(
                 for session_date in (short_start, local_date, local_date + timedelta(days=1))
             )
 
-        async def prior_scope(*_args: object, **_kwargs: object) -> object:
-            return agent_paper_loop.PriorDailyScope(
-                instrument_id=instrument_id,
-                prior_session=prior_session,
-                authority_ready=True,
-                decision_session=local_date,
-            )
+        async def check_candidate(*_args, **_kwargs):
+            return None
+
+        async def prior_scope(*_args, **_kwargs):
+            return prior_session
 
         async def unexpected_provider(*_args: object, **_kwargs: object) -> object:
             raise AssertionError("short bound calendar must stop before Provider")
 
-        monkeypatch.setattr(agent_paper_loop, "_inspect_prior_daily_scope", prior_scope)
+        monkeypatch.setattr(agent_paper_loop, "_check_preparation_candidate", check_candidate)
+        monkeypatch.setattr(agent_paper_loop, "last_completed_session", prior_scope)
         monkeypatch.setattr(agent_paper_loop, "collect_prices", unexpected_provider)
 
         with pytest.raises(ValueError, match="AGENT_PAPER_CALENDAR_UNAVAILABLE"):
@@ -4805,6 +4804,7 @@ async def test_bound_calendar_stays_fixed_across_close_weekend_and_all_cycle_con
             now=monday_at,
             expected_calendar_authority_id=bound_id,
         )
+        assert prerequisite_ids == [bound_id]
         macro = await agent_paper_loop.prepare_macro_once(
             agent_paper_loop.DailyOnceSettings(database_url=migrated_database_url),
             candidate=candidate,
@@ -4814,6 +4814,7 @@ async def test_bound_calendar_stays_fixed_across_close_weekend_and_all_cycle_con
             now=monday_at,
             expected_calendar_authority_id=bound_id,
         )
+        assert prerequisite_ids == [bound_id, bound_id]
         trends_attempt = (
             tmp_path
             / ".secrets"
@@ -4833,7 +4834,7 @@ async def test_bound_calendar_stays_fixed_across_close_weekend_and_all_cycle_con
         assert daily == "ready"
         assert macro == "unavailable"
         assert trends == "unavailable"
-        assert prerequisite_ids == [bound_id] * 5
+        assert prerequisite_ids == [bound_id] * 3
 
         monkeypatch.setattr(
             agent_paper_once,

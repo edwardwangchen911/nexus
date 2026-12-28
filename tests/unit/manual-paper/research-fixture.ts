@@ -5,6 +5,14 @@ export function researchPreview(asOf: string) {
   };
 }
 
+export function astraSdkPreview(asOf: string) {
+  return {
+    ...researchPreview(asOf),
+    model: "gpt-6.3-astra", billing_mode: "codex_sdk" as const,
+    daily_limit_usd: "43", research_max_usd: "0", with_synthesis_max_usd: "0",
+  };
+}
+
 export const researchReceipt = {
   request_id: "0198f7a0-1111-7777-8111-111111111111",
   mode: "research_only",

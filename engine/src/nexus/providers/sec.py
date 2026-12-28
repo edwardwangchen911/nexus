@@ -51,6 +51,15 @@ _SEC_TAG_TO_CANONICAL_FACT = {
     ("us-gaap", "IncreaseDecreaseInAccountsReceivable"): "cash_flow_change_accounts_receivable",
     ("us-gaap", "IncreaseDecreaseInInventories"): "cash_flow_change_inventories",
     ("us-gaap", "IncreaseDecreaseInAccountsPayable"): "cash_flow_change_accounts_payable",
+    ("us-gaap", "IncreaseDecreaseInOtherReceivables"): "cash_flow_change_other_receivables",
+    (
+        "us-gaap",
+        "IncreaseDecreaseInOtherOperatingAssets",
+    ): "cash_flow_change_other_operating_assets",
+    (
+        "us-gaap",
+        "IncreaseDecreaseInOtherOperatingLiabilities",
+    ): "cash_flow_change_other_operating_liabilities",
     (
         "us-gaap",
         "IncreaseDecreaseInAccruedLiabilitiesAndOtherOperatingLiabilities",
@@ -401,20 +410,15 @@ def _validate_revenue_bases(normalized: Iterable[FinancialFact]) -> None:
             raise SecNormalizationError("AMBIGUOUS_REVENUE_BASIS")
 
 
-def normalize_saved_accession_facts(
+def saved_accession_rows(
     payload: bytes,
     *,
-    instrument_id: UUID,
     accession: str,
     accepted_at: datetime,
     form: str,
     evidence_ref: EvidenceRef,
-) -> tuple[FinancialFact, ...]:
-    """Read the stored accession projection, not a fabricated Company Facts document.
-
-    The caller binds instrument and filing metadata to the existing immutable
-    Filing/ref pair. This format has no issuer CIK; none is inferred from accession.
-    """
+) -> list[tuple[str, str, str, dict[str, object]]]:
+    """Verify the exact stored filing before selecting tags for any projection."""
     if (
         evidence_ref.source != "sec"
         or evidence_ref.object_id != accession
@@ -446,7 +450,7 @@ def normalize_saved_accession_facts(
             raise ValueError("binding")
     except (TypeError, ValueError, KeyError) as error:
         raise SecNormalizationError("SEC_ACCESSION_ARCHIVE_INVALID") from error
-    normalized = []
+    rows = []
     for tagged in body["facts"]:
         if (
             not isinstance(tagged, dict)
@@ -456,17 +460,39 @@ def normalize_saved_accession_facts(
             or tagged["fact"].get("accn") != accession
         ):
             raise SecNormalizationError("SEC_ACCESSION_ARCHIVE_INVALID")
+        rows.append((tagged["taxonomy"], tagged["tag"], tagged["unit"], tagged["fact"]))
+    return rows
+
+
+def normalize_saved_accession_facts(
+    payload: bytes,
+    *,
+    instrument_id: UUID,
+    accession: str,
+    accepted_at: datetime,
+    form: str,
+    evidence_ref: EvidenceRef,
+) -> tuple[FinancialFact, ...]:
+    """Read the stored accession projection, not a fabricated Company Facts document.
+
+    The caller binds instrument and filing metadata to the existing immutable
+    Filing/ref pair. This format has no issuer CIK; none is inferred from accession.
+    """
+    normalized = []
+    for taxonomy, tag, unit, entry in saved_accession_rows(
+        payload, accession=accession, accepted_at=accepted_at, form=form, evidence_ref=evidence_ref
+    ):
         try:
-            canonical = canonical_fact_for_raw_tag(tagged["taxonomy"], tagged["tag"])
+            canonical = canonical_fact_for_raw_tag(taxonomy, tag)
         except SecNormalizationError:
             continue
         normalized.append(
             _normalize_company_fact_entry(
-                tagged["fact"],
+                entry,
                 canonical_fact=canonical,
-                taxonomy=tagged["taxonomy"],
-                raw_tag=tagged["tag"],
-                unit=tagged["unit"],
+                taxonomy=taxonomy,
+                raw_tag=tag,
+                unit=unit,
                 instrument_id=instrument_id,
                 accepted_by_accession={accession: (accepted_at, form)},
                 evidence_by_accession={accession: evidence_ref},

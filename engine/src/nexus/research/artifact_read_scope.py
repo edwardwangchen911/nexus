@@ -161,14 +161,44 @@ async def prefetch_registrations(session: AsyncSession, digests: Iterable[str]) 
     """Fill the existing scoped cache. Readers still check its owner and each ORM row."""
     from nexus.agents.paper_context import can_reuse_batch_registrations
 
-    if not can_reuse_batch_registrations(session):
-        return
+    if can_reuse_batch_registrations(session):
+        await prefetch_artifact_rows(session, digests)
+
+
+async def prefetch_artifact_rows(session: AsyncSession, digests: Iterable[str]) -> None:
+    """Batch immutable rows within the current reader and transaction, never their proofs."""
     scope = _scope_for_read(session)
     if scope is None:
         return
-    requested = set(digests) - scope.rows.keys()
-    if 1 < len(requested) <= scope.limit - len(scope.rows):
-        await read_artifacts(session, requested)
+    requested = set(digests)
+    missing = requested - scope.rows.keys()
+    if len(missing) <= 1 or len(requested) > scope.limit:
+        return
+    # A long history can fill the scope before the next instrument is read.
+    # Drop only unrelated registrations. Later consumers reload them normally.
+    overflow = len(scope.rows) + len(missing) - scope.limit
+    if overflow > 0:
+        from nexus.workbench.history_versions import inputs_supported
+
+        if not inputs_supported(session):
+            return
+        unrelated = [key for key in scope.rows if key not in requested]
+        for key in unrelated[:overflow]:
+            del scope.rows[key]
+    await read_artifacts(session, missing)
+
+
+def cached_artifacts(
+    session: AsyncSession, digests: Iterable[str]
+) -> dict[str, DataArtifact | ArtifactRegistration]:
+    """Inspect registrations already loaded in this read, with no SQL fallback."""
+    if (scope := _scope_for_read(session)) is None:
+        return {}
+    return {
+        digest: registration
+        for digest in digests
+        if (registration := _reuse(session, scope, digest)) is not None
+    }
 
 
 async def read_artifacts(

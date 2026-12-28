@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { engineFetch, sanitizeEngineResponse, timeoutForMethod } from "../../../app/lib/engine/client";
 import { ERROR_STATUSES, rebuildAllowedEngineResponse, SAFE_ENGINE_ERROR_MESSAGES } from "../../../app/lib/engine/errors";
 import { createEngineHmacHeaders } from "../../../app/lib/engine/hmac";
-import { agentPaperCycle, olderAgentPaperCycle } from "../paper/fixtures";
+import { astraSdkPreview } from "../manual-paper/research-fixture";
+import { agentPaperCycle, olderAgentPaperCycle, portfolioId } from "../paper/fixtures";
 import { decisionTime, instrumentId, researchData, researchEnvelope, runId } from "../research/fixtures";
 
 const actor = { userId: "nexus-test-user", requestId: "0198f7a0-1111-7777-8111-111111111114" };
@@ -629,6 +630,99 @@ describe("engineFetch runtime boundary", () => {
     expect(cancelAttempted).toBe(false);
   });
 
+  it("accepts large workbench scopes only for independent monitoring and API previews", async () => {
+    const payload = workbenchEnvelope();
+    const symbols = Array.from({ length: 10 }, (_, i) => `SYM${i}`);
+    const candidates = symbols.map((symbol, i) => ({ symbol, instrument_id: `0198f7a0-1111-7777-8111-11111111111${i}` }));
+    const scope = { registration_date: "2026-08-22", decision_session: null, selection: "historical" };
+    const read = (mode: string, billing_mode: string) => sanitizeEngineResponse(jsonResponse({
+      ...payload, data: { ...payload.data,
+        research_preview: { ...astraSdkPreview(payload.meta.as_of), symbols, billing_mode, research_max_usd: "10", with_synthesis_max_usd: "11" },
+        activity: { read_at: payload.meta.as_of, read_status: "complete", scopes: [
+          { ...scope, mode, candidates }, { ...scope, mode: "research_only" },
+        ] },
+      },
+    }), undefined, "/internal/v1/workbench", "GET");
+    expect((await read("research_and_monitor", "responses")).status).toBe(200);
+    await expectSafeInternalError(await read("research_and_paper", "responses"));
+    await expectSafeInternalError(await read("research_and_monitor", "codex_sdk"));
+  });
+
+  it("forwards the SDK billing mode in a workbench preview but rejects unknown modes and extra fields", async () => {
+    const payload = workbenchEnvelope();
+    const preview = astraSdkPreview(payload.meta.as_of);
+    const read = (changes: object) => sanitizeEngineResponse(jsonResponse({
+      ...payload, data: { ...payload.data, research_preview: { ...preview, ...changes } },
+    }), undefined, "/internal/v1/workbench", "GET");
+    const response = await read({});
+    expect(response.status).toBe(200);
+    expect((await response.json()).data.research_preview).toEqual(preview);
+    await expectSafeInternalError(await read({ billing_mode: "unknown" }));
+    await expectSafeInternalError(await read({ credentials: "must-not-escape" }));
+  });
+
+  it.each(["/internal/v1/workbench", "/internal/v1/workbench/overview"] as const)(
+    "requires a consistent host heartbeat for research process loss at %s", async path => {
+      const payload = workbenchEnvelope();
+      const loop = {
+        ...payload.data.loop, status: "degraded", reason_code: "RESEARCH_PROCESS_UNAVAILABLE",
+        started_at: "2026-08-21T23:55:00Z", last_seen_at: payload.meta.as_of,
+      };
+      const read = (changes: object) => sanitizeEngineResponse(jsonResponse({
+        ...payload, data: { ...payload.data, loop: { ...loop, ...changes } },
+      }), undefined, path, "GET");
+      expect((await read({})).status).toBe(200);
+      for (const changes of [
+        { status: "online" }, { status: "offline" }, { status: "unknown" },
+        { started_at: null }, { last_seen_at: null }, { started_at: "2026-08-22T00:00:00.000001Z" },
+      ]) await expectSafeInternalError(await read(changes));
+    },
+  );
+
+  it("requires the bounded, read-only review envelope on both sides of the BFF", async () => {
+    const path = "/internal/v1/workbench/review";
+    const url = "https://nexus.test/api/v1/workbench/review";
+    const meta = successPayload("2026-08-22T00:00:00.000002Z").meta;
+    const scopes = ["research_and_paper", "research_only", "research_and_monitor"]
+      .map(mode => ({ mode, selection: "historical", occupancy: "released" }));
+    const data = {
+      portfolio_id: portfolioId, mode: "incremental", observed_at: meta.as_of,
+      originals_verified_at: "2026-08-22T00:00:00.000001Z", historical_originals_rechecked: false,
+      execution_locked: true, can_start: false, scopes,
+    };
+    const required = { ...data, mode: "full_required", originals_verified_at: null, scopes: [] };
+    setEngineEnvironment();
+    const transport = vi.fn<typeof fetch>(async () => jsonResponse({ data, meta }));
+    vi.stubGlobal("fetch", transport);
+    const signed = await engineFetch(path, { method: "GET", actor, cache: "no-store" });
+    expect(await signed.json()).toEqual({ data, meta });
+    const [target, init] = transport.mock.calls[0];
+    expect(new URL(String(target)).pathname).toBe(path);
+    expect(init).toMatchObject({ method: "GET", cache: "no-store" });
+    expect(new Headers(init?.headers).get("x-nexus-signature")).toBeTruthy();
+    for (const [request, schema] of [[undefined, path], [url, undefined]]) {
+      const read = (value: unknown, method = "GET", status = 200) =>
+        sanitizeEngineResponse(jsonResponse(value, status), request, schema, method);
+      for (const result of [data, required]) {
+        expect(await (await read({ data: result, meta })).json()).toEqual({ data: result, meta });
+      }
+      for (const changes of [
+        { mode: "full_required" }, { ...required, scopes }, { ...required, originals_verified_at: meta.as_of },
+        { mode: "full" }, { originals_verified_at: null }, { originals_verified_at: "2026-08-22T00:00:00.000003Z" },
+        { originals_verified_at: "2026-02-30T00:00:00Z" }, { observed_at: "2026-08-22T00:00:00Z" },
+        { can_start: true }, { execution_locked: false }, { historical_originals_rechecked: true },
+        { scopes: scopes.slice(1) }, { scopes: [...scopes, scopes[0]] }, { scopes: scopes.map(() => scopes[0]) },
+        { scopes: scopes.map(scope => ({ ...scope, occupancy: "free" })) },
+        { scopes: scopes.map(scope => ({ ...scope, selection: "complete" })) },
+        { scopes: scopes.map(scope => ({ ...scope, candidates: [] })) },
+        { portfolio_id: "invalid" }, { research_preview: {} }, { activity: {} },
+      ]) await expectSafeInternalError(await read({ data: { ...data, ...changes }, meta }));
+      await expectSafeInternalError(await read(workbenchEnvelope()));
+      await expectSafeInternalError(await read({ data, meta }, "POST"));
+      await expectSafeInternalError(await read({ data, meta }, "GET", 202));
+    }
+  });
+
   it("sanitizes invalid workbench and cycle detail bodies", async () => {
     const unsafeWorkbench = workbenchEnvelope();
     Object.assign(unsafeWorkbench.data, { account_id: "must-not-escape" });
@@ -806,7 +900,7 @@ describe("engineFetch runtime boundary", () => {
     expect(timeoutForMethod(method as string)).toBe(expected);
   });
 
-  it("bounds workbench reads without weakening caller cancellation", async () => {
+  it.each(["/internal/v1/workbench", "/internal/v1/workbench/review"] as const)("bounds %s without weakening caller cancellation", async path => {
     setEngineEnvironment();
     const timeout = vi.spyOn(AbortSignal, "timeout");
     const controller = new AbortController();
@@ -817,13 +911,14 @@ describe("engineFetch runtime boundary", () => {
         sentSignal?.addEventListener("abort", () => reject(sentSignal?.reason), { once: true });
       });
     });
-    const pending = engineFetch("/internal/v1/workbench", { actor, signal: controller.signal });
+    const pending = engineFetch(path, { actor, signal: controller.signal });
     expect(timeout).toHaveBeenCalledWith(20_000);
     expect(sentSignal?.aborted).toBe(false);
     controller.abort();
     await expectSafeInternalError(await pending);
     expect(sentSignal?.aborted).toBe(true);
-    expect(timeoutForMethod("POST", "/internal/v1/workbench")).toBe(30_000);
+    expect(timeoutForMethod("POST", path)).toBe(30_000);
+    expect(timeoutForMethod("GET", "/internal/v1/workbench/overview")).toBe(10_000);
     expect(timeoutForMethod("GET", "/internal/v1/paper/cycles/latest")).toBe(10_000);
   });
 
@@ -1003,12 +1098,23 @@ vi.mock("../../../app/lib/auth/nexus-user", () => ({
   requireNexusApiActor: vi.fn(async () => actor),
 }));
 
-describe("portfolio card read failure diagnostics", () => {
-  const url = "https://nexus.test/api/v1/paper/management/portfolio";
+describe.each([
+  {
+    path: "/api/v1/paper/management/portfolio",
+    load: () => import("../../../app/api/v1/paper/management/portfolio/route"),
+    event: "nexus_portfolio_read_failed",
+  },
+  {
+    path: "/api/v1/workbench",
+    load: () => import("../../../app/api/v1/workbench/route"),
+    event: "nexus_workbench_read_failed",
+  },
+] as const)("$path failure diagnostics", ({ path, load, event }) => {
+  const url = "https://nexus.test" + path;
 
   it.each(["prepare", "transport", "response", "upstream", "deadline", "caller_cancelled"] as const)(
     "keeps one bounded diagnostic for %s without replaying the read", async (phase) => {
-      const { GET } = await import("../../../app/api/v1/paper/management/portfolio/route");
+      const { GET } = await load();
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       if (phase !== "prepare") setEngineEnvironment();
       const controller = new AbortController();
@@ -1025,7 +1131,7 @@ describe("portfolio card read failure diagnostics", () => {
       if (phase === "caller_cancelled") expect(outbound.mock.calls[0][1]?.signal?.aborted).toBe(true);
       expect(warn).toHaveBeenCalledTimes(1);
       expect(JSON.parse(warn.mock.calls[0][0])).toEqual({
-        event: "nexus_portfolio_read_failed",
+        event,
         phase,
         elapsed_ms: expect.any(Number),
         upstream_status: phase === "response" ? 200 : phase === "upstream" ? 503 : null,
@@ -1035,15 +1141,15 @@ describe("portfolio card read failure diagnostics", () => {
 
   it("reports final sanitization failure separately and leaves validation failures quiet", async () => {
     const { withNexusBff } = await import("../../../app/lib/engine/with-nexus-bff");
-    const { GET } = await import("../../../app/api/v1/paper/management/portfolio/route");
+    const { GET } = await load();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     expect((await GET(new Request(url + "?untrusted=1"))).status).toBe(400);
     expect(warn).not.toHaveBeenCalled();
-    const route = withNexusBff(async () => new Response("private-response"), { diagnosePortfolioRead: true });
+    const route = withNexusBff(async () => new Response("private-response"), { diagnoseRead: event });
     await expectSafeInternalError(await route(new Request(url)));
     expect(warn).toHaveBeenCalledTimes(1);
     expect(JSON.parse(warn.mock.calls[0][0])).toEqual({
-      event: "nexus_portfolio_read_failed",
+      event,
       phase: "bff_response",
       elapsed_ms: expect.any(Number),
       upstream_status: null,

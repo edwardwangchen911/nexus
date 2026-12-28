@@ -69,7 +69,12 @@ def test_recovery_check_cli_is_explicit_read_only_and_masks_failures(
     (tmp_path / "infra/compose.yaml").touch()
     config = tmp_path / "infra/.env.test"
     config.touch()
+    # The CLI lazily imports the exit adapter, which captures the lock callable.
+    # Bind its real lock before installing this test's private runtime directory.
+    from nexus.ops import managed_exit_reconciliation
+
     original_lock = loop.acquire_agent_paper_lock
+    assert managed_exit_reconciliation.acquire_agent_paper_lock is original_lock
     runtime = tmp_path / "runtime"
     monkeypatch.setattr(
         loop, "acquire_agent_paper_lock", lambda: original_lock(runtime_root=runtime)
@@ -155,3 +160,38 @@ def test_recovery_dependency_error_is_blocked_without_exposing_configuration(mon
     assert result["blocking_codes"] == ["AGENT_PAPER_RECOVERY_UNAVAILABLE"]
     assert result["external_requests"] == 0
     assert "canary" not in json.dumps(result)
+
+
+def test_only_sealed_monitor_exit_reuses_the_read_snapshot():
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from nexus.ops.agent_paper_recovery import _sealed_exit_snapshot
+    from nexus.paper.host_probe_state import MonitorReplacement
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+
+    old = MonitorReplacement(
+        uuid4(),
+        "old",
+        "version",
+        "d" * 64,
+        source_schema=CURRENT_MIGRATION_HEAD,
+        exited_at=datetime.now(UTC),
+        sealed_history="e" * 64,
+        sealed_monitor_exit=True,
+    )
+    assert _sealed_exit_snapshot(old, research_only=False)
+    assert not old.allows_proven_natural_monitor_holds
+    assert not _sealed_exit_snapshot(old, research_only=True)
+    assert not _sealed_exit_snapshot(None, research_only=False)
+    for changed in (
+        old._replace(source_is_research=True),
+        old._replace(sealed_monitor_exit=False),
+        old._replace(sealed_history=None),
+        old._replace(source_schema="other"),
+        old._replace(exited_at=None),
+        old._replace(clean_stop="b" * 64),
+        old._replace(source_exit_hash="c" * 64),
+        old._replace(unpublished_monitor=(uuid4(), datetime.now(UTC))),
+    ):
+        assert not _sealed_exit_snapshot(changed, research_only=False)

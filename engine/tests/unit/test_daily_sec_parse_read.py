@@ -213,6 +213,82 @@ async def test_unverified_read_or_write_keeps_per_call_parsing(sample, field, va
 
 
 @pytest.mark.asyncio
+async def test_activity_single_and_grouped_events_share_syntax_but_recheck_receipts(
+    sample, monkeypatch
+):
+    async def body(session, **kwargs):
+        events = sample.pending.events
+        for group in (events[:1], events, events[1:]):
+            sample.pending.events = group
+            assert await sample.check()
+        assert sample.counts == dict(rows=1, directory=1, submissions=1, receipt=8, capture=4)
+        assert daily.read_filing_content.await_count == 4
+
+        # An earlier receipt crosses the acceptance boundary of the same raw filing.
+        original = sample.state.receipt
+        sample.state.receipt = json.dumps(
+            json.loads(original) | {"received_at": "2026-01-01T14:59:00Z"}
+        ).encode()
+        assert not await sample.check()
+        sample.state.receipt = original
+        sample.pending.events = events
+        assert await sample.check()
+        assert sample.counts["rows"] == 3
+        sample.state.raw += b" "
+        assert not await sample.check()
+
+    monkeypatch.setattr(activity_read, "_read_activity", body)
+    await activity_read.read_activity(sample.session, read_at=sample.now, decision_session=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,value", [("readonly", "off"), ("isolation", "read committed"), ("nested", True)]
+)
+async def test_activity_needs_verified_snapshot_to_share_between_single_and_grouped(
+    sample, monkeypatch, field, value
+):
+    setattr(sample.state, field, value)
+
+    async def body(session, **kwargs):
+        assert paper.current_daily_sec_parses(session) is None
+        assert await sample.check()
+        sample.pending.events = sample.pending.events[:1]
+        assert await sample.check()
+        assert sample.counts == dict(rows=2, directory=2, submissions=2, receipt=6, capture=3)
+
+    monkeypatch.setattr(activity_read, "_read_activity", body)
+    await activity_read.read_activity(sample.session, read_at=sample.now, decision_session=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["task", "transaction", "store", "dirty", "nested"])
+async def test_activity_single_event_syntax_stays_with_verified_reader(sample, monkeypatch, change):
+    async def body(session, **kwargs):
+        sample.pending.events = sample.pending.events[:1]
+        assert await sample.check()
+        if change == "task":
+            assert await asyncio.create_task(sample.check())
+        else:
+            if change == "transaction":
+                sample.state.tx = Obj(is_active=True)
+            elif change == "store":
+                session.info["sec_exhibit_store"] = object()
+            elif change == "dirty":
+                session.dirty.append(object())
+            else:
+                sample.state.nested = True
+            assert await sample.check()
+        assert sample.counts == dict(rows=2, directory=2, submissions=2, receipt=4, capture=2)
+        if change == "task":
+            assert await sample.check()
+            assert sample.counts["rows"] == 2
+
+    monkeypatch.setattr(activity_read, "_read_activity", body)
+    await activity_read.read_activity(sample.session, read_at=sample.now, decision_session=None)
+
+
+@pytest.mark.asyncio
 async def test_activity_read_releases_parses_on_cancel_and_never_leaks_into_other_consumers(
     sample, monkeypatch
 ):

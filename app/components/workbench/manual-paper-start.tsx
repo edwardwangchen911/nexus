@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isManualReceipt, manualEntryErrors, type ManualMode, type ManualReceipt } from "../../lib/paper/manual-receipt";
+import { ENGINE_DEFAULT_READ_TIMEOUT_MS, ENGINE_WRITE_TIMEOUT_MS } from "../../lib/request-timeouts";
 
 import { ConfirmDialog } from "../ui/confirm-dialog";
 import { isSubscriptionPreview, modeLabels, previewRestriction, ResearchPreview, type Preview } from "./research-preview";
@@ -29,10 +30,49 @@ function storedAttempt(): Attempt | null {
   return parsed;
 }
 
-function releaseAttempt(attempt: Attempt) {
+function requireOriginal(attempt: Attempt) {
   const stored = storedAttempt();
   if (stored?.key !== attempt.key || stored.mode !== attempt.mode) throw new Error("changed attempt");
+}
+
+function releaseAttempt(attempt: Attempt) {
+  requireOriginal(attempt);
   sessionStorage.removeItem(STORAGE_KEY);
+}
+
+async function requestOnce(original: Attempt, method: "GET" | "POST", lifetime: AbortSignal, showProgress?: () => void) {
+  requireOriginal(original);
+  const timeout = method === "POST" ? ENGINE_WRITE_TIMEOUT_MS : ENGINE_DEFAULT_READ_TIMEOUT_MS;
+  const signal = AbortSignal.any([lifetime, AbortSignal.timeout(timeout)]);
+  signal.throwIfAborted();
+  async function read() {
+    const response = await fetch("/api/v1/paper/manual-requests", {
+      method, cache: "no-store", signal,
+      headers: { "Idempotency-Key": original.key, ...(method === "POST" ? { "Content-Type": "application/json" } : {}) },
+      ...(method === "POST" ? { body: JSON.stringify({ mode: original.mode }) } : {}),
+    });
+    signal.throwIfAborted();
+    if (response.status === 408 || response.status === 504) throw new DOMException("Timeout", "TimeoutError");
+    // Only a successful receipt or a POST admission refusal needs its body.
+    // A slow error body must not turn a known 500 into a timeout lookup.
+    const body: unknown = response.ok || (method === "POST" && response.status === 409) ? await response.json() : null;
+    signal.throwIfAborted();
+    return { response, body };
+  }
+  // The deadline also covers body reads. A late response never touches UI or storage.
+  let abort: (() => void) | undefined;
+  const stop = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  const progress = method === "POST" && showProgress ? globalThis.setTimeout(() => {
+    if (!signal.aborted) showProgress();
+  }, 10_000) : undefined;
+  try { return await Promise.race([read(), stop]); }
+  finally {
+    globalThis.clearTimeout(progress);
+    if (abort) signal.removeEventListener("abort", abort);
+  }
 }
 
 const labels: Record<ManualReceipt["status"], string> = {
@@ -57,32 +97,42 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview,
   const [receipt, setReceipt] = useState<ManualReceipt | null>(null);
   const [message, setMessage] = useState("");
   const [invalidated, setInvalidated] = useState<{ asOf?: string; reason: string } | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<"GET" | "POST" | null>(null);
+  const busy = pending !== null;
   const [restored, setRestored] = useState(false);
   const [rejected, setRejected] = useState(false);
-  const inFlight = useRef(false);
-  const version = useRef(0);
+  const inFlight = useRef<AbortController | null>(null);
 
-  const send = useCallback(async (original: Attempt, method: "GET" | "POST") => {
+  const send = useCallback(async (original: Attempt, initialMethod: "GET" | "POST") => {
     if (inFlight.current) return;
-    inFlight.current = true;
-    const current = ++version.current;
-    setBusy(true);
+    const flight = new AbortController();
+    inFlight.current = flight;
+    setPending(initialMethod);
     setRejected(false);
     setReceipt(null);
+    setMessage("");
     try {
-      const signal = AbortSignal.timeout(10_000);
-      const response = await fetch("/api/v1/paper/manual-requests", {
-        method, cache: "no-store", signal,
-        headers: { "Idempotency-Key": original.key, ...(method === "POST" ? { "Content-Type": "application/json" } : {}) },
-        ...(method === "POST" ? { body: JSON.stringify({ mode: original.mode }) } : {}),
-      });
-      if (current !== version.current) return;
-      signal.throwIfAborted();
+      let method = initialMethod;
+      let result;
+      try {
+        result = await requestOnce(original, method, flight.signal, () => {
+          if (flight !== inFlight.current) return;
+          try { requireOriginal(original); } catch { return; }
+          setMessage(`仍在等待提交回执。满 ${ENGINE_WRITE_TIMEOUT_MS / 1_000} 秒未收到回执时会按原编号核对，请勿重复提交。`);
+        });
+      } catch (error) {
+        if (method !== "POST" || !(error instanceof DOMException && error.name === "TimeoutError")) throw error;
+        flight.signal.throwIfAborted();
+        requireOriginal(original);
+        setMessage("提交超时，正在按原编号核对回执。不会重复提交。");
+        method = "GET";
+        setPending(method);
+        result = await requestOnce(original, method, flight.signal);
+      }
+      flight.signal.throwIfAborted();
+      requireOriginal(original);
+      const { response, body } = result;
       if ((response.status === 401 || response.status === 403) && onForbidden) return onForbidden();
-      const body: unknown = await response.json();
-      if (current !== version.current) return;
-      signal.throwIfAborted();
       if (!response.ok) {
         const error = (body as { error?: { code?: unknown; details?: { reason_code?: unknown } } })?.error;
         const reason = error?.details?.reason_code;
@@ -105,14 +155,13 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview,
       setReceipt(data);
       setMessage("");
     } catch {
-      if (current === version.current) setMessage("提交结果尚未确认。请核对原请求，避免重复开始。");
+      if (flight === inFlight.current) setMessage("提交结果尚未确认。请核对原请求，避免重复开始。");
     } finally {
-      if (current === version.current) { inFlight.current = false; setBusy(false); }
+      if (flight === inFlight.current) { inFlight.current = null; setPending(null); }
     }
   }, [onForbidden]);
 
   useEffect(() => {
-    const lifetime = version;
     const flight = inFlight;
     const timer = globalThis.setTimeout(() => {
       try {
@@ -124,13 +173,16 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview,
         setRestored(true);
       } catch { setMessage("无法安全读取原请求标识，请保留此页面并检查浏览器存储。"); }
     }, 0);
-    return () => { globalThis.clearTimeout(timer); ++lifetime.current; flight.current = false; };
+    return () => { globalThis.clearTimeout(timer); flight.current?.abort(); flight.current = null; };
   }, [send]);
 
   const restriction = canStart ? previewRestriction(preview, asOf)
     : invalidated?.asOf === asOf ? invalidated?.reason : null;
+  const monitorOnly = (preview?.symbols?.length ?? 0) > 5;
+  const supports = (mode: ManualMode) => monitorOnly ? mode === "research_and_monitor"
+    : mode !== "research_only" || isSubscriptionPreview(preview);
   const start = (mode: ManualMode) => {
-    if ((mode === "research_only" && !isSubscriptionPreview(preview)) || !canStart || !restored || attempt || inFlight.current) return;
+    if (!supports(mode) || !canStart || !restored || attempt || inFlight.current) return;
     const blocked = previewRestriction(preview, asOf);
     if (blocked) {
       onInvalidate?.();
@@ -161,24 +213,29 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview,
     setAttempt(null); setReceipt(null); setRejected(false); setMessage("");
   };
   if (!canStart && !attempt && !message && !restriction) return null;
-  const reviewKey = JSON.stringify([asOf, canStart, restriction ? null : preview]);
+  const reviewable = canStart && !restriction && !attempt;
+  const reviewKey = reviewable ? JSON.stringify([asOf, preview]) : null;
   return <section className="pm-panel" aria-label="开始研究与内部模拟">
-    <div className="pm-panel__heading"><h2>开始研究或内部模拟</h2><p>选择模式后先查看标的与费用，确认后才提交。</p></div>
+    <div className="pm-panel__heading"><h2>{attempt ? "原请求" : "开始研究或内部模拟"}</h2>
+      {reviewable && <p>选择模式后先查看标的与费用，确认后才提交。</p>}
+    </div>
     <div className="pm-panel__body">
-      <div className="actions">
+      {(reviewable || attempt) && <div className="actions">
         {(Object.keys(modeLabels) as ManualMode[]).map(mode => (
-          <ConfirmDialog key={`${mode}:${reviewKey}`} title={`确认${modeLabels[mode]}`}
-            description={<ResearchPreview mode={mode} preview={preview} asOf={asOf} />}
-            confirmLabel="确认提交研究" onConfirm={() => start(mode)}>
-            <button type="button" className="button button--quiet"
-              disabled={!canStart || !restored || !!attempt || busy || !!restriction || (mode === "research_only" && !isSubscriptionPreview(preview))}>
-              {modeLabels[mode]}
-            </button>
-          </ConfirmDialog>
+          !reviewable ? <button key={mode} type="button" className="button button--quiet" disabled>{modeLabels[mode]}</button>
+            : <ConfirmDialog key={`${mode}:${reviewKey}`} title={`确认${modeLabels[mode]}`}
+              description={<ResearchPreview mode={mode} preview={preview} asOf={asOf} />}
+              confirmLabel="确认提交研究" onConfirm={() => start(mode)}>
+              <button type="button" className="button button--quiet"
+                disabled={!restored || busy || !supports(mode)}>
+                {modeLabels[mode]}
+              </button>
+            </ConfirmDialog>
         ))}
-      </div>
+      </div>}
       {restriction && !attempt && <p role="status">{restriction}</p>}
-      {!restriction && canStart && !isSubscriptionPreview(preview) ? <p>当前模型不支持批量“仅研究”。持续监控和内部模拟需要分别确认。</p> : null}
+      {reviewable && monitorOnly ? <p>本批超过 5 只标的，仅支持研究并持续监控。</p>
+        : reviewable && !isSubscriptionPreview(preview) ? <p>当前模型不支持批量“仅研究”。持续监控和内部模拟需要分别确认。</p> : null}
       <p>实盘执行保持锁定。浏览和刷新不会开始新请求。</p>
       {receipt && <div><p>{receipt.mode === "research_only" ? "仅研究" : receipt.mode === "research_and_monitor" ? "研究并持续监控" : "研究并内部模拟"} · <strong>{receipt.code === "MANUAL_PREPARATION_CANCELLED" ? "准备已安全取消" : (receipt.research_contract ? researchLabels : labels)[receipt.status]}</strong></p>
         <p>请求时间：<time dateTime={receipt.requested_at}>{receipt.requested_at}</time></p>
@@ -207,7 +264,7 @@ export function ManualPaperStart({ canStart, onInvalidate, onForbidden, preview,
         {receipt.cycle_id && <a href={`/decisions/${receipt.cycle_id}`}>查看周期决策</a>}
       </div>}
       {message && <p role="status">{message}</p>}
-      {attempt && !rejected && <button type="button" className="button button--quiet" disabled={busy} onClick={() => void send(attempt, "GET")}>{busy ? "正在核对…" : "核对原请求"}</button>}
+      {attempt && !rejected && <button type="button" className="button button--quiet" disabled={busy} onClick={() => void send(attempt, "GET")}>{pending === "POST" ? "正在提交…" : busy ? "正在核对…" : "核对原请求"}</button>}
       {resetAllowed && <button type="button" className="button button--quiet" disabled={busy} onClick={reset}>开始新的请求</button>}
     </div>
   </section>;

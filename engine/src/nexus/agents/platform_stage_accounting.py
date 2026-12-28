@@ -258,9 +258,7 @@ async def require_frozen_native_transport(
     ):
         raise ValueError("PLATFORM_FROZEN_RESERVE_REFUSED")
     accounting = platform_accounting_for_model(model, prior)
-    if json.loads(compiled.wire).get("max_output_tokens") != (
-        allocation.output_limit - accounting.output_tokens
-    ):
+    if compiled.authorization_fields[2] != (allocation.output_limit - accounting.output_tokens):
         raise ValueError("PLATFORM_FROZEN_RESERVE_REFUSED")
     _require_frozen_remaining_cost(
         run,
@@ -278,11 +276,10 @@ async def platform_authorization_binding(
     stage: int,
     wire: bytes,
     compiled: PlatformStageWire | None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str | None]:
     """Bind the compiler output to this exact registered allocation, not a caller profile."""
     from sqlalchemy import text
 
-    from nexus.agents.codex_sdk import BASE_INSTRUCTIONS, DEVELOPER_INSTRUCTIONS
     from nexus.agents.comparison_manifest import parse_comparison_manifest
     from nexus.agents.platform_manifest import PlatformManifest
     from nexus.agents.platform_profile import platform_profile_hash, sol_business_model_matches
@@ -370,22 +367,10 @@ async def platform_authorization_binding(
         )
     ):
         raise ValueError("PLATFORM_PRIOR_USAGE_INVALID")
-    body = json.loads(wire)
-    # Allocation stores the maximal schema envelope. The actual stage narrows
-    # prior claim enums; its exact schema is already frozen in body_sha256.
-    if (
-        body.get("model") != allocation.profile.model
-        or body.get("service_tier") != "default"
-        or body.get("prompt_cache_options") != {"mode": "implicit", "ttl": "30m"}
-        or body.get("reasoning") != {"effort": allocation.profile.effort}
-        or body.get("tools") != []
-        or body.get("store") is not False
-        or body.get("stream") is not True
-        or body.get("instructions") != BASE_INSTRUCTIONS
-        or body.get("input", [None])[0] != {"role": "developer", "content": DEVELOPER_INSTRUCTIONS}
-        or type(body.get("max_output_tokens")) is not int
-        or not 16 <= body["max_output_tokens"] <= 8192
-        or body["max_output_tokens"] != 8192 - accounting.output_tokens
+    if compiled.authorization_fields != (
+        allocation.profile.model,
+        allocation.profile.effort,
+        8192 - accounting.output_tokens,
     ):
         raise ValueError("PLATFORM_AUTHORIZATION_BINDING_INVALID")
     binding_version = 2 if native else 1
@@ -413,7 +398,7 @@ async def platform_authorization_binding(
             model_hash=native_binding["model_hash"],
             credential_binding_hash=native_binding["credential_binding_hash"],
         )
-    return binding
+    return binding, prior[-1]["response_hash"] if prior else None
 
 
 def require_platform_stage_cost(

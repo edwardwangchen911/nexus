@@ -38,6 +38,21 @@ it.each([
 });
 
 describe("frozen round and research limits", () => {
+  it("shows every independent member and still validates the last member and the other scope limits", () => {
+    const candidates = Array.from({ length: 10 }, (_, i) => ({
+      ...candidate(), instrument_id: `0198f7a0-1111-7777-8111-11111111111${i}`, symbol: `SYM${i}`, href: null,
+    }));
+    const scope = activityScope({ mode: "research_and_monitor", candidates });
+    const view = render(<ActivitySummary activity={activity(scope)} />);
+    expect(screen.getAllByRole("article")).toHaveLength(candidates.length);
+    for (const mode of ["research_and_paper", "research_only"] as const) {
+      view.rerender(<ActivitySummary activity={activity({ ...scope, mode })} />);
+      expect(screen.getByText(/本轮摘要格式不可核验/)).toBeVisible();
+    }
+    const malformed = { ...scope, candidates: [...candidates.slice(0, -1), {}] };
+    view.rerender(<ActivitySummary activity={{ ...activity(), scopes: [malformed] }} />);
+    expect(screen.getByText(/本轮摘要格式不可核验/)).toBeVisible();
+  });
   it("keeps unknown money and admission separate from accepted historical occupancy", () => {
     render(<ActivitySummary activity={activity(activityScope({ mode: "research_and_monitor", selection: "historical", occupancy: "released" }))} />);
     const scope = screen.getByRole("region", { name: "独立研究与持续监控" });

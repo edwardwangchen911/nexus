@@ -13,26 +13,38 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import event, inspect, text
+from sqlalchemy import Row, event, inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapper, ORMExecuteState
 from sqlalchemy.sql import Select, operators, visitors
 from sqlalchemy.sql.elements import BinaryExpression, BindParameter, ColumnClause, TextClause
 from sqlalchemy.sql.functions import FunctionElement
 
+from nexus.domain.time import require_utc
+from nexus.market.current_identity import SOURCE as IDENTITY_SOURCE
 from nexus.market.current_listing_revision import _BASE_IDENTITY_ROWS
-from nexus.persistence.models.agents import AgentResearchRunRecord
+from nexus.market.current_listing_revision import SOURCE as LISTING_SOURCE
+from nexus.persistence.base import UTCDateTime
+from nexus.persistence.models.agents import (
+    AgentModelConfigRecord,
+    AgentResearchOutputRecord,
+    AgentResearchRunRecord,
+)
 from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
 from nexus.persistence.models.data import DataArtifact, DataSnapshot
 from nexus.persistence.models.economic import EconomicEvaluationRecord
-from nexus.persistence.models.market import InstrumentAlias, LatestQuote
+from nexus.persistence.models.market import Instrument, InstrumentAlias, LatestQuote
 from nexus.persistence.models.paper import PaperFillRecord, PaperPositionSnapshotRecord
-from nexus.persistence.models.research import ResearchEvidenceRef
+from nexus.persistence.models.research import Filing, ResearchEvidenceRef
+from nexus.persistence.models.runtime import AuditEvent, JobAttempt
+from nexus.workbench.history_versions import inputs_supported
 
 # Direct, immutable columns only. Neither ORM objects nor evaluated expressions
 # (even a count or an existence check) are valid scalar projections here.
 _COLUMNS = (
     (InstrumentAlias.symbol,),
+    (Filing.evidence_ref_id,),
+    (AuditEvent.event_hash,),
     (LatestQuote.id,),
     (EconomicEvaluationRecord.id,),
     (ExchangeCalendarSessionRecord.session,),
@@ -67,6 +79,11 @@ _COLUMNS = (
     ),
 )
 
+# Primary-key loads that the history reader later repeats via Session.get.
+# A forced read still reaches the database. Hold its complete positive row
+# under the same size and invalidation limits as other snapshot reads.
+_RELOADS = frozenset({AgentModelConfigRecord, AgentResearchOutputRecord, Instrument, DataSnapshot})
+
 
 def _raw_columns(descriptions: Any) -> bool:
     return any(
@@ -83,9 +100,13 @@ class _Rows:
     width: int
     count: int
     size: int
+    issuer: tuple[UUID, UUID] | None = None
 
 
 def _objects(value: Any, width: int) -> tuple[Any, ...]:
+    # Projected SQLAlchemy rows and partitioned tuples both wrap one entity.
+    if width == 1 and isinstance(value, tuple | Row):
+        return tuple(value)
     return tuple(item for item in ((value,) if width == 1 else value[:width]) if item is not None)
 
 
@@ -117,14 +138,56 @@ def _refresh_id(state: ORMExecuteState, mapper: Mapper[Any]) -> UUID | None:
 
 def _other_entities(entry: _Rows, mapper: Mapper[Any], key: UUID) -> bool:
     # A column or aggregate can depend on an entity outside its projection.
-    # Keep only positive single-entity reads whose identities are all distinct.
+    # Keep only positive, fully identified entities unrelated to the refresh.
+    if (
+        entry.width == 2
+        and entry.result.data
+        and entry.models == {inspect(DataSnapshot), inspect(ResearchEvidenceRef)}
+    ):
+        # A complete snapshot/reference pair has two exact positive keys.
+        # Keep it only when neither side is the refreshed primary key.
+        for pair in entry.result.data:
+            if len(pair) != 2 or any(item is None for item in pair):
+                return False
+            relevant = [inspect(item) for item in pair if inspect(item).mapper is mapper]
+            if len(relevant) != 1 or not relevant[0].identity or relevant[0].identity == (key,):
+                return False
+        return True
     if entry.width != 1 or not entry.result.data:
         return False
     for row in entry.result.data:
-        entity = inspect(row)
+        entity = inspect(_objects(row, entry.width)[0])
         if entity.mapper is not mapper or not entity.identity or entity.identity == (key,):
             return False
     return True
+
+
+def _listing_issuer(params: Any, result: Any) -> tuple[UUID, UUID] | None:
+    # The outer join also checks existence of the *expected* instrument.
+    # Reject empty, missing or conflicting instruments, even historical ones.
+    expected = params.get("expected_instrument_id") if type(params) is dict else None
+    if not isinstance(expected, UUID) or not result.data:
+        return None
+    identities = {inspect(row[1]).identity if row[1] is not None else None for row in result.data}
+    if len(identities) != 1:
+        return None
+    actual = identities.pop()
+    if not actual or len(actual) != 1 or not isinstance(actual[0], UUID):
+        return None
+    return expected, actual[0]
+
+
+def _non_identity_snapshot(value: Any, identifier: UUID) -> bool:
+    snapshot = _objects(value, 1)[0]
+    if not isinstance(snapshot, DataSnapshot):
+        return False
+    state = inspect(snapshot)
+    source = state.dict.get("source")
+    return (
+        state.identity == (identifier,)
+        and isinstance(source, str)
+        and source not in (IDENTITY_SOURCE, LISTING_SOURCE)
+    )
 
 
 def _read_rows(result: Any, listing: bool) -> Any:
@@ -177,13 +240,25 @@ async def snapshot_rows(
 ) -> AsyncIterator[None]:
     if any(type(n) is not int or n < 1 for n in (max_entries, max_rows, max_bytes)):
         raise ValueError("WORKBENCH_SNAPSHOT_LIMIT_INVALID")
-    isolation = await session.scalar(text("SHOW transaction_isolation"))
-    readonly = await session.scalar(text("SHOW transaction_read_only"))
-    if isolation != "repeatable read" or readonly != "on":
-        yield
-        return
+    from nexus.workbench.snapshot_mode import snapshot_mode
+
+    async with snapshot_mode(session) as verified:
+        if not verified:
+            yield
+            return
+        async with _snapshot_rows(session, max_entries, max_rows, max_bytes):
+            yield
+
+
+@asynccontextmanager
+async def _snapshot_rows(
+    session: AsyncSession, max_entries: int, max_rows: int, max_bytes: int
+) -> AsyncIterator[None]:
+    from nexus.agents.paper_context import current_daily_sec_parses
     from nexus.agents.research_stages.proof import _AUTHORIZATIONS, _CLEANUP, _TERMINAL_MEMBER
     from nexus.agents.research_stages.protocol import _FROZEN_EVIDENCE
+    from nexus.agents.sol_price_authority import _FROZEN_MODEL_READ
+    from nexus.workbench.history_selectors import evidence_rows, grouped_rows, unrelated_groups
 
     stage_queries = (_TERMINAL_MEMBER, _AUTHORIZATIONS, _CLEANUP, _FROZEN_EVIDENCE)
     reader = asyncio.current_task()
@@ -208,6 +283,100 @@ async def snapshot_rows(
                     del dependents[model]
             rows -= entry.count
             size -= entry.size
+
+    def remember(
+        key: Any,
+        result: Any,
+        models: frozenset[Mapper[Any]],
+        width: int,
+        columns: bool,
+        listing: bool,
+        values: str,
+        issuer: tuple[UUID, UUID] | None = None,
+    ) -> None:
+        nonlocal rows, size
+        retained = (
+            sum(
+                len(
+                    repr(
+                        tuple(getattr(row, col.key) for col in inspect(row).mapper.column_attrs)
+                    ).encode()
+                )
+                for value in result.data
+                for row in _objects(value, width)
+            )
+            + len(values)
+            + 32 * len(result.data)
+        )
+        if columns:
+            retained += sum(len(repr(tuple(row)).encode()) for row in result.data)
+        if listing:
+            retained += sum(len(repr(row[2:]).encode()) for row in result.data)
+        count = sum(max(1, len(_objects(value, width))) for value in result.data)
+        if len(cache) < max_entries and rows + count <= max_rows and size + retained <= max_bytes:
+            cache[key] = _Rows(result, models, width, count, retained, issuer)
+            for model in models:
+                dependents.setdefault(model, set()).add(key)
+            rows += count
+            size += retained
+
+    def refresh_rows(state: ORMExecuteState) -> tuple[Any, bool]:
+        nonlocal active
+        if (
+            state.is_column_load
+            or state.is_relationship_load
+            or getattr(state.statement, "_for_update_arg", None) is not None
+            or any(state.execution_options.get(k) for k in ("yield_per", "stream_results"))
+            or not inputs_supported(session)
+            or (context := current_daily_sec_parses(session)) is None
+        ):
+            return None, False
+        try:
+            fresh = state.invoke_statement().freeze()
+        except BaseException:
+            active = False
+            cache.clear()
+            dependents.clear()
+            raise
+        return fresh, (
+            len(fresh.data) == 1
+            and current_daily_sec_parses(session) is context
+            and inputs_supported(session)
+        )
+
+    def complete_identity(entity: Any, mapper: Mapper[Any]) -> UUID | None:
+        if (
+            entity is not None
+            and entity.session is owner
+            and entity.persistent
+            and entity.mapper is mapper
+            and entity.identity
+            and len(entity.identity) == 1
+            and isinstance(entity.identity[0], UUID)
+            and not entity.unloaded
+            and not entity.expired_attributes
+        ):
+            return entity.identity[0]
+        return None
+
+    def primary_refresh(
+        state: ORMExecuteState, mapper: Mapper[Any], identifier: UUID
+    ) -> tuple[set[Any], Any, bool]:
+        """Always execute the refresh, then keep only a full positive identity."""
+        fresh, valid = refresh_rows(state)
+        if not valid:
+            return set(), fresh, False
+        entity = inspect(_objects(fresh.data[0], 1)[0])
+        if complete_identity(entity, mapper) != identifier:
+            return set(), fresh, False
+        listings = {k for k in dependents.get(mapper, ()) if cache[k].issuer}
+        if mapper.class_ is Instrument:
+            listings = {k for k in listings if identifier not in (cache[k].issuer or ())}
+        elif mapper.class_ is DataSnapshot and not _non_identity_snapshot(
+            fresh.data[0], identifier
+        ):
+            listings.clear()
+        return listings, fresh, True
 
     def execute(state: ORMExecuteState) -> Any:
         nonlocal rows, size, active
@@ -287,17 +456,80 @@ async def snapshot_rows(
                     dependents.clear()
                     rows = size = 0
                 else:
+                    fresh = None
                     for mapper in refreshed:
-                        if mapper in dependents:
-                            identifier = _refresh_id(state, mapper) if same_reader else None
-                            discard(
-                                [
-                                    k
-                                    for k in dependents[mapper]
-                                    if identifier is None
-                                    or not _other_entities(cache[k], mapper, identifier)
-                                ]
+                        if mapper not in dependents and mapper.class_ not in _RELOADS:
+                            continue
+                        identifier = _refresh_id(state, mapper) if same_reader else None
+                        retained = (
+                            unrelated_groups(session, state, mapper.class_)
+                            if identifier is None and same_reader
+                            else set()
+                        )
+                        pin = False
+                        if identifier is not None and mapper.class_ in _RELOADS:
+                            retained, fresh, pin = primary_refresh(state, mapper, identifier)
+                        if (
+                            mapper.class_ in (AgentResearchRunRecord, DataArtifact, AuditEvent)
+                            and same_reader
+                            and not state.is_column_load
+                            and all(
+                                isinstance(d["expr"], type) for d in statement.column_descriptions
                             )
+                            and inputs_supported(session)
+                            and current_daily_sec_parses(session) is not None
+                        ):
+                            # Frozen scalar columns contain no ORM state. Refreshing
+                            # the entity cannot change its persisted columns in
+                            # this snapshot. A projection refresh still evicts it.
+                            retained.update(
+                                k
+                                for k in dependents[mapper]
+                                if cache[k].width == 0 and cache[k].result.data
+                            )
+                        discard(
+                            [
+                                k
+                                for k in dependents.get(mapper, ())
+                                if k not in retained
+                                and (
+                                    identifier is None
+                                    or not _other_entities(cache[k], mapper, identifier)
+                                )
+                            ]
+                        )
+                        if pin:
+                            # Identity-map lifetime only. A SELECT or a later
+                            # forced refresh can never hit this private key.
+                            remember((mapper, identifier), fresh, refreshed, 1, False, False, "")
+                    if same_reader and (len(refreshed) == 2 or statement is _FROZEN_MODEL_READ):
+                        # Always run the fresh query. Keep only its model alive for
+                        # Session.get, never the price or route/attempt validation.
+                        pair = tuple(d["expr"] for d in statement.column_descriptions)
+                        if len(pair) == 2 and (
+                            pair[0] is AgentModelConfigRecord
+                            and (pair[1] is JobAttempt or statement is _FROZEN_MODEL_READ)
+                            or pair[0] is AgentResearchRunRecord
+                            and pair[1] is AgentModelConfigRecord
+                        ):
+                            fresh, valid = refresh_rows(state)
+                            if valid:
+                                index = 0 if pair[0] is AgentModelConfigRecord else 1
+                                model = inspect(AgentModelConfigRecord)
+                                member = inspect(fresh.data[0][index], raiseerr=False)
+                                key_id = complete_identity(member, model)
+                                if key_id is not None:
+                                    only_model = fresh().columns(index).freeze()
+                                    remember(
+                                        (model, key_id),
+                                        only_model,
+                                        frozenset({model}),
+                                        1,
+                                        False,
+                                        False,
+                                        "",
+                                    )
+                    return fresh() if fresh is not None else None
             return None
         # Only this exact, fixed query joins two entities with two existence
         # flags and two JSON aggregates. Its day and issuer are bound parameters.
@@ -339,7 +571,16 @@ async def snapshot_rows(
         compiled = statement._generate_cache_key()
         if compiled is None or any(bind.callable is not None for bind in compiled.bindparams):
             return None
-        values = repr(([bind.value for bind in compiled.bindparams], state.parameters))
+        bindings_for_key = [bind.value for bind in compiled.bindparams]
+        if width == 1 and descriptions[0]["expr"] is ResearchEvidenceRef:
+            # Match UTCDateTime's persisted and bound representation, including
+            # a context cutoff parsed by Pydantic with its own UTC tzinfo.
+            for i, bind in enumerate(compiled.bindparams):
+                if type(bind.type) is UTCDateTime and type(bind.value) is datetime:
+                    if bind.value.utcoffset() is None:
+                        return None
+                    bindings_for_key[i] = require_utc(bind.value)
+        values = repr((bindings_for_key, state.parameters))
         if len(values) > 16 * 1024:
             return None
         key = (compiled.key, values)
@@ -358,31 +599,23 @@ async def snapshot_rows(
                 return _read_rows(cached.result, listing)
             discard([key])
         # Freeze database rows, not the result of any domain validator.
+        if width == 1 or (
+            width == 2
+            and descriptions[0]["expr"] is DataSnapshot
+            and descriptions[1]["expr"] is ResearchEvidenceRef
+        ):
+            if width == 2 or descriptions[0]["expr"] is InstrumentAlias:
+                grouped = evidence_rows(session, state, key, compiled, width == 1)
+            else:
+                grouped = grouped_rows(session, state, descriptions[0]["expr"], compiled)
+            if grouped is not None and key in grouped:
+                for other, frozen in grouped.items():
+                    if other not in cache:
+                        remember(other, frozen, models, width, columns, listing, other[1])
+                return grouped[key]()
         result = state.invoke_statement().freeze()
-        retained = (
-            sum(
-                len(
-                    repr(
-                        tuple(getattr(row, col.key) for col in inspect(row).mapper.column_attrs)
-                    ).encode()
-                )
-                for value in result.data
-                for row in _objects(value, width)
-            )
-            + len(values)
-            + 32 * len(result.data)
-        )
-        if columns:
-            retained += sum(len(repr(tuple(row)).encode()) for row in result.data)
-        if listing:
-            retained += sum(len(repr(row[2:]).encode()) for row in result.data)
-        count = sum(max(1, len(_objects(value, width))) for value in result.data)
-        if len(cache) < max_entries and rows + count <= max_rows and size + retained <= max_bytes:
-            cache[key] = _Rows(result, models, width, count, retained)
-            for model in models:
-                dependents.setdefault(model, set()).add(key)
-            rows += count
-            size += retained
+        issuer = _listing_issuer(state.parameters, result) if listing else None
+        remember(key, result, models, width, columns, listing, values, issuer)
         return _read_rows(result, listing)
 
     event.listen(owner, "do_orm_execute", execute, retval=True)

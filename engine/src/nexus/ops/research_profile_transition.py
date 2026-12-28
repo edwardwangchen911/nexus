@@ -14,8 +14,10 @@ from dotenv.parser import parse_stream
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.agents.astra_sdk_profile import sdk_astra_model_matches
 from nexus.agents.platform_profile import sol_business_units_version
 from nexus.agents.platform_schema import COMPACT_PLATFORM_UNITS_VERSION
+from nexus.ops.price_renewal import require_equivalent_price_renewal
 from nexus.persistence.models.agents import AgentModelConfigRecord
 from nexus.settings import AgentRuntimeMode, EngineSettings
 
@@ -25,6 +27,8 @@ _BUDGET = {_SOL: "13.00", _ASTRA: "43.00"}
 _CONFIG = "NEXUS_AGENT_PAPER_FORMAL_MODEL_CONFIG_ID"
 _MODELS = ("OPENAI_REASONING_MODEL", "OPENAI_EXTRACTION_MODEL")
 _DAILY = "AGENT_DAILY_BUDGET_USD"
+_RUNTIME = "AGENT_RUNTIME_MODE"
+_BARK = "NEXUS_BARK_ENABLED"
 _ALIASES = {
     "AGENT_REASONING_MODEL_ID",
     "AGENT_EXTRACTION_MODEL_ID",
@@ -33,12 +37,30 @@ _ALIASES = {
 
 
 def _reverse_template(
-    contents: bytes, *, target: str, target_id: UUID, source: str
+    contents: bytes,
+    *,
+    target: str,
+    target_id: UUID,
+    source: str,
+    sdk_transition_runtime: AgentRuntimeMode | None = None,
 ) -> tuple[bytes, bytes] | None:
-    """Require four unique canonical assignments, retaining every unrelated byte."""
+    """Require unique canonical assignments, retaining every unrelated byte."""
     if not 0 < len(contents) <= 1024 * 1024 or b"${" in contents or b"\x00" in contents:
         return None
     values = {**dict.fromkeys(_MODELS, target), _DAILY: _BUDGET[target], _CONFIG: str(target_id)}
+    originals = {**dict.fromkeys(_MODELS, source), _DAILY: _BUDGET[source]}
+    if sdk_transition_runtime is not None:
+        if (
+            source != _ASTRA
+            or target != _ASTRA
+            or sdk_transition_runtime
+            not in {AgentRuntimeMode.CODEX_SDK, AgentRuntimeMode.RESPONSES}
+        ):
+            return None
+        values.update({_RUNTIME: sdk_transition_runtime.value, _BARK: "false"})
+        originals.update(
+            {_RUNTIME: _opposite_runtime(sdk_transition_runtime).value, _BARK: "false"}
+        )
     found: set[str] = set()
     for binding in parse_stream(StringIO(contents.decode("utf-8"), newline="")):
         key = (binding.key or "").upper()
@@ -58,8 +80,7 @@ def _reverse_template(
 
     # Replacing only full assignments also rejects quotes, export, extra spaces,
     # duplicate assignments hidden in multiline values and partial replacements.
-    for key in (*_MODELS, _DAILY):
-        old_value = source if key in _MODELS else _BUDGET[source]
+    for key, old_value in originals.items():
         contents, count = re.subn(
             rb"(?m)^" + re.escape(f"{key}={values[key]}".encode()) + rb"(?=\r?$)",
             f"{key}={old_value}".encode(),
@@ -73,6 +94,14 @@ def _reverse_template(
     return matches[0] + f"{_CONFIG}=".encode(), matches[1]
 
 
+def _opposite_runtime(mode: AgentRuntimeMode) -> AgentRuntimeMode:
+    if mode is AgentRuntimeMode.RESPONSES:
+        return AgentRuntimeMode.CODEX_SDK
+    if mode is AgentRuntimeMode.CODEX_SDK:
+        return AgentRuntimeMode.RESPONSES
+    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+
+
 def _compact(model: AgentModelConfigRecord | None, expected: str) -> bool:
     if model is None or model.model_id != expected:
         return False
@@ -83,6 +112,12 @@ def _compact(model: AgentModelConfigRecord | None, expected: str) -> bool:
         return False
 
 
+def _matches(model: AgentModelConfigRecord | None, name: str, runtime: AgentRuntimeMode) -> bool:
+    if runtime is AgentRuntimeMode.CODEX_SDK:
+        return name == _ASTRA and model is not None and sdk_astra_model_matches(model)
+    return runtime is AgentRuntimeMode.RESPONSES and _compact(model, name)
+
+
 @dataclass(frozen=True)
 class ProfileTransition:
     """Ephemeral evidence only. Never retain credentials or a copy of the env file."""
@@ -91,6 +126,8 @@ class ProfileTransition:
     source_hash: str
     target_hash: str
     stop: str
+    sdk_astra: bool = False
+    renewal_from: str | None = None
 
 
 def prepare_profile_transition(
@@ -101,11 +138,26 @@ def prepare_profile_transition(
     *,
     stop: str,
     rollback_hash: object,
+    sdk_source_hash: object = None,
 ) -> ProfileTransition | None:
     """Check the proposed delta. Both frozen identities still need a database proof."""
     target = settings.openai_reasoning_model
     target_id = settings.agent_paper_formal_model_config_id
     target_hash = hashlib.sha256(contents).hexdigest()
+    runtime = settings.agent_runtime_mode
+    source_is_sdk = sdk_source_hash is not None and old_digest == sdk_source_hash
+    sdk_astra = runtime is AgentRuntimeMode.CODEX_SDK or source_is_sdk
+    renewal_from = None
+    if source_is_sdk and target_hash != rollback_hash:
+        # No admission here. The original API bytes must be reconstructed in
+        # the same snapshot as the SDK source and the explicitly selected row.
+        if (
+            not isinstance(rollback_hash, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", rollback_hash)
+            or rollback_hash == old_digest
+        ):
+            return None
+        renewal_from = rollback_hash
     if (
         not isinstance(old_digest, str)
         or re.fullmatch(r"[0-9a-f]{64}", old_digest) is None
@@ -113,7 +165,9 @@ def prepare_profile_transition(
         or not settings.agent_paper_cycle_enabled
         or not settings.agent_paper_manual_enabled
         or settings.formal_budget_protection_enabled
-        or settings.agent_runtime_mode is not AgentRuntimeMode.RESPONSES
+        or runtime not in {AgentRuntimeMode.RESPONSES, AgentRuntimeMode.CODEX_SDK}
+        or sdk_astra
+        and (target != _ASTRA or source_is_sdk and runtime is not AgentRuntimeMode.RESPONSES)
         or target is None
         or target not in _BUDGET
         or target == _SOL
@@ -123,14 +177,20 @@ def prepare_profile_transition(
         or not isinstance(target_id, UUID)
     ):
         return None
-    source = _ASTRA if target == _SOL else _SOL
+    source = _ASTRA if target == _SOL or sdk_astra else _SOL
     try:
-        template = _reverse_template(contents, target=target, target_id=target_id, source=source)
+        template = _reverse_template(
+            contents,
+            target=target,
+            target_id=target_id,
+            source=source,
+            sdk_transition_runtime=runtime if sdk_astra else None,
+        )
     except ValueError:
         return None
     if template is None:
         return None
-    return ProfileTransition(env_file, old_digest, target_hash, stop)
+    return ProfileTransition(env_file, old_digest, target_hash, stop, sdk_astra, renewal_from)
 
 
 def _read_bound_file(proof: ProfileTransition) -> bytes:
@@ -154,41 +214,85 @@ def _read_bound_file(proof: ProfileTransition) -> bytes:
 async def proven_source_settings(
     session: AsyncSession, proof: ProfileTransition, settings: EngineSettings
 ) -> EngineSettings:
-    """Prove both compact models in the same read-only snapshot as the old heartbeat.
+    """Prove both frozen models in the same read-only snapshot as the old heartbeat.
 
     Only the source worker identity uses these settings. All readiness, admission
     and successor work continue to use the current profile and current budget.
     """
     target = settings.openai_reasoning_model
     target_id = settings.agent_paper_formal_model_config_id
-    if target not in _BUDGET or target is None or not isinstance(target_id, UUID):
-        raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
-    source = _ASTRA if target == _SOL else _SOL
-    contents = _read_bound_file(proof)
-    template = _reverse_template(contents, target=target, target_id=target_id, source=source)
-    if template is None or not _compact(
-        await session.get(AgentModelConfigRecord, target_id), target
+    runtime = settings.agent_runtime_mode
+    if (
+        target not in _BUDGET
+        or target is None
+        or not isinstance(target_id, UUID)
+        or runtime is None
+        or not proof.sdk_astra
+        and runtime is not AgentRuntimeMode.RESPONSES
+        or settings.openai_extraction_model != target
+        or settings.agent_daily_budget_usd != Decimal(_BUDGET[target])
     ):
         raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
-    prefix, suffix = template
-    candidates = await session.scalars(
-        select(AgentModelConfigRecord.id).where(AgentModelConfigRecord.model_id == source)
+    source = _ASTRA if target == _SOL or proof.sdk_astra else _SOL
+    source_runtime = _opposite_runtime(runtime) if proof.sdk_astra else runtime
+    contents = _read_bound_file(proof)
+    template = _reverse_template(
+        contents,
+        target=target,
+        target_id=target_id,
+        source=source,
+        sdk_transition_runtime=runtime if proof.sdk_astra else None,
     )
+    selected = await session.get(AgentModelConfigRecord, target_id)
+    if template is None or not _matches(selected, target, runtime):
+        raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+    prefix, suffix = template
+    candidates = list(
+        await session.scalars(
+            select(AgentModelConfigRecord.id).where(AgentModelConfigRecord.model_id == source)
+        )
+    )
+    if proof.renewal_from is not None:
+        api = _reverse_template(contents, target=target, target_id=target_id, source=target)
+        if not (
+            proof.sdk_astra
+            and runtime is AgentRuntimeMode.RESPONSES
+            and target == _ASTRA
+            and api
+            and selected is not None
+        ):
+            raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+        # Change *only* the selected API UUID. Matching a recent row by model
+        # name or rates alone cannot establish the previous configuration.
+        for key in candidates:
+            prior = api[0] + str(key).encode("ascii") + api[1]
+            if hashlib.sha256(prior).hexdigest() == proof.renewal_from:
+                archived = await session.get(AgentModelConfigRecord, key)
+                if archived is None:
+                    raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
+                require_equivalent_price_renewal(archived, selected)
+                break
+        else:
+            raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")
     for old_id in candidates:
         if old_id == target_id:
             continue
         original = prefix + str(old_id).encode("ascii") + suffix
         if hashlib.sha256(original).hexdigest() != proof.source_hash:
             continue
-        if not _compact(await session.get(AgentModelConfigRecord, old_id), source):
+        if not _matches(await session.get(AgentModelConfigRecord, old_id), source, source_runtime):
             break
         _read_bound_file(proof)
         return settings.model_copy(
             update={
+                "agent_runtime_mode": source_runtime,
                 "openai_reasoning_model": source,
                 "openai_extraction_model": source,
                 "agent_daily_budget_usd": Decimal(_BUDGET[source]),
                 "agent_paper_formal_model_config_id": old_id,
+                **(
+                    {"openai_api_key": None} if source_runtime is AgentRuntimeMode.CODEX_SDK else {}
+                ),
             }
         )
     raise ValueError("AGENT_PAPER_RECOVERY_SCOPE_INVALID")

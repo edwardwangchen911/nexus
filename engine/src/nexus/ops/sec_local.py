@@ -17,12 +17,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexus.agents.snapshots import prepare_research_snapshot
 from nexus.jobs.provider_collection import (
     RawEvidenceStore,
+    _archive_raw,
     _submission_metadata,
     collect_sec_filings,
 )
 from nexus.market.object_store import S3ProviderEvidenceStore
 from nexus.market.scope import US_EQUITY_EXCHANGES
+from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.market import Instrument, InstrumentAlias
+from nexus.persistence.models.research import Filing
 from nexus.persistence.session import session_factory
 from nexus.providers.http import AllowedOrigin, FixedOriginHttpClient, HttpRequestPolicy
 from nexus.providers.sec import (
@@ -33,13 +36,16 @@ from nexus.providers.sec import (
 )
 from nexus.providers.sec_http import SecHttpTransport
 from nexus.providers.settings import ProviderWorkerSettings
-from nexus.research.durable_sec_index_storage import read_durable_index_capture
+from nexus.research.durable_sec_index import SecMetadataFact
+from nexus.research.durable_sec_index_storage import SOURCE as INDEX_SOURCE
+from nexus.research.durable_sec_index_storage import DurableIndexCapture, read_durable_index_capture
 from nexus.research.sec_amendment_storage import AmendmentStore, persist_amendment
 from nexus.research.sec_amendments import SecAmendmentDisclosure
 from nexus.research.sec_disclosures import SecDisclosure, disclosure_excerpt, persist_disclosure
 from nexus.research.sec_exhibit_storage import _read_identity
 from nexus.research.sec_fact_projection import SavedSecEvidenceReader, append_saved_sec_facts
 from nexus.research.sec_funds import fetch_fund_disclosure, resolve_fund
+from nexus.research.sec_index_storage import _original
 from nexus.settings import EngineSettings
 
 _EXCHANGES = {"Nasdaq": "XNAS", "NYSE": "XNYS", "NYSE American": "XASE"}
@@ -147,6 +153,169 @@ async def import_captured_sec_filing(
     )
 
 
+async def _financial_identity(
+    session: AsyncSession,
+    store: S3ProviderEvidenceStore,
+    capture: DurableIndexCapture,
+    now: datetime,
+) -> SecInstrumentIdentity:
+    proof = await _read_identity(
+        session, store, snapshot_id=capture.index.identity_snapshot_id, as_of=now
+    )
+    instrument = await session.get(Instrument, capture.index.instrument_id)
+    if (
+        instrument is None
+        or instrument.asset_type not in {"equity", "common_stock", "equity_etf"}
+        or instrument.currency != "USD"
+        or instrument.exchange not in US_EQUITY_EXCHANGES
+    ):
+        raise ValueError("SEC_LOCAL_US_INSTRUMENT_REQUIRED")
+    issuer = capture.index.issuer_cik
+    return SecInstrumentIdentity(
+        capture.index.instrument_id,
+        issuer,
+        proof.identity.symbol,
+        proof.identity.exchange,
+        instrument.currency,
+    )
+
+
+async def _missing_research_filing(
+    session: AsyncSession, *, instrument_id: UUID, now: datetime
+) -> tuple[UUID, SecMetadataFact] | None:
+    """Use the latest local index only as a hint. Revalidate originals before a GET."""
+    row = await session.scalar(
+        select(DataSnapshot)
+        .where(
+            DataSnapshot.source == INDEX_SOURCE,
+            DataSnapshot.provider_object_id.startswith(f"{instrument_id}:"),
+            DataSnapshot.observed_at <= now,
+            DataSnapshot.available_at <= now,
+            DataSnapshot.received_at <= now,
+            DataSnapshot.created_at <= now,
+        )
+        .order_by(
+            DataSnapshot.observed_at.desc(),
+            DataSnapshot.available_at.desc(),
+            DataSnapshot.received_at.desc(),
+            DataSnapshot.created_at.desc(),
+            DataSnapshot.id.desc(),
+        )
+        .limit(1)
+    )
+    if row is None:
+        return None
+    capture = DurableIndexCapture.model_validate(row.payload)
+    reports = [f for f in capture.metadata_entries if f.form in {"10-K", "10-Q"}]
+    if not reports:
+        return None
+    filing = max(reports, key=lambda f: f.accepted_at)
+    if (
+        capture.index.instrument_id != instrument_id
+        or max(filing.filed_at, filing.accepted_at) > now
+        or sum(f.accepted_at == filing.accepted_at for f in reports) != 1
+        or any(i.accession_number == filing.accession_number for i in capture.issues)
+    ):
+        raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
+    present = await session.scalar(
+        select(Filing.id)
+        .where(
+            Filing.instrument_id == instrument_id,
+            Filing.source == "sec",
+            Filing.form.in_(("10-K", "10-Q")),
+            Filing.created_at <= now,
+            or_(
+                Filing.accepted_at >= filing.accepted_at,
+                Filing.accession_number == filing.accession_number,
+            ),
+        )
+        .limit(1)
+    )
+    return None if present else (row.id, filing)
+
+
+async def prepare_research_filings(
+    settings: EngineSettings, *, now: datetime, bindings: dict[str, UUID], contact: str
+) -> None:
+    """Refresh only newly discovered 10-K/Qs. Never write the old decision cutoff."""
+    from nexus.ops.agent_paper_once import _validate_local_database
+    from nexus.ops.monitor_content_local import _contact
+    from nexus.ops.preparation_diagnostics import exception_code, preparation_unavailable
+
+    if not contact:
+        preparation_unavailable("sec_index", "collect", "CONTACT_MISSING")
+        return
+    _validate_local_database(settings.database_url)
+    if urlsplit(settings.object_store_endpoint or "").hostname not in _LOOPBACK:
+        raise ValueError("SEC_LOCAL_OBJECT_STORE_REQUIRED")
+    factory = session_factory(settings)
+    try:
+        async with asyncio.timeout(30):
+            for symbol, instrument_id in bindings.items():
+                point = "scope"
+                try:
+                    async with factory() as session:
+                        missing = await _missing_research_filing(
+                            session, instrument_id=instrument_id, now=now
+                        )
+                        if missing is None:
+                            continue
+                        _contact(contact)
+                        snapshot_id, filing = missing
+                        store = S3ProviderEvidenceStore(settings, disable_environment_proxies=True)
+                        _, capture = await read_durable_index_capture(
+                            session,
+                            store,
+                            snapshot_id=snapshot_id,
+                            as_of=now,
+                            require_originals_observed_by_as_of=True,
+                        )
+                        identity = await _financial_identity(session, store, capture, now)
+                        if (
+                            identity.instrument_id != instrument_id
+                            or identity.symbol != symbol
+                            or filing not in capture.metadata_entries
+                        ):
+                            raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
+                        identity.assert_us_sec_eligible()
+                        submissions = SecRawDocument(
+                            await _original(store, capture.originals[2]), capture.index.received_at
+                        )
+                        _require_submissions_identity(submissions.raw_payload, identity)
+                    point = "collect"
+                    async with httpx.AsyncClient(follow_redirects=False, timeout=30) as client:
+                        data = SecCompanyFactsClient(
+                            SecHttpTransport(_BoundedBytes(client, "data.sec.gov", _Budget(1))),
+                            contact=contact,
+                            max_attempts=1,
+                        )
+                        facts = await data.fetch_company_facts(identity.cik)
+                    point = "import"
+                    await _archive_raw(
+                        store,
+                        source="sec",
+                        label=f"companyfacts-{identity.cik}",
+                        received_at=facts.received_at,
+                        payload=facts.raw_payload,
+                    )
+                    async with factory.begin() as session:
+                        await import_captured_sec_filing(
+                            session,
+                            store=store,
+                            identity=identity,
+                            company_facts=facts,
+                            submissions=submissions,
+                            accession=filing.accession_number,
+                            filed_at=filing.filed_at,
+                        )
+                except Exception as error:
+                    preparation_unavailable("sec_index", point, exception_code(error), error=error)
+    except TimeoutError as error:
+        preparation_unavailable("sec_index", "collect", "TIMEOUT", error=error)
+    finally:
+        await factory.kw["bind"].dispose()
+
+
 async def import_saved_sec_filing(
     settings: EngineSettings,
     *,
@@ -186,25 +355,8 @@ async def import_saved_sec_filing(
                 if entry.form == filing.form
             ) != (filing.accepted_at, filing.accession_number):
                 raise ValueError("SEC_SAVED_FILING_SCOPE_INVALID")
-            proof = await _read_identity(
-                session, store, snapshot_id=capture.index.identity_snapshot_id, as_of=now
-            )
-            instrument = await session.get(Instrument, capture.index.instrument_id)
-            if (
-                instrument is None
-                or instrument.asset_type not in {"equity", "common_stock", "equity_etf"}
-                or instrument.currency != "USD"
-                or instrument.exchange not in US_EQUITY_EXCHANGES
-            ):
-                raise ValueError("SEC_LOCAL_US_INSTRUMENT_REQUIRED")
-            issuer = capture.index.issuer_cik
-            identity = SecInstrumentIdentity(
-                capture.index.instrument_id,
-                issuer,
-                proof.identity.symbol,
-                proof.identity.exchange,
-                instrument.currency,
-            )
+            identity = await _financial_identity(session, store, capture, now)
+            issuer = identity.cik
             facts_key, submissions_key = _saved_financial_archive_keys(
                 company_facts_uri,
                 submissions_uri,

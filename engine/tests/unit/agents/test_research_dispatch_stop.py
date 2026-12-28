@@ -380,3 +380,38 @@ async def test_first_failure_empty_notice_only_origin_can_fill_cause(caplog):
     assert [row["event"] for row in rows] == ["first_failure", "first_failure_cause"]
     assert rows[0]["sequence"] == 1 and rows[1]["sequence"] == 2
     assert rows[1]["run_id"] == rows[0]["run_id"] == str(runs[0])
+
+
+def test_frozen_dispatch_policy_binds_manifest_and_retains_legacy_ceiling():
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from nexus.agents.research_dispatch import (
+        ResearchDispatch,
+        manifest_policy,
+        two_flight_policy,
+        uses_dispatch,
+    )
+
+    for count in (1, 2, 3, 4, 5):
+        members = [SimpleNamespace(run_id=uuid4()) for _ in range(count)]
+        for policy in (two_flight_policy(), manifest_policy()):
+            profile = {"runtime_mode": "responses", "execution_policy": policy}
+            assert uses_dispatch(profile)
+            state = ResearchDispatch(
+                uuid4(), SimpleNamespace(members=members), by_manifest=policy == manifest_policy()
+            )
+            for i, m in enumerate(members):
+                if policy == two_flight_policy() and i >= 2:
+                    with pytest.raises(ValueError, match="RESEARCH_DISPATCH_INVALID"):
+                        state.start(m.run_id)
+                else:
+                    state.start(m.run_id)
+            assert len(state.active) == (min(2, count) if policy == two_flight_policy() else count)
+    for runtime, policy in (
+        ("codex_sdk", manifest_policy()),
+        ("responses", {**manifest_policy(), "max_in_flight": 100}),
+        ("responses", {**two_flight_policy(), "max_in_flight": 3}),
+    ):
+        with pytest.raises(ValueError, match="MANUAL_CONFIGURATION_UNAVAILABLE"):
+            uses_dispatch(dict(runtime_mode=runtime, execution_policy=policy))

@@ -968,3 +968,71 @@ async def test_legacy_acceptance_proof_survives_nullable_diagnostic_column(
         assert len(calls) == 1
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_verified_display_groups_complete_jobs_and_preserves_proof(
+    migrated_database_url, monkeypatch
+):
+    from integration.test_workbench_history_delta_pg import reader
+    from nexus.workbench import history_delta as delta
+    from sqlalchemy import event
+
+    acceptance = _acceptance(monkeypatch)
+    engine, sessions, _, scope, calls = await _failed_case(migrated_database_url, monkeypatch)
+    args = {key: scope[key] for key in ("cycle_id", "run_id", "now")}
+    at = scope["now"]
+    seen = []
+
+    def count(_, __, statement, *a):
+        if (
+            "LEFT OUTER JOIN job_attempts" in statement
+            and "LEFT OUTER JOIN job_leases" in statement
+        ):
+            seen.append(1)
+
+    try:
+        async with sessions.begin() as db:
+            original = await acceptance._collect_proof(db, **args)
+        async with reader(sessions) as db:
+            owner = delta.current_daily_sec_parses(db)
+            assert owner is not None
+            state = delta.HistoryDelta(
+                db.get_bind(),
+                owner,
+                scope["account_id"],
+                b"test",
+                at,
+                delta.Versions(b"test", at, 1, None, None),
+            )
+            history = delta.HistoryRead(delta=state, started=True)
+            conn = (await db.connection()).sync_connection
+            event.listen(conn, "before_cursor_execute", count)
+            assert await acceptance._collect_proof(db, **args) == original
+            assert not seen
+            with history.display("research_only"):
+                assert await acceptance._collect_proof(db, **args) == original
+                assert seen == [1]
+                job = await db.scalar(
+                    select(Job).where(Job.payload["run_id"].astext == str(scope["run_id"]))
+                )
+                job.payload["untracked"] = True
+                assert not db.dirty
+                with pytest.raises(acceptance.SynthesisUsageDiagnosticError):
+                    await acceptance._collect_proof(db, **args)
+                assert len(seen) == 2
+                del job.payload["untracked"]
+                batch = acceptance._display_job_rows
+
+                async def detached(*a, **kw):
+                    result = await batch(*a, **kw)
+                    history.delta = None
+                    return result
+
+                monkeypatch.setattr(acceptance, "_display_job_rows", detached)
+                with pytest.raises(acceptance.SynthesisUsageDiagnosticError):
+                    await acceptance._collect_proof(db, **args)
+                assert len(seen) == 3
+        assert len(calls) == 1
+    finally:
+        await engine.dispose()

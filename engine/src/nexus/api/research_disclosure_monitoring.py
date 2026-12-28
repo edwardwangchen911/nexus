@@ -8,6 +8,7 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.agents.committee import CommitteeRoleOutput
 from nexus.api.research_failure import read_failed_increment_terminal
 from nexus.api.research_monitoring import _REASONS, state_without_source_plan
 from nexus.api.schemas.research_monitoring import (
@@ -42,6 +43,7 @@ from nexus.persistence.models.paper import AgentPaperCycleRecord
 from nexus.persistence.models.runtime import Job, OutboxDeliveryAttempt, OutboxEvent
 from nexus.persistence.models.sec_refreeze import SecResearchBatchSupersession
 from nexus.persistence.models.sec_research import SecEventResearchBinding
+from nexus.strategy.intents import ResearchIntent
 
 type EventReview = Literal["addressed", "unresolved", "unverified", "not_performed"]
 
@@ -332,6 +334,61 @@ async def _comparison_boundary(
     ):
         raise ValueError("SEC_INDEX_FORWARD_ORIGIN_INVALID")
     return origin.effective_at, origin.baseline_as_of
+
+
+def explain_disclosure_gap(
+    view: ResearchDisclosureMonitoringView,
+    outputs: tuple[CommitteeRoleOutput, ...],
+    intent: ResearchIntent,
+) -> ResearchDisclosureMonitoringView:
+    """Only refine generic gaps with a matching proposal and verified same-run reviews."""
+    from nexus.monitoring.disclosure_contracts import disclosure_context_ref
+
+    if (
+        view.plan_id
+        or view.condition
+        or view.coverage_reason not in {"no_condition", "audit_rejected"}
+    ):
+        return view
+    roles = {row.role: row for row in outputs}
+    if not {"market_state", "bear", "evidence_audit", "portfolio"} <= roles.keys():
+        return view
+    proposal = roles["market_state"].disclosure_proposal
+    adopted = roles["portfolio"].disclosure_adoption_hash
+    reviews = (roles["bear"].disclosure_review, roles["evidence_audit"].disclosure_review)
+    if proposal is None:
+        if any(reviews) or adopted or intent.disclosure_proposal:
+            return view
+        reason = "sec_not_proposed"
+    elif any(r is None or r.proposal_hash != proposal.content_hash for r in reviews):
+        return view
+    elif (
+        intent.disclosure_proposal is None
+        and view.coverage_reason == "no_condition"
+        and (
+            context_ref := disclosure_context_ref(reviews[0].evidence_refs) if reviews[0] else None
+        )
+        and reviews[1] is not None
+        and disclosure_context_ref(reviews[1].evidence_refs) == context_ref
+        and context_ref not in proposal.evidence_refs
+    ):
+        reason = "sec_missing_baseline_citation"
+    elif any(r is not None and r.decision == "rejected" for r in reviews):
+        reason = "sec_review_rejected"
+    elif roles["evidence_audit"].vote != "support":
+        reason = "sec_audit_veto"
+    elif adopted is None and intent.disclosure_proposal is None:
+        reason = "sec_not_adopted"
+    elif (
+        adopted == proposal.content_hash
+        and intent.disclosure_proposal
+        and intent.disclosure_proposal.content_hash == adopted
+        and view.coverage_reason == "no_condition"
+    ):
+        reason = "sec_not_installed"
+    else:
+        return view
+    return view.model_copy(update={"coverage_reason": reason})
 
 
 async def read_disclosure_monitoring_view(

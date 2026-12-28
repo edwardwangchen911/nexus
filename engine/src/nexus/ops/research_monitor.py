@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -18,6 +19,7 @@ from nexus.agents.sol_price_authority import PRICE_ERRORS
 from nexus.monitoring.durable_sec_contracts import SecRefreshProof
 from nexus.monitoring.durable_sec_refreeze import SUPERSEDED as SEC_BATCH_SUPERSEDED
 from nexus.monitoring.installation import install_plan_from_output
+from nexus.monitoring.scan_withdrawal import locked_scan, scan_body
 from nexus.monitoring.scanning import scan_account
 from nexus.ops.agent_paper_loop import _FileEngineSettings, load_agent_paper_service_environment
 from nexus.ops.agent_paper_once import _validate_local_database
@@ -207,6 +209,7 @@ async def refresh_host_observations(
     scheduled_at: datetime,
     repo_root: Path,
     env_file: Path | None = None,
+    managed_attempt: UUID | None = None,
 ) -> dict[str, object]:
     # Legacy hosts never gain a provider loop merely by loading new code.
     if (
@@ -239,6 +242,7 @@ async def refresh_host_observations(
         scheduled_at=scheduled_at,
         environment=environment,
         repo_root=repo_root,
+        managed_attempt=managed_attempt,
     )
 
 
@@ -324,13 +328,13 @@ def _candidate_deadline(preparation: float, bucket: float, now: float) -> float 
     from nexus.ops.sec_atom_candidates import REQUEST_TIMEOUT_SECONDS
 
     # Existing providers each own 90s; price closeout 5s. Preserve a further
-    # 25s for the bridge/account turn and at least 8s for the bounded scan.
+    # 25s for the existing bridge/account turn and 8s for the separate scan.
     deadline = min(now + REQUEST_TIMEOUT_SECONDS, preparation - 210, bucket - 218)
     return deadline if deadline > now else None
 
 
 def _filing_deadline(preparation: float, bucket: float, daily: float | None) -> float:
-    # The last provider call owns 90s, with 5s closeout and an 8s scan reserve.
+    # The last provider call still owns 90s, with 5s closeout and the 8s scan.
     return min(preparation, bucket, daily if daily is not None else bucket) - 103
 
 
@@ -341,6 +345,7 @@ async def refresh_configured_observations(
     environment: dict[str, str],
     repo_root: Path,
     scheduled_at: datetime | None = None,
+    managed_attempt: UUID | None = None,
 ) -> dict[str, object]:
     from nexus.domain.time import require_utc
     from nexus.monitoring.host import preparation_deadline
@@ -384,7 +389,7 @@ async def refresh_configured_observations(
         await factory.kw["bind"].dispose()
     # Cold completed-study verification can span several securities. Commit its
     # normal guarded reconciliation within the existing preparation allowance,
-    # before source capture; the scan uses only the remaining turn budget
+    # before source capture; the subsequent scan keeps its bounded share of the five-minute window
     # and still checks for results that completed after this transaction.
     bucket_deadline = (
         sampled
@@ -411,6 +416,7 @@ async def refresh_configured_observations(
         loop.time(),
     )
     observed_items: list[dict[str, object]] = []
+    candidate_window: asyncio.Timeout | None = None
     try:
         if optional_deadline is None:
             candidates = {
@@ -418,6 +424,7 @@ async def refresh_configured_observations(
                 "reason": "MONITOR_PRIMARY_TIME_RESERVED",
                 "provider_requests": 0,
                 "items": [],
+                "negative_conclusion_authorized": False,
             }
         else:
             async with asyncio.timeout_at(optional_deadline) as candidate_window:
@@ -430,7 +437,7 @@ async def refresh_configured_observations(
                     observed_items=observed_items,
                     candidate_window=candidate_window,
                 )
-    except Exception:
+    except Exception as error:
         # A later failure cannot discard hints whose original receipt committed.
         candidates = {
             "items": observed_items,
@@ -439,6 +446,12 @@ async def refresh_configured_observations(
             "model_requests": 0,
             "negative_conclusion_authorized": False,
         }
+        if (
+            isinstance(error, TimeoutError)
+            and candidate_window is not None
+            and candidate_window.expired()
+        ):
+            candidates["reason"] = "SEC_ATOM_WINDOW_EXPIRED"
     from nexus.ops.monitor_disclosure_refresh import refresh_disclosure_observations
     from nexus.ops.monitor_price_refresh import refresh_price_observations
 
@@ -463,7 +476,11 @@ async def refresh_configured_observations(
                 scheduled_at=bucket,
                 environment=environment,
                 repo_root=repo_root,
-                **({"candidate_hints": candidate_hints} if source == "disclosure" else {}),
+                **(
+                    {"candidate_hints": candidate_hints, "managed_attempt": managed_attempt}
+                    if source == "disclosure"
+                    else {}
+                ),
             )
         except Exception:
             results[source] = {
@@ -474,6 +491,12 @@ async def refresh_configured_observations(
             }
         status = results[source].get("status")
         if source == "disclosure" and status in {"refreshed", "unchanged", "partial"}:
+            if reconciled.get("research_paused") is True:
+                results[source]["research_bridge"] = {
+                    "status": "skipped",
+                    "reason": "ASTRA_RESEARCH_PAUSED",
+                }
+                continue
             receipts = None
             try:
                 from nexus.monitoring.durable_sec_host import prepare_registered_research
@@ -581,7 +604,7 @@ async def load_host_settings(
         _FileEngineSettings.model_validate(environment)
         if env_file is not None
         else EngineSettings.model_validate(environment)
-    )
+    ).model_copy(update={"release_revision": settings.release_revision})
     if not current.agent_paper_cycle_enabled:
         return current
     if (
@@ -710,8 +733,28 @@ async def _durable_index_with_scope(
         await factory.kw["bind"].dispose()
 
 
+async def reconcile_completed_runs(settings: EngineSettings, run_ids: frozenset[UUID]) -> None:
+    """Install only approved, still-current results after their transaction commits."""
+    try:
+        result = await run(
+            settings, argparse.Namespace(action="reconcile", completed_run_ids=run_ids)
+        )
+        if result.get("status") == "account_lock_busy":
+            logging.getLogger(__name__).warning("MONITOR_RECONCILE_ACCOUNT_BUSY")
+    except Exception:
+        # Do not invalidate settled research or retry external work.
+        logging.getLogger(__name__).warning("MONITOR_RECONCILE_FAILED")
+
+
 async def run(settings: EngineSettings, args: argparse.Namespace) -> dict[str, object]:
     from nexus.paper.account_transaction_turn import account_transaction_turn
+
+    if args.action in {"observe", "collect-durable-sec-index", "import-durable-sec-index"}:
+        from nexus.ops.managed_exit_reconciliation import _load_service
+
+        root = getattr(args, "repo_root", Path.cwd())
+        with _load_service(root)._service_control_lock():
+            return await _run(settings, args)
 
     # Mixed admission holds the same account lock as the background observation
     # refresh. Take its host turn before opening SQL, including commit cleanup.
@@ -767,7 +810,8 @@ async def _monitor_transaction(
     try:
         async with factory() as session, session.begin():
             try:
-                yield session
+                with scan_body(session, scan=scan):
+                    yield session
             except asyncio.CancelledError as exc:
                 body_cancel = exc
                 raise
@@ -1521,26 +1565,35 @@ async def _run(
                     or batch.created_at > now
                 ):
                     raise ValueError("MONITOR_HOST_SCOPE_CHANGED")
-                from nexus.paper.host_probe_state import require_host_admitting
+                from nexus.paper.host_probe_state import AstraIntakeHold, require_observation_host
                 from nexus.paper.target_service import try_lock_portfolio_account
 
+                completed_run_ids = getattr(args, "completed_run_ids", None)
                 if (
                     args.action == "reconcile"
-                    and expected_bucket is not None
+                    and (expected_bucket is not None or completed_run_ids is not None)
                     and not await try_lock_portfolio_account(
                         session, settings.agent_paper_account_id
                     )
                 ):
                     return {"status": "account_lock_busy"}
-                await require_host_admitting(session, settings.agent_paper_account_id)
+                observation_state = await require_observation_host(
+                    session, settings.agent_paper_account_id
+                )
+                if args.action == "scan":
+                    locked_scan(session, settings, expected_bucket)
                 reconciled = await reconcile_account_results(
                     session,
                     account_id=settings.agent_paper_account_id,
                     instrument_ids=batch.instrument_ids,
                     now=now,
-                    reconcile_earlier_daily_sec=args.action == "reconcile",
+                    reconcile_earlier_daily_sec=args.action == "reconcile"
+                    and completed_run_ids is None,
+                    completed_run_ids=completed_run_ids,
                 )
                 if args.action == "reconcile":
+                    if isinstance(observation_state, AstraIntakeHold):
+                        return {**reconciled, "research_paused": True}
                     return reconciled
                 # Reconciliation can publish a plan and its inherited SEC
                 # origin after the initial clock. Scan only facts visible at

@@ -1,4 +1,4 @@
-"""Platform-only structured-output encoding; original models still validate output.
+"""Strict structured-output encoding; original models still validate output.
 
 The API supports a JSON Schema subset, unlike the historical SDK schema.
 Only the known SEC fixed pair is lowered to homogeneous array items. Its exact
@@ -60,6 +60,11 @@ def platform_output_schema(
         return schema
     if units_version not in {CURRENT_PLATFORM_UNITS_VERSION, COMPACT_PLATFORM_UNITS_VERSION}:
         raise ValueError("PLATFORM_ALLOCATION_CHANGED")
+    return strict_response_schema(schema)
+
+
+def strict_response_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Encode one freshly generated schema for a strict Responses transport."""
     error = "PLATFORM_OUTPUT_SCHEMA_UNSUPPORTED"
     if schema.get("type") != "object" or "anyOf" in schema:
         raise ValueError(error)

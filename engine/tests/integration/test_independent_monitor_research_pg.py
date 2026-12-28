@@ -253,14 +253,15 @@ async def test_native_independent_price_sec_scan_to_single_stock_successor(
         test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three_calls as full_chain,
     )
 
+    # Durable SEC inputs require a guarded transport. The missing-vocabulary
+    # case still exercises SDK preclaim, before any possible send.
     await full_chain(
         migrated_database_url,
         monkeypatch,
         tmp_path,
         outcome,
         independent=True,
-        # This control exercises the SDK-only byte-budget fallback before claim.
-        native_responses=outcome != "tokenizer_missing",
+        formal_responses=outcome != "tokenizer_missing",
     )
 
 
@@ -498,9 +499,9 @@ async def _new_independent_result(factory, settings, captured, pointer, *, secon
 async def test_independent_reconcile_completes_existing_same_run_kind_once(
     migrated_database_url, monkeypatch, tmp_path, with_receipt
 ):
-    from helpers.disclosure_observations import reader_source
+    from helpers.disclosure_observations import reader_source, seed_price_receipt
     from nexus.monitoring.installation import install_plan_from_output
-    from nexus.monitoring.reconciliation import _reconcile_run, reconcile_account_results
+    from nexus.monitoring.reconciliation import reconcile_account_results
     from nexus.persistence.models.monitoring import MonitorCoverageReceipt, MonitorPlan
 
     factory, _, _, captured, pointer = await reader_source(
@@ -523,14 +524,26 @@ async def test_independent_reconcile_completes_existing_same_run_kind_once(
         )
         run = await session.get(AgentResearchRunRecord, pointer.source_run_id)
         if with_receipt:
-            receipt = await _reconcile_run(
-                session, account_id=pointer.account_id, run=run, now=now, kind="price"
+            receipt = await seed_price_receipt(
+                session, account_id=pointer.account_id, run=run, now=now
             )
             assert receipt.status == "installed" and receipt.active_plan_id == plan.id
             receipt_id = receipt.id
     async with factory.begin() as session:
+        skipped = await reconcile_account_results(
+            session,
+            account_id=pointer.account_id,
+            instrument_ids=(pointer.instrument_id,),
+            now=now,
+            completed_run_ids=frozenset({uuid4()}),
+        )
+        assert skipped["recorded"] == 0
         result = await reconcile_account_results(
-            session, account_id=pointer.account_id, instrument_ids=(pointer.instrument_id,), now=now
+            session,
+            account_id=pointer.account_id,
+            instrument_ids=(pointer.instrument_id,),
+            now=now,
+            completed_run_ids=frozenset({pointer.source_run_id}),
         )
         assert result["installed"] == (1 if with_receipt else 2), result
         plans = tuple(
@@ -585,9 +598,9 @@ async def test_independent_reconcile_completes_existing_same_run_kind_once(
 async def test_independent_existing_predecessor_change_fences_whole_pair(
     migrated_database_url, monkeypatch, tmp_path, own_price_receipt
 ):
-    from helpers.disclosure_observations import reader_source
+    from helpers.disclosure_observations import reader_source, seed_price_receipt
     from nexus.monitoring.disclosure_installation import install_disclosure_plan
-    from nexus.monitoring.reconciliation import _reconcile_run, reconcile_account_results
+    from nexus.monitoring.reconciliation import reconcile_account_results
     from nexus.persistence.models.agents import AgentResearchOutputRecord
     from nexus.persistence.models.monitoring import MonitorCoverageReceipt, MonitorPlan
 
@@ -630,12 +643,11 @@ async def test_independent_existing_predecessor_change_fences_whole_pair(
         )
         assert {p.kind: p.plan_id for p in bound[0].predecessors} == prior
         if own_price_receipt:
-            receipt = await _reconcile_run(
+            receipt = await seed_price_receipt(
                 session,
                 account_id=pointer.account_id,
                 run=target,
                 now=captured["clock"][0],
-                kind="price",
             )
             assert receipt.status == "installed"
             own_receipt = (receipt.id, receipt.active_plan_id, receipt.status)
@@ -697,12 +709,7 @@ async def test_legacy_independent_rollback_keeps_original_admission_contract(
 
     monkeypatch.setattr(routes, "register_new_prepared_runs", legacy_birth)
     await test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three_calls(
-        migrated_database_url,
-        monkeypatch,
-        tmp_path,
-        "rollback",
-        independent=True,
-        native_responses=False,
+        migrated_database_url, monkeypatch, tmp_path, "rollback", independent=True
     )
 
 

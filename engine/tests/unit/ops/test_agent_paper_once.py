@@ -1,6 +1,6 @@
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
@@ -1936,3 +1936,151 @@ def test_market_preparation_rejects_non_boolean_formal_profile_before_io(invalid
                 formal_stage_capacity=invalid_profile,
             )
         )
+
+
+@pytest.mark.asyncio
+async def test_individual_dispatch_requires_formal_job_before_database_access():
+    with pytest.raises(ValueError, match="CODEX_FORMAL_WORKER_ARGUMENT_INVALID"):
+        await cli.run_cycle_job_once(
+            EngineSettings.for_test(), job_id=UUID(int=1), research_only=True
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1, 2, 3, 4, 5])
+async def test_independent_quote_capture_only_in_regular_session(monkeypatch, count):
+    from contextlib import asynccontextmanager
+
+    from nexus.ops import alpaca_actions_import as actions
+    from nexus.ops import manual_paper_host as host
+    from nexus.ops import monitor_price_refresh as refresh
+    from nexus.ops import sec_local
+    from nexus.paper import candidate_batch, research_request
+
+    start = datetime(2026, 12, 18, 14, 30, tzinfo=UTC)
+    calendar = SimpleNamespace(
+        market_open_at=start,
+        market_close_at=start + timedelta(hours=6, minutes=30),
+        calendar_authority_id=UUID(int=5),
+    )
+    row = SimpleNamespace(
+        contract_version=3,
+        mode="research_and_monitor",
+        candidate_batch_id=UUID(int=3),
+        account_id=UUID(int=2),
+        batch_hash="a" * 64,
+    )
+    items = [
+        SimpleNamespace(symbol=s, instrument_id=UUID(int=i))
+        for i, s in enumerate(("AAA", "BBB", "CCC", "DDD", "EEE")[:count], 1)
+    ]
+    row.instrument_ids = tuple(i.instrument_id for i in items)
+    calls = []
+
+    @asynccontextmanager
+    async def begin():
+        yield object()
+
+    async def select_calendar(session, **kwargs):
+        return calendar
+
+    async def validate(session, **kwargs):
+        return row, items
+
+    async def capture(*args, **kwargs):
+        calls.append(kwargs["bindings"])
+        return SimpleNamespace(
+            quote_ids={i.symbol: UUID(int=i.instrument_id.int + 10) for i in items},
+            artifact_id=UUID(int=7),
+        )
+
+    monkeypatch.setattr(host, "select_agent_paper_service_calendar_authority", select_calendar)
+    monkeypatch.setattr(candidate_batch, "validate_agent_paper_candidate_batch", validate)
+
+    async def observe(*args, **kwargs):
+        assert kwargs["bindings"] == {i.symbol: i.instrument_id for i in items}
+        calls.append("actions")
+
+    async def filings(*args, **kwargs):
+        assert kwargs["bindings"] == {i.symbol: i.instrument_id for i in items}
+        assert kwargs["contact"] == "test@example.invalid"
+        calls.append("filings")
+
+    async def prices(factory, settings, request, root, selected_calendar, candidates, now):
+        assert request is row and selected_calendar is calendar and candidates == tuple(items)
+        calls.append("prices")
+
+    monkeypatch.setattr(host, "_prepare_research_prices", prices)
+    monkeypatch.setattr(sec_local, "prepare_research_filings", filings)
+    monkeypatch.setattr(actions, "prepare_research_actions", observe)
+    monkeypatch.setattr(refresh, "_configured", lambda *_: calls.append("configured"))
+    monkeypatch.setattr(refresh, "capture_price_batch", capture)
+
+    async def collect(at):
+        async def clock(session):
+            return at
+
+        monkeypatch.setattr(research_request, "database_now", clock)
+        return await host._collect_research_quotes(
+            SimpleNamespace(begin=begin),
+            SimpleNamespace(intraday_max_symbols=3),
+            row,
+            repo_root=Path("/unused"),
+            environment={"SEC_CONTACT": "test@example.invalid"},
+            calendar_authority_id=calendar.calendar_authority_id,
+        )
+
+    assert await collect(start - timedelta(seconds=1)) == {}
+    assert await collect(calendar.market_close_at) == {}
+    assert calls == ["filings", "actions", "prices", "filings", "actions", "prices"]
+    calls.clear()
+    assert await collect(start) == {
+        i.instrument_id: (UUID(int=i.instrument_id.int + 10), UUID(int=7)) for i in items
+    }
+    assert calls == [
+        "filings",
+        "actions",
+        "prices",
+        "configured",
+        {i.symbol: i.instrument_id for i in items},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1, 2, 3, 4, 5])
+async def test_monitor_completion_uses_only_settled_distinct_members(monkeypatch, count):
+    from nexus.ops import manual_paper_host, research_monitor
+
+    calls = []
+
+    async def capture(_settings, args):
+        calls.append(args.completed_run_ids)
+        return {"status": "reconciled"}
+
+    monkeypatch.setattr(research_monitor, "run", capture)
+    members = [
+        SimpleNamespace(
+            run_id=UUID(int=i),
+            job_id=UUID(int=i + 10),
+            instrument_id=UUID(int=i + 20),
+            status="completed",
+            usage_known=True,
+        )
+        for i in range(1, count + 1)
+    ]
+    view = SimpleNamespace(
+        mode="research_and_monitor",
+        research_contract="independent_monitor_research_v1",
+        status="completed",
+        code="MANUAL_RESEARCH_FINISHED",
+        cycle_id=None,
+        research=SimpleNamespace(members=members),
+    )
+    await manual_paper_host.reconcile_completed_research(None, view)
+    for invalid in ([], members + members[:1]):
+        view.research.members = invalid
+        await manual_paper_host.reconcile_completed_research(None, view)
+    view.research.members = members
+    members[-1].usage_known = False
+    await manual_paper_host.reconcile_completed_research(None, view)
+    assert calls == [frozenset(m.run_id for m in members)]

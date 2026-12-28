@@ -216,7 +216,7 @@ async def produce(
                             "baseline_hash": "f" * 64
                             if disclosure_fault == "foreign_hash"
                             else baseline["snapshot_hash"],
-                            "citations": [1],
+                            "citations": [0] if disclosure_fault == "missing_context" else [1],
                         }
                         if next_open is not None and sec_expiry_offset is not None:
                             row["disclosure_proposal"]["valid_until"] = (
@@ -276,6 +276,8 @@ async def produce(
                 value["security_snapshot"]["disclosure_review_target"][
                     "opening_event_next_bucket_at"
                 ] = (next_open + timedelta(minutes=5)).isoformat()
+        if disclosure_fault == "missing_context":
+            value["security_snapshot"]["disclosure_context_citation"] = True
         return value
 
     monkeypatch.setattr(committee, "_inputs", inputs)
@@ -718,3 +720,19 @@ async def test_v10_model_cannot_forge_baseline_or_probe_missing_evidence(monkeyp
         await produce(monkeypatch, disclosure=True, disclosure_fault=fault, capture=captured)
     assert [item["stage"] for item in captured["seen"]] == ["research"]
     assert captured["committee"].failure_reason == "model_stage_output_invalid"
+
+
+@pytest.mark.asyncio
+async def test_original_citation_required_before_review_and_final_approval(monkeypatch):
+    capture = {}
+    intent, outputs, _ = await produce(
+        monkeypatch, disclosure=True, disclosure_fault="missing_context", capture=capture
+    )
+    research, critique, synthesis = capture["seen"]
+    assert "SEC baseline context citation index 1" in research["instructions"]
+    for payload in (critique, synthesis):
+        assert "Original proposal lacks" in payload["instructions"]
+        assert payload["disclosure_proposal"]["citations"] == [0]
+    assert outputs[2].disclosure_proposal is not None
+    assert intent.disclosure_proposal is None
+    assert intent.monitoring_proposal is not None

@@ -15,6 +15,7 @@ from nexus.agents.sol_price_authority import PRICE_ERRORS
 from nexus.jobs.models import job_input_hash
 from nexus.paper.agent_cycle_authority import select_agent_paper_service_calendar_authority
 from nexus.paper.independent_history_scope import SAFE_CODES as HISTORY_SCOPE_CODES
+from nexus.paper.manual_astra import RegistrationReview, check_manual_astra
 from nexus.paper.manual_request import (
     ManualMode,
     ManualRequestView,
@@ -224,7 +225,6 @@ async def _configured_admission(
     *,
     mode: ManualMode,
     account_id: UUID,
-    idempotency_key: str | None = None,
 ) -> tuple[UUID, UUID, datetime]:
     if not settings.agent_paper_manual_enabled or not settings.agent_paper_cycle_enabled:
         raise ValueError("MANUAL_ENTRY_DISABLED")
@@ -248,27 +248,10 @@ async def _configured_admission(
         if mode == "research_and_paper"
         else require_acknowledged_operation_scope
     )
-    if mode == "research_and_monitor":
-        from nexus.paper.independent_history_scope import capture, require_capacity
-
-        history = await capture(session, account_id=account_id, model_config_id=model_id, now=now)
-        if history is not None:
-            await require_capacity(
-                session,
-                account_id=account_id,
-                batch_id=batch_id,
-                model_id=model_id,
-                daily_limit=settings.agent_daily_budget_usd,
-                now=now,
-                key_hash=None
-                if idempotency_key is None
-                else sha256(idempotency_key.encode()).hexdigest(),
-            )
-        else:
-            await scope_check(session, account_id=account_id, model_config_id=model_id, now=now)
-    else:
+    # Independent submission checks its exact scope once at authoritative admission.
+    if mode != "research_and_monitor":
         await scope_check(session, account_id=account_id, model_config_id=model_id, now=now)
-    await require_configured_manual_host(session, settings, now=now)
+        await require_configured_manual_host(session, settings, now=now)
     if mode not in {"research_only", "research_and_monitor"}:
         try:
             calendar = await select_agent_paper_service_calendar_authority(session, now=now)
@@ -338,13 +321,39 @@ async def _check_configured_queue(
         raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
     await lock_portfolio_account(session, account_id)
     batch_id, model_id, now = await _configured_admission(
-        session, settings, mode=mode, account_id=account_id, idempotency_key=idempotency_key
+        session, settings, mode=mode, account_id=account_id
     )
+    checked_batch = None
+    if mode == "research_and_monitor":
+        from nexus.paper.independent_history_scope import check_admission
+
+        _, _, checked_batch = await check_admission(
+            session,
+            account_id=account_id,
+            batch_id=batch_id,
+            model_id=model_id,
+            daily_limit=settings.agent_daily_budget_usd,
+            now=now,
+            key_hash=None
+            if idempotency_key is None
+            else sha256(idempotency_key.encode()).hexdigest(),
+        )
+        await require_configured_manual_host(session, settings, now=now)
     await require_manual_account_available(session, account_id=account_id, now=now, read_only=True)
-    await validate_agent_paper_candidate_batch(
-        session, account_id=account_id, batch_id=batch_id, as_of=now
+    independent = (
+        mode == "research_and_monitor"
+        and settings.research_admission_mode == AgentRuntimeMode.RESPONSES
     )
+    if checked_batch is None or not independent:
+        await validate_agent_paper_candidate_batch(
+            session,
+            account_id=account_id,
+            batch_id=batch_id,
+            as_of=now,
+            independent_research=independent,
+        )
     model = await require_formal_stage_model_profile(session, model_config_id=model_id, now=now)
+    await check_manual_astra(session, settings, model, now)
     if (
         sol_business_model_matches(model)
         and settings.research_admission_mode != AgentRuntimeMode.RESPONSES
@@ -374,16 +383,27 @@ async def start_configured_manual_request(
         if row.mode != mode or row.contract_version in {4, 5, 6, OFF_SESSION_VERSION}:
             raise ValueError("MANUAL_IDEMPOTENCY_CONFLICT")
         return await _read_presented_manual_request(session, row)
-    batch_id, model_id, _ = await _configured_admission(
-        session, settings, mode=mode, account_id=account_id, idempotency_key=idempotency_key
+    batch_id, model_id, now = await _configured_admission(
+        session, settings, mode=mode, account_id=account_id
     )
     from nexus.agents.codex_versions import BOUNDED_STAGE_BUDGET_CONFIG_VERSION
     from nexus.agents.platform_profile import sol_business_model_matches
     from nexus.persistence.models.agents import AgentModelConfigRecord
 
     model = await session.get(AgentModelConfigRecord, model_id)
+    if model is not None:
+        await check_manual_astra(session, settings, model, now)
+    from nexus.agents.astra_sdk_profile import sdk_astra_model_matches
+
+    review = None
+    if sdk_astra_model_matches(model) and settings.openai_reasoning_model is None:
+        review = RegistrationReview(
+            session.sync_session.get_transaction(), settings, account_id, batch_id, model_id, now
+        )
     return await admit_manual_request(
         session,
+        _registration=review,
+        _independent_host=settings if mode == "research_and_monitor" else None,
         account_id=account_id,
         batch_id=batch_id,
         model_config_id=model_id,

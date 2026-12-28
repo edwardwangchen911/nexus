@@ -11,7 +11,8 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from nexus.agents.codex_capacity import candidate_capacity_envelope
+from nexus.agents.astra_sdk_profile import SDK_ASTRA_MAX_WIRE, SDK_ASTRA_MODEL, sdk_model_options
+from nexus.agents.codex_capacity import candidate_capacity_envelope, qualify_capacity_input
 from nexus.agents.codex_formal_stage import formal_preparation_model_matches
 from nexus.agents.codex_sdk import (
     MAX_INPUT_TOKENS,
@@ -187,13 +188,16 @@ async def preview_daily_event_capacity(session: AsyncSession, run: AgentResearch
         ),
         deadline=deadline,
         aggregate_input_tokens=model.max_input_tokens,
-        max_wire_bytes=FULL_INPUT_CAPACITY_MAX_WIRE_BYTES
+        max_wire_bytes=SDK_ASTRA_MAX_WIRE
+        if model.model_id == SDK_ASTRA_MODEL
+        else FULL_INPUT_CAPACITY_MAX_WIRE_BYTES
         if model.version in ISOLATED_CAPACITY_CONFIG_VERSIONS
         else 64000,
         inline_citations=True,
         paper_stage_scope=True,
         stage_time_budget=True,
         stage_budget_version=model.version,
+        **sdk_model_options(model.model_id),
     )
     request = ResearchRequest(
         instrument_id=run.instrument_id,
@@ -203,6 +207,17 @@ async def preview_daily_event_capacity(session: AsyncSession, run: AgentResearch
     refs = tuple(domain_evidence(row) for row in evidence)
     inputs = await committee._inputs(request)
     scope.check_deadline()
+    if model.model_id == SDK_ASTRA_MODEL:
+        try:
+            qualify_capacity_input(committee, request=request, evidence_refs=refs, inputs=inputs)
+        except ValueError as error:
+            if str(error) == "ASTRA_SDK_CAPACITY_EXCEEDED" and context is not None:
+                raise DailyEventCapacityExceeded(
+                    run.instrument_id, context.pending_count
+                ) from error
+            raise
+        scope.check_deadline()
+        return
     envelope = candidate_capacity_envelope(
         committee, request=request, evidence_refs=refs, inputs=inputs
     )
@@ -214,8 +229,9 @@ async def preview_daily_event_capacity(session: AsyncSession, run: AgentResearch
         payload, output_model = committee.build_stage_request(
             stage="research", request=request, evidence_refs=refs, frozen_inputs=inputs, previous=[]
         )
+        options = sdk_model_options(model.model_id)
         allowance = codex_input_allowance(
-            codex_request_wire(payload), codex_output_schema(output_model)
+            codex_request_wire(payload, **options), codex_output_schema(output_model), **options
         )
         scope.check_deadline()
         if allowance > MAX_INPUT_TOKENS or allowance > committee._aggregate_input_tokens:

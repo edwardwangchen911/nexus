@@ -7,72 +7,15 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from nexus.agents import comparison_routes, platform_stage_accounting
+from nexus.agents import platform_stage_accounting
 from nexus.agents.research_stages import proof, routes
 from nexus.agents.research_stages.protocol import ProtocolRejected
-from nexus.monitoring import admission
 from nexus.persistence.models.agents import AgentResearchRunRecord
 from nexus.persistence.models.runtime import Job
 
 
 class ReachedAccounting(Exception):
     pass
-
-
-@pytest.mark.asyncio
-async def test_history_route_read_reuses_catalog_but_rechecks_native_binding():
-    from nexus.agents.research_stages.catalog import stage_catalog_scope
-
-    job_id = uuid4()
-    route = {
-        "job_id": job_id,
-        "run_id": uuid4(),
-        "scope_id": uuid4(),
-        "kind": "formal",
-        "version": routes.VERSION,
-        "platform_binding": {"version": 1},
-    }
-    transaction = SimpleNamespace(is_active=True)
-    observed = [dict(route, binding_valid=True), dict(route, binding_valid=False)]
-    session = SimpleNamespace(
-        sync_session=SimpleNamespace(get_transaction=lambda: transaction),
-        in_nested_transaction=lambda: False,
-        is_active=True,
-        scalar=AsyncMock(return_value=True),
-        execute=AsyncMock(side_effect=[Rows(row) for row in observed]),
-    )
-
-    with stage_catalog_scope(session):
-        assert await routes._selected_route_row(session, job_id) == route
-        with pytest.raises(ProtocolRejected, match="PLATFORM_NATIVE_ROUTE_INVALID"):
-            await routes._selected_route_row(session, job_id)
-
-    assert session.scalar.await_count == 1
-    assert session.execute.await_count == 2
-    for call in session.execute.await_args_list:
-        assert "nexus_sol_native_route_valid" in str(call.args[0])
-
-
-@pytest.mark.asyncio
-async def test_history_catalog_does_not_reuse_schema_across_transactions():
-    from nexus.agents.research_stages.catalog import stage_catalog_scope, uses_current_stage_schema
-
-    transaction = SimpleNamespace(is_active=True)
-    session = SimpleNamespace(
-        sync_session=SimpleNamespace(get_transaction=lambda: transaction),
-        in_nested_transaction=lambda: False,
-        is_active=True,
-        scalar=AsyncMock(side_effect=[True, False]),
-    )
-
-    with stage_catalog_scope(session):
-        assert await uses_current_stage_schema(session)
-        assert await uses_current_stage_schema(session)
-        transaction = SimpleNamespace(is_active=True)
-        assert not await uses_current_stage_schema(session)
-
-    assert not await uses_current_stage_schema(session)
-    assert session.scalar.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -164,15 +107,14 @@ async def test_terminal_reader_resolves_owner_once(monkeypatch, kind, wrong_expe
     }
 
     class Session:
-        scalar = AsyncMock(
-            side_effect=[True, SimpleNamespace(id=scope_id)] if kind == "increment" else None,
-            return_value=True,
-        )
+        scalar = AsyncMock(return_value=True)
 
         async def execute(self, statement, *args):
             sql = str(statement)
-            if "LEFT JOIN research_stage_terminal" in sql:
+            if "JOIN research_stage_scope" in sql:
                 return Rows({"job_id": job_id, "scope_id": scope_id, "closed_at": now})
+            if "FROM research_stage_terminal" in sql:
+                return Rows({"closed_at": now})
             if "FROM research_stage_route" in sql:
                 assert kind != "increment", "increment retains its original no-route branch"
                 return Rows(row)
@@ -185,16 +127,9 @@ async def test_terminal_reader_resolves_owner_once(monkeypatch, kind, wrong_expe
         async def scalars(self, statement):
             return Rows([job])
 
-    owner = (
-        AsyncMock(wraps=routes.owner)
-        if kind == "increment"
-        else AsyncMock(return_value=(scope_id, kind))
-    )
-    increment_binding = AsyncMock()
+    owner = AsyncMock(return_value=(scope_id, kind))
     monkeypatch.setattr(proof, "owner", owner)
     monkeypatch.setattr(routes, "owner", owner)
-    monkeypatch.setattr(comparison_routes, "comparison_owner", AsyncMock(return_value=None))
-    monkeypatch.setattr(admission, "require_increment_binding", increment_binding)
     monkeypatch.setattr(
         platform_stage_accounting,
         "read_stage_accounting_model",
@@ -208,9 +143,6 @@ async def test_terminal_reader_resolves_owner_once(monkeypatch, kind, wrong_expe
             expected_job_id=uuid4() if wrong_expected_job else None,
         )
     assert owner.await_count == (0 if wrong_expected_job else 1)
-    assert increment_binding.await_count == (
-        1 if kind == "increment" and not wrong_expected_job else 0
-    )
 
 
 @pytest.mark.asyncio
@@ -292,8 +224,10 @@ async def test_public_member_runs_canonical_owner_validation_once(monkeypatch, k
 
         async def execute(self, statement, *args):
             sql = str(statement)
-            if "LEFT JOIN research_stage_terminal" in sql:
+            if "JOIN research_stage_scope" in sql:
                 return Rows({"job_id": job_id, "scope_id": scope_id, "closed_at": now})
+            if "FROM research_stage_terminal" in sql:
+                return Rows({"closed_at": now})
             if "FROM research_stage_route" in sql:
                 return Rows(row)
             raise AssertionError(sql)
@@ -352,7 +286,8 @@ async def test_public_member_runs_canonical_owner_validation_once(monkeypatch, k
 
 
 @pytest.mark.asyncio
-async def test_unstaged_public_member_keeps_full_owner_and_unused_guard(monkeypatch):
+@pytest.mark.parametrize("prefetched", [True, False])
+async def test_unstaged_public_member_keeps_full_owner_and_unused_guard(monkeypatch, prefetched):
     from nexus.agents.research_stages import public
     from nexus.paper import research_failure
 
@@ -371,11 +306,16 @@ async def test_unstaged_public_member_keeps_full_owner_and_unused_guard(monkeypa
         "platform_binding": None,
     }
 
+    calls = []
+    if prefetched:
+        monkeypatch.setattr(public, "unstaged_route", lambda *_: True)
+
     class Session:
         async def scalar(self, statement, *args):
             return None if "SELECT 1 FROM research_stage_member" in str(statement) else True
 
         async def execute(self, *args):
+            calls.append(args)
             return Rows(row)
 
         async def get(self, model, identity):
@@ -394,6 +334,7 @@ async def test_unstaged_public_member_keeps_full_owner_and_unused_guard(monkeypa
         now=now,
         allow_unknown_usage=False,
     )
+    assert len(calls) == (1 if prefetched else 2)
     owner.assert_awaited_once()
     unused.assert_awaited_once()
     assert unused.await_args.kwargs == {"owner_id": scope_id, "member": member, "now": now}
@@ -666,3 +607,172 @@ async def test_historical_proof_uses_native_closure_with_no_legacy_fallback(
         allow_unknown_usage=True,
     )
     duplicate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["default", "selected", "invalid"])
+async def test_account_history_selects_closed_proof_without_changing_other_members(
+    monkeypatch, mode
+):
+    from nexus.agents.research_stages import closed_formal, public
+    from nexus.agents.research_stages.protocol import ProtocolRejected
+
+    cycle_id, account_id = uuid4(), uuid4()
+    run_ids = [uuid4(), uuid4()]
+    jobs = [SimpleNamespace(id=uuid4(), payload={"run_id": str(run)}) for run in run_ids]
+    now = datetime(2026, 12, 11, tzinfo=UTC)
+    session = SimpleNamespace(execute=AsyncMock(return_value=[(job, False) for job in jobs]))
+    legacy = AsyncMock(return_value=run_ids)
+    full = AsyncMock()
+    classify = AsyncMock(side_effect=lambda *a, **kw: kw["run_id"] == run_ids[0])
+    closed = AsyncMock(
+        side_effect=ProtocolRejected("CLOSED_FORMAL_EXECUTION_INVALID")
+        if mode == "invalid"
+        else None
+    )
+    monkeypatch.setattr(public.manual_request, "_legacy_require_cycle_jobs_settled", legacy)
+    monkeypatch.setattr(public, "uses_current_stage_schema", AsyncMock(return_value=True))
+    monkeypatch.setattr(public, "_selected_member_settled", full)
+    monkeypatch.setattr(closed_formal, "closed_formal_execution_applicable", classify)
+    monkeypatch.setattr(closed_formal, "read_closed_formal_execution", closed)
+    kwargs = dict(cycle_id=cycle_id, now=now)
+    if mode != "default":
+        kwargs["_closed_execution_account"] = account_id
+    if mode == "invalid":
+        with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
+            await public._cycle_settled(session, **kwargs)
+        full.assert_not_awaited()
+    else:
+        await public._cycle_settled(session, **kwargs)
+        assert [call.kwargs["member"].run_id for call in full.await_args_list] == (
+            run_ids if mode == "default" else run_ids[1:]
+        )
+    legacy.assert_awaited_once_with(session, cycle_id=cycle_id, now=now)
+    if mode == "default":
+        classify.assert_not_awaited()
+        closed.assert_not_awaited()
+    else:
+        closed.assert_awaited_once_with(
+            session,
+            account_id=account_id,
+            cycle_id=cycle_id,
+            run_id=run_ids[0],
+            job_id=jobs[0].id,
+            now=now,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["closed", "unknown", "failed", "used", "manual", "unbound", "other_skip", "active", "late"],
+)
+async def test_unused_formal_closure_requires_the_original_receipt_and_no_stage(monkeypatch, case):
+    from nexus.agents.research_stages import closed_formal as reader
+    from nexus.paper import research_failure
+
+    run = SimpleNamespace(
+        id=uuid4(),
+        actor_id="local-agent-paper-cycle",
+        status="failed" if case == "failed" else "abstained",
+        settled_cost_usd=None if case == "unknown" else 0,
+        input_tokens=int(case == "used"),
+        output_tokens=0,
+    )
+    job = SimpleNamespace(
+        id=uuid4(),
+        status="skipped",
+        result_code="OTHER" if case == "other_skip" else "MANUAL_UNUSED_RESEARCH_CANCELLED",
+    )
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=lambda model, _: job if model is Job else run),
+        scalar=AsyncMock(side_effect=[case != "active", case != "late"]),
+    )
+    route = {"version": routes.VERSION, "platform_binding": None if case == "unbound" else "native"}
+    monkeypatch.setattr(reader, "_selected_route_row", AsyncMock(return_value=route))
+    monkeypatch.setattr(
+        reader, "_events", AsyncMock(return_value=[SimpleNamespace(to_status="failed")])
+    )
+    monkeypatch.setattr(
+        reader,
+        "manual_request_for_cycle",
+        AsyncMock(return_value=job if case == "manual" else None),
+    )
+    ids = dict(cycle_id=uuid4(), run_id=run.id, job_id=job.id)
+    eligible = case in {"closed", "late"}
+    assert await reader.closed_formal_execution_applicable(session, **ids) is eligible
+    if not eligible:
+        return
+    owner, close = AsyncMock(), AsyncMock()
+    member, account, now = object(), uuid4(), datetime(2026, 12, 22, tzinfo=UTC)
+    receipt = AsyncMock(return_value=(job, member))
+    monkeypatch.setattr(research_failure, "unused_cancellation_facts", receipt)
+    monkeypatch.setattr(research_failure, "require_unused_research_member_closed", close)
+    monkeypatch.setattr(reader, "_closed_formal_owner", owner)
+    with pytest.raises(ProtocolRejected) if case == "late" else nullcontext():
+        await reader.read_closed_formal_execution(session, account_id=account, now=now, **ids)
+    receipt.assert_awaited_once_with(session, run, now)
+    owner.assert_awaited_once_with(
+        session, run=run, job=job, account_id=account, cycle_id=ids["cycle_id"], unused=True
+    )
+    close.assert_awaited_once_with(session, owner_id=ids["cycle_id"], member=member, now=now)
+    sql, params = session.scalar.await_args.args
+    assert params == {"run": run.id, "job": job.id, "cycle": ids["cycle_id"]}
+    for table in ("member", "authorization", "observation", "verification", "cleanup", "terminal"):
+        assert "NOT EXISTS (SELECT FROM research_stage_" + table in str(sql)
+
+
+@pytest.mark.asyncio
+async def test_history_catalog_does_not_reuse_schema_across_transactions():
+    from nexus.agents.research_stages.catalog import stage_catalog_scope, uses_current_stage_schema
+
+    transaction = SimpleNamespace(is_active=True)
+    session = SimpleNamespace(
+        sync_session=SimpleNamespace(get_transaction=lambda: transaction),
+        in_nested_transaction=lambda: False,
+        is_active=True,
+        scalar=AsyncMock(side_effect=[True, False]),
+    )
+
+    with stage_catalog_scope(session):
+        assert await uses_current_stage_schema(session)
+        assert await uses_current_stage_schema(session)
+        transaction = SimpleNamespace(is_active=True)
+        assert not await uses_current_stage_schema(session)
+
+    assert not await uses_current_stage_schema(session)
+    assert session.scalar.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_history_route_read_reuses_catalog_but_rechecks_native_binding():
+    from nexus.agents.research_stages.catalog import stage_catalog_scope
+
+    job_id = uuid4()
+    route = {
+        "job_id": job_id,
+        "run_id": uuid4(),
+        "scope_id": uuid4(),
+        "kind": "formal",
+        "version": routes.VERSION,
+        "platform_binding": {"version": 1},
+    }
+    transaction = SimpleNamespace(is_active=True)
+    observed = [dict(route, binding_valid=True), dict(route, binding_valid=False)]
+    session = SimpleNamespace(
+        sync_session=SimpleNamespace(get_transaction=lambda: transaction),
+        in_nested_transaction=lambda: False,
+        is_active=True,
+        scalar=AsyncMock(return_value=True),
+        execute=AsyncMock(side_effect=[Rows(row) for row in observed]),
+    )
+
+    with stage_catalog_scope(session):
+        assert await routes._selected_route_row(session, job_id) == route
+        with pytest.raises(ProtocolRejected, match="PLATFORM_NATIVE_ROUTE_INVALID"):
+            await routes._selected_route_row(session, job_id)
+
+    assert session.scalar.await_count == 1
+    assert session.execute.await_count == 2
+    for call in session.execute.await_args_list:
+        assert "nexus_sol_native_route_valid" in str(call.args[0])

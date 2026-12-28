@@ -4,7 +4,8 @@ import { v7 as uuidv7, validate as validateUuid } from "uuid";
 import type { paths } from "../generated/schema";
 import { integrationProviders } from "../integrations/providers";
 import type { NexusActor } from "../auth/nexus-user";
-import { errorResponse, isAllowedAuditExportEvent, rebuildAllowedEngineResponse } from "./errors";
+import { ENGINE_DEFAULT_READ_TIMEOUT_MS, ENGINE_WRITE_TIMEOUT_MS } from "../request-timeouts";
+import { errorResponse, isAllowedAuditExportEvent, NexusBffError, rebuildAllowedEngineResponse, SAFE_ENGINE_ERROR_MESSAGES } from "./errors";
 import { createEngineHmacHeaders } from "./hmac";
 
 const MAX_ENGINE_RESPONSE_BYTES = 64 * 1024;
@@ -42,7 +43,7 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
   const body = exactBodyBytes(init.body);
   const headers = allowedCallerHeaders(init.headers);
   if (/^\/internal\/v1\/(research-runs(?:\/[^/?]+)?|instruments\/[^/?]+\/research)(?:\?|$)/.test(resolved.pathAndQuery)) {
-    headers.set("X-Nexus-Monitor-View", "1");
+    headers.set("X-Nexus-Monitor-View", method === "GET" ? "3" : "1");
     if (method === "GET") {
       headers.set("X-Nexus-SEC-Notice-View", "1");
       headers.set("X-Nexus-SEC-Notice-Permit-View", "1");
@@ -68,7 +69,8 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
 
   const researchDetail = method === "GET" && typeof target !== "string" && target.template === "/internal/v1/research-runs/{run_id}";
   const portfolioRead = method === "GET" && target === "/internal/v1/paper/management/portfolio";
-  const started = researchDetail || portfolioRead ? performance.now() : null;
+  const workbenchRead = method === "GET" && target === "/internal/v1/workbench";
+  const started = researchDetail || portfolioRead || workbenchRead ? performance.now() : null;
   let deadline: AbortSignal | undefined;
   let upstreamStatus: number | null = null;
   let result: EngineResponse<Path>;
@@ -81,13 +83,24 @@ export async function engineFetch<Path extends InternalPath>(target: EngineTarge
       : await sanitizeEngineResponse<Path>(response, resolved.url.toString(), resolved.url.pathname, method);
   } catch { result = internalFailure<Path>(); }
 
+  if (method === "POST" && target === "/internal/v1/paper/manual-requests" && !init.signal?.aborted) {
+    // Fetch and bounded body failures normally become 500. Distinguish a
+    // gateway deadline from a known refusal, transport error or upstream 500.
+    const timedOut = deadline?.aborted && result.status === 500
+      && (upstreamStatus === null || (upstreamStatus >= 200 && upstreamStatus < 300));
+    if (timedOut || upstreamStatus === 408 || upstreamStatus === 504) {
+      throw new NexusBffError(504, "INTERNAL_ERROR", SAFE_ENGINE_ERROR_MESSAGES.INTERNAL_ERROR);
+    }
+  }
+
   if (started !== null && result.status >= 500) {
     let phase = upstreamStatus === null ? "transport" : "response";
-    if (portfolioRead && upstreamStatus !== null && upstreamStatus >= 500) phase = "upstream";
+    if ((portfolioRead || workbenchRead) && upstreamStatus !== null && upstreamStatus >= 500) phase = "upstream";
     if (deadline?.aborted) phase = "deadline";
     else if (init.signal?.aborted) phase = "caller_cancelled";
     console.warn(JSON.stringify({
-      event: portfolioRead ? "nexus_portfolio_read_failed" : "nexus_research_detail_read_failed",
+      event: workbenchRead ? "nexus_workbench_read_failed"
+        : portfolioRead ? "nexus_portfolio_read_failed" : "nexus_research_detail_read_failed",
       phase,
       elapsed_ms: Math.round(performance.now() - started),
       upstream_status: upstreamStatus,
@@ -109,8 +122,9 @@ export async function sanitizeEngineResponse<Path extends InternalPath>(
     const safe = rebuildAllowedEngineResponse(response.status, JSON.parse(new TextDecoder().decode(bytes)), response.headers, requestUrl, schemaPath, requestMethod) ?? internalFailure<Path>();
     const timing = response.headers.get("server-timing");
     const isWorkbench = schemaPath === "/internal/v1/workbench" || schemaPath === "/internal/v1/workbench/overview"
+      || schemaPath === "/internal/v1/workbench/review"
       || schemaPath === undefined && requestUrl !== undefined
-        && ["/api/v1/workbench", "/api/v1/workbench/overview"].includes(new URL(requestUrl).pathname);
+        && ["/api/v1/workbench", "/api/v1/workbench/overview", "/api/v1/workbench/review"].includes(new URL(requestUrl).pathname);
     if (isWorkbench && safe.status === 200 && timing && /^(?:workbench;dur=\d{1,6}(?:\.\d{1,3})?(?:, bff;dur=\d{1,6}(?:\.\d{1,3})?)?|bff;dur=\d{1,6}(?:\.\d{1,3})?)$/.test(timing)) {
       safe.headers.set("Server-Timing", timing);
     }
@@ -232,12 +246,12 @@ async function boundedResponseBytes(response: Response, limit: number): Promise<
 
 function internalFailure<Path extends InternalPath>(): EngineResponse<Path> { return errorResponse(500, "INTERNAL_ERROR", "The request could not be completed.") as EngineResponse<Path>; }
 export function timeoutForMethod(method: string, path = ""): number {
-  if (!["GET", "HEAD"].includes(method.toUpperCase())) return 30_000;
+  if (!["GET", "HEAD"].includes(method.toUpperCase())) return ENGINE_WRITE_TIMEOUT_MS;
   // Verified full research detail reads take 14–16s; preserve bounded read headroom.
   if (/^\/internal\/v1\/research-runs\/[^/?]+$/.test(path)) return 20_000;
   // Verified full workbench reads take about 15s; allow 5s transport/load
   // headroom below the page deadline. Writes and other reads are unchanged.
-  return path === "/internal/v1/workbench" ? 20_000 : 10_000;
+  return path === "/internal/v1/workbench" || path === "/internal/v1/workbench/review" ? 20_000 : ENGINE_DEFAULT_READ_TIMEOUT_MS;
 }
 function allowedTarget<Path extends InternalPath>(target: EngineTarget<Path>, baseUrl: string): { url: URL; pathAndQuery: string } | null {
   const dynamic = typeof target !== "string"
@@ -293,7 +307,7 @@ function matchesTemplate(template: InternalPath, path: string): boolean {
   const news = /^\/internal\/v1\/instruments\/([^/]+)\/news$/.exec(path);
   if (news && validateUuid(news[1])) return template === "/internal/v1/instruments/{instrument_id}/news";
   if (template === "/internal/v1/optimization-proposal-drafts") return path === template;
-  if (["/health/ready", "/internal/v1/system-status", "/internal/v1/integrations", "/internal/v1/live-evaluation", "/internal/v1/market", "/internal/v1/overview", "/internal/v1/workbench", "/internal/v1/workbench/overview", "/internal/v1/paper/actual", "/internal/v1/paper/manual-requests", "/internal/v1/paper/economic-evidence", "/internal/v1/paper/cycles", "/internal/v1/paper/cycles/latest", "/internal/v1/paper/management/portfolio", "/internal/v1/paper/orders", "/internal/v1/paper/portfolio", "/internal/v1/portfolios", "/internal/v1/broker-sync-runs", "/internal/v1/broker-simulation", "/internal/v1/broker-simulation/intents", "/internal/v1/optimization-proposals", "/internal/v1/portfolio-scenarios/evaluate", "/internal/v1/portfolio-decision-runs", "/internal/v1/portfolio-decision-runs/latest", "/internal/v1/what-if/evaluate", "/internal/v1/research-runs", "/internal/v1/strategies", "/internal/v1/risk-audit", "/internal/v1/risk-audit/export", "/internal/v1/strategy-evolution", "/internal/v1/strategy-experiments", "/internal/v1/strategy-registry/control", "/internal/v1/strategy-registry/rollback"].includes(template)) {
+  if (["/health/ready", "/internal/v1/system-status", "/internal/v1/integrations", "/internal/v1/live-evaluation", "/internal/v1/market", "/internal/v1/overview", "/internal/v1/workbench", "/internal/v1/workbench/overview", "/internal/v1/workbench/review", "/internal/v1/paper/actual", "/internal/v1/paper/manual-requests", "/internal/v1/paper/economic-evidence", "/internal/v1/paper/cycles", "/internal/v1/paper/cycles/latest", "/internal/v1/paper/management/portfolio", "/internal/v1/paper/orders", "/internal/v1/paper/portfolio", "/internal/v1/portfolios", "/internal/v1/broker-sync-runs", "/internal/v1/broker-simulation", "/internal/v1/broker-simulation/intents", "/internal/v1/optimization-proposals", "/internal/v1/portfolio-scenarios/evaluate", "/internal/v1/portfolio-decision-runs", "/internal/v1/portfolio-decision-runs/latest", "/internal/v1/what-if/evaluate", "/internal/v1/research-runs", "/internal/v1/strategies", "/internal/v1/risk-audit", "/internal/v1/risk-audit/export", "/internal/v1/strategy-evolution", "/internal/v1/strategy-experiments", "/internal/v1/strategy-registry/control", "/internal/v1/strategy-registry/rollback"].includes(template)) {
     return path === template;
   }
   const integration = /^\/internal\/v1\/integrations\/([^/]+)\/(test|mode)$/.exec(path);

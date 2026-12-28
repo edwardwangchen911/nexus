@@ -11,18 +11,19 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
+from functools import cached_property
 from typing import Any, Literal
 
 from pydantic import BaseModel
 
-from nexus.agents.codex_capacity import _monitoring_capacity_view, candidate_capacity_envelope
+from nexus.agents.codex_capacity import compile_capacity_envelope
 from nexus.agents.codex_sdk import (
     BASE_INSTRUCTIONS,
     DEVELOPER_INSTRUCTIONS,
     codex_request_wire,
 )
 from nexus.agents.codex_staged import STAGES, StructuredStagedCodexCommittee
-from nexus.agents.committee import INDEPENDENT_MONITOR_COMPACT_PROMPT_VERSION, ROLE_ORDER
+from nexus.agents.committee import ROLE_ORDER
 from nexus.agents.comparison_compiler import _compiler, compile_comparison_stage
 from nexus.agents.comparison_inputs import PreparedComparisonInput, assert_outbound_safe
 from nexus.agents.models import ResearchRequest
@@ -150,10 +151,39 @@ class PlatformStageWire:
     endpoint: str
     credential_kind: str
 
+    @cached_property
+    def authorization_fields(self) -> tuple[str, str, int]:
+        """Parse only this frozen request. Live allocation and usage stay under lock."""
+        if type(self.wire) is not bytes:
+            raise ValueError("PLATFORM_WIRE_CHANGED")
+        body: dict[str, Any] = json.loads(self.wire)
+        # Allocation stores the maximal schema envelope. The actual stage narrows
+        # prior claim enums; its exact schema is already frozen in body_sha256.
+        if (
+            not isinstance(body, dict)
+            or not isinstance(body.get("model"), str)
+            or not isinstance(body.get("reasoning"), dict)
+            or set(body["reasoning"]) != {"effort"}
+            or not isinstance(body["reasoning"]["effort"], str)
+            or body.get("service_tier") != "default"
+            or body.get("prompt_cache_options") != {"mode": "implicit", "ttl": "30m"}
+            or body.get("tools") != []
+            or body.get("store") is not False
+            or body.get("stream") is not True
+            or body.get("instructions") != BASE_INSTRUCTIONS
+            or body.get("input", [None])[0]
+            != {"role": "developer", "content": DEVELOPER_INSTRUCTIONS}
+            or type(body.get("max_output_tokens")) is not int
+            or not 16 <= body["max_output_tokens"] <= 8192
+        ):
+            raise ValueError("PLATFORM_AUTHORIZATION_BINDING_INVALID")
+        return body["model"], body["reasoning"]["effort"], body["max_output_tokens"]
+
     def verify_wire(self, wire: bytes) -> None:
         """Future lifecycle must verify then send these bytes without serialization."""
         if (
             type(wire) is not bytes
+            or wire != self.wire
             or hashlib.sha256(wire).hexdigest() != self.body_sha256
             or len(wire) + _FRAMING_UNITS > self.input_upper_bound
         ):
@@ -322,39 +352,17 @@ def _freeze_allocation(
     profile: PlatformProfile,
     units_version: str,
 ) -> PlatformAllocation:
-    refs = evidence_refs
-    envelope = candidate_capacity_envelope(
-        compiler, request=request, evidence_refs=refs, inputs=inputs
-    )
-    view = _monitoring_capacity_view(compiler, refs, inputs)
-    widest = (
-        "𠀀"
-        if compiler._prompts["portfolio"].version == INDEPENDENT_MONITOR_COMPACT_PROMPT_VERSION
-        else "\x00"
+    # Use the exact maximum-width samples whose schemas and bounds were checked.
+    envelope, samples = compile_capacity_envelope(
+        compiler, request=request, evidence_refs=evidence_refs, inputs=inputs
     )
     bounds, schemas = [], []
     envelope_stages: Any = envelope["stages"]
-    for (stage, roles), bound in zip(STAGES, envelope_stages, strict=True):
-        previous: list[dict[str, object]] = [
-            dict(
-                claim_id=f"{role}:{i}",
-                role=role,
-                vote="abstain",
-                text=widest * 400,
-                citations=[len(refs) - 1] * 3,
-            )
-            for role in ROLE_ORDER[: ROLE_ORDER.index(roles[0])]
-            for i in range(2)
-        ]
-        payload, schema = view.build_stage_request(
-            stage=stage,
-            request=request,
-            evidence_refs=refs,
-            frozen_inputs=inputs,
-            previous=previous,
-            financial_table_candidate=True,
-        )
-        if len(codex_request_wire(payload).encode()) != bound["wire_upper_bytes"]:
+    for (stage, _), (payload, schema), bound in zip(STAGES, samples, envelope_stages, strict=True):
+        if (
+            bound["stage"] != stage
+            or len(codex_request_wire(payload).encode()) != bound["wire_upper_bytes"]
+        ):
             raise ValueError("PLATFORM_CAPACITY_ENVELOPE_CHANGED")
         units = (
             len(

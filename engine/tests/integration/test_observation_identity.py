@@ -548,6 +548,76 @@ async def test_scoped_registration_rejects_partial_rollback_before_explicit_clos
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["worker", "batch", "workbench"])
+async def test_prefetches_registrations_but_still_checks_original_bytes(
+    migrated_database_url, tmp_path, reader
+):
+    from contextlib import nullcontext
+
+    from nexus.agents.paper_context import verified_paper_context_scope
+    from nexus.paper.history_seal import terminal_proof_read_scope
+    from nexus.research.artifact_read_scope import artifact_read_scope
+    from sqlalchemy import event, text
+
+    module = importlib.import_module("nexus.research.observation_identity_storage")
+    settings = EngineSettings(database_url=migrated_database_url).model_copy(
+        update={
+            "object_store_endpoint": "http://127.0.0.1:9000",
+            "object_store_bucket": "synthetic-identity",
+            "object_store_prefix": "synthetic-identity",
+        }
+    )
+    factory = session_factory(settings)
+    client = FakeS3Client()
+    store = S3ProviderEvidenceStore(settings, client=client)
+    try:
+        instrument, original = await fixture(factory, settings, store, tmp_path)
+        async with factory() as session, session.begin():
+            ref = await module.register_observation_identity_binding(
+                session, instrument_id=instrument, store=store
+            )
+        async with factory() as session, session.begin():
+            workbench = reader == "workbench"
+            if workbench:
+                await session.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                )
+            cutoff = await session.scalar(select(func.clock_timestamp()))
+            session.info["sec_exhibit_store"] = store
+            statements = []
+
+            @event.listens_for(session.get_bind(), "before_cursor_execute")
+            def capture(conn, cursor, statement, parameters, context, executemany):
+                if "FROM data_artifacts" in statement:
+                    statements.append(statement)
+
+            with (
+                artifact_read_scope(session) if reader != "worker" else nullcontext(),
+                terminal_proof_read_scope(session) if workbench else nullcontext(),
+            ):
+                async with (
+                    verified_paper_context_scope(session, reuse_daily_sec_parses=True)
+                    if workbench
+                    else nullcontext()
+                ):
+                    result = await module.read_observation_identity_bindings(
+                        session, instrument_id=instrument, as_of=cutoff, store=store
+                    )
+                    assert result[ref.id].original_evidence_id == original
+                    assert any("sha256 IN" in sql for sql in statements)
+                    assert len([sql for sql in statements if "sha256 =" in sql]) <= 1
+                    statements.clear()
+                    key = urlsplit(result[ref.id].source_artifacts[0].uri).path.lstrip("/")
+                    client.objects[key] = b"corrupt"
+                    assert not await module.read_observation_identity_bindings(
+                        session, instrument_id=instrument, as_of=cutoff, store=store
+                    )
+                    assert bool(statements) == (reader == "worker")
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
 async def test_workbench_prefetches_registrations_but_still_checks_original_bytes(
     migrated_database_url, tmp_path
 ):

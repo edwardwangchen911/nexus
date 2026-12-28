@@ -170,7 +170,7 @@ async def test_cancel_suppression_cannot_start_or_publish_late_verification(
 async def test_cleanup_first_failure_stops_shared_dispatch_before_other_cleanup_finishes(
     migrated_database_url, monkeypatch, tmp_path, fails
 ):
-    from nexus.ops.manual_paper_host import _dispatch_two_flight_members
+    from nexus.ops.manual_paper_host import _dispatch_research_members
 
     native_admit = manual_request.admit_manual_request
 
@@ -309,8 +309,8 @@ async def test_cleanup_first_failure_stops_shared_dispatch_before_other_cleanup_
                 **options,
             )
 
-        monkeypatch.setattr("nexus.ops.agent_paper_once.run_agent_worker_once", worker)
-        task = asyncio.create_task(_dispatch_two_flight_members(settings, view=view))
+        monkeypatch.setattr("nexus.worker.run_agent_worker_once", worker)
+        task = asyncio.create_task(_dispatch_research_members(settings, view=view))
         try:
             await asyncio.wait_for(both.wait(), 40)
             fail_now.set()

@@ -270,6 +270,48 @@ async def test_daily_adjustment_request_proof_is_preserved_without_delivery_prom
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delay,adjustment,valid",
+    [
+        (True, "noward", True),
+        (False, "noward", False),
+        (None, "noward", False),
+        (True, None, False),
+    ],
+)
+async def test_research_prices_require_original_declaration_and_authority(delay, adjustment, valid):
+    from types import SimpleNamespace
+
+    from nexus.jobs.errors import UnsafeJobError
+    from nexus.jobs.provider_collection import _verified_research_daily_page
+
+    gateway = _gateway()
+    gateway.bar_payload = json.dumps(
+        dict(
+            json.loads(gateway.bar_payload),
+            provider_reported_delay=delay,
+            sdk_requested_adjustment=adjustment,
+        )
+    ).encode()
+    provider = FosunMarketDataProvider(
+        gateway, symbol_resolver=_Resolver(), delivery_mode="unknown"
+    )
+    raw = await provider.fetch_raw_bars(_daily_request())
+    page = await provider.normalize_bars(_daily_request(), raw)
+    frozen = SimpleNamespace(delivery_mode="delayed")
+    if valid:
+        verified = _verified_research_daily_page(page, raw, frozen)
+        assert (
+            verified.provenance.delivery_mode == "delayed"
+            and verified.raw_payload == raw.raw_payload
+        )
+        assert page.provenance.delivery_mode == "unknown"
+    else:
+        with pytest.raises(UnsafeJobError):
+            _verified_research_daily_page(page, raw, frozen)
+
+
+@pytest.mark.asyncio
 async def test_daily_provider_preserves_gateway_session_date_at_utc_midnight() -> None:
     gateway = _gateway(bar_timestamp=datetime(2026, 8, 21, tzinfo=UTC))
     gateway.bar_payload = gateway.bar_payload.replace(b'"interval":"minute"', b'"interval":"day"')
@@ -525,9 +567,7 @@ async def test_snapshot_bar_completion_uses_its_own_receipt_not_later_quote() ->
 
 @pytest.mark.asyncio
 async def test_snapshot_rejects_non_boundary_minute_bar() -> None:
-    gateway = _gateway(
-        bar_timestamp=datetime(2026, 8, 29, 14, 29, 30, tzinfo=UTC)
-    )
+    gateway = _gateway(bar_timestamp=datetime(2026, 8, 29, 14, 29, 30, tzinfo=UTC))
     provider = FosunSnapshotProvider(
         gateway,
         symbol_resolver=_Resolver(),

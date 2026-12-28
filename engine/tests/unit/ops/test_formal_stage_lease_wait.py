@@ -10,7 +10,8 @@ from unit.ops.test_agent_paper_loop import snapshot
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drift", [False, True])
-async def test_formal_defer_waits_for_original_claim_and_continues_heartbeats(drift):
+@pytest.mark.parametrize("second", [False, True])
+async def test_formal_defer_waits_for_original_claim_and_continues_heartbeats(drift, second):
     from nexus.agents.research_stages.formal_defer import FormalStageGrantBusy
 
     job, scope, run = uuid4(), uuid4(), uuid4()
@@ -20,12 +21,66 @@ async def test_formal_defer_waits_for_original_claim_and_continues_heartbeats(dr
         research_job_id=job,
         research_job_status="queued",
     )
+    if second:
+        from nexus.paper.manual_request import ResearchManifestView, ResearchMemberView
+
+        first = uuid4()
+        state = replace(
+            state,
+            research_job_id=first,
+            research_manifest=ResearchManifestView(
+                manifest_id=scope,
+                research_as_of=state.now,
+                manifest_hash="test",
+                members=[
+                    ResearchMemberView(
+                        instrument_id=uuid4(),
+                        job_id=j,
+                        run_id=r,
+                        status="queued",
+                        quality=None,
+                        usage_known=False,
+                    )
+                    for j, r in [(first, uuid4()), (job, run), (uuid4(), uuid4())]
+                ],
+            ),
+        )
+        after = state.research_manifest.model_copy(deep=True)
+        after.members[0] = after.members[0].model_copy(update={"status": "succeeded"})
+        action = loop.AgentPaperLoopAction.RUN_RESEARCH_JOB
+        assert not loop._shutdown_postcondition_matches(
+            action=action,
+            before=state,
+            result=None,
+            after=replace(state, research_manifest=after, research_job_status="succeeded"),
+        )
+        after.members[1] = after.members[1].model_copy(update={"status": "succeeded"})
+        assert loop._shutdown_postcondition_matches(
+            action=action,
+            before=state,
+            result=None,
+            after=replace(state, research_manifest=after, research_job_id=after.members[-1].job_id),
+        )
+        current = replace(state, formal_by_count=True)
+        final = replace(current, research_manifest=after)
+        assert not loop._shutdown_postcondition_matches(
+            action=action, before=current, result=None, after=final
+        )
+        after.members[2] = after.members[2].model_copy(update={"status": "succeeded"})
+        assert loop._shutdown_postcondition_matches(
+            action=action, before=current, result=None, after=final
+        )
+        assert not loop._shutdown_postcondition_matches(
+            action=action, before=current, result=None, after=replace(final, formal_by_count=False)
+        )
     notice = FormalStageGrantBusy(
         scope_id=scope, run_id=run, stage=2, claim=SimpleNamespace(job_id=job)
     )
     actions, reads, beats = [], [], []
 
     async def inspect():
+        if not actions:
+            return state
         if len(actions) == 2:
             return replace(state, enabled=False)
         return replace(

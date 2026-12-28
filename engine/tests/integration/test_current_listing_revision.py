@@ -42,6 +42,15 @@ async def seed(factory, *, currency="USD", asset_type="common_stock"):
     return identifier
 
 
+async def database_archives(factory, path, **kw):
+    # Synthetic receipts must use the same clock as import_current_common_stock.
+    # A VM clock a few milliseconds behind the test runner is enough for
+    # a real future-evidence rejection before the intended assertion.
+    async with factory() as session:
+        now = await session.scalar(select(func.clock_timestamp()))
+    return archives(path, received=now.isoformat(), **kw)
+
+
 def config(url):
     return EngineSettings(database_url=url).model_copy(
         update={"object_store_endpoint": "http://127.0.0.1:9000"}
@@ -58,11 +67,12 @@ async def test_listing_revision_only_changes_explicit_current_consumer(
     factory = session_factory(config(migrated_database_url))
     store = MemoryStore()
     identifier = await seed(factory)
-    fm, sc = archives(tmp_path / "new")
+    fm, sc = await database_archives(factory, tmp_path / "new")
     old_id = None
     try:
         if old_proof:
-            old_fm, old_sc = archives(
+            old_fm, old_sc = await database_archives(
+                factory,
                 tmp_path / "old",
                 fmp=profile(exchange="NASDAQ"),
                 sec=filing()
@@ -172,7 +182,7 @@ async def test_listing_revision_rejects_non_listing_conflicts(
         currency="HKD" if case == "currency" else "USD",
         asset_type="equity_etf" if case == "type" else "common_stock",
     )
-    fm, sc = archives(tmp_path)
+    fm, sc = await database_archives(factory, tmp_path)
     try:
         if case == "cik":
             async with factory() as s, s.begin():
@@ -278,7 +288,7 @@ async def test_revision_reader_rejects_snapshot_created_after_cutoff(
     ops = importlib.import_module("nexus.ops.instrument_identity_local")
     factory = session_factory(config(migrated_database_url))
     await seed(factory)
-    fm, sc = archives(tmp_path)
+    fm, sc = await database_archives(factory, tmp_path)
 
     def future_row(_mapper, _connection, target):
         if target.source == "current_listing_revision":
@@ -311,7 +321,7 @@ async def test_listing_rows_reused_only_inside_readonly_snapshot(migrated_databa
     factory = session_factory(config(migrated_database_url))
     store = MemoryStore()
     await seed(factory)
-    fm, sc = archives(tmp_path / "new")
+    fm, sc = await database_archives(factory, tmp_path / "new")
     ops = importlib.import_module("nexus.ops.instrument_identity_local")
     result = await ops.revise_listing(
         config(migrated_database_url),
@@ -384,3 +394,59 @@ async def test_listing_rows_reused_only_inside_readonly_snapshot(migrated_databa
             for _ in range(2):
                 assert (await session.execute(_BASE_IDENTITY_ROWS, params)).one()[5]
             assert reads == 7
+
+
+@pytest.mark.asyncio
+async def test_locked_listing_observes_new_conflicts_and_checks_live_day(
+    migrated_database_url, tmp_path
+):
+    from nexus.market.current_listing_revision import _base_identity, read_listing_revision
+    from nexus.paper.recovery_history_inputs import locked_research_inputs
+
+    factory = session_factory(config(migrated_database_url))
+    store = MemoryStore()
+    identifier = await seed(factory)
+    fm, sc = await database_archives(factory, tmp_path / "new")
+    ops = importlib.import_module("nexus.ops.instrument_identity_local")
+    result = await ops.revise_listing(
+        config(migrated_database_url), symbol="AAPL", fmp_archive=fm, sec_archive=sc, store=store
+    )
+    async with factory() as session, session.begin():
+        cutoff = await session.scalar(select(func.clock_timestamp()))
+        statements = []
+
+        @event.listens_for((await session.connection()).sync_connection, "before_cursor_execute")
+        def count(_conn, _cursor, statement, *_):
+            if "clock_timestamp()" in statement:
+                statements.append(statement)
+
+        async def read():
+            return await read_listing_revision(
+                session, store, snapshot_id=result.snapshot_id, as_of=cutoff
+            )
+
+        with locked_research_inputs(session):
+            first = await read()
+            assert first == await read()
+            assert len(statements) == 3 and all("jsonb_agg" in s for s in statements[1:])
+            assert (
+                await _base_identity(
+                    session, first.identity, cutoff - timedelta(days=9), live_clock=True
+                )
+            )[0].id == identifier
+            with pytest.raises(ValueError, match="CURRENT_LISTING_READBACK_INVALID"):
+                await _base_identity(
+                    session, first.identity, cutoff + timedelta(days=1), live_clock=True
+                )
+            async with factory() as writer, writer.begin():
+                writer.add(
+                    InstrumentAlias(
+                        instrument_id=identifier,
+                        symbol="0000000001",
+                        alias_type="cik",
+                        valid_from=cutoff.date(),
+                        valid_to=None,
+                    )
+                )
+            with pytest.raises(ValueError, match="CURRENT_LISTING_READBACK_INVALID"):
+                await read()

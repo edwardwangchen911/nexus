@@ -102,7 +102,9 @@ async def _clock(session: AsyncSession) -> datetime:
 async def _base(
     session: AsyncSession, store: ExhibitStore, identifier: UUID, as_of: datetime
 ) -> tuple[DataSnapshot, CurrentIdentityProof]:
-    snapshot = await session.get(DataSnapshot, identifier)
+    from nexus.paper.recovery_history_inputs import identity_snapshot
+
+    snapshot = await identity_snapshot(session, identifier)
     if (
         snapshot is None
         or max(
@@ -145,6 +147,32 @@ async def _read_artifact(
 ) -> bytes:
     record = await read_artifact(session, binding.sha256)
     return await _read_registered_artifact(store, record, binding, as_of, canonical=canonical)
+
+
+async def _prefetch_identity_originals(
+    session: AsyncSession,
+    store: ExhibitStore,
+    bindings: tuple[ArtifactBinding, ...],
+    cutoff: datetime,
+    originals: dict[str, DataArtifact | ArtifactRegistration] | None = None,
+) -> None:
+    from nexus.research.artifact_read_scope import cached_artifacts
+    from nexus.workbench.evidence_read_scope import can_group_originals, prefetch_bound_originals
+
+    if not can_group_originals(session, store):
+        return
+    if originals is None:
+        originals = cached_artifacts(session, (item.sha256 for item in bindings))
+    if all(
+        (record := originals.get(item.sha256)) is not None
+        and _binding(record) == item
+        and max(record.created_at, record.available_at, record.received_at, record.observed_at)
+        <= cutoff
+        for item in bindings
+    ):
+        await prefetch_bound_originals(
+            session, store, tuple((b.uri, b.sha256, b.byte_size) for b in bindings)
+        )
 
 
 async def _read_registered_artifact(
@@ -357,7 +385,9 @@ async def read_identity_bindings(
     )
     if evidence_ids is not None:
         query = query.where(ResearchEvidenceRef.id.in_(evidence_ids))
-    rows = list(await session.execute(query))
+    from nexus.paper.recovery_history_inputs import _read_bound_pair
+
+    rows = await _read_bound_pair(session, query, evidence_ids)
     if len(rows) != 1:
         return {}
     snapshot, evidence = rows[0]
@@ -385,6 +415,9 @@ async def read_identity_bindings(
             raise ValueError
         originals = await read_artifacts(
             session, (item.sha256 for item in document.source_artifacts)
+        )
+        await _prefetch_identity_originals(
+            session, store, document.source_artifacts, cutoff, originals
         )
         raw = [
             await _read_registered_artifact(store, originals.get(item.sha256), item, cutoff)
@@ -443,6 +476,14 @@ async def inspect_identity_binding_snapshot(
 ) -> dict[str, str | None]:
     """Separate strict current evidence from immutable research-snapshot use."""
     cutoff = require_utc(as_of)
+    # A future session cannot yet have eligible same-day originals. This is
+    # distinct from rejecting an original read on the decision date.
+    if decision_session > cutoff.astimezone(ZoneInfo("America/New_York")).date():
+        return {
+            "evidence_status": "unknown",
+            "snapshot_status": "missing",
+            "reason": "RESEARCH_IDENTITY_AWAITING_DECISION_DATE",
+        }
     bindings = await read_identity_bindings(
         session,
         instrument_id=instrument_id,

@@ -92,7 +92,7 @@ class ResearchRequestManifest(ImmutableCreatedAt, Base):
     __tablename__ = "research_request_manifests"
     __table_args__ = (
         UniqueConstraint("request_id", name="uq_research_manifest_request"),
-        CheckConstraint("member_count BETWEEN 1 AND 5", name="member_count_valid"),
+        CheckConstraint("member_count >= 1", name="member_count_valid"),
         CheckConstraint("manifest_hash ~ '^[0-9a-f]{64}$'", name="manifest_hash_valid"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=new_uuid7)
@@ -109,7 +109,7 @@ class ResearchRequestMember(ImmutableCreatedAt, Base):
         UniqueConstraint("manifest_id", "ordinal", name="uq_research_member_ordinal"),
         UniqueConstraint("run_id", name="uq_research_member_run"),
         UniqueConstraint("job_id", name="uq_research_member_job"),
-        CheckConstraint("ordinal BETWEEN 0 AND 4", name="ordinal_valid"),
+        CheckConstraint("ordinal >= 0", name="ordinal_valid"),
         CheckConstraint("member_hash ~ '^[0-9a-f]{64}$'", name="member_hash_valid"),
     )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=new_uuid7)

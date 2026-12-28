@@ -48,6 +48,7 @@ async def scan_account(
     }
     if not calendar.market_open_at <= now < calendar.market_close_at:
         return {**result, "status": "market_closed", **counts}
+    limit = 5 if instrument_ids is None else len(set(instrument_ids))
     plans = tuple(
         await session.scalars(
             select(MonitorPlan)
@@ -57,7 +58,7 @@ async def scan_account(
             )
             .distinct(MonitorPlan.instrument_id)
             .order_by(MonitorPlan.instrument_id, MonitorPlan.generation.desc())
-            .limit(6)
+            .limit(limit + 1)
         )
     )
     registered_instruments = tuple(
@@ -70,11 +71,11 @@ async def scan_account(
                 else SecMonitorRule.instrument_id.in_(instrument_ids),
             )
             .order_by(SecMonitorRule.instrument_id)
-            .limit(6)
+            .limit(limit + 1)
         )
     )
     targets = sorted({plan.instrument_id for plan in plans} | set(registered_instruments), key=str)
-    if len(targets) > 5:
+    if len(targets) > limit:
         raise ValueError("MONITOR_SCOPE_EXCEEDED")
     if instrument_ids is not None:
         counts["coverage_gap"] = len(set(instrument_ids) - {plan.instrument_id for plan in plans})
@@ -87,35 +88,32 @@ async def scan_account(
 
         durable_rule = await registered_rule(session, account_id, instrument_id)
         if durable_rule is not None:
-            checked, notices = await scan_registered(session, durable_rule, now)
-            counts["discoveries"] = counts.get("discoveries", 0) + notices
-            counts["notifications"] = counts.get("notifications", 0) + notices
+            checked, discoveries, queued = await scan_registered(session, durable_rule, now)
+            counts["discoveries"] = counts.get("discoveries", 0) + discoveries
+            counts["notifications"] = counts.get("notifications", 0) + queued
             if checked is not None:
                 counts["checks"] += 1
                 counts[checked.result] += 1
             else:
                 counts["inactive"] = counts.get("inactive", 0) + 1
-            price = await session.scalar(
-                select(MonitorPlan.id)
+        latest = {
+            row.kind: row
+            for row in await session.scalars(
+                select(MonitorPlan)
                 .where(
                     MonitorPlan.account_id == account_id,
                     MonitorPlan.instrument_id == instrument_id,
-                    MonitorPlan.kind == "price",
+                    MonitorPlan.kind.in_(("price", "disclosure")),
                 )
-                .limit(1)
+                .distinct(MonitorPlan.kind)
+                .order_by(MonitorPlan.kind, MonitorPlan.generation.desc())
+                .execution_options(populate_existing=True)
             )
-            if price is None:
-                continue
-        disclosure_plan = await session.scalar(
-            select(MonitorPlan.id)
-            .where(
-                MonitorPlan.kind == "disclosure",
-                MonitorPlan.account_id == account_id,
-                MonitorPlan.instrument_id == instrument_id,
-            )
-            .limit(1)
-        )
-        if disclosure_plan is not None:
+        }
+        plan = latest.get("price")
+        if durable_rule is not None and plan is None:
+            continue
+        if "disclosure" in latest:
             from nexus.monitoring.batches import scan_stock_batch
 
             batch = await scan_stock_batch(
@@ -129,16 +127,6 @@ async def scan_account(
             counts["notifications"] = counts.get("notifications", 0) + batch["notifications"]
             counts["batches"] = counts.get("batches", 0) + 1
             continue
-        plan = await session.scalar(
-            select(MonitorPlan)
-            .where(
-                MonitorPlan.kind == "price",
-                MonitorPlan.account_id == account_id,
-                MonitorPlan.instrument_id == instrument_id,
-            )
-            .order_by(MonitorPlan.generation.desc())
-            .limit(1)
-        )
         assert plan is not None  # Plans are append-only.
         if now >= plan.valid_until:
             counts["expired"] += 1

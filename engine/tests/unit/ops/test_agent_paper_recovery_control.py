@@ -5,7 +5,6 @@ import os
 import shutil
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
@@ -16,10 +15,6 @@ from unit.ops.test_agent_paper_host_service import (
     _invoke,
     _register,
     _service_root,
-)
-
-RECOVERY_CHECK_BRANCH = (
-    "if {'--service-recovery-check','--service-research-only-check'} & set(sys.argv):\n"
 )
 
 
@@ -78,22 +73,21 @@ def recovery_root(tmp_path, *, schema=CURRENT_MIGRATION_HEAD, scope_hash=None):
             "    preflight={'status':options.get('health_preflight','ready')}\n"
             "    print(json.dumps({'heartbeat':heartbeat,'preflight':preflight})); "
             "sys.exit(0)\n"
-            + RECOVERY_CHECK_BRANCH
-            + "    env_file = Path(sys.argv[sys.argv.index('--env-file')+1])\n"
-            "    digest = __import__('hashlib').sha256(env_file.read_bytes()).hexdigest()\n"
-            "    if options.get('recovery_mutate_env'): env_file.write_bytes(b'CHANGED=true\\n')\n"
-            + "    print(json.dumps({'status':options.get('recovery_status','ready'), "
+            "if {'--service-recovery-check','--service-research-only-check'} & set(sys.argv):\n"
+            "    import hashlib\n"
+            "    config_hash = hashlib.sha256((Path(__file__).parents[2] / "
+            "'infra/.env.test').read_bytes()).hexdigest()\n"
+            "    print(json.dumps({'status':options.get('recovery_status','ready'), "
             f"'migration_head':{schema!r}, "
             f"'scope_hash':options.get('scope_hash',{scope_hash!r}), "
             "'blocking_codes':options.get('blocking_codes',[]), "
-            "'failed_stage':options.get('failed_stage'), 'safe_code':options.get('safe_code'), "
-            "'stage_elapsed_ms':options.get('stage_elapsed_ms'), "
             "'paid_dispatch_ready':options.get('paid_dispatch_ready'), "
+            "'checked_config_hash':options.get('checked_config_hash',config_hash), "
             "'execution_locked':True, 'external_requests':0, "
-            "'checked_config_hash':digest, "
             "'clean_monitor_stop':options.get('clean_monitor_stop'), "
             "'clean_monitor_stop_hold':options.get('clean_monitor_stop_hold'), "
-            "'clean_monitor_seal':options.get('clean_monitor_seal')})); sys.exit(0)\n"
+            "'clean_monitor_seal':options.get('clean_monitor_seal'), "
+            "'clean_synthesis_parent':options.get('clean_synthesis_parent')})); sys.exit(0)\n"
             "if '--service-startup-preflight' in sys.argv:",
         )
     )
@@ -123,45 +117,6 @@ def test_enable_observes_healthy_host_without_restarting_it(tmp_path):
     assert starts(root) == []
     state = json.loads((root / ".secrets/nexus-agent-paper/recovery.json").read_text())
     assert state["desired"] == "enabled" and state["attempts"] == []
-
-
-@pytest.mark.parametrize(
-    "override,expected",
-    [
-        (dict(heartbeat_override=dict(status="stale")), "HEARTBEAT_STALE"),
-        (dict(heartbeat_override=dict(status="missing")), "HEARTBEAT_MISSING"),
-        (dict(heartbeat_override=dict(status="incompatible")), "HEARTBEAT_INCOMPATIBLE"),
-        (dict(heartbeat_override=dict(status="unavailable")), "HEARTBEAT_UNAVAILABLE"),
-        (dict(heartbeat_override=dict(status="untrusted child detail")), "HEALTH_REPLY_INVALID"),
-        (dict(health_revision="b" * 40), "HEARTBEAT_RELEASE_MISMATCH"),
-        (dict(health_preflight="blocked"), "HEALTH_PREFLIGHT_BLOCKED"),
-        (
-            dict(heartbeat_override=dict(research_only_attempt_id="untrusted child detail")),
-            "HEALTH_RUNTIME_MODE_MISMATCH",
-        ),
-    ],
-)
-def test_running_health_check_retains_safe_failure_through_recovery(tmp_path, override, expected):
-    root, env = recovery_root(tmp_path)
-    register_pid(root, os.getpid())
-    assert _invoke(root, env, "enable-recovery").returncode == 0
-
-    options(root, **override)
-    assert _invoke(root, env, "recover").returncode == 0
-    result = json.loads(_invoke(root, env, "status").stdout)["recovery"]
-    assert result["reason"] == "RUNNING_UNVERIFIED"
-    diagnostic = result["last_health_diagnostic"]
-    assert set(diagnostic) == {"code", "observed_at", "elapsed_ms"}
-    assert diagnostic["code"] == expected
-    assert diagnostic["observed_at"] == result["checked_at"]
-    assert type(diagnostic["elapsed_ms"]) is int and diagnostic["elapsed_ms"] >= 0
-
-    options(root)
-    assert _invoke(root, env, "recover").returncode == 0
-    resolved = json.loads(_invoke(root, env, "status").stdout)["recovery"]
-    assert resolved["reason"] == "HEALTHY"
-    assert resolved["last_health_diagnostic"] == diagnostic
-    assert starts(root) == []
 
 
 def test_manual_stop_disables_recovery_before_failed_stop(tmp_path):
@@ -1141,11 +1096,12 @@ def test_prior_boot_reenable_upgrade_and_reentry_keep_original_authority(tmp_pat
             )
         )
     elif pause == "business":
+        gate = "if {'--service-recovery-check','--service-research-only-check'} & set(sys.argv):\n"
+        assert gate in saved_engine
         engine.write_text(
             saved_engine.replace(
-                RECOVERY_CHECK_BRANCH,
-                RECOVERY_CHECK_BRANCH
-                + "    if options.get('seen_ready'): options['recovery_status'] = 'blocked'\n"
+                gate,
+                gate + "    if options.get('seen_ready'): options['recovery_status'] = 'blocked'\n"
                 "    else: control.write_text(json.dumps({'seen_ready':True}))\n",
             )
         )
@@ -1199,10 +1155,12 @@ def test_prior_boot_reenable_rechecks_evidence_after_external_boundaries(tmp_pat
     mutation = f"Path({str(receipt.with_suffix('.write-pending'))!r}).write_text('unknown')"
     if boundary == "admission":
         engine = root / ".venv/bin/nexus-engine-agent-paper-loop"
+        gate = "if {'--service-recovery-check','--service-research-only-check'} & set(sys.argv):\n"
+        assert gate in engine.read_text()
         engine.write_text(
             engine.read_text().replace(
-                RECOVERY_CHECK_BRANCH,
-                RECOVERY_CHECK_BRANCH + "    " + mutation + "\n",
+                gate,
+                gate + "    " + mutation + "\n",
             )
         )
     else:
@@ -1221,63 +1179,6 @@ def test_prior_boot_reenable_rechecks_evidence_after_external_boundaries(tmp_pat
     assert starts(root) == [] and after["attempts"] == before["attempts"]
     assert after["active_attempt"] == before["active_attempt"]
     assert after["desired"] == ("maintenance" if boundary == "admission" else "disabled")
-
-
-def _start_with_inspection_timeout(root, env, *, recheck):
-    from contextlib import redirect_stderr, redirect_stdout
-    from io import StringIO
-    from unittest.mock import patch
-
-    from nexus.ops.managed_exit_reconciliation import _load_service
-
-    original = subprocess.run
-    inspections = 0
-    final_inspection = False
-
-    def run(command, **kwargs):
-        nonlocal inspections, final_inspection
-        if inspections == 2 and command[:2] == ["launchctl", "print"]:
-            final_inspection = True
-        if "--service-research-only-check" in command:
-            inspections += 1
-            assert kwargs["timeout"] == 45
-            assert "--report-readiness-stage" in command
-            if inspections == (2 if recheck else 1):
-                raise subprocess.TimeoutExpired(
-                    ["private-sentinel"],
-                    45,
-                    output=b"private-sentinel",
-                    stderr=(
-                        b"private-sentinel\nnexus-readiness-stage=host_lock\n"
-                        b"nexus-readiness-stage=monitor_replacement\n"
-                        b"nexus-readiness-stage=private-sentinel\n"
-                    )
-                    if recheck
-                    else None,
-                )
-        return original(command, **kwargs)
-
-    args = [
-        "start",
-        "--resume-research-only",
-        "--repo-root",
-        str(root),
-        "--env-file",
-        "infra/.env.test",
-        "--project-name",
-        "nexus-fosun-live",
-    ]
-    with (
-        patch.dict(os.environ, env, clear=True),
-        patch.dict(sys.modules),
-        patch.object(subprocess, "run", run),
-        redirect_stdout(StringIO()) as out,
-        redirect_stderr(StringIO()) as err,
-    ):
-        code = _load_service(root).main(args)
-    assert inspections == (2 if recheck else 1)
-    assert final_inspection == recheck
-    return subprocess.CompletedProcess(args, code, out.getvalue(), err.getvalue())
 
 
 @pytest.mark.parametrize(
@@ -1300,18 +1201,10 @@ def _start_with_inspection_timeout(root, env, *, recheck):
         "explicit_research",
         "research_other_boot",
         "research_missing_seal",
-        "research_dependency_timeout",
-        "research_second_check_timeout",
         "research_unpublished",
         "research_commit_unknown",
-        "research_config_changed_after_check",
-        "research_first_nasdaq_port",
-        "research_profile_switch",
-        "research_profile_missing_recheck",
-        "research_initial_timeout",
-        "research_recheck_timeout",
-        "research_invalid_reply",
-        "research_process_failure",
+        "research_wrong_config",
+        "research_clean_parent",
     ),
 )
 def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, case):
@@ -1322,8 +1215,7 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
     target, receipt = prior_boot_maintenance(root, env, tmp_path)
     state = json.loads(target.read_text())
     old = state["active_attempt"]
-    profile = case.startswith("research_profile_")
-    old["runtime_mode"] = "research_only" if profile else "monitor_only"
+    old["runtime_mode"] = "monitor_only"
     state["attempts"][-1] = old
     state["desired"] = "disabled"
     state["project"] = "nexus-fosun-live"
@@ -1349,18 +1241,10 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         "same_boot_reused_pid",
         "explicit_research",
         "research_missing_seal",
-        "research_dependency_timeout",
-        "research_second_check_timeout",
         "research_unpublished",
         "research_commit_unknown",
-        "research_config_changed_after_check",
-        "research_first_nasdaq_port",
-        "research_profile_switch",
-        "research_profile_missing_recheck",
-        "research_initial_timeout",
-        "research_recheck_timeout",
-        "research_invalid_reply",
-        "research_process_failure",
+        "research_wrong_config",
+        "research_clean_parent",
     }:
         target_boot = state["boot"]
         _executable(tmp_path / "bin/sysctl", f"print({target_boot!r})\n")
@@ -1387,12 +1271,9 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
             [old, state["stop_proof"], evidence, stat_binding, target_boot], sort_keys=True
         ).encode()
     ).hexdigest()
-    timeout = case in {"research_dependency_timeout", "research_second_check_timeout"}
     options(
         root,
-        recovery_status="blocked"
-        if case == "research_dependency_timeout"
-        else "research_only"
+        recovery_status="research_only"
         if research
         else "ready"
         if case == "paid"
@@ -1403,179 +1284,32 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         clean_monitor_seal={
             "verified_seal": "d" * 64,
             "explicit_research": "d" * 64,
-            "research_second_check_timeout": "d" * 64,
-            "research_recheck_timeout": "d" * 64,
             "research_other_boot": "d" * 64,
             "research_unpublished": "d" * 64,
             "research_commit_unknown": "d" * 64,
-            "research_config_changed_after_check": "d" * 64,
-            "research_first_nasdaq_port": "d" * 64,
-            "research_profile_switch": "d" * 64,
-            "research_profile_missing_recheck": "d" * 64,
+            "research_wrong_config": "d" * 64,
+            "research_clean_parent": "d" * 64,
             "bad_seal": "wrong",
         }.get(case),
-        recovery_mutate_env=case == "research_config_changed_after_check",
-        failed_stage="account_occupancy" if timeout else None,
-        safe_code="RECOVERY_CHECK_DEADLINE_EXCEEDED" if timeout else None,
-        blocking_codes=["AGENT_PAPER_RECOVERY_UNAVAILABLE", "synthetic private fixture detail"]
-        if timeout
-        else [],
-        stage_elapsed_ms=9_017 if timeout else None,
     )
-    if case == "research_second_check_timeout":
-        engine = root / ".venv/bin/nexus-engine-agent-paper-loop"
-        engine.write_text(
-            engine.read_text().replace(
-                RECOVERY_CHECK_BRANCH,
-                RECOVERY_CHECK_BRANCH
-                + "    marker = control.with_name('initial-readiness-completed')\n"
-                "    if marker.exists(): options['recovery_status'] = 'blocked'\n"
-                "    else: marker.touch()\n",
-            )
-        )
-    if case == "research_process_failure":
-        options(
-            root,
-            recovery_status="blocked",
-            blocking_codes=["AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED", "private-sentinel"],
-            failed_stage="research_processes",
-            safe_code="HOST_CHANGED_DURING_CHECK",
-            stage_elapsed_ms=123,
-        )
-    if case == "research_invalid_reply":
-        engine = root / ".venv/bin/nexus-engine-agent-paper-loop"
-        engine.write_text(
-            engine.read_text().replace(
-                RECOVERY_CHECK_BRANCH,
-                RECOVERY_CHECK_BRANCH + "    print('private-sentinel'); sys.exit(1)\n",
-            )
-        )
-    if case == "research_first_nasdaq_port":
-        with Path(state["env_file"]).open("ab") as stream:
-            stream.write(b"\nNEXUS_NASDAQ_PUBLIC_PROXY_PORT=8080\n")
-    if profile:
-        # The engine's independent model/price checks are covered separately.
-        with Path(state["env_file"]).open("ab") as stream:
-            stream.write(b"\nOPENAI_REASONING_MODEL=gpt-6.3-astra\n")
-        engine = root / ".venv/bin/nexus-engine-agent-paper-loop"
-        reply = (
-            "True"
-            if case == "research_profile_switch"
-            else ("not control.with_name('first-check').exists()")
-        )
-        engine.write_text(
-            engine.read_text()
-            .replace(
-                RECOVERY_CHECK_BRANCH,
-                RECOVERY_CHECK_BRANCH
-                + f"    transitioned = {reply}\n"
-                + "    control.with_name('first-check').touch()\n",
-            )
-            .replace(
-                "'checked_config_hash':digest",
-                "'profile_transition':transitioned,'checked_config_hash':digest",
-            )
-        )
+    parent = {
+        "source_attempt": old["id"],
+        "source_receipt": "e" * 64,
+        "root_digest": "f" * 64,
+        "source_exit_ns": 123456,
+    }
+    if case == "research_clean_parent":
+        current = json.loads((root.parent / "control").read_text())
+        options(root, **current, clean_synthesis_parent=parent)
+    if case == "research_wrong_config":
+        current = json.loads((root.parent / "control").read_text())
+        options(root, **current, checked_config_hash="f" * 64)
     action = ("start", "--resume-research-only") if research else ("enable-recovery",)
-    if case in {"research_initial_timeout", "research_recheck_timeout"}:
-        result = _start_with_inspection_timeout(
-            root, env, recheck=case == "research_recheck_timeout"
-        )
-    else:
-        result = _invoke(root, env, *action, "--project-name", "nexus-fosun-live")
+    result = _invoke(root, env, *action, "--project-name", "nexus-fosun-live")
     after = json.loads(target.read_text())
     assert receipt.read_bytes() == before_receipt
     assert after["stop_proof"] == state["stop_proof"]
     assert after["active_attempt"] == old
-    if case in {
-        "research_initial_timeout",
-        "research_recheck_timeout",
-        "research_invalid_reply",
-        "research_process_failure",
-    }:
-        assert result.returncode == 1 and starts(root) == []
-        assert "private-sentinel" not in result.stdout + result.stderr + target.read_text()
-        recheck = case == "research_recheck_timeout"
-        if recheck:
-            assert after["desired"] == "enabled"
-            assert after["reason"] == "INSPECTION_UNAVAILABLE"
-            assert after["attempt"] is None and after["attempts"] == state["attempts"]
-        else:
-            assert after == state
-        if case == "research_process_failure":
-            assert json.loads(result.stdout) == {
-                "error_code": "AGENT_PAPER_RECOVERY_DEPENDENCY_BLOCKED",
-                "diagnostic": {
-                    "check": "engine_readiness",
-                    "inspection": "initial",
-                    "blocking_codes": ["AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"],
-                    "failed_stage": "research_processes",
-                    "safe_code": "HOST_CHANGED_DURING_CHECK",
-                    "stage_elapsed_ms": 123,
-                },
-            }
-        else:
-            assert json.loads(result.stdout) == {
-                "error_code": "AGENT_PAPER_SERVICE_START_FAILED"
-                if recheck
-                else "AGENT_PAPER_RECOVERY_INSPECTION_FAILED",
-                "diagnostic": {
-                    "check": "engine_inspection",
-                    "inspection": "recheck" if recheck else "initial",
-                    "safe_code": "RECOVERY_ENGINE_REPLY_INVALID"
-                    if case == "research_invalid_reply"
-                    else "RECOVERY_ENGINE_TIMEOUT",
-                    **({"last_stage": "monitor_replacement"} if recheck else {}),
-                },
-            }
-        return
-    if timeout:
-        assert result.returncode == 1
-        diagnostic = {
-            "check": "engine_readiness",
-            "inspection": "initial" if case == "research_dependency_timeout" else "recheck",
-            "blocking_codes": ["AGENT_PAPER_RECOVERY_UNAVAILABLE"],
-            "failed_stage": "account_occupancy",
-            "safe_code": "RECOVERY_CHECK_DEADLINE_EXCEEDED",
-            "stage_elapsed_ms": 9_017,
-        }
-        assert json.loads(result.stdout) == {
-            "error_code": "AGENT_PAPER_RECOVERY_DEPENDENCY_BLOCKED",
-            "diagnostic": diagnostic,
-        }
-        assert starts(root) == []
-        if case == "research_dependency_timeout":
-            assert after == state
-        else:
-            assert after["attempts"] == state["attempts"]
-            assert after["attempt"] is None
-            assert after["desired"] == "enabled"
-            assert after["reason"] == "BUSINESS_OR_DEPENDENCY_BLOCKED"
-            visible = json.loads(
-                _invoke(root, env, "status", "--project-name", "nexus-fosun-live").stdout
-            )
-            assert visible["recovery"]["last_start_diagnostic"] == {
-                **diagnostic,
-                "mode": "research_only",
-                "observed_at": after["checked_at"],
-            }
-        return
-    if profile:
-        assert after["research_profile_transition"] == {
-            "attempt": old["id"],
-            "stop": digest,
-            "source": state["config_hash"],
-            "target": hashlib.sha256(Path(state["env_file"]).read_bytes()).hexdigest(),
-        }
-        if case == "research_profile_missing_recheck":
-            assert result.returncode == 1
-            assert starts(root) == []
-            assert after["attempt"] is None
-        else:
-            assert len(starts(root)) == 1
-            assert after["attempt"]["runtime_mode"] == "research_only"
-            assert after["attempt"]["clean_monitor_stop"] == digest
-        return
     if case in {"research_unpublished", "research_commit_unknown"}:
         assert len(starts(root)) == 1, result.stdout + result.stderr
         failed = after["attempt"]
@@ -1628,7 +1362,7 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         "reused_pid",
         "verified_seal",
         "explicit_research",
-        "research_first_nasdaq_port",
+        "research_clean_parent",
     }:
         assert len(starts(root)) == 1, result.stdout + result.stderr
         assert after["attempt"]["runtime_mode"] == ("research_only" if research else "monitor_only")
@@ -1637,13 +1371,11 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
         assert after["attempt"]["clean_monitor_stop_hold"] == "b" * 64
         assert after["attempt"].get("clean_monitor_seal") == (
             "d" * 64
-            if case in {"verified_seal", "explicit_research", "research_first_nasdaq_port"}
+            if case in {"verified_seal", "explicit_research", "research_clean_parent"}
             else None
         )
-        if case == "research_first_nasdaq_port":
-            config = Path(state["env_file"]).read_bytes()
-            assert after["config_hash"] == hashlib.sha256(config).hexdigest()
-            assert after["config_hash"] != state["config_hash"]
+        if case == "research_clean_parent":
+            assert after["attempt"]["clean_synthesis_parent"] == parent
         _invoke(root, env, "recover", "--project-name", "nexus-fosun-live")
         assert len(starts(root)) == 1
         # A second reboot with the newly dispatched activation still pending
@@ -1658,9 +1390,6 @@ def test_clean_restricted_stop_across_boot_preserves_original_proof(tmp_path, ca
     else:
         assert not starts(root)
         assert after["attempt"] == state["attempt"]
-        if case == "research_config_changed_after_check":
-            assert json.loads(result.stdout)["error_code"] == "AGENT_PAPER_RECOVERY_BINDING_CHANGED"
-            assert after["config_hash"] == state["config_hash"]
 
 
 @pytest.mark.parametrize(
@@ -1869,3 +1598,60 @@ def test_unpublished_monitor_reapplies_original_stop(tmp_path, case):
         if case == "second_version_update":
             assert registry.read_bytes() == registry_before
             assert json.loads(result.stdout)["error_code"] == "AGENT_PAPER_RECOVERY_BINDING_CHANGED"
+
+
+@pytest.mark.parametrize(
+    "override,expected",
+    [
+        (dict(heartbeat_override=dict(status="stale")), "HEARTBEAT_STALE"),
+        (dict(heartbeat_override=dict(status="missing")), "HEARTBEAT_MISSING"),
+        (dict(heartbeat_override=dict(status="incompatible")), "HEARTBEAT_INCOMPATIBLE"),
+        (dict(heartbeat_override=dict(status="unavailable")), "HEARTBEAT_UNAVAILABLE"),
+        (dict(heartbeat_override=dict(status="untrusted child detail")), "HEALTH_REPLY_INVALID"),
+        (dict(health_revision="b" * 40), "HEARTBEAT_RELEASE_MISMATCH"),
+        (dict(health_preflight="blocked"), "HEALTH_PREFLIGHT_BLOCKED"),
+        (
+            dict(heartbeat_override=dict(research_only_attempt_id="untrusted child detail")),
+            "HEALTH_RUNTIME_MODE_MISMATCH",
+        ),
+    ],
+)
+def test_running_health_check_retains_safe_failure_through_recovery(tmp_path, override, expected):
+    root, env = recovery_root(tmp_path)
+    register_pid(root, os.getpid())
+    assert _invoke(root, env, "enable-recovery").returncode == 0
+
+    options(root, **override)
+    assert _invoke(root, env, "recover").returncode == 0
+    result = json.loads(_invoke(root, env, "status").stdout)["recovery"]
+    assert result["reason"] == "RUNNING_UNVERIFIED"
+    diagnostic = result["last_health_diagnostic"]
+    assert set(diagnostic) == {"code", "observed_at", "elapsed_ms"}
+    assert diagnostic["code"] == expected
+    assert diagnostic["observed_at"] == result["checked_at"]
+    assert type(diagnostic["elapsed_ms"]) is int and diagnostic["elapsed_ms"] >= 0
+
+    options(root)
+    assert _invoke(root, env, "recover").returncode == 0
+    resolved = json.loads(_invoke(root, env, "status").stdout)["recovery"]
+    assert resolved["reason"] == "HEALTHY"
+    assert resolved["last_health_diagnostic"] == diagnostic
+    assert starts(root) == []
+
+
+def test_inspection_failure_retains_only_the_last_allowed_research_stage():
+    import runpy
+
+    script = ROOT / "scripts/macos/agent-paper-recovery.py"
+    inspect_error = runpy.run_path(str(script))["StartInspectionFailed"]
+    stderr = (
+        b"nexus-readiness-stage=clean_stop_proof\nnexus-readiness-stage=research_processes\n"
+        b"nexus-readiness-stage=private-sentinel\n"
+    )
+    error = subprocess.TimeoutExpired("private-sentinel", 45, stderr=stderr)
+    assert inspect_error(error).diagnostic == {
+        "check": "engine_inspection",
+        "inspection": "initial",
+        "safe_code": "RECOVERY_ENGINE_TIMEOUT",
+        "last_stage": "research_processes",
+    }

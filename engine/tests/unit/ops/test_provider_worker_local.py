@@ -111,7 +111,11 @@ def test_local_loader_and_cli_never_expose_secret_values(
     rendered = repr(settings)
     assert "private" not in rendered
     parser = provider_worker_local.build_parser()
-    assert set(vars(parser.parse_args(["--repo-root", str(tmp_path)]))) == {"repo_root"}
+    assert vars(parser.parse_args(["--repo-root", str(tmp_path)])) == {
+        "repo_root": tmp_path,
+        "research_prices": False,
+    }
+    assert parser.parse_args(["--repo-root", str(tmp_path), "--research-prices"]).research_prices
 
 
 @pytest.mark.asyncio
@@ -135,3 +139,42 @@ async def test_local_runner_passes_exact_repo_root_to_worker(
 
     assert captured["run_forever"] is True
     assert captured["repo_root"] == tmp_path.resolve()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["ready", "started", "replaced", "degraded"])
+async def test_opening_reuses_gateway_and_only_stops_its_own_registration(
+    tmp_path, monkeypatch, state
+):
+    registration = tmp_path / ".secrets/nexus-fosun-local/service.plist"
+    registration.parent.mkdir(parents=True)
+    registration.touch()
+    calls = []
+
+    def service(root, action):
+        assert root == tmp_path
+        calls.append(action)
+        if action == "status":
+            return state if state in {"ready", "degraded"} else "stopped"
+        return {"start": "started", "stop": "stopped"}[action]
+
+    monkeypatch.setattr(provider_worker_local, "_gateway", service)
+    if state == "degraded":
+        with pytest.raises(LocalProviderWorkerConfigurationError):
+            async with provider_worker_local._opening_gateway(tmp_path):
+                pytest.fail("must not collect")
+        assert calls == ["status"]
+        return
+    async with provider_worker_local._opening_gateway(tmp_path):
+        if state == "replaced":
+            newer = tmp_path / "replacement"
+            newer.touch()
+            newer.replace(registration)
+    assert (
+        calls
+        == {
+            "ready": ["status"],
+            "started": ["status", "start", "stop"],
+            "replaced": ["status", "start"],
+        }[state]
+    )

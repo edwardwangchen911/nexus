@@ -213,6 +213,12 @@ async def test_saved_sec_projection_is_append_only_idempotent_and_cutoff_safe(
     [
         ("DepreciationDepletionAndAmortization", "depreciation_depletion_amortization"),
         ("IncreaseDecreaseInAccountsReceivable", "cash_flow_change_accounts_receivable"),
+        ("IncreaseDecreaseInOtherReceivables", "cash_flow_change_other_receivables"),
+        ("IncreaseDecreaseInOtherOperatingAssets", "cash_flow_change_other_operating_assets"),
+        (
+            "IncreaseDecreaseInOtherOperatingLiabilities",
+            "cash_flow_change_other_operating_liabilities",
+        ),
     ],
 )
 async def test_saved_cash_flow_component_is_append_only_and_cutoff_safe(
@@ -431,6 +437,7 @@ async def test_new_component_fact_prevents_schema_downgrade(migrated_database_ur
 
     from alembic import command
     from alembic.config import Config
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
     from sqlalchemy import text
 
     settings = EngineSettings(database_url=migrated_database_url)
@@ -456,8 +463,6 @@ async def test_new_component_fact_prevents_schema_downgrade(migrated_database_ur
     factory = session_factory(settings)
     try:
         async with factory() as session:
-            before_revision = await session.scalar(text("SELECT version_num FROM alembic_version"))
-            assert before_revision is not None
             before = tuple(
                 await session.scalars(
                     select(FinancialFactRecord.id).order_by(FinancialFactRecord.id)
@@ -477,8 +482,9 @@ async def test_new_component_fact_prevents_schema_downgrade(migrated_database_ur
                 command.downgrade, Config("engine/alembic.ini"), "0120_sol_formal_output_binding"
             )
         async with factory() as session:
-            assert await session.scalar(text("SELECT version_num FROM alembic_version")) == (
-                before_revision
+            assert (
+                await session.scalar(text("SELECT version_num FROM alembic_version"))
+                == CURRENT_MIGRATION_HEAD
             )
             assert (
                 tuple(

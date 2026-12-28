@@ -11,6 +11,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from queue import SimpleQueue
 from typing import Protocol, cast
 from urllib.parse import quote, unquote, urlsplit
 
@@ -348,6 +349,16 @@ def _is_create_conflict(error: ClientError) -> bool:
     }
 
 
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
+_INVALID_PERCENT_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
+
+
+def _has_control_character(value: str) -> bool:
+    if type(value) is str:
+        return _CONTROL_CHARACTER.search(value) is not None
+    return any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
+
+
 def _version_id_from_frozen_uri(
     uri: str,
     *,
@@ -360,7 +371,7 @@ def _version_id_from_frozen_uri(
         or not uri
         or not uri.isascii()
         or "#" in uri
-        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in uri)
+        or _has_control_character(uri)
     ):
         raise ValueError("provider raw object URI is invalid")
     try:
@@ -393,16 +404,14 @@ def _version_id_from_frozen_uri(
         version = unquote(encoded_version, errors="strict")
     except UnicodeError as error:
         raise ValueError("provider raw object URI is invalid") from error
-    if (
-        not version
-        or version == "null"
-        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in version)
-    ):
+    if not version or version == "null" or _has_control_character(version):
         raise ValueError("provider raw object URI is invalid")
     return version
 
 
 def _has_valid_percent_escapes(value: str) -> bool:
+    if type(value) is str:
+        return _INVALID_PERCENT_ESCAPE.search(value) is None
     index = 0
     hexdigits = frozenset("0123456789abcdefABCDEF")
     while index < len(value):
@@ -429,6 +438,79 @@ def track_object_readers() -> Iterator[list[threading.Thread]]:
         yield readers
     finally:
         _readers.reset(token)
+
+
+class _SerialReader:
+    """A single async consumer may reuse its daemon for consecutive reads."""
+
+    def __init__(self) -> None:
+        self.owner = asyncio.current_task()
+        self.queue: SimpleQueue[Callable[[], None] | None] = SimpleQueue()
+        self.thread: threading.Thread | None = None
+        self.closed = False
+
+    def run(self) -> None:
+        while (operation := self.queue.get()) is not None:
+            operation()
+            del operation
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.queue.put(None)
+
+
+_serial: ContextVar[_SerialReader | None] = ContextVar("object_serial_reader", default=None)
+
+
+class ScopedObjectReads:
+    """Borrow a single task-owned daemon only while fetching an original."""
+
+    def __init__(self) -> None:
+        self._reader: _SerialReader | None = None
+
+    @contextmanager
+    def operation(self, *, reuse_completed: bool = False) -> Iterator[None]:
+        if _serial.get() is not None:
+            # Manifest consumers have their own bounded, parallel workers.
+            yield
+            return
+        if self._reader is None:
+            self._reader = _SerialReader()
+        elif (
+            reuse_completed
+            and not self._reader.closed
+            and (owner := self._reader.owner) is not None
+            and owner.get_loop() is asyncio.get_running_loop()
+            and owner.done()
+            and not owner.cancelled()
+            and owner.exception() is None
+        ):
+            # Sequential batches in a single request can hand off a slot
+            # only after its previous consumer has finished successfully.
+            self._reader.owner = asyncio.current_task()
+        token = _serial.set(self._reader)
+        try:
+            yield
+        finally:
+            _serial.reset(token)
+
+    def close(self) -> None:
+        if self._reader is not None:
+            self._reader.close()
+            self._reader = None
+
+
+@contextmanager
+def sequential_object_reads() -> Iterator[None]:
+    """Keep one daemon per manifest consumer. No results or credentials are shared."""
+    reader = _SerialReader()
+    token = _serial.set(reader)
+    try:
+        yield
+    finally:
+        _serial.reset(token)
+        reader.close()
 
 
 async def _run_object_io[T](
@@ -465,17 +547,31 @@ async def _run_object_io[T](
             # The owning loop may already be closed after process shutdown.
             pass
 
-    thread = threading.Thread(
-        target=worker,
-        name="nexus-object-io",
-        daemon=True,
-    )
+    reader = _serial.get()
+    if reader is not None and (reader.closed or reader.owner is not asyncio.current_task()):
+        reader = None
     try:
-        thread.start()
-        readers = _readers.get()
-        if readers is not None:
-            readers.append(thread)
+        if reader is None or reader.thread is None:
+            thread = threading.Thread(
+                target=worker if reader is None else reader.run,
+                name="nexus-object-io",
+                daemon=True,
+            )
+            readers = _readers.get()
+            if readers is not None:
+                readers.append(thread)
+            thread.start()
+            if reader is not None:
+                reader.thread = thread
+        elif (readers := _readers.get()) is not None and reader.thread not in readers:
+            readers.append(reader.thread)
+        if reader is not None:
+            # Only the owner task can submit, and it awaits delivery before
+            # issuing another operation. A timeout retires the daemon below.
+            reader.queue.put(worker)
     except BaseException:
+        if reader is not None:
+            reader.close()
         _OBJECT_IO_GATE.release()
         raise
 
@@ -489,6 +585,8 @@ async def _run_object_io[T](
         # delivery future makes that late callback an intentional no-op.
         if not future.done():
             future.cancel()
+        if reader is not None and future.cancelled():
+            reader.close()
 
 
 def _deliver_object_io_result(

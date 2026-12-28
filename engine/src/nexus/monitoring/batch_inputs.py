@@ -430,17 +430,21 @@ async def _inputs_with_original_reuse(
     classify_expired_capture: bool = False,
 ) -> BatchInputs:
     from nexus.agents.paper_context import can_reuse_batch_registrations
+    from nexus.paper.recovery_history_inputs import pinned_inputs_active
 
     # Only frozen reads may inherit immutable registrations. Always rebuild
     # the batch, including source eligibility, original bytes and cutoffs.
     reuse = not current_eligibility and can_reuse_batch_registrations(session)
+    registrations = reuse or (not current_eligibility and pinned_inputs_active(session))
     with (
         identity_parse_scope(reuse_active=True),
         # A fresh wrapper changes the verified store identity and disables the
         # surrounding snapshot's batched reads, even when its bytes are identical.
         evidence_read_scope(session, reuse_active=reuse),
-        # Inherit the workbench registration budget only for its frozen read.
-        artifact_read_scope(session, max_entries=512 if reuse else 256, reuse_active=reuse),
+        # SDK startup inherits registrations only, never a snapshot validator.
+        artifact_read_scope(
+            session, max_entries=512 if registrations else 256, reuse_active=registrations
+        ),
     ):
         return await _inputs(
             session,

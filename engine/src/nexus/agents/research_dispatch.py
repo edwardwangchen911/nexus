@@ -18,20 +18,38 @@ from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction
 from nexus.agents.codex_sdk import CodexInvocationError
 from nexus.agents.responses_budget import UsageSnapshot
 from nexus.jobs.repository import ClaimedJob
-from nexus.paper.manual_request import ManualMode, ResearchManifestView
+from nexus.paper.manual_request import ManualMode, ResearchManifestView, ResearchMemberView
 from nexus.persistence.models.manual_paper import ManualPaperRequest
+
+_LEGACY_LIMIT = 2
 
 
 def two_flight_policy() -> dict[str, object]:
     return {
         "version": "research_two_flight_v1",
-        "max_in_flight": 2,
+        "max_in_flight": _LEGACY_LIMIT,
         "dispatch_order": "manifest_order",
         "first_failure": "stop_at_stage_boundary",
     }
 
 
-def uses_two_flight(profile: dict[str, object] | None) -> bool:
+def manifest_policy() -> dict[str, object]:
+    return {
+        **two_flight_policy(),
+        "version": "research_manifest_v2",
+        "max_in_flight": "member_count",
+    }
+
+
+def formal_dispatch_by_count(facts: dict[str, object]) -> bool:
+    if "execution_policy" not in facts:
+        return False
+    if facts["execution_policy"] != manifest_policy():
+        raise ValueError("RESEARCH_DISPATCH_INVALID")
+    return True
+
+
+def uses_dispatch(profile: dict[str, object] | None) -> bool:
     from nexus.jobs.models import job_input_hash
 
     if profile is None:
@@ -41,8 +59,12 @@ def uses_two_flight(profile: dict[str, object] | None) -> bool:
     if "execution_policy" not in profile:
         return False
     policy = profile["execution_policy"]
-    if not isinstance(policy, dict) or job_input_hash(policy) != job_input_hash(
-        two_flight_policy()
+    if (
+        not isinstance(policy, dict)
+        or job_input_hash(policy)
+        not in {job_input_hash(two_flight_policy()), job_input_hash(manifest_policy())}
+        or policy == manifest_policy()
+        and profile.get("runtime_mode") != "responses"
     ):
         raise ValueError("MANUAL_CONFIGURATION_UNAVAILABLE")
     return True
@@ -52,6 +74,10 @@ def uses_two_flight(profile: dict[str, object] | None) -> bool:
 class ResearchDispatch:
     request_id: UUID
     manifest: ResearchManifestView
+    # The default preserves requests frozen under research_two_flight_v1.
+    by_manifest: bool = False
+    formal: bool = False
+    formal_by_count: bool = False
     stopped: bool = False
     active: dict[UUID, asyncio.Event] = field(default_factory=dict)
     claims: dict[UUID, ClaimedJob] = field(default_factory=dict)
@@ -96,8 +122,27 @@ class ResearchDispatch:
             )
             self.trace("first_failure_cause", run_id, code=code)
 
+    @property
+    def limit(self) -> int:
+        if self.by_manifest and (not self.formal or self.formal_by_count):
+            return len(self.manifest.members)
+        return _LEGACY_LIMIT
+
+    @property
+    def claim_members(self) -> list[ResearchMemberView]:
+        # Never reclaim a completed sibling or start after a failed member.
+        if not self.formal:
+            return self.manifest.members
+        if (
+            not self.by_manifest
+            or not 1 <= len(self.manifest.members) <= 5
+            or any(m.status not in {"queued", "succeeded"} for m in self.manifest.members)
+        ):
+            return []
+        return [m for m in self.manifest.members if m.status == "queued"][: self.limit]
+
     def start(self, run_id: UUID) -> None:
-        if self.stopped or len(self.active) >= 2 or run_id in self.active:
+        if self.stopped or len(self.active) >= self.limit or run_id in self.active:
             raise ValueError("RESEARCH_DISPATCH_INVALID")
         if run_id not in {m.run_id for m in self.manifest.members}:
             raise ValueError("RESEARCH_DISPATCH_INVALID")
@@ -220,24 +265,28 @@ def dispatch_member(state: ResearchDispatch, run_id: UUID) -> Iterator[None]:
 async def require_dispatch_pool(
     session: AsyncSession,
     request: ManualPaperRequest,
-    manifest: ResearchManifestView,
     selected_run_id: UUID,
-) -> None:
+) -> tuple[ResearchManifestView, set[UUID]]:
     """Read brothers without taking their handler locks; never grants a claim."""
-    from sqlalchemy import String, cast, select
-
     from nexus.paper.manual_request import manual_request_hash, read_manual_request
-    from nexus.paper.research_request import database_now
-    from nexus.persistence.models.agents import AgentResearchRunRecord
-    from nexus.persistence.models.runtime import Job, JobAttempt, JobLease
 
     invalid = "RESEARCH_ONLY_POOL_BINDING_INVALID"
     state = current_dispatch(selected_run_id)
     receipt = await read_manual_request(session, request)
+    manifest = receipt.research
     if (
-        state is None
+        manifest is None
+        or state is None
+        or state.formal
+        or state.manifest.manifest_id != manifest.manifest_id
+        or state.manifest.research_as_of != manifest.research_as_of
+        or [(m.instrument_id, m.run_id, m.job_id) for m in state.manifest.members]
+        != [(m.instrument_id, m.run_id, m.job_id) for m in manifest.members]
         or state.request_id != request.id
         or state.manifest.manifest_hash != manifest.manifest_hash
+        or request.research_profile is None
+        or state.by_manifest
+        != (request.research_profile.get("execution_policy") == manifest_policy())
         or receipt.status != "active"
         or request.mode not in {"research_only", "research_and_monitor"}
         or request.request_hash
@@ -250,6 +299,20 @@ async def require_dispatch_pool(
         )
     ):
         raise ValueError(invalid)
+    return manifest, await require_dispatch_members(session, state, selected_run_id)
+
+
+async def require_dispatch_members(
+    session: AsyncSession, state: ResearchDispatch, selected_run_id: UUID
+) -> set[UUID]:
+    from sqlalchemy import String, cast, select
+
+    from nexus.paper.research_request import database_now
+    from nexus.persistence.models.agents import AgentResearchRunRecord
+    from nexus.persistence.models.runtime import Job, JobAttempt, JobLease
+
+    invalid = "RESEARCH_DISPATCH_INVALID" if state.formal else "RESEARCH_ONLY_POOL_BINDING_INVALID"
+    manifest = state.manifest
     state.guard()
     now = await database_now(session)
     # One MVCC statement: a brother may commit between two separate table reads.
@@ -269,16 +332,30 @@ async def require_dispatch_pool(
     state.guard()
     if len(rows) != len(manifest.members):
         raise ValueError(invalid)
-    expected = {m.job_id: m.run_id for m in manifest.members}
+    expected = {m.job_id: m for m in manifest.members}
+    running = set()
     for job, run, lease, attempt in rows:
         if (
-            expected.get(job.id) != run.id
+            job.id not in expected
+            or expected[job.id].run_id != run.id
+            or (
+                state.formal
+                and (
+                    expected[job.id].instrument_id != run.instrument_id
+                    or (not state.claims and expected[job.id].status != job.status)
+                )
+            )
             or job.max_attempts != 1
             or job.manual_retry_count != 0
             or run.retry_count != 0
         ):
             raise ValueError(invalid)
-        if job.status == "queued" and job.attempt_count == 0:
+        if (
+            job.status == "queued"
+            and job.attempt_count == 0
+            and run.status == "prepared"
+            and run.settled_cost_usd is None
+        ):
             continue
         if (
             job.status == "succeeded"
@@ -292,6 +369,9 @@ async def require_dispatch_pool(
             or job.attempt_count != 1
             or job.finished_at is not None
             or claim is None
+            or claim.job_id != job.id
+            or claim.attempt_no != 1
+            or run.id not in state.active
             or run.status not in {"prepared", "running"}
             or run.settled_cost_usd is not None
         ):
@@ -310,6 +390,9 @@ async def require_dispatch_pool(
             or lease.expires_at <= now
         ):
             raise ValueError(invalid)
+        if run.id != selected_run_id:
+            running.add(run.id)
+    return running
 
 
 @contextmanager

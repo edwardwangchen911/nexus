@@ -1,5 +1,8 @@
 """Receipt-bound supplementary trends; never writes the market-price authority tables."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from decimal import InvalidOperation
 from hashlib import sha256
@@ -26,6 +29,29 @@ from nexus.research.current_price_trends import (
     build_current_price_trend,
     purpose_policy_input,
 )
+
+
+class _TrendBuilds:
+    def __init__(self) -> None:
+        self.results: dict[tuple[UUID, str, datetime, str, str, bool], bytes] = {}
+        self.size = 0
+        self.active = True
+
+
+_trend_builds: ContextVar[_TrendBuilds | None] = ContextVar("trend_builds", default=None)
+
+
+@contextmanager
+def trend_build_read_scope() -> Iterator[None]:
+    """Reuse pure document construction, never current identity or qualification."""
+    scope = _TrendBuilds()
+    token = _trend_builds.set(scope)
+    try:
+        yield
+    finally:
+        scope.active = False
+        scope.results.clear()
+        _trend_builds.reset(token)
 
 
 def _object_id(archive: ValidatedPriceArchive) -> str:
@@ -80,19 +106,40 @@ async def _build(
     archive: ValidatedPriceArchive,
     materialized_at: datetime,
     include_liquidity_observation: bool = False,
+    *,
+    readback: bool = False,
 ) -> CurrentPriceTrend:
     await _identity(session, archive)
     calendar = await load_xnys_calendar_adoption(session, materialized_at)
     purpose = purpose_policy_input(
         await session.get(DiagnosticPolicy, PURPOSE_POLICY_ID), materialized_at
     )
-    return await build_current_price_trend(
+    builds = _trend_builds.get() if readback else None
+    # The already validated manifest lists the exact SHA-256 of every original.
+    # Calendar and purpose hashes come from their freshly verified authority rows.
+    key = (
+        archive.request.instrument_id,
+        archive.manifest_content_hash,
+        materialized_at,
+        calendar.content_hash,
+        purpose.content_hash,
+        include_liquidity_observation,
+    )
+    if builds is not None and builds.active and key in builds.results:
+        return CurrentPriceTrend.model_validate_json(builds.results[key])
+    result = await build_current_price_trend(
         archive,
         calendar=calendar,
         purpose_policy=purpose,
         materialized_at=materialized_at,
         include_liquidity_observation=include_liquidity_observation,
     )
+    if builds is not None and builds.active and len(builds.results) < 64:
+        content = result.canonical_bytes()
+        if builds.size + len(content) <= 8 * 1024 * 1024:
+            builds.results[key] = content
+            builds.size += len(content)
+    return result
 
 
 async def _artifact(
@@ -202,7 +249,11 @@ async def _read_one(
         originals, instrument_id=instrument_id, now=document.materialized_at
     )
     rebuilt = await _build(
-        session, archive, document.materialized_at, document.liquidity_observation is not None
+        session,
+        archive,
+        document.materialized_at,
+        document.liquidity_observation is not None,
+        readback=True,
     )
     content = document.canonical_bytes()
     if (
@@ -260,8 +311,10 @@ async def read_current_price_trends(
     if evidence_ids is not None:
         query = query.where(ResearchEvidenceRef.id.in_(evidence_ids))
     result = {}
+    from nexus.paper.recovery_history_inputs import _read_bound_pair
+
     with session.no_autoflush:
-        for snapshot, evidence in await session.execute(query):
+        for snapshot, evidence in await _read_bound_pair(session, query, evidence_ids):
             try:
                 result[evidence.id] = await _read_one(
                     session, snapshot, evidence, instrument_id=instrument_id, as_of=cutoff

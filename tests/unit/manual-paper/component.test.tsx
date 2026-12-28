@@ -1,12 +1,13 @@
 import { act, fireEvent, render, screen, waitFor, cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ManualPaperStart } from "../../../app/components/workbench/manual-paper-start";
-import { independentUnknownReceipt, researchPreview, researchReceipt } from "./research-fixture";
+import { astraSdkPreview, independentUnknownReceipt, researchPreview, researchReceipt } from "./research-fixture";
 const id = "0198f7a0-1111-7777-8111-111111111111";
 const receipt = { request_id: id, mode: "research_only", requested_at: "2026-10-09T14:00:00Z", status: "queued", code: "MANUAL_REQUEST_QUEUED", cycle_id: null, execution_locked: true };
 const fetchMock = vi.fn();
 const asOf = "2026-09-01T15:30:00Z";
 const preview = researchPreview(asOf);
+const astra = astraSdkPreview(asOf);
 const ready = { preview, asOf };
 const storageKey = "nexus-manual-paper-attempt-v1";
 const queued = { ...receipt, mode: "research_and_monitor", research_contract: "independent_monitor_research_v1" };
@@ -47,6 +48,22 @@ it("mounts without writes, starts only the explicit mode, and prevents duplicate
   expect(fetchMock).toHaveBeenCalledTimes(1);
   expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: "POST", body: '{"mode":"research_and_monitor"}' });
   expect(screen.getByRole("button", { name: "研究并内部模拟" })).toBeDisabled();
+});
+it.each([6, 10])("confirms all %i API symbols in one independent request only", async count => {
+  const symbols = Array.from({ length: count }, (_, i) => `SYM${i}`);
+  fetchMock.mockResolvedValue(Response.json({ data: queued }));
+  render(<ManualPaperStart canStart preview={{ ...preview, symbols, billing_mode: "responses" }} asOf={asOf} />);
+  const monitor = screen.getByRole("button", { name: "研究并持续监控" });
+  await waitFor(() => expect(monitor).toBeEnabled());
+  expect(screen.getByRole("button", { name: "研究并内部模拟" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "仅研究" })).toBeDisabled();
+  fireEvent.click(monitor);
+  expect(screen.getByText(symbols.join(" · "))).toBeVisible();
+  expect(fetchMock).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "确认提交研究" }));
+  await screen.findByText("已登记，等待宿主处理");
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: "POST", body: '{"mode":"research_and_monitor"}' });
 });
 it("keeps an uncertain key across refresh and only queries it, without retrying POST", async () => {
   fetchMock.mockRejectedValueOnce(new Error("lost"));
@@ -298,7 +315,17 @@ it("reviews mode-specific ceilings and unknown balance without writing on cancel
 it.each([
   ["absent", undefined], ["null", null], ["empty symbol", { ...preview, symbols: ["  "] }],
   ["duplicate symbol", { ...preview, symbols: ["AAA", "AAA"] }], ["empty model", { ...preview, model: "  " }],
+  ["large SDK", { ...astra, symbols: ["A", "B", "C", "D", "E", "F"] }],
+  ["large without billing mode", { ...preview, symbols: ["A", "B", "C", "D", "E", "F"] }],
   ["invalid cap", { ...preview, daily_limit_usd: "-1" }], ["zero fee", { ...preview, research_max_usd: "0.00" }],
+  ["Astra without billing mode", { ...astra, billing_mode: undefined }],
+  ["Astra null billing mode", { ...astra, billing_mode: null }],
+  ["Astra API zeroes", { ...astra, billing_mode: "responses" as const }],
+  ["Astra wrong cap", { ...astra, daily_limit_usd: "43.00000000000000001" }],
+  ["Astra nonzero synthesis", { ...astra, with_synthesis_max_usd: "0.00001" }],
+  ["Astra positive SDK prices", { ...astra, research_max_usd: "15", with_synthesis_max_usd: "20" }],
+  ["unknown SDK", { ...astra, model: "test-model" }],
+  ["Terra API zeroes", { ...astra, model: "gpt-5.6-terra", billing_mode: "responses" as const }],
   ["native zeroes", { ...preview, research_max_usd: "0", with_synthesis_max_usd: "0" }],
   ["subscription with native fees", { ...preview, model: "gpt-5.6-terra" }],
   ["missing synthesis", { ...preview, with_synthesis_max_usd: "" }],
@@ -309,14 +336,16 @@ it.each([
 ])("blocks every mode for %s preview without writing or claiming unsupported capabilities", async (_, value) => {
   const view = render(<ManualPaperStart canStart {...ready} />);
   await waitFor(() => expect(screen.getByRole("button", { name: "研究并内部模拟" })).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "研究并内部模拟" }));
+  const confirm = screen.getByRole("button", { name: "确认提交研究" });
   view.rerender(<ManualPaperStart canStart preview={value} asOf={asOf} />);
-  expect(screen.getByText(/费用预览.*重新核验/)).toBeVisible();
-  expect(screen.queryByText(/当前模型不支持/)).toBeNull();
-  for (const button of screen.getAllByRole("button")) {
-    expect(button).toBeDisabled();
-    fireEvent.click(button);
-  }
+  const reason = value === null ? /当前没有可用的手动研究预算预览/
+    : value === undefined ? /手动研究预算预览字段缺失/ : /手动研究预算预览格式无效/;
+  expect(screen.getByText(reason)).toBeVisible();
+  expect(screen.queryByText(/当前模型不支持|选择模式后先查看标的/)).toBeNull();
+  expect(screen.queryByRole("button")).toBeNull();
   expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(confirm);
   expect(fetchMock).not.toHaveBeenCalled();
   expect(sessionStorage.getItem(storageKey)).toBeNull();
 });
@@ -356,7 +385,7 @@ it.each([
   expect(JSON.parse(sessionStorage.getItem(storageKey)!)).toEqual({ key, mode: "research_and_paper" });
 });
 
-it.each(["timeout", "replacement", "unmount"])("ignores a late refusal after %s", async cause => {
+it.each(["abort", "replacement", "unmount"])("ignores a late refusal after %s", async cause => {
   const pending = Promise.withResolvers<Response>();
   fetchMock.mockReturnValueOnce(pending.promise);
   const controller = new AbortController();
@@ -366,7 +395,7 @@ it.each(["timeout", "replacement", "unmount"])("ignores a late refusal after %s"
   await waitFor(() => expect(launch).toBeEnabled());
   fireEvent.click(launch);
   fireEvent.click(screen.getByRole("button", { name: "确认提交研究" }));
-  if (cause === "timeout") controller.abort();
+  if (cause === "abort") controller.abort();
   if (cause === "replacement") sessionStorage.setItem(storageKey, JSON.stringify({ key: "new-key", mode: "research_and_paper" }));
   if (cause === "unmount") view.unmount();
   const stored = sessionStorage.getItem(storageKey);
@@ -375,6 +404,201 @@ it.each(["timeout", "replacement", "unmount"])("ignores a late refusal after %s"
   expect(screen.queryByRole("button", { name: "开始新的请求" })).toBeNull();
   expect(sessionStorage.getItem(storageKey)).toBe(stored);
   expect(fetchMock).toHaveBeenCalledTimes(1);
+});
+
+async function submitAstra(onForbidden?: () => void) {
+  const view = render(<ManualPaperStart canStart asOf={asOf} preview={{ ...astra, daily_limit_usd: "43.00" }} onForbidden={onForbidden} />);
+  const launch = screen.getByRole("button", { name: "研究并持续监控" });
+  await waitFor(() => expect(launch).toBeEnabled());
+  fireEvent.click(launch);
+  fireEvent.click(screen.getByRole("button", { name: "确认提交研究" }));
+  expect(fetchMock).toHaveBeenCalledOnce();
+  return view;
+}
+
+async function startWithClock() {
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  vi.setSystemTime(new Date(asOf));
+  vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+    const deadline = new AbortController();
+    setTimeout(() => deadline.abort(new DOMException("Expired", "TimeoutError")), ms);
+    return deadline.signal;
+  });
+  const view = render(<ManualPaperStart canStart asOf={asOf} preview={astra} />);
+  await advance(0);
+  fireEvent.click(screen.getByRole("button", { name: "研究并持续监控" }));
+  fireEvent.click(screen.getByRole("button", { name: "确认提交研究" }));
+  expect(fetchMock).toHaveBeenCalledOnce();
+  return view;
+}
+
+async function advance(ms: number) {
+  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+}
+
+it("shows progress at 10s and accepts the original POST after 28.57s without a lookup", async () => {
+  const post = Promise.withResolvers<Response>();
+  fetchMock.mockReturnValueOnce(post.promise);
+  await startWithClock();
+  await advance(9_999);
+  expect(screen.queryByText(/仍在等待提交回执/)).toBeNull();
+  await advance(1);
+  expect(screen.getByText(/仍在等待提交回执.*30 秒/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "正在提交…" })).toBeDisabled();
+  await advance(18_570);
+  expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(false);
+  await act(async () => post.resolve(Response.json({ data: queued })));
+  await advance(12_000);
+  expect(screen.getByText("已登记，等待宿主处理")).toBeVisible();
+  expect(screen.queryByText(/仍在等待提交回执/)).toBeNull();
+  expect(fetchMock).toHaveBeenCalledOnce();
+});
+
+it("waits for the full write deadline and only checks the same key once for 10s", async () => {
+  fetchMock.mockImplementation(() => new Promise<Response>(() => {}));
+  await startWithClock();
+  const saved = sessionStorage.getItem(storageKey)!;
+  await advance(29_999);
+  expect(fetchMock).toHaveBeenCalledOnce();
+  await advance(1);
+  expect(screen.getByText(/提交超时，正在按原编号核对/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "正在核对…" })).toBeDisabled();
+  expect(screen.queryByText(/仍在等待提交回执/)).toBeNull();
+  const { key } = JSON.parse(saved);
+  expect(fetchMock.mock.calls.map(([, init]) => [init.method, init.headers["Idempotency-Key"]])).toEqual([["POST", key], ["GET", key]]);
+  await advance(9_999);
+  expect(fetchMock.mock.calls[1][1].signal.aborted).toBe(false);
+  await advance(1);
+  expect(fetchMock.mock.calls[1][1].signal.aborted).toBe(true);
+  expect(screen.getByText(/提交结果尚未确认/)).toBeVisible();
+  await advance(30_000);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(sessionStorage.getItem(storageKey)).toBe(saved);
+});
+
+it.each([1_000, 16_000])("does not start a lookup after leaving at %i ms", async ms => {
+  const post = Promise.withResolvers<Response>();
+  fetchMock.mockReturnValueOnce(post.promise);
+  const view = await startWithClock();
+  const saved = sessionStorage.getItem(storageKey)!;
+  await advance(ms);
+  view.unmount();
+  expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+  await advance(45_000);
+  await act(async () => post.resolve(refusal()));
+  expect(fetchMock).toHaveBeenCalledOnce();
+  expect(sessionStorage.getItem(storageKey)).toBe(saved);
+});
+
+it("does not look up an ordinary 500, overwrite its message or discard the key", async () => {
+  const json = vi.fn(() => new Promise<unknown>(() => {}));
+  fetchMock.mockResolvedValueOnce({ ok: false, status: 500, json });
+  await startWithClock();
+  await advance(45_000);
+  expect(json).not.toHaveBeenCalled();
+  expect(fetchMock).toHaveBeenCalledOnce();
+  expect(screen.getByText(/提交结果尚未确认/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "开始新的请求" })).toBeNull();
+  expect(sessionStorage.getItem(storageKey)).not.toBeNull();
+});
+
+it("queries the same key once at the POST deadline and ignores a late refusal", async () => {
+  const post = Promise.withResolvers<Response>();
+  const get = Promise.withResolvers<Response>();
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  fetchMock.mockReturnValueOnce(post.promise).mockReturnValueOnce(get.promise);
+  await submitAstra();
+  const saved = sessionStorage.getItem(storageKey)!;
+  const { key } = JSON.parse(saved);
+  await act(async () => deadline.abort(new DOMException("Expired", "TimeoutError")));
+  expect(screen.getByText(/提交超时，正在按原编号核对/)).toBeVisible();
+  expect(timeout.mock.calls).toEqual([[30_000], [10_000]]);
+  expect(fetchMock.mock.calls.map(([, init]) => [init.method, init.headers["Idempotency-Key"]])).toEqual([["POST", key], ["GET", key]]);
+  expect(fetchMock.mock.calls[1][1].body).toBeUndefined();
+  await act(async () => get.resolve(Response.json({ data: queued })));
+  await act(async () => post.resolve(refusal()));
+  expect(screen.getByText("已登记，等待宿主处理")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "开始新的请求" })).toBeNull();
+  expect(sessionStorage.getItem(storageKey)).toBe(saved);
+});
+
+it.each(["missing", "lookup timeout", "mismatched mode", "lookup refusal"])("retains the original key after a timed out POST and %s", async kind => {
+  fetchMock.mockResolvedValueOnce(new Response(null, { status: 504 }));
+  if (kind === "lookup timeout") fetchMock.mockRejectedValueOnce(new DOMException("Expired", "TimeoutError"));
+  else if (kind === "lookup refusal") fetchMock.mockResolvedValueOnce(refusal());
+  else fetchMock.mockResolvedValueOnce(Response.json({ data: kind === "missing" ? null : receipt }));
+  await submitAstra();
+  const saved = sessionStorage.getItem(storageKey);
+  const button = await screen.findByRole("button", { name: "核对原请求" });
+  expect(button).toBeEnabled();
+  expect(screen.getByText(kind === "missing" ? /未读取到持久化回执/ : /提交结果尚未确认/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "开始新的请求" })).toBeNull();
+  expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual(["POST", "GET"]);
+  fetchMock.mockResolvedValueOnce(Response.json({ data: queued }));
+  fireEvent.click(button);
+  await screen.findByText("已登记，等待宿主处理");
+  expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual(["POST", "GET", "GET"]);
+  expect(sessionStorage.getItem(storageKey)).toBe(saved);
+});
+
+it("revokes access on a forbidden timeout lookup and ignores the original slow body", async () => {
+  const body = Promise.withResolvers<unknown>();
+  const deadline = new AbortController();
+  vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  const json = vi.fn(() => body.promise);
+  fetchMock.mockResolvedValueOnce({ status: 200, ok: true, json }).mockResolvedValueOnce(new Response(null, { status: 403 }));
+  const onForbidden = vi.fn();
+  await submitAstra(onForbidden);
+  await waitFor(() => expect(json).toHaveBeenCalledOnce());
+  const saved = sessionStorage.getItem(storageKey);
+  await act(async () => deadline.abort(new DOMException("Expired", "TimeoutError")));
+  expect(onForbidden).toHaveBeenCalledOnce();
+  await act(async () => body.resolve({ data: queued }));
+  expect(fetchMock.mock.calls.map(([, init]) => init.method)).toEqual(["POST", "GET"]);
+  expect(screen.queryByText("已登记，等待宿主处理")).toBeNull();
+  expect(sessionStorage.getItem(storageKey)).toBe(saved);
+});
+
+it.each(["unmount before", "replace before", "unmount during", "replace during"])("guards timeout readback on %s lookup", async kind => {
+  const post = Promise.withResolvers<Response>();
+  const get = Promise.withResolvers<Response>();
+  const deadline = new AbortController();
+  vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  fetchMock.mockReturnValueOnce(post.promise).mockReturnValueOnce(get.promise);
+  const view = await submitAstra();
+  const saved = sessionStorage.getItem(storageKey)!;
+  const replacement = JSON.stringify({ key: "changed", mode: "research_only" });
+  const unmount = kind.startsWith("unmount");
+  function cancel() {
+    if (unmount) view.unmount();
+    else sessionStorage.setItem(storageKey, replacement);
+  }
+  if (kind.endsWith("before")) cancel();
+  await act(async () => deadline.abort(new DOMException("Expired", "TimeoutError")));
+  if (kind.endsWith("during")) cancel();
+  expect(fetchMock).toHaveBeenCalledTimes(kind.endsWith("before") ? 1 : 2);
+  if (unmount) expect(fetchMock.mock.calls.at(-1)![1].signal.aborted).toBe(true);
+  await act(async () => get.resolve(Response.json({ data: queued })));
+  await act(async () => post.resolve(refusal()));
+  expect(screen.queryByText("已登记，等待宿主处理")).toBeNull();
+  expect(sessionStorage.getItem(storageKey)).toBe(unmount ? saved : replacement);
+});
+
+it.each([
+  ["研究并内部模拟", true],
+  ["仅研究", false],
+  ["研究并持续监控", false],
+] as const)("explains the session requirement before confirming %s", async (mode, paper) => {
+  render(<ManualPaperStart canStart asOf={asOf} preview={astra} />);
+  const button = screen.getByRole("button", { name: mode });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog.textContent?.includes("仅在美股常规交易时段受理")).toBe(paper);
+  expect(dialog.textContent?.includes("休市时不会排队到下次开盘")).toBe(paper);
+  expect(fetchMock).not.toHaveBeenCalled();
 });
 
 it("shows the SDK quota separately from a proven zero dollar reservation", async () => {
@@ -386,5 +610,45 @@ it("shows the SDK quota separately from a proven zero dollar reservation", async
   fireEvent.click(button);
   expect(await screen.findByRole("dialog")).toHaveTextContent("使用 Codex SDK 套餐额度");
   expect(screen.getByRole("dialog")).toHaveTextContent("未核对套餐剩余额度");
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it("keeps Astra SDK credits separate from the USD ledger and submits only after confirmation", async () => {
+  fetchMock.mockResolvedValue(Response.json({ data: { ...receipt, research_contract: "research_only_v2" } }));
+  render(<ManualPaperStart canStart asOf={asOf} preview={{ ...astra, ledger_remaining_usd: "34.51232" }} />);
+  const launch = screen.getByRole("button", { name: "仅研究" });
+  await waitFor(() => expect(launch).toBeEnabled());
+  fireEvent.click(launch);
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog).toHaveTextContent("使用 Codex SDK 套餐额度");
+  expect(dialog).toHaveTextContent("已有积分");
+  expect(dialog).toHaveTextContent("未核对套餐剩余额度");
+  expect(dialog).toHaveTextContent("USD 34.51232");
+  expect(dialog).toHaveTextContent("USD 0");
+  expect(dialog).not.toHaveTextContent("可能产生模型费用");
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(sessionStorage.getItem(storageKey)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "确认提交研究" }));
+  await screen.findByText("已登记，等待宿主处理");
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: "POST", body: '{"mode":"research_only"}' });
+});
+
+it("revokes an Astra SDK confirmation when the same model changes to Responses API", async () => {
+  const view = render(<ManualPaperStart canStart asOf={asOf} preview={astra} />);
+  const launch = screen.getByRole("button", { name: "研究并持续监控" });
+  await waitFor(() => expect(launch).toBeEnabled());
+  fireEvent.click(launch);
+  const confirm = screen.getByRole("button", { name: "确认提交研究" });
+  const api = { ...astra, billing_mode: "responses" as const, research_max_usd: "25.46304", with_synthesis_max_usd: "33.95072" };
+  view.rerender(<ManualPaperStart canStart asOf={asOf} preview={api} />);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(confirm);
+  expect(screen.getByRole("button", { name: "仅研究" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "研究并内部模拟" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog).toHaveTextContent("USD 33.95072");
+  expect(dialog).toHaveTextContent("可能产生模型费用");
+  expect(dialog).not.toHaveTextContent("套餐额度");
   expect(fetchMock).not.toHaveBeenCalled();
 });

@@ -21,7 +21,7 @@ from nexus.research.news_evidence import read_news_evidence
 MAX_FROZEN_EVIDENCE = 100
 
 
-async def load_frozen_evidence(
+async def _load_frozen_evidence_identity(
     session: AsyncSession,
     run: AgentResearchRunRecord,
     *,
@@ -60,6 +60,20 @@ async def load_frozen_evidence(
         or not _evidence_matches_manifest(record, manifest[index])
         for index, record in enumerate(ordered)
     ):
+        return ()
+    return ordered
+
+
+async def load_frozen_evidence(
+    session: AsyncSession,
+    run: AgentResearchRunRecord,
+    *,
+    allow_fixture_evidence: bool,
+) -> tuple[ResearchEvidenceRef, ...]:
+    ordered = await _load_frozen_evidence_identity(
+        session, run, allow_fixture_evidence=allow_fixture_evidence
+    )
+    if not ordered:
         return ()
     review_ids = tuple(ref.id for ref in ordered if ref.source == "nexus_accounting_adoption")
     if review_ids:

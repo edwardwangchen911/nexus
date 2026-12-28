@@ -49,18 +49,19 @@ async def prepare_research_only_capacity_pool(
     )
     if request is None:
         raise ValueError(invalid)
-    manifest = await read_research_manifest(session, request)
+    from nexus.agents.research_dispatch import require_dispatch_pool, uses_dispatch
+
+    parallel = uses_dispatch(request.research_profile)
+    if not parallel:
+        manifest = await read_research_manifest(session, request)
+    else:
+        manifest, _ = await require_dispatch_pool(session, request, run.id)
     if (
         manifest is None
         or not 1 <= len(manifest.members) <= 5
         or run.id not in {item.run_id for item in manifest.members}
     ):
         raise ValueError(invalid)
-    from nexus.agents.research_dispatch import require_dispatch_pool, uses_two_flight
-
-    parallel = uses_two_flight(request.research_profile)
-    if parallel:
-        await require_dispatch_pool(session, request, manifest, run.id)
     members = []
     selected = None
     for item in manifest.members:

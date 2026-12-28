@@ -153,7 +153,11 @@ async def _preflight(
     ):
         raise ValueError("MONITOR_PREPARED_INPUTS_CHANGED")
     candidate, identities = await validate_agent_paper_candidate_batch(
-        session, batch_id=settings.agent_paper_candidate_batch_id, account_id=account_id, as_of=now
+        session,
+        batch_id=settings.agent_paper_candidate_batch_id,
+        account_id=account_id,
+        as_of=now,
+        independent_research=True,
     )
     identity = next((row for row in identities if row.instrument_id == batch.instrument_id), None)
     if identity is None:

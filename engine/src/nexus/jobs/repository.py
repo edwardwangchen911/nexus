@@ -607,6 +607,7 @@ async def _lock_active_claim(
             .join(JobLease, JobLease.job_id == Job.id)
             .where(Job.id == claim.job_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).one_or_none()
     if row is None:
@@ -619,6 +620,7 @@ async def _lock_active_claim(
             JobAttempt.attempt_no == claim.attempt_no,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if (
         job.status != JobStatus.RUNNING.value
@@ -948,7 +950,7 @@ async def upsert_worker_heartbeat(
     if not 1 <= len(process_version) <= 64 or not 1 <= len(migration_head) <= 64:
         raise ValueError("worker version authority is invalid")
     candidate_id = new_uuid7()
-    heartbeat_id = await session.scalar(
+    heartbeat = await session.scalar(
         insert(WorkerHeartbeat)
         .values(
             id=candidate_id,
@@ -971,12 +973,12 @@ async def upsert_worker_heartbeat(
                 WorkerHeartbeat.seen_at <= seen_at,
             ),
         )
-        .returning(WorkerHeartbeat.id)
+        .returning(WorkerHeartbeat)
+        .execution_options(populate_existing=True)
     )
-    if heartbeat_id is None:
+    if heartbeat is None:
         raise ValueError("worker heartbeat cannot move backwards")
-    heartbeat = await session.get(WorkerHeartbeat, heartbeat_id)
-    if heartbeat is None or heartbeat.started_at != started_at:
+    if heartbeat.started_at != started_at:
         raise JobConflictError("worker identity was reused with another start time")
     await session.flush()
     return heartbeat

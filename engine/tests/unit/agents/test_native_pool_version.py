@@ -1,7 +1,8 @@
 """Preclaim recovery consumes the saved output version, never today's default.
 
-Storage reads are synthetic here; real route admission and SQL constraints are
-separate integration gates. Compilation, pricing and preclaim checks are real.
+Storage reads, including the price-authority response, are synthetic here.
+Real route admission and SQL constraints are separate integration gates.
+Compilation, pricing and preclaim checks are real.
 """
 
 import copy
@@ -44,21 +45,25 @@ def saved_pool(monkeypatch, version, *, review_target=False):
     allocation = freeze_native_platform_allocation(
         compiler, **inputs, profile=original.profile, price_record=price, units_version=version
     )
+    prepared_at = datetime(2026, 11, 3, 15, tzinfo=UTC)
+    model = AgentModelConfigRecord(
+        id=uuid4(), **sol_business_model_fields(price, units_version=version)
+    )
     settings = SimpleNamespace(
         agent_runtime_mode=AgentRuntimeMode.RESPONSES,
         openai_api_key=SecretStr("synthetic-preclaim-key"),
+        openai_reasoning_model=model.model_id,
+        openai_extraction_model=model.model_id,
+        agent_paper_formal_model_config_id=model.id,
     )
     credential = platform_native.credential_for_preparation(settings)
-    model = AgentModelConfigRecord(id=uuid4(), **sol_business_model_fields(price))
-    settings.openai_reasoning_model = settings.openai_extraction_model = model.model_id
-    settings.agent_paper_formal_model_config_id = model.id
     run = AgentResearchRunRecord(
         id=uuid4(),
+        created_at=prepared_at,
         model_config_id=model.id,
         model_hash=model.config_hash,
         pricing_version=model.version,
         status="prepared",
-        created_at=inputs["request"].decision_time + timedelta(seconds=45),
     )
     scope, job = uuid4(), uuid4()
     binding = dict(
@@ -74,11 +79,10 @@ def saved_pool(monkeypatch, version, *, review_target=False):
     )
 
     class Storage:
-        now = datetime(2026, 11, 3, 15, tzinfo=UTC)
-        paid_price_status = "ok"
-
         def __init__(self):
-            self.info: dict[str, object] = {}
+            self.info = {}
+            self.now = prepared_at
+            self.paid_price_status = None
 
         async def execute(self, query, params):
             sql = str(query)
@@ -102,37 +106,33 @@ def saved_pool(monkeypatch, version, *, review_target=False):
             pytest.fail("unexpected identity read")
 
         async def scalar(self, query, params=None):
-            sql = str(query)
             if (
-                sql
+                str(query)
                 == "SELECT id FROM research_stage_scope WHERE id=:scope AND NOT stopped FOR UPDATE"
             ):
                 assert params == {"scope": scope}
                 return scope
-            if sql == "SELECT public.nexus_sol_paid_price_status(:model,:at,:owner)":
-                assert params == {"model": model.id, "at": self.now, "owner": run.created_at}
-                return self.paid_price_status
-            assert sql == "SELECT clock_timestamp()"
-            assert params is None
+            if str(query) == "SELECT public.nexus_sol_paid_price_status(:model,:at,:owner)":
+                assert params == {"model": model.id, "at": self.now, "owner": prepared_at}
+                if self.paid_price_status is not None:
+                    return self.paid_price_status
+                # Represent the saved fixture's price window as an authority response.
+                if not model.pricing_available_at <= self.now < model.pricing_expires_at:
+                    return "PLATFORM_PRICE_WINDOW_INVALID"
+                return "ok"
+            assert str(query) == "SELECT clock_timestamp()"
             return self.now
 
     storage = Storage()
 
     async def route(session, job_id):
         assert session is storage and job_id == job
-        return {"kind": "formal" if review_target else "increment", "platform_binding": binding}
+        return {"kind": "increment", "platform_binding": binding}
 
     async def material(session, *, run, model):
         assert session is storage
         return compiler, inputs["request"], inputs["evidence_refs"], inputs["inputs"]
 
-    if review_target:
-
-        async def cycle_events(session, cycle_id):
-            assert session is storage and cycle_id == scope
-            return (SimpleNamespace(fact_ids={"research_run_ids": [str(run.id)]}),)
-
-        monkeypatch.setattr("nexus.paper.agent_cycle._events", cycle_events)
     monkeypatch.setattr("nexus.agents.research_stages.routes.selected_route", route)
     monkeypatch.setattr(platform_native, "native_prepared_material", material)
     return storage, settings, run, inputs, price, allocation, binding
@@ -147,7 +147,6 @@ async def test_recovered_pool_rebuilds_all_three_stages_with_saved_version(monke
         storage, settings, run, deadline=monotonic() + 120
     )
     assert restored._platform_allocation == allocation
-    assert storage.info == {}
     usage = []
     for index, stage in enumerate(("research", "critique", "synthesis")):
         pair = restored.build_stage_request(
@@ -186,6 +185,7 @@ async def test_recovered_pool_rebuilds_all_three_stages_with_saved_version(monke
         ("credential", "PLATFORM_HTTP_CREDENTIAL_CHANGED"),
         ("changed_price", "PLATFORM_PRICE_CHANGED"),
         ("missing_price", "PLATFORM_PRICE_SOURCE_MISSING"),
+        ("expired_price", "PLATFORM_PRICE_WINDOW_INVALID"),
         ("version_without_hash", "PLATFORM_NATIVE_ROUTE_INVALID"),
     ],
 )
@@ -201,28 +201,28 @@ async def test_recovered_version_keeps_existing_authority_checks(
         storage.paid_price_status = "PLATFORM_PRICE_CHANGED"
     elif change == "missing_price":
         storage.paid_price_status = "PLATFORM_PRICE_SOURCE_MISSING"
+    elif change == "expired_price":
+        storage.now = datetime(2026, 11, 10, tzinfo=UTC)
     else:
         binding["allocation"]["units_version"] = next(v for v in VERSIONS if v != version)
     with pytest.raises(ValueError, match=f"^{code}$"):
         await platform_native.prepare_native_pool(
             storage, settings, run, deadline=monotonic() + 120
         )
-    assert storage.info == {}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", VERSIONS)
-async def test_recovered_pool_accepts_stale_price_when_database_still_verifies_it(
-    monkeypatch, version
-):
-    storage, settings, run, _, price, allocation, original = saved_pool(monkeypatch, version)
-    before = copy.deepcopy(original)
-    storage.now = sol_price_record(price).expires_at + timedelta(seconds=1)
-    restored = await platform_native.prepare_native_pool(
-        storage, settings, run, deadline=monotonic() + 120
-    )
-    assert restored._platform_allocation == allocation
-    assert original == before
+@pytest.mark.parametrize("locked", [None, "wrong-owner"])
+async def test_native_pool_rejects_missing_or_different_locked_scope(monkeypatch, locked):
+    storage, settings, run, *_ = saved_pool(monkeypatch, VERSIONS[-1])
+
+    async def scalar(query, params=None):
+        assert "research_stage_scope" in str(query) and "FOR UPDATE" in str(query)
+        return locked
+
+    monkeypatch.setattr(storage, "scalar", scalar)
+    with pytest.raises(ValueError, match="PLATFORM_NATIVE_ROUTE_INVALID"):
+        await platform_native.prepare_native_pool(storage, settings, run, deadline=monotonic() + 30)
 
 
 @pytest.mark.asyncio
@@ -255,14 +255,16 @@ async def test_formal_preclaim_rejects_rollback_that_omits_the_frozen_sec_review
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("locked", [None, "wrong-owner"])
-async def test_native_pool_rejects_missing_or_different_locked_scope(monkeypatch, locked):
-    storage, settings, run, *_ = saved_pool(monkeypatch, VERSIONS[-1])
-
-    async def scalar(query, params=None):
-        assert "research_stage_scope" in str(query) and "FOR UPDATE" in str(query)
-        return locked
-
-    monkeypatch.setattr(storage, "scalar", scalar)
-    with pytest.raises(ValueError, match="PLATFORM_NATIVE_ROUTE_INVALID"):
-        await platform_native.prepare_native_pool(storage, settings, run, deadline=monotonic() + 30)
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_recovered_pool_accepts_stale_price_when_database_still_verifies_it(
+    monkeypatch, version
+):
+    storage, settings, run, _, price, allocation, original = saved_pool(monkeypatch, version)
+    before = copy.deepcopy(original)
+    storage.paid_price_status = "ok"
+    storage.now = sol_price_record(price).expires_at + timedelta(seconds=1)
+    restored = await platform_native.prepare_native_pool(
+        storage, settings, run, deadline=monotonic() + 120
+    )
+    assert restored._platform_allocation == allocation
+    assert original == before

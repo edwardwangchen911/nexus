@@ -15,6 +15,7 @@ import httpx
 import pytest
 from helpers.portfolio_api import app, headers
 from helpers.research_snapshots import seed_filing
+from helpers.research_snapshots import synthetic_context_model as synthetic_context_model
 from nexus.agents.models import ResearchRequest
 from nexus.agents.persistence import admit_research_run, select_authoritative_snapshot
 from nexus.agents.snapshots import prepare_research_snapshot
@@ -258,21 +259,18 @@ async def test_agent_paper_preparation_binds_existing_trend_without_recollecting
                 )
             )
 
-    async def inspect_prior(
-        _settings, *, account_id, now, expected_calendar_authority_id, candidate
-    ):
-        assert expected_calendar_authority_id == calendar_id
+    async def check_candidate(session, *, account_id, calendar, candidate):
         assert candidate.instrument_id == INSTRUMENT
-        return agent_paper_loop.PriorDailyScope(
-            instrument_id=INSTRUMENT,
-            prior_session=prior_session,
-            authority_ready=True,
-        )
+        assert calendar.calendar_authority_id == calendar_id
+
+    async def prior_day(*_args, **_kwargs):
+        return prior_session
 
     async def forbidden(*_args, **_kwargs):
         pytest.fail("existing trend evidence must not call Alpaca or import again")
 
-    monkeypatch.setattr(agent_paper_loop, "_inspect_prior_daily_scope", inspect_prior)
+    monkeypatch.setattr(agent_paper_loop, "_check_preparation_candidate", check_candidate)
+    monkeypatch.setattr(agent_paper_loop, "last_completed_session", prior_day)
     monkeypatch.setattr(agent_paper_loop, "collect_prices", forbidden)
     monkeypatch.setattr(agent_paper_loop, "import_trends", forbidden)
 

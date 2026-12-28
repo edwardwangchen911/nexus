@@ -703,7 +703,7 @@ async def test_product_dispatch_executes_synthesis_and_recovers_committed_output
             )
         calls = []
 
-        class Transport:
+        class Transport(synth.CodexSynthesisTransport):
             def supports(self, model):
                 return model.model_id == "fixture-agent-paper"
 
@@ -913,7 +913,7 @@ async def test_host_from_security_jobs_through_synthesis_handoff(
                 },
             )
 
-        class Transport:
+        class Transport(synth.CodexSynthesisTransport):
             def supports(self, model):
                 return True
 

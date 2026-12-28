@@ -204,6 +204,7 @@ async def test_cancelled_close_collects_owned_task_without_orphans():
         await closer
     assert collected.is_set() and not monitor.busy
     assert monitor.last_diagnostic == "MONITOR_SCAN_CANCELLED"
+    assert monitor.scan_bucket is None
     await monitor.close()
 
 
@@ -637,33 +638,33 @@ async def test_exhausted_bucket_never_enters_scan_or_replays(monkeypatch, clock,
 
 
 @pytest.mark.asyncio
-async def test_queue_can_exhaust_preparation_without_extending_scan(monkeypatch, clock):
-    deadlines, calls = [], []
-
-    def controlled_timeout(when):
-        deadlines.append(when)
-        return asyncio.timeout(None)
-
-    monkeypatch.setattr(host, "timeout_at", controlled_timeout)
+async def test_queue_cannot_scan_with_previous_bucket_when_preparation_never_started(
+    monkeypatch, clock
+):
+    calls = []
+    monkeypatch.setattr(host, "timeout_at", lambda when: asyncio.timeout(None))
 
     async def prepare(bucket):
-        calls.append("prepare")
+        calls.append(("activate", bucket))
 
     async def scan():
         calls.append(("scan", monitor.scan_bucket))
-        return {"status": "scanned"}
 
-    async def after(bucket, data):
-        calls.append("after")
-
-    monitor = host.PriceMonitorCoordinator(scan, prepare=prepare, after_scan=after)
+    monitor = host.PriceMonitorCoordinator(scan, prepare=prepare)
     assert monitor.kick(BUCKET)
+    await asyncio.sleep(0)
+    assert not monitor.busy
+    later = BUCKET + timedelta(minutes=5)
+    assert monitor.kick(later)
     clock[0] = 240
+    await asyncio.sleep(0)
+    assert not monitor.kick(later)
     await monitor.close()
-    assert deadlines == [285]
-    assert calls == [("scan", BUCKET)]
-    assert monitor.scan_bucket is None
+    assert calls == [("activate", BUCKET), ("scan", BUCKET)]
     assert monitor.last_diagnostic == "MONITOR_OBSERVATIONS_TIMEOUT"
+    assert monitor.diagnostic_bucket == later
+    assert monitor.scan_bucket is None
+    assert not monitor.pause_confirmed
 
 
 @pytest.mark.asyncio
@@ -683,6 +684,236 @@ async def test_slow_heartbeat_cannot_refresh_or_move_the_observed_bucket(clock):
     assert calls == []
     assert monitor.last_diagnostic == "MONITOR_SCAN_MISSED_BUCKET"
     assert monitor.diagnostic_bucket == monitor.last_bucket == BUCKET
+    assert not monitor.pause_confirmed
+
+
+@pytest.mark.asyncio
+async def test_skipped_busy_bucket_does_not_replace_active_scan_or_replay():
+    entered, release = asyncio.Event(), asyncio.Event()
+    scans = []
+
+    async def prepare(bucket):
+        entered.set()
+        await release.wait()
+
+    async def scan():
+        scans.append(monitor.scan_bucket)
+
+    monitor = host.PriceMonitorCoordinator(scan, prepare=prepare)
+    assert monitor.scan_bucket is None
+    assert monitor.kick(BUCKET)
+    await entered.wait()
+    later = BUCKET + timedelta(minutes=5)
+    assert not monitor.kick(later)
+    assert monitor.last_bucket == later and monitor.scan_bucket == BUCKET
+    release.set()
+    await monitor.close()
+    assert scans == [BUCKET]
+    assert monitor.scan_bucket is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["ok", "cancel", "expired", "timeout", "unclaimed"])
+async def test_first_granted_disclosure_keeps_root_behind_scan_but_not_optional_work(outcome):
+    from uuid import UUID
+
+    from nexus.paper import account_transaction_turn as turns
+    from nexus.settings import EngineSettings
+
+    settings = EngineSettings.for_test().model_copy(
+        update={
+            "database_url": "postgresql+asyncpg://localhost/fixture",
+            "agent_paper_account_id": UUID(int=17),
+        }
+    )
+    root_entered = asyncio.Event()
+    ready = asyncio.Event()
+    unblock = asyncio.Event()
+    order = []
+
+    def turn():
+        return turns.account_transaction_turn(settings)
+
+    async def prepare(_bucket):
+        if outcome != "unclaimed":
+            for _ in range(3):
+                async with turn():
+                    done = turns.begin_disclosure_receipt(settings)
+                try:
+                    await asyncio.sleep(0)
+                finally:
+                    done()
+            order.append("committed")
+        ready.set()
+        await unblock.wait()
+        if outcome == "expired":
+            return {"status": "missed_bucket"}
+        if outcome == "timeout":
+            raise TimeoutError
+        async with turn():
+            order.append("bridge")
+        return {"status": "refreshed"}
+
+    async def scan():
+        order.append("scan")
+        await asyncio.sleep(0)
+        return {"status": "scanned"}
+
+    async def optional(bucket, observations):
+        await root_entered.wait()
+        order.append("optional")
+
+    async def trigger():
+        async with turns.account_transaction_turn(settings, after_disclosure=True):
+            order.append("trigger")
+            root_entered.set()
+
+    monitor = host.PriceMonitorCoordinator(
+        scan,
+        prepare=prepare,
+        scan_turn=turn,
+        after_scan=optional,
+        begin_scan_priority=lambda: turns.begin_disclosure_scan(settings),
+    )
+    async with asyncio.timeout(3):
+        assert monitor.kick(BUCKET)
+        await ready.wait()
+        task = asyncio.create_task(trigger())
+        try:
+            await asyncio.sleep(0)
+            assert root_entered.is_set() == (outcome == "unclaimed")
+            async with turn():
+                order.append("heartbeat")
+            if outcome == "cancel":
+                monitor._task.cancel()
+            unblock.set()
+            await monitor.close()
+            await task
+        finally:
+            unblock.set()
+            await asyncio.gather(monitor._task, task, return_exceptions=True)
+    assert order.count("trigger") == 1
+    if outcome in ("expired", "cancel"):
+        assert "scan" not in order
+    elif outcome == "unclaimed":
+        assert order[0] == "trigger"
+    elif outcome == "timeout":
+        assert order[-2:] == ["scan", "trigger"]
+    else:
+        assert order == ["committed", "heartbeat", "bridge", "scan", "trigger", "optional"]
+
+
+_CLOSED = {
+    "status": "market_closed",
+    "model_requests": 0,
+    "provider_requests": 0,
+    "execution_locked": True,
+    "job_created": False,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late,preparing,waiting", [(295, 0, 0), (209, 2, 0), (209, 0, 2)])
+async def test_short_closed_bucket_defers_only_reconciliation_and_never_replays(
+    monkeypatch, clock, late, preparing, waiting
+):
+    monkeypatch.setattr(host, "timeout_at", lambda when: asyncio.timeout(None))
+    calls, reports = [], []
+    first = datetime(2026, 12, 19, 14, 30, tzinfo=UTC)
+    following = first + timedelta(minutes=5)
+
+    def priority():
+        calls.append("priority")
+        return lambda: calls.append("release")
+
+    async def prepare(bucket):
+        calls.append(("prepare", bucket))
+        clock[0] += preparing
+        return dict(_CLOSED)
+
+    @asynccontextmanager
+    async def turn():
+        calls.append("enter")
+        clock[0] += waiting
+        try:
+            yield
+        finally:
+            calls.append("leave")
+
+    async def scan():
+        calls.append(("scan", monitor.scan_bucket))
+
+    monitor = host.PriceMonitorCoordinator(
+        scan,
+        prepare=prepare,
+        begin_scan_priority=priority,
+        scan_turn=turn,
+        on_diagnostic=lambda *args: reports.append(args),
+    )
+    assert monitor.kick(first, dispatched_at=first + timedelta(seconds=late))
+    await asyncio.sleep(0)
+    assert calls == ["priority", ("prepare", first)] + (
+        ["enter", "release", "leave"] if waiting else ["release"]
+    )
+    assert reports == [(first, "MONITOR_CLOSED_RECONCILIATION_DEFERRED", ())]
+    assert monitor.pause_confirmed and not monitor._scan_rollback_confirmed
+    assert not monitor.kick(first + timedelta(seconds=299))
+    assert monitor.kick(following)
+    await monitor.close()
+    assert len(reports) == 1 and monitor.last_diagnostic is None
+    assert calls[-6:] == [
+        "priority",
+        ("prepare", following),
+        "enter",
+        "release",
+        ("scan", following),
+        "leave",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prepared,late,elapsed,limit,ordinary",
+    [
+        (_CLOSED, 210, 0, 90, True),
+        (_CLOSED, 295, 0, 5, True),
+        (_CLOSED, 0, 209, 90, True),
+        (_CLOSED, 295, 0, 90, False),
+        ({"status": "market_closed"}, 295, 0, 90, True),
+        (dict(_CLOSED, status="refreshed"), 295, 0, 90, True),
+        (dict(_CLOSED, status="unknown"), 295, 0, 90, True),
+        (dict(_CLOSED, incomplete_sources=("disclosure",)), 295, 0, 90, True),
+        (dict(_CLOSED, model_requests=1), 295, 0, 90, True),
+        (dict(_CLOSED, provider_requests=False), 295, 0, 90, True),
+        (dict(_CLOSED, job_created=0), 295, 0, 90, True),
+        (dict(_CLOSED, execution_locked=1), 295, 0, 90, True),
+    ],
+)
+async def test_closed_deferral_requires_complete_ordinary_result_and_short_bucket(
+    monkeypatch, clock, prepared, late, elapsed, limit, ordinary
+):
+    monkeypatch.setattr(host, "timeout_at", lambda when: asyncio.timeout(None))
+    scans = []
+
+    async def prepare(bucket):
+        clock[0] += elapsed
+        return prepared
+
+    @asynccontextmanager
+    async def turn():
+        yield
+
+    async def scan():
+        scans.append(monitor.scan_bucket)
+
+    monitor = host.PriceMonitorCoordinator(
+        scan, prepare=prepare, scan_turn=turn if ordinary else None, timeout_seconds=limit
+    )
+    assert monitor.kick(BUCKET + timedelta(seconds=late))
+    await monitor.close()
+    assert scans == [BUCKET]
+    expected = "MONITOR_OBSERVATIONS_INCOMPLETE" if prepared["status"] == "unknown" else None
+    assert monitor.last_diagnostic == expected
 
 
 @pytest.mark.asyncio
@@ -709,3 +940,37 @@ async def test_busy_kick_cannot_retarget_the_running_scan():
     assert seen == [BUCKET]
     assert monitor.scan_bucket is None
     assert monitor.last_diagnostic is None
+
+
+@pytest.mark.asyncio
+async def test_queue_can_exhaust_preparation_without_extending_scan(monkeypatch, clock):
+    deadlines, calls = [], []
+
+    def controlled_timeout(when):
+        deadlines.append(when)
+        return asyncio.timeout(None)
+
+    monkeypatch.setattr(host, "timeout_at", controlled_timeout)
+
+    async def prepare(bucket):
+        calls.append("prepare")
+
+    async def scan():
+        calls.append(("scan", monitor.scan_bucket))
+        return {"status": "scanned"}
+
+    async def after(bucket, data):
+        calls.append("after")
+
+    monitor = host.PriceMonitorCoordinator(scan, prepare=prepare, after_scan=after)
+    assert monitor.kick(BUCKET)
+    clock[0] = 240
+    await monitor.close()
+    # No activation was checked before the preparation deadline. Even with
+    # scan time left, neither a scan nor its follow-up is authorized.
+    assert deadlines == []
+    assert calls == []
+    assert not monitor.pause_confirmed
+    assert monitor.diagnostic_bucket == BUCKET
+    assert monitor.scan_bucket is None
+    assert monitor.last_diagnostic == "MONITOR_OBSERVATIONS_TIMEOUT"

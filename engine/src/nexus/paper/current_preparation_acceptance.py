@@ -201,7 +201,12 @@ async def accepted_claim_ids(session: AsyncSession, account_id: UUID) -> set[UUI
 
 async def current_unknown_accepted(session: AsyncSession, row: ManualPaperRequest) -> bool:
     """Validate only this request's proof; later legitimate work is not invalidation."""
-    audits = await _acceptances(session, row.id)
+    return await _validate_acceptances(session, row, await _acceptances(session, row.id))
+
+
+async def _validate_acceptances(
+    session: AsyncSession, row: ManualPaperRequest, audits: list[AuditEvent]
+) -> bool:
     if not audits:
         return False
     try:

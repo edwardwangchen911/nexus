@@ -37,6 +37,10 @@ def _idle_rejection(check: PauseCheck) -> ValueError:
     return error
 
 
+def _valid_request_count(count: object) -> bool:
+    return type(count) is int and count >= 0
+
+
 # NEXUS-SEC-PROBE-LEGACY-TWO-20261119-R1: pinned original claim/result/receipt
 # bindings from the b10c441a deployment. Its directory failure terminated the
 # local operation before the listed-history collector could run.
@@ -240,6 +244,7 @@ async def require_monitor_probe_idle(
     *,
     continuation_repo_root: Path | None = None,
     accept_historical_capture_close: bool = False,
+    accept_quiesced_captures: bool = False,
 ) -> dict[str, object] | None:
     acknowledged = None
     if accept_historical_capture_close:
@@ -251,7 +256,11 @@ async def require_monitor_probe_idle(
         session, account_id=account, now=now
     ):
         raise _idle_rejection(PauseCheck.MONITOR_ACTIVITY)
-    if continuation_repo_root is None and not accept_historical_capture_close:
+    if (
+        continuation_repo_root is None
+        and not accept_historical_capture_close
+        and not accept_quiesced_captures
+    ):
         # An explicit JSON null can never pass ordinary disclosure validation.
         # Report it before other history errors if several defects coexist.
         # Only a hit rejects. A miss proves nothing at READ COMMITTED, so the
@@ -304,7 +313,7 @@ async def require_monitor_probe_idle(
         if (
             result is None
             or result.get("status") not in {"prepared", "blocked"}
-            or not isinstance(result.get("provider_requests"), int)
+            or not _valid_request_count(result.get("provider_requests"))
         ):
             raise _idle_rejection(PauseCheck.PRICE_HISTORY)
     for events in by_market.values():
@@ -319,7 +328,21 @@ async def require_monitor_probe_idle(
         ):
             raise _idle_rejection(PauseCheck.MATERIAL_HISTORY)
     reviewed: dict[str, str] = {}
-    for events in by_disclosure.values():
+    from nexus.paper.sec_capture_quiescence import quiesced_operations, read_quiescence
+
+    quiesced = await quiesced_operations(session)
+    for operation, events in by_disclosure.items():
+        if operation in quiesced:
+            if (
+                not accept_quiesced_captures
+                or len(events) != 1
+                or events[0].action != disclosure.CLAIM
+            ):
+                raise _idle_rejection(PauseCheck.DISCLOSURE_QUIESCENCE)
+            closure = await read_quiescence(session, events[0])
+            if closure is None or closure.occurred_at > now:
+                raise _idle_rejection(PauseCheck.DISCLOSURE_QUIESCENCE)
+            continue
         if len(events) == 1 and acknowledged is not None and events[0].id == acknowledged.id:
             continue
         if len(events) != 2:
@@ -351,8 +374,13 @@ async def require_monitor_probe_idle(
                 or event.event_hash != audit_event_hash(event.previous_hash, canonical)
             ):
                 raise _idle_rejection(PauseCheck.DISCLOSURE_AUDIT)
-        if not isinstance(terminal.payload.get("provider_requests"), int):
-            if continuation_repo_root is None:
+        count = terminal.payload.get("provider_requests")
+        if not _valid_request_count(count):
+            if (
+                continuation_repo_root is None
+                or count is not None
+                or "provider_requests" not in terminal.payload
+            ):
                 raise _idle_rejection(PauseCheck.DISCLOSURE_PROVIDER_REQUESTS)
             binding = _original_directory_failure_binding(continuation_repo_root, claim, terminal)
             if binding is None:

@@ -246,6 +246,24 @@ async def record_discovery(
     capture_id: UUID | None,
     scheduled_at: datetime,
 ) -> SecDiscoveryCheck:
+    check, _, _ = await record_discovery_with_counts(
+        session,
+        account_id=account_id,
+        rule_id=rule_id,
+        capture_id=capture_id,
+        scheduled_at=scheduled_at,
+    )
+    return check
+
+
+async def record_discovery_with_counts(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    rule_id: UUID,
+    capture_id: UUID | None,
+    scheduled_at: datetime,
+) -> tuple[SecDiscoveryCheck, int, int]:
     # Only a permit visible before the original discovery can qualify its notice.
     permit = await read_active_permit(session, rule_id=rule_id)
     check, discovered = await _record_discovery_facts(
@@ -256,9 +274,11 @@ async def record_discovery(
         scheduled_at=scheduled_at,
         receipt=None,
     )
+    queued = 0
     for event in discovered:
-        await _publish_discovery_notice(session, event, permit=permit)
-    return check
+        if await _publish_discovery_notice(session, event, permit=permit):
+            queued += 1
+    return check, len(discovered), queued
 
 
 async def _record_discovery_facts(
@@ -274,6 +294,9 @@ async def _record_discovery_facts(
     if rule is None or rule.account_id != account_id:
         raise ValueError("SEC_DURABLE_SCOPE_INVALID")
     await _lock(session, rule)
+    from nexus.paper.sec_capture_quiescence import require_discovery_can_finish
+
+    await require_discovery_can_finish(session, rule_id=rule.id, scheduled_at=scheduled_at)
     if await rule_state(session, rule) != "active":
         raise ValueError("SEC_DURABLE_RULE_INACTIVE")
     old = await session.scalar(
@@ -493,7 +516,7 @@ async def _publish_discovery_notice(
     *,
     permit: BarkSecNoticePermit | None = None,
     observation: tuple[SecDiscoveryCheck, BarkSecObservationEnable] | None = None,
-) -> None:
+) -> bool:
     entry = SecIndexEntry.model_validate(event.entry)
     now = event.first_seen_at
     outbox_id = new_uuid7()
@@ -501,10 +524,10 @@ async def _publish_discovery_notice(
     if observation is not None:
         candidate = await session.get(BarkSecNoticePermit, observation[1].permit_id)
         if candidate is None:
-            return
+            return False
         delivery_deadline = await notice_deadline(session, event.first_seen_at, candidate)
         if delivery_deadline is None:
-            return  # The original discovery/check already exists; only notice creation stops.
+            return False
     if not await claim_notice(
         session,
         account_id=event.account_id,
@@ -516,7 +539,7 @@ async def _publish_discovery_notice(
         observation=observation,
         delivery_deadline=delivery_deadline,
     ):
-        return
+        return False
     symbols = tuple(
         await session.scalars(
             select(InstrumentAlias.symbol)
@@ -565,3 +588,4 @@ async def _publish_discovery_notice(
             outbox_id=outbox_id,
             accepted_at=entry.accepted_at,
         )
+    return True

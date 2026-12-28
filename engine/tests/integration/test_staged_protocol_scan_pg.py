@@ -54,7 +54,11 @@ async def test_normal_scan_commits_while_isolated_model_and_cleanup_wait_without
     monkeypatch.setattr("nexus.worker.run_agent_worker_once", stop_native_after_claim)
     with pytest.raises(NativeClaimCaptured):
         await mixed.test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three_calls(
-            migrated_database_url, monkeypatch, tmp_path, unknown="unresolved"
+            migrated_database_url,
+            monkeypatch,
+            tmp_path,
+            unknown="unresolved",
+            formal_responses=False,
         )
     factory, _, _, captured, _, _, _ = observed["fixture"]
     claim = observed["claim"]
