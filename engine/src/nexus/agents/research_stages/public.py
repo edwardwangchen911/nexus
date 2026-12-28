@@ -461,7 +461,16 @@ async def _require_stopped_terminal(
 
 async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
     execution_account = kwargs.pop("_closed_execution_account", None)
+    holds = kwargs.get("terminal_holds")
+    start = len(holds) if holds is not None else 0
     run_ids = await manual_request._legacy_require_cycle_jobs_settled(session, **kwargs)
+    monitor_holds = (
+        holds[start:]
+        if execution_account is not None
+        and holds is not None
+        and kwargs.get("_sdk_monitor_account") == execution_account
+        else ()
+    )
     if not run_ids:
         return
     current = await uses_current_stage_schema(session)
@@ -488,6 +497,25 @@ async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
         if len(matched) != 1:
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
         job, closed_without_route = matched[0]
+        if run_id in monitor_holds and await history_seal._empty_stopped_terminal(
+            session, cycle_id=kwargs["cycle_id"], run_id=run_id
+        ):
+            from nexus.agents.research_stages.proof import _read_empty_formal_hold
+
+            if closed_without_route:
+                raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+            try:
+                await _read_empty_formal_hold(
+                    session,
+                    account_id=execution_account,
+                    cycle_id=kwargs["cycle_id"],
+                    run_id=run_id,
+                    job_id=job.id,
+                    now=kwargs["now"],
+                )
+            except ProtocolRejected:
+                raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN") from None
+            continue
         if closed_without_route:
             continue
         if execution_account is not None:
