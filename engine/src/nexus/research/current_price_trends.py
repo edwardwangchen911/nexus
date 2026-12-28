@@ -268,6 +268,16 @@ async def build_current_price_trend(
     return document
 
 
+def trends_ready(documents: dict[UUID, CurrentPriceTrend], day: date | None) -> bool:
+    if day is None or len(documents) != 1:
+        return False
+    trend = next(iter(documents.values()))
+    return trend.last_observed_on == day and all(
+        trend.features[name] is not None
+        for name in ("sma_20", "sma_200", "rsi_14", "volatility_20")
+    )
+
+
 def trend_metrics(bars: Sequence[PriceBar], sessions: Sequence[date]) -> dict[str, Any]:
     """Compute on the last contiguous covered segment, never across missing sessions."""
     expected = tuple(sessions)

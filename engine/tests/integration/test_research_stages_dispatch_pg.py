@@ -29,7 +29,7 @@ class Observed(BaseException):
 async def test_selected_two_flight_stops_before_rollback_return(
     migrated_database_url, monkeypatch, tmp_path, fail_final
 ):
-    from nexus.ops.manual_paper_host import _dispatch_two_flight_members
+    from nexus.ops.manual_paper_host import _dispatch_research_members
 
     calls = controlled_sdk(monkeypatch)
 
@@ -153,8 +153,8 @@ async def test_selected_two_flight_stops_before_rollback_return(
                 if rid == ids[1]:
                     peer_finished.set()
 
-        monkeypatch.setattr("nexus.ops.agent_paper_once.run_agent_worker_once", run)
-        task = asyncio.create_task(_dispatch_two_flight_members(settings, view=view))
+        monkeypatch.setattr("nexus.worker.run_agent_worker_once", run)
+        task = asyncio.create_task(_dispatch_research_members(settings, view=view))
         try:
             async with asyncio.timeout(90):
                 if fail_final:
@@ -263,7 +263,7 @@ async def test_selected_two_flight_stops_before_rollback_return(
 async def test_verified_overrun_stops_authorized_peer_before_scope_write(
     migrated_database_url, monkeypatch, tmp_path
 ):
-    from nexus.ops.manual_paper_host import _dispatch_two_flight_members
+    from nexus.ops.manual_paper_host import _dispatch_research_members
 
     calls = controlled_sdk(monkeypatch)
 
@@ -335,7 +335,7 @@ async def test_verified_overrun_stops_authorized_peer_before_scope_write(
 
         monkeypatch.setattr(codex_sdk, "AsyncCodex", sdk)
         monkeypatch.setattr(AsyncSession, "execute", pause)
-        task = asyncio.create_task(_dispatch_two_flight_members(settings, view=view))
+        task = asyncio.create_task(_dispatch_research_members(settings, view=view))
         try:
             async with asyncio.timeout(90):
                 await write_entered.wait()
@@ -411,7 +411,7 @@ async def test_authorization_busy_stops_authorized_peer_before_rollback_returns(
     from nexus.agents import persistence
     from nexus.agents.budget import ResearchAccountingBusy
     from nexus.agents.research_stages.protocol import StagedProtocol
-    from nexus.ops.manual_paper_host import _dispatch_two_flight_members
+    from nexus.ops.manual_paper_host import _dispatch_research_members
 
     calls = controlled_sdk(monkeypatch)
 
@@ -519,7 +519,7 @@ async def test_authorization_busy_stops_authorized_peer_before_rollback_returns(
         monkeypatch.setattr(codex_sdk, "AsyncCodex", sdk)
         monkeypatch.setattr(StagedProtocol, "authorize", authorized)
         monkeypatch.setattr(persistence, "_lock_budget_day", lock_day)
-        task = asyncio.create_task(_dispatch_two_flight_members(settings, view=view))
+        task = asyncio.create_task(_dispatch_research_members(settings, view=view))
         try:
             async with asyncio.timeout(90):
                 await write_entered.wait()

@@ -184,7 +184,7 @@ async def test_two_flight_unknowns_close_before_lease_expiry_without_third_call(
         test_normal_three_stock_roots_use_one_staged_protocol as roots,
     )
     from nexus.agents.research_stages.proof import read_terminal_proof
-    from nexus.ops.manual_paper_host import _dispatch_two_flight_members
+    from nexus.ops.manual_paper_host import _dispatch_research_members
     from nexus.paper import manual_request
 
     controlled_sdk(monkeypatch)
@@ -230,7 +230,7 @@ async def test_two_flight_unknowns_close_before_lease_expiry_without_third_call(
 
         monkeypatch.setattr(codex_sdk, "AsyncCodex", sdk)
         async with asyncio.timeout(90):
-            await _dispatch_two_flight_members(settings, view=view)
+            await _dispatch_research_members(settings, view=view)
         async with factory.begin() as session:
             leases = tuple(await session.scalars(select(JobLease)))
             assert len(leases) == 2

@@ -807,6 +807,40 @@ async def test_explicit_unknown_batch_is_atomic_and_does_not_replay(
                         s, await s.get(ManualPaperRequest, old.request_id)
                     )
                 ).status == "unknown"
+            # Use the real completed trigger receipt in a fresh queue transaction.
+            from nexus.paper.research_request import pending_manifest_reads
+            from sqlalchemy import event, text
+
+            async with sessions.begin() as reader:
+                await reader.execute(text("SET TRANSACTION READ ONLY"))
+                receipt = (
+                    await reader.scalars(
+                        select(IdempotencyRecord).where(
+                            IdempotencyRecord.route == "agent-paper-explicit-manual-v1",
+                            IdempotencyRecord.idempotency_key == str(fresh.request_id),
+                        )
+                    )
+                ).one()
+                conn = (await reader.connection()).sync_connection
+                statements = []
+
+                def count_query(_conn, _cursor, sql, *_):
+                    statements.append(sql)
+
+                event.listen(conn, "before_cursor_execute", count_query)
+                try:
+                    with pending_manifest_reads(reader):
+                        for expected in (1, 2):
+                            assert await ack._terminal_claim(
+                                reader, receipt, account_id=authority.account_id
+                            )
+                            assert len(statements) == expected
+                        assert not await ack._terminal_claim(
+                            reader, receipt, account_id=UUID(int=0)
+                        )
+                        assert len(statements) == 3
+                finally:
+                    event.remove(conn, "before_cursor_execute", count_query)
         async with sessions() as s:
             after = [
                 (str(x.id), x.state, x.reserved_usd, x.settled_usd)

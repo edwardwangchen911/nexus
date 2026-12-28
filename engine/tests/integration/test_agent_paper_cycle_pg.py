@@ -4501,18 +4501,17 @@ async def test_current_trends_rejects_short_bound_calendar_before_provider_call(
                 for session_date in (short_start, local_date, local_date + timedelta(days=1))
             )
 
-        async def prior_scope(*_args: object, **_kwargs: object) -> object:
-            return agent_paper_loop.PriorDailyScope(
-                instrument_id=instrument_id,
-                prior_session=prior_session,
-                authority_ready=True,
-                decision_session=local_date,
-            )
+        async def check_candidate(*_args, **_kwargs):
+            return None
+
+        async def prior_scope(*_args, **_kwargs):
+            return prior_session
 
         async def unexpected_provider(*_args: object, **_kwargs: object) -> object:
             raise AssertionError("short bound calendar must stop before Provider")
 
-        monkeypatch.setattr(agent_paper_loop, "_inspect_prior_daily_scope", prior_scope)
+        monkeypatch.setattr(agent_paper_loop, "_check_preparation_candidate", check_candidate)
+        monkeypatch.setattr(agent_paper_loop, "last_completed_session", prior_scope)
         monkeypatch.setattr(agent_paper_loop, "collect_prices", unexpected_provider)
 
         with pytest.raises(ValueError, match="AGENT_PAPER_CALENDAR_UNAVAILABLE"):

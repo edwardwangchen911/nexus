@@ -30,7 +30,7 @@ LIMIT = Decimal("13")
 OTHER = Decimal("0.30")
 
 
-async def ledger_fixture(url, tmp_path, monkeypatch):
+async def ledger_fixture(url, tmp_path, monkeypatch, *, symbols=("AAPL", "NVDA", "AVGO")):
     original_price = native.current_record
 
     async def extended_price(factory):
@@ -41,7 +41,8 @@ async def ledger_fixture(url, tmp_path, monkeypatch):
         return result
 
     monkeypatch.setattr(native, "current_record", extended_price)
-    factory, settings, store, _ = await native.scope(url, tmp_path)
+    factory, settings, store, _ = await native.scope(url, tmp_path, symbols=symbols)
+    settings = settings.model_copy(update={"agent_daily_budget_usd": LIMIT})
     root = await native.admit(factory, settings, store)
     async with factory.begin() as db:
         db.info["sec_exhibit_store"] = store
@@ -738,18 +739,33 @@ async def test_a_credit_requires_its_native_owner_and_the_original_budget_day(
                         text("INSERT INTO single_sol_budget_credits VALUES (:d,:t,:r)"),
                         {"d": now.date(), "t": task, "r": ids[0]},
                     )
+        from importlib import import_module
         from pathlib import Path
 
         from alembic import command
         from alembic.config import Config
+        from alembic.migration import MigrationContext
+        from alembic.operations import Operations
 
         monkeypatch.setenv("DATABASE_URL", migrated_database_url)
-        with pytest.raises(DBAPIError, match="SINGLE_SOL_BUDGET_DOWNGRADE_FORBIDDEN"):
+        with pytest.raises(DBAPIError, match="manifest dispatch already used"):
             await asyncio.to_thread(
                 command.downgrade,
                 Config(str(Path(__file__).resolve().parents[2] / "alembic.ini")),
                 "0114_formal_intraday_intent",
             )
+
+        # 0164 blocks a full downgrade before it can reach 0115. Exercise
+        # the original single-owner guard separately against the same ledger.
+        def check_owner_guard(sync):
+            migration = import_module("engine.alembic.versions.0115_single_sol_budget")
+            with monkeypatch.context() as patch:
+                patch.setattr(migration, "op", Operations(MigrationContext.configure(sync)))
+                migration.downgrade()
+
+        with pytest.raises(DBAPIError, match="SINGLE_SOL_BUDGET_DOWNGRADE_FORBIDDEN"):
+            async with factory.begin() as db:
+                await (await db.connection()).run_sync(check_owner_guard)
         for requested, seen in ((now, now + timedelta(days=1)), (now - timedelta(days=1), now)):
             with pytest.raises(ValueError, match="SINGLE_SOL_BUDGET_WINDOW_CLOSED"):
                 async with factory.begin() as db:

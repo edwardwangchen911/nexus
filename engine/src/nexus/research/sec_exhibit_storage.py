@@ -61,7 +61,9 @@ def configured_exhibit_store(session: AsyncSession) -> ExhibitStore:
 async def _read_identity(
     session: AsyncSession, store: ExhibitStore, *, snapshot_id: UUID, as_of: datetime
 ) -> CurrentIdentityProof:
-    snapshot = await session.get(DataSnapshot, snapshot_id)
+    from nexus.paper.recovery_history_inputs import identity_snapshot
+
+    snapshot = await identity_snapshot(session, snapshot_id)
     if snapshot is not None and snapshot.source == LISTING_SOURCE:
         return await read_listing_revision(session, store, snapshot_id=snapshot_id, as_of=as_of)
     return await read_current_identity(session, store, snapshot_id=snapshot_id)

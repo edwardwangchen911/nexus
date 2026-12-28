@@ -30,6 +30,7 @@ from nexus.jobs.daily_payloads import (
     is_canonical_us_ticker_symbol,
     parse_utc,
 )
+from nexus.jobs.daily_profiles import PRIMARY_DAILY_PROFILE, RESEARCH_PRICES_PROFILE
 from nexus.jobs.daily_schedule import build_daily_session_schedule
 from nexus.jobs.market_authority import load_frozen_fosun_market_authority
 from nexus.jobs.models import (
@@ -110,11 +111,16 @@ async def schedule_due_daily_pipeline(
     now: datetime,
     profile_id: str,
     market_source: Literal["fosun", "alpaca"] = "fosun",
+    research_universe_id: UUID | None = None,
 ) -> Job | None:
     """Idempotently enqueue the latest due XNYS session from frozen authority."""
     now = parse_utc(format_utc(now))
     if PROFILE_PATTERN.fullmatch(profile_id) is None:
         raise ValueError("daily pipeline profile_id is invalid")
+    if (profile_id == RESEARCH_PRICES_PROFILE) != (research_universe_id is not None) or (
+        research_universe_id is not None and market_source != "fosun"
+    ):
+        raise ValueError("RESEARCH_PRICE_SCOPE_INVALID")
     await assert_daily_pipeline_schema_ready(session)
     calendar = await session.scalar(
         select(ExchangeCalendarSessionRecord)
@@ -197,12 +203,26 @@ async def schedule_due_daily_pipeline(
             or frozen_payload.session != schedule.session.isoformat()
             or frozen_payload.profile_id != profile_id
             or frozen_payload.market_source != market_source
+            or (
+                research_universe_id is not None
+                and frozen_payload.universe_snapshot_id != str(research_universe_id)
+            )
         ):
             raise RuntimeError("daily pipeline logical root is invalid")
         return existing
-    universe = await select_market_universe(
-        session, effective_session=schedule.session, published_by=schedule.planned_at
-    )
+    if research_universe_id is not None:
+        universe = await session.get(UniverseSnapshot, research_universe_id)
+        if (
+            universe is None
+            or universe.published_at is None
+            or universe.published_at > schedule.planned_at
+            or universe.effective_from > schedule.session
+        ):
+            raise ValueError("RESEARCH_PRICE_SCOPE_INVALID")
+    else:
+        universe = await select_market_universe(
+            session, effective_session=schedule.session, published_by=schedule.planned_at
+        )
     payload = DailyPipelinePayload(
         calendar_authority_id=str(calendar.calendar_authority_id),
         session=schedule.session.isoformat(),
@@ -230,6 +250,10 @@ async def schedule_due_daily_pipeline(
             else None
         ),
     )
+    if research_universe_id is not None and (
+        payload.market_authority is None or payload.market_authority.delivery_mode == "unknown"
+    ):
+        raise ValueError("RESEARCH_PRICE_AUTHORITY_UNAVAILABLE")
     document = payload.model_dump(mode="json")
     return await enqueue_job(
         session,
@@ -263,6 +287,18 @@ def build_daily_pipeline_registry(
 
     async def materialize(context: JobHandlerContext) -> JobHandlerResult:
         payload = cast(DailyPipelinePayload, context.payload)
+        if profile_id == PRIMARY_DAILY_PROFILE and payload.profile_id == RESEARCH_PRICES_PROFILE:
+            # Explicit market-only run. Do not expand the holdings DAG or
+            # activate unrelated providers, paper execution or notifications.
+            if payload.market_source != "fosun" or payload.market_authority is None:
+                raise ValueError("RESEARCH_PRICE_AUTHORITY_UNAVAILABLE")
+            await _enqueue_daily_market(
+                context,
+                root=payload,
+                dependencies=(JobDependencyInput(context.claim.job_id),),
+                enabled_stage_types=frozenset({JobType.COLLECT_MARKET}),
+            )
+            return JobHandlerResult(outcome="succeeded", result_code="PIPELINE_MATERIALIZED")
         if payload.profile_id != profile_id:
             raise ValueError("daily pipeline capability profile is inconsistent")
         await _materialize_daily_dag(

@@ -3,12 +3,10 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 from uuid import UUID
 
 import httpx
 import pytest
-from nexus.agents.research_stages import routes
 from nexus.monitoring import durable_sec_permission as permission
 from nexus.monitoring import durable_sec_send_inputs as inputs
 from nexus.persistence.models.data import DataSnapshot
@@ -46,16 +44,17 @@ async def test_final_source_read_wait_cannot_send_expired_headers(monkeypatch, e
     )
     scope = dict(
         account_id=UUID(int=6),
+        observation_only=False,
         instrument_id=instrument,
         plan_id=plan_id,
         event_key="sec:0000123456:0000123456-26-000001",
         entry=entry.model_dump(mode="json"),
-        observation_only=False,
     )
     sessions, source_reads, received, handlers = [], [], [], []
 
     class Session:
         closed = False
+        host_reads = 0
 
         async def begin(self):
             pass
@@ -69,11 +68,24 @@ async def test_final_source_read_wait_cannot_send_expired_headers(monkeypatch, e
         async def execute(self, statement, params=None):
             if statement is inputs._SCOPES:
                 return SimpleNamespace(mappings=lambda: (scope,))
+            if "FROM research_stage_route r" in str(statement):
+                assert params == {"run": run_id}
+                return SimpleNamespace(
+                    all=lambda: [("increment", scope["account_id"], UUID(int=7), UUID(int=8))]
+                )
             assert "sec_research_require_send_run" in str(statement)
             return None
 
         async def scalar(self, statement, params=None):
             sql = str(statement)
+            if sql == "SHOW transaction_isolation":
+                return "read committed"
+            if "pg_try_advisory_xact_lock_shared" in sql:
+                assert params == {"scope": f"agent-paper-host-send:{scope['account_id']}"}
+                return True
+            if "idempotency_records" in sql:
+                self.host_reads += 1
+                return None
             if "original.account_id" in sql:
                 return None
             if statement is inputs._LATEST:
@@ -118,7 +130,6 @@ async def test_final_source_read_wait_cannot_send_expired_headers(monkeypatch, e
                 clock[0] += timedelta(seconds=2)
         return True
 
-    monkeypatch.setattr(routes, "stage_send_account", AsyncMock(return_value=None))
     monkeypatch.setattr(inputs, "configured_exhibit_store", lambda session: object())
     monkeypatch.setattr(inputs, "read_durable_index_capture", strong_reader)
     monkeypatch.setattr(inputs, "disclosure_source_current", current_source)
@@ -154,6 +165,7 @@ async def test_final_source_read_wait_cannot_send_expired_headers(monkeypatch, e
             finally:
                 await fence.release()
             assert len(source_reads) == 2
+            assert sessions[0].host_reads == (2 if expires == "neither" else 1)
             if expires == "neither":
                 assert error is None and received == [b"POST"]
             else:

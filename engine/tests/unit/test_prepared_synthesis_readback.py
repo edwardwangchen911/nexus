@@ -38,7 +38,7 @@ def test_source_preserves_original_float_types_without_relaxing_audit_json():
     from datetime import UTC, datetime
 
     from nexus.audit.canonical import canonical_json
-    from nexus.paper.prepared_synthesis_origin import MonitorSynthesisAncestry
+    from nexus.paper.host_probe_state import MonitorSynthesisAncestry
     from nexus.paper.synthesis_prepared_disposition import DispositionSource, _source_json
 
     now = datetime(2026, 12, 11, tzinfo=UTC)
@@ -94,6 +94,7 @@ def test_source_preserves_original_float_types_without_relaxing_audit_json():
     [
         "valid",
         "duplicate",
+        "wrong_action",
         "wrong_actor",
         "wrong_schema",
         "future",
@@ -107,7 +108,7 @@ async def test_conflicting_disposition_never_reaches_occupancy_proof(monkeypatch
     from unittest.mock import AsyncMock
 
     from nexus.paper import synthesis_prepared_disposition as disposition
-    from nexus.paper.prepared_synthesis_origin import MonitorSynthesisAncestry
+    from nexus.paper.host_probe_state import MonitorSynthesisAncestry
 
     account, cycle, run = uuid4(), uuid4(), uuid4()
     now = datetime(2026, 12, 11, tzinfo=UTC)
@@ -149,6 +150,8 @@ async def test_conflicting_disposition_never_reaches_occupancy_proof(monkeypatch
         occurred_at=now,
         payload=payload.copy(),
     )
+    if case == "wrong_action":
+        row.action = "other"
     if case == "wrong_actor":
         row.actor_id = "other"
     if case == "wrong_schema":

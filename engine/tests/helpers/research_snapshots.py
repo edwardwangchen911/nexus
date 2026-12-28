@@ -1,14 +1,31 @@
 """Synthetic filing authority shared by research snapshot path tests."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
+import pytest
 from nexus.persistence.models.market import Instrument, InstrumentAlias
 from nexus.persistence.models.research import Filing, ResearchEvidenceRef
 
 NOW = datetime(2026, 9, 2, 4, tzinfo=UTC)
 INSTRUMENT = UUID("0198d500-1000-7000-8000-000000002001")
+
+
+@pytest.fixture(autouse=True)
+def synthetic_context_model(monkeypatch: pytest.MonkeyPatch):
+    # These storage/admission tests never call a model. Keep their synthetic
+    # configuration independent of expiring official production price evidence.
+    from nexus.ops import openai_local
+
+    configured = dict(openai_local._CONFIG)
+    configured.update(
+        model_id="synthetic-research-context-model",
+        version="synthetic-research-context-v1",
+        pricing_available_at="2026-09-01T00:00:00+00:00",
+        pricing_expires_at=(datetime.now(UTC) + timedelta(days=365)).isoformat(),
+    )
+    monkeypatch.setattr(openai_local, "_CONFIG", configured)
 
 
 async def seed_filing(

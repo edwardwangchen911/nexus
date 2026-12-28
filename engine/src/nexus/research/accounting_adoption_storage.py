@@ -16,6 +16,7 @@ from nexus.research.accounting_adoption import (
     DESIGNATION_SOURCE,
     SCHEMA,
     SOURCE,
+    review_contract,
     validate_designation,
 )
 from nexus.research.accounting_review import (
@@ -91,7 +92,7 @@ async def register_designation(
 
 async def _designation(
     session: AsyncSession, designation_id: UUID, receipt: DataSnapshot, now: datetime
-) -> DataSnapshot:
+) -> tuple[DataSnapshot, str]:
     record = await session.scalar(
         select(DataSnapshot).where(
             DataSnapshot.source == DESIGNATION_SOURCE,
@@ -122,7 +123,7 @@ async def _designation(
         <= now
     ):
         raise ValueError("ACCOUNTING_DESIGNATION_INVALID")
-    return record
+    return record, review_contract(designation.purpose)
 
 
 async def adopt_review(
@@ -132,7 +133,7 @@ async def adopt_review(
     receipt = await read_receipt(session, submission_id)
     if receipt is None:
         raise ValueError("ACCOUNTING_DESIGNATION_RECEIPT_MISSING")
-    authorization = await _designation(session, designation_id, receipt, now)
+    authorization, contract = await _designation(session, designation_id, receipt, now)
     material = ReviewMaterial.model_validate(receipt.payload["material"])
     validate_submission(
         receipt.payload["submission"], package=material, source_root=source_root, now=now
@@ -153,7 +154,7 @@ async def adopt_review(
         "designation_sha256": authorization.revision,
         "material": receipt.payload["material"],
         "submission": receipt.payload["submission"],
-        "contract": "as_disclosed_eps_v1",
+        "contract": contract,
     }
     raw = payload_bytes(payload)
     digest = sha256(raw).hexdigest()
@@ -244,7 +245,7 @@ async def read_adoptions(
             receipt = await read_receipt(session, opinion.submission_id)
             if receipt is None:
                 raise ValueError("missing receipt")
-            authorization = await _designation(
+            authorization, contract = await _designation(
                 session, UUID(str(record.payload["designation_id"])), receipt, as_of
             )
             raw = payload_bytes(record.payload)
@@ -252,7 +253,7 @@ async def read_adoptions(
             if (
                 material.instrument_id != instrument_id
                 or record.payload.get("instrument_id") != str(instrument_id)
-                or record.payload.get("contract") != "as_disclosed_eps_v1"
+                or record.payload.get("contract") != contract
                 or record.payload.get("receipt_id") != str(receipt.id)
                 or record.payload.get("submission_id") != str(opinion.submission_id)
                 or record.payload.get("designation_sha256") != authorization.revision

@@ -45,7 +45,7 @@ async def main(root):
         offset = await db.scalar(text("SELECT pg_catalog.clock_timestamp()-clock_timestamp()"))
     delta = timedelta(seconds=round(offset.total_seconds()))
     import pytest
-    from integration.test_sol_native_stage_pg import install_sol_http
+    from integration.test_sol_native_stage_pg import install_sol_http, send_mock_headers
     from nexus import worker
     from nexus.agents import snapshots
     from nexus.paper import independent_history_scope, preparation_unknown_ack
@@ -165,6 +165,7 @@ async def main(root):
             client=client,
         ),
         on_request=on_request,
+        before_headers=send_mock_headers,
     )
     dispatched = False
     native_execute = loop.execute_agent_paper_loop_action

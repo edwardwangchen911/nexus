@@ -19,8 +19,13 @@ _FLAGSHIP_CONTEXTS = (
     "For [GPT‑6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra), "
     "Long rates apply to the entire request."
 )
+_CACHED_CONTEXTS = (
+    "For models and service tiers with **Long** rates, use **Short** for requests with up to "
+    "272,000 input tokens, including cached input. Above 272,000 input tokens, Long rates "
+    "apply to all input and output tokens in that request."
+)
 # Identify even conflicting declarations, then require one exact, complete line.
-# Keep in sync with the paid-price predicate in migration 0159.
+# Keep in sync with the paid-price predicate in migration 0160.
 _CONTEXT_HINT = re.compile(
     r"(short|long) context\s*:|use\s+[*]*(short|long)\b|long rates apply", re.I | re.ASCII
 )
@@ -70,7 +75,9 @@ def parse_standard_prices(document: str, *, model_id: str = SOL_MODEL) -> SolSta
     start = lines.index(_STANDARD)
     contexts = [line for line in lines if _CONTEXT_HINT.search(line)]
     if contexts != [_LEGACY_CONTEXTS] and not (
-        contexts == [_FLAGSHIP_CONTEXTS] and _FLAGSHIP_CONTEXTS in lines[:start]
+        len(contexts) == 1
+        and contexts[0] in (_FLAGSHIP_CONTEXTS, _CACHED_CONTEXTS)
+        and contexts[0] in lines[:start]
     ):
         raise ValueError(_INVALID)
     if "Prices per 1M tokens." not in lines[:start]:

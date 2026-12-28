@@ -21,6 +21,24 @@ from nexus.settings import EngineSettings
 from sqlalchemy import select
 
 
+async def seed_price_receipt(session, *, account_id, run, now):
+    """Seed the historical price-only state before normal two-kind reconciliation."""
+    from nexus.monitoring.reconciliation import _record_validated_kind, _scope_evidence
+    from nexus.monitoring.storage import lock_security
+
+    await lock_security(session, account_id=account_id, instrument_id=run.instrument_id)
+    scope = await _scope_evidence(session, run=run, account_id=account_id)
+    return await _record_validated_kind(
+        session,
+        account_id=account_id,
+        run=run,
+        now=now,
+        kind="price",
+        atomic_pair=False,
+        scope=scope,
+    )
+
+
 async def reader_source(
     database_url,
     monkeypatch,
@@ -70,6 +88,26 @@ async def reader_source(
             received=historical - timedelta(seconds=1),
         )
         if independent:
+            from zoneinfo import ZoneInfo
+
+            from helpers.paper_batch import CALENDAR_ID
+            from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord
+
+            # The independent parent needs today's and the following session
+            # before freezing its last completed close, not after installation.
+            following = AT + timedelta(days=3 if AT.weekday() == 4 else 1)
+            local = following.astimezone(ZoneInfo("America/New_York"))
+            async with sessions.begin() as session:
+                session.add(
+                    ExchangeCalendarSessionRecord(
+                        calendar_authority_id=CALENDAR_ID,
+                        session=local.date(),
+                        decision_at=following.replace(hour=21),
+                        market_open_at=local.replace(hour=9, minute=30).astimezone(AT.tzinfo),
+                        market_close_at=local.replace(hour=16).astimezone(AT.tzinfo),
+                        created_at=historical,
+                    )
+                )
             sessions.kw["info"] = {"sec_exhibit_store": store}
             import shutil
             from types import SimpleNamespace

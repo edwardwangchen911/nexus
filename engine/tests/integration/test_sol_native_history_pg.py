@@ -291,11 +291,12 @@ async def test_verified_terminal_seal_preserves_old_day_and_admits_new_single_so
             )
             process_checks = []
 
-            def isolated_process_check():
+            def isolated_process_check(runtime):
+                assert runtime is settings
                 process_checks.append(True)
 
             monkeypatch.setattr(
-                history_seal, "require_research_processes_quiescent", isolated_process_check
+                history_seal, "require_research_intake_processes_quiescent", isolated_process_check
             )
             seal = (
                 "seal-failed-research",
@@ -318,14 +319,14 @@ async def test_verified_terminal_seal_preserves_old_day_and_admits_new_single_so
                 await cli(*wrong_run)
             assert process_checks == []
 
-            def changed_after_proof():
-                isolated_process_check()
+            def changed_after_proof(runtime):
+                isolated_process_check(runtime)
                 if len(process_checks) == 2:
                     raise history_seal.ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
 
             with monkeypatch.context() as changed:
                 changed.setattr(
-                    history_seal, "require_research_processes_quiescent", changed_after_proof
+                    history_seal, "require_research_intake_processes_quiescent", changed_after_proof
                 )
                 with pytest.raises(history_seal.ResearchProcessDiagnosticError):
                     await cli(*seal)

@@ -260,6 +260,17 @@ def prepare_comparison_input(
         "content_hash": new_hash,
     }.items():
         replace(("inputs", "security_snapshot", "items", item_index, name), value)
+    price = source["inputs"].get("trailing_valuation", {}).get("price")
+    original = source["inputs"]["security_snapshot"]["items"][item_index]
+    if (
+        context.decision_quote is not None
+        and isinstance(price, dict)
+        and price.get("evidence_ref_id") == original["evidence_ref_id"]
+    ):
+        replace(
+            ("inputs", "trailing_valuation", "price", "evidence_ref_id"),
+            alias(f"context-ref:{context.instrument_id}"),
+        )
     snapshot_id = alias(f"research-snapshot:{context.instrument_id}")
     replace(("request", "data_snapshot_id"), snapshot_id)
     manifest_hash = _hash(_manifest(target))

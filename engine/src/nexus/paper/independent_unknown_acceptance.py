@@ -7,7 +7,7 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import String, cast, or_, select, text
+from sqlalchemy import String, case, cast, func, literal, literal_column, or_, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -58,20 +58,59 @@ class IndependentAcceptanceReceipt(BaseModel):
     replayed: bool
 
 
-async def _audits(session: AsyncSession, request_id: UUID) -> list[AuditEvent]:
-    rows = await session.scalars(
-        select(AuditEvent)
-        .where(
-            or_(
-                AuditEvent.action == ACTION,
-                AuditEvent.schema_version.in_(
-                    (SCHEMA, SINGLE_SOL_SCHEMA, SHARED_SINGLE_SOL_SCHEMA, ZERO_STAGE_SCHEMA)
-                ),
-                AuditEvent.actor_id == ACTOR,
-            )
+AUDIT_CANDIDATE = or_(
+    AuditEvent.action == literal(ACTION, literal_execute=True),
+    AuditEvent.schema_version.in_(
+        [
+            literal(s, literal_execute=True)
+            for s in (SCHEMA, SINGLE_SOL_SCHEMA, SHARED_SINGLE_SOL_SCHEMA, ZERO_STAGE_SCHEMA)
+        ]
+    ),
+    AuditEvent.actor_id == literal(ACTOR, literal_execute=True),
+)
+# Match the partial index even for generic prepared plans. A canonical-only
+# candidate (including escaped spellings) still needs the original JSON checks.
+_CANONICAL_CANDIDATE = or_(
+    func.strpos(AuditEvent.canonical_event, literal(SHARED_SINGLE_SOL_SCHEMA, literal_execute=True))
+    > literal_column("0"),
+    func.strpos(AuditEvent.canonical_event, literal_column("chr(92) || 'u'")) > literal_column("0"),
+)
+
+
+async def _candidates(session: AsyncSession, display: bool) -> tuple[AuditEvent, ...]:
+    # Only the workbench display reads the same complete candidate set once
+    # for multiple requests. Recheck every candidate and its canonical payload
+    # for each request. Preflight, locks and admission always reload explicitly.
+    from nexus.agents.paper_context import current_daily_sec_parses
+    from nexus.workbench.snapshot_mode import audit_columns, display_mode
+
+    mode = display_mode(session) if display else None
+    owner = current_daily_sec_parses(session) if mode is not None else None
+    if mode is not None and owner is not None and mode.independent is not None:
+        reader, prior, previous = mode.independent
+        if reader is owner and audit_columns(session, prior) == previous:
+            return prior
+        mode.independent = None
+    rows = tuple(
+        await session.scalars(
+            select(AuditEvent).where(AUDIT_CANDIDATE).execution_options(populate_existing=True)
         )
-        .execution_options(populate_existing=True)
     )
+    if (
+        mode is not None
+        and owner is not None
+        and display_mode(session) is mode
+        and current_daily_sec_parses(session) is owner
+        and (stamp := audit_columns(session, rows)) is not None
+    ):
+        mode.independent = owner, rows, stamp
+    return rows
+
+
+async def _audits(
+    session: AsyncSession, request_id: UUID, *, display: bool = False
+) -> list[AuditEvent]:
+    rows = await _candidates(session, display)
     result = []
     for audit in rows:
         try:
@@ -114,15 +153,14 @@ async def _validate(
             raise ValueError(BLOCKED) from None
         raise
     schema = audit.schema_version
-    shared = schema == SHARED_SINGLE_SOL_SCHEMA
     if (
         schema not in {SCHEMA, SINGLE_SOL_SCHEMA, SHARED_SINGLE_SOL_SCHEMA, ZERO_STAGE_SCHEMA}
         or ((schema == SINGLE_SOL_SCHEMA) != (row.contract_version == 4))
-        or shared != (row.contract_version == 5)
+        or ((schema == SHARED_SINGLE_SOL_SCHEMA) != (row.contract_version == 5))
     ):
         raise ValueError(BLOCKED)
     proof = await independent_unknown_proof(
-        session, row=row, now=now, zero_stage=schema == ZERO_STAGE_SCHEMA, shared_receipt=shared
+        session, row=row, now=now, zero_stage=schema == ZERO_STAGE_SCHEMA
     )
     probe_independent_proof_step("audit_chain")
     digest = job_input_hash(proof)
@@ -159,7 +197,7 @@ async def read_independent_disposition(
     session: AsyncSession, row: ManualPaperRequest, *, now: datetime
 ) -> Literal["unknown_acknowledged", "recheck_required"] | None:
     """Snapshot presentation only; never grants admission or acquires a writer lock."""
-    audits = await _audits(session, row.id)
+    audits = await _audits(session, row.id, display=True)
     if not audits:
         return None
     if len(audits) != 1:
@@ -169,6 +207,28 @@ async def read_independent_disposition(
     except ValueError:
         return "recheck_required"
     return "unknown_acknowledged"
+
+
+async def _require_snapshot_observation_transaction(session: AsyncSession) -> None:
+    if (
+        await session.scalar(text("SHOW transaction_isolation")) != "repeatable read"
+        or await session.scalar(text("SHOW transaction_read_only")) != "on"
+    ):
+        raise ValueError(BLOCKED)
+
+
+async def _independent_unknown_snapshot_accepted(
+    session: AsyncSession, row: ManualPaperRequest, *, now: datetime
+) -> bool:
+    """Complete original proof in a precheck snapshot; grants no execution permission."""
+    await _require_snapshot_observation_transaction(session)
+    audits = await _audits(session, row.id)
+    if not audits:
+        return False
+    if len(audits) != 1:
+        raise ValueError(BLOCKED)
+    await _validate(session, row=row, audit=audits[0], now=now, admission=False)
+    return True
 
 
 async def independent_unknown_accepted(
@@ -213,6 +273,15 @@ async def require_shared_single_sol_send_history(
 ) -> None:
     """Revalidate v5 dispositions at transport, retaining original scope locks."""
     canonical = cast(AuditEvent.canonical_event, JSONB)
+    # Reject unrelated events before parsing full JSON. Escaped spellings and
+    # canonical-only conflicts still go through the exact original comparison.
+    schema_match = case(
+        (
+            _CANONICAL_CANDIDATE,
+            canonical["schema_version"].astext == SHARED_SINGLE_SOL_SCHEMA,
+        ),
+        else_=False,
+    )
     rows = (
         await session.execute(
             select(AuditEvent, ManualPaperRequest)
@@ -224,16 +293,17 @@ async def require_shared_single_sol_send_history(
                 ),
             )
             .where(
+                AUDIT_CANDIDATE | _CANONICAL_CANDIDATE,
                 or_(
                     AuditEvent.schema_version == SHARED_SINGLE_SOL_SCHEMA,
-                    canonical["schema_version"].astext == SHARED_SINGLE_SOL_SCHEMA,
+                    schema_match,
                     ManualPaperRequest.contract_version == 5,
                 ),
                 or_(
                     AuditEvent.action == ACTION,
                     AuditEvent.actor_id == ACTOR,
                     AuditEvent.schema_version == SHARED_SINGLE_SOL_SCHEMA,
-                    canonical["schema_version"].astext == SHARED_SINGLE_SOL_SCHEMA,
+                    schema_match,
                 ),
                 or_(
                     AuditEvent.payload["account_id"].astext == str(account_id),
@@ -309,16 +379,18 @@ async def inspect_or_accept_independent_unknown(
         return IndependentAcceptanceCheck(
             request_id=request_id, checked_at=now, proof_hash=digest, status="already_acknowledged"
         )
-    if row.contract_version == 5:
-        # Only original approved receipts can be revalidated. Never mint a v5 exception.
-        raise ValueError(BLOCKED)
-    if row.contract_version == 4 and accept:
+    if row.contract_version in {4, 5} and accept:
         # The compatibility image may read an existing disposition but cannot
         # create a new one, even when the source proof and consent match.
         from nexus.agents.research_maintenance import require_research_open
 
         require_research_open()
-    require_preparation_producers_stopped(repo_root, env_file)
+    if row.contract_version == 5:
+        require_preparation_producers_stopped(
+            repo_root, env_file, native_synthesis_settings=settings
+        )
+    else:
+        require_preparation_producers_stopped(repo_root, env_file)
     try:
         await session.execute(
             text("SELECT id FROM research_stage_scope WHERE id=:id FOR UPDATE NOWAIT"),
@@ -348,6 +420,8 @@ async def inspect_or_accept_independent_unknown(
         scope_tables = (
             ("single_sol_budget_scopes", "single_sol_budget_credits")
             if row.contract_version == 4
+            else ("single_sol_budget_scopes", "routine_budget_scopes")
+            if row.contract_version == 5
             else ()
         )
         tables = ", ".join(
@@ -405,7 +479,12 @@ async def inspect_or_accept_independent_unknown(
             raise ValueError(BLOCKED)
         require_designated_proof(repo_root, digest)
         await require_current_capacity(session, row, now)
-    require_preparation_producers_stopped(repo_root, env_file)
+    if row.contract_version == 5:
+        require_preparation_producers_stopped(
+            repo_root, env_file, native_synthesis_settings=settings
+        )
+    else:
+        require_preparation_producers_stopped(repo_root, env_file)
     if not accept:
         return IndependentAcceptanceCheck(
             request_id=request_id, checked_at=now, proof_hash=digest, status="eligible_at_check"
@@ -418,6 +497,8 @@ async def inspect_or_accept_independent_unknown(
         action=ACTION,
         schema_version=ZERO_STAGE_SCHEMA
         if zero_stage
+        else SHARED_SINGLE_SOL_SCHEMA
+        if row.contract_version == 5
         else (SINGLE_SOL_SCHEMA if row.contract_version == 4 else SCHEMA),
         payload={**proof, "proof_hash": digest},
         occurred_at=now,

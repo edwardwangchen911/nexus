@@ -58,3 +58,14 @@ def test_audit_event_rejects_non_utc_time_and_noncanonical_previous_hash() -> No
         )
     with pytest.raises(ValueError, match="previous hash"):
         audit_event_hash("A" * 64, canonical_audit_event(_event()))
+
+
+def test_nested_payload_is_checked_on_construction_and_again_on_serialization():
+    event = _event()
+    event.payload["nested"] = {"z": (True, None), "a": [3]}
+    assert '"nested":{"a":[3],"z":[true,null]}' in canonical_audit_event(event)
+    event.payload["nested"] = {"bad": [0.5]}
+    with pytest.raises(TypeError, match="binary floats"):
+        AuditChainInput.model_validate(event.model_dump())
+    with pytest.raises(TypeError, match="binary floats"):
+        canonical_audit_event(event)

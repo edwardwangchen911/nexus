@@ -169,7 +169,7 @@ async def test_equal_priority_candidates_take_first_turn_over_consecutive_bucket
     async def scope(_session, _settings, _account_id, _calendar_id, scheduled):
         return scheduled, tuple(rule.instrument_id for rule in rules)
 
-    async def host_admitting(_session, _account_id):
+    async def observation_host(_session, _account_id):
         pass
 
     first_rules = []
@@ -181,7 +181,7 @@ async def test_equal_priority_candidates_take_first_turn_over_consecutive_bucket
     monkeypatch.setattr(atom, "session_factory", lambda _settings: Factory())
     monkeypatch.setattr(atom, "account_transaction_turn", clean_turn)
     monkeypatch.setattr(atom, "_scope", scope)
-    monkeypatch.setattr(atom, "require_host_admitting", host_admitting)
+    monkeypatch.setattr(atom, "require_observation_host", observation_host)
     monkeypatch.setattr(atom, "_lock", stop_before_claim)
     settings = EngineSettings(
         database_url="postgresql+asyncpg://localhost/nexus_test_atom_order",

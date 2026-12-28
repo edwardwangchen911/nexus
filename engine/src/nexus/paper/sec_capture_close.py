@@ -1,4 +1,4 @@
-"""Read the one reviewed historical capture closure without asserting a collection result."""
+"""Retire the one reviewed original capture, without asserting a collection result."""
 
 import re
 from datetime import UTC, datetime
@@ -8,6 +8,7 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.audit.canonical import AuditChainInput, audit_event_hash, canonical_audit_event
+from nexus.audit.service import append_audit_event
 from nexus.jobs.models import job_input_hash
 from nexus.persistence.models.runtime import AuditEvent, WorkerHeartbeat
 
@@ -254,6 +255,84 @@ async def read_capture_close(
 
 def maintenance_operation(claim: AuditEvent, stop_hash: str) -> str:
     return job_input_hash({"claim": claim.event_hash, "clean_stop": stop_hash, "action": ACTION})
+
+
+async def append_capture_close(
+    session: AsyncSession,
+    claim: AuditEvent,
+    heartbeat: WorkerHeartbeat,
+    attempt: UUID,
+    exited_at: datetime,
+    stop_hash: str,
+    activation_exit_hash: str,
+    *,
+    check_only: bool,
+) -> None:
+    """Caller owns both local lifecycle locks for the exact clean stop."""
+    locks = (
+        ("sec-index-current:" + str(claim.payload["instrument_id"]), 0),
+        ("sec-durable-index:" + capture_key(claim), 0),
+        ("nexus:audit-chain", 2020),
+    )
+    for key, namespace in locks:
+        if (
+            await session.scalar(
+                text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key,:namespace))"),
+                {"key": key, "namespace": namespace},
+            )
+            is not True
+        ):
+            raise ValueError(BLOCKED)
+
+    # Check after the source write fences and before touching the global audit.
+    # Client backends in transactions or prepared commits can outlive their caller.
+    await session.execute(text("SELECT pg_stat_clear_snapshot()"))
+    if (
+        await session.scalar(
+            text("""
+            SELECT EXISTS (SELECT FROM pg_stat_activity
+                    WHERE datname=current_database() AND pid<>pg_backend_pid()
+                      AND backend_type='client backend'
+                      AND (xact_start IS NOT NULL OR state IS DISTINCT FROM 'idle'))
+                OR EXISTS (SELECT FROM pg_prepared_xacts WHERE database=current_database())
+                OR EXISTS (SELECT FROM outbox_delivery_attempts WHERE outcome='delivering')
+        """)
+        )
+        is not False
+    ):
+        raise ValueError(BLOCKED)
+    now = await session.scalar(text("SELECT clock_timestamp()"))
+    if not isinstance(now, datetime) or not stop_is_ordered(
+        heartbeat.started_at, claim.occurred_at, heartbeat.seen_at, exited_at, now
+    ):
+        raise ValueError(BLOCKED)
+    prior = await read_capture_close(
+        session, claim, heartbeat, attempt, exited_at, stop_hash, now=now
+    )
+    if await has_pending_capture(
+        session,
+        UUID(str(claim.payload["account_id"])),
+        heartbeat.started_at,
+        excluding=claim.event_hash,
+    ):
+        raise ValueError(BLOCKED)
+    if prior is not None:
+        if prior.payload["activation_exit"] != activation_exit_hash:
+            raise ValueError(BLOCKED)
+        return
+    await _no_conflicting_result(session, claim)
+    if not check_only:
+        await append_audit_event(
+            session,
+            actor_id=ACTOR,
+            action=ACTION,
+            schema_version=SCHEMA,
+            payload={
+                **_payload(claim, heartbeat, attempt, exited_at, stop_hash, activation_exit_hash),
+                "maintenance_operation": maintenance_operation(claim, stop_hash),
+            },
+            occurred_at=now,
+        )
 
 
 async def read_approved_capture_close(

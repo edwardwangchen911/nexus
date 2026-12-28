@@ -12,6 +12,19 @@ function openEvents() { fireEvent.click(screen.getByText(/查看最近.*项披�
 
 describe("SEC saved monitoring readback", () => {
   it.each([
+    ["sec_not_proposed", "本轮研究没有提出"],
+    ["sec_review_rejected", "未通过专项审核"],
+    ["sec_audit_veto", "整体证据审核未支持"],
+    ["sec_missing_baseline_citation", "原提案缺少监控基线引用"],
+    ["sec_not_adopted", "综合研究未采纳"],
+    ["sec_not_installed", "未查到安装记录"],
+  ])("explains %s without changing standing discovery", (coverage_reason, label) => {
+    render(panel({ state: "not_installed", condition: null, coverage_reason }));
+    const pane = screen.getByRole("region", { name: "SEC 披露监控记录" });
+    expect(pane).toHaveTextContent(label);
+    expect(pane).toHaveTextContent("不改变长期 SEC 公告发现规则");
+  });
+  it.each([
     ["not_installed", "尚未安装监控计划"], ["valid", "计划有效期内"], ["expired", "计划已过期"],
     ["superseded", "已由新研究替代"], ["withdrawn", "计划已撤回"], ["unknown", "计划状态未知"],
   ])("mounts the separate SEC pane with %s", (state, label) => {

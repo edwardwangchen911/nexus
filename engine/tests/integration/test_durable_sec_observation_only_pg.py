@@ -61,6 +61,7 @@ async def test_observation_only_has_database_fences(migrated_database_url):
         ("new", "saturation-rollback"),
         ("new", "synthesis-timeout"),
         ("new", "denial"),
+        ("new", "commit_unknown"),
         ("new", "claim_slot_refused"),
         ("new", "claim_commit_ack_lost"),
         ("new", "claim_rollback"),
@@ -85,6 +86,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     from asyncio import create_task, sleep, timeout, to_thread
     from contextlib import asynccontextmanager
     from datetime import datetime, timedelta
+    from functools import partial
     from hashlib import sha256
     from pathlib import Path
     from threading import BoundedSemaphore
@@ -204,7 +206,11 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     }
     slot_refused = hold == "claim_slot_refused"
     manual_unknown = hold == "manual_unknown"
-    frozen = bool(notice_case or ack_lost or saturation or slot_refused or manual_unknown)
+    committed = hold in {"committed_pause", "committed_observation_ack_unknown"}
+    unconfirmed = hold == "commit_unknown" or notice_case == "notice_pause_unknown"
+    # Only a verified rejection can resume restricted capture in a later bucket.
+    denied = hold is not None and not (manual_unknown or saturation or committed or unconfirmed)
+    frozen = bool(notice_case or ack_lost or saturation or manual_unknown or denied or unconfirmed)
     migrated_database_url = clock.uncached_url(migrated_database_url)
     factory, store, captured, pointer, calls, client, invoke = await setup(
         migrated_database_url, monkeypatch, tmp_path
@@ -409,7 +415,6 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             )
             expected_probe = None
             if hold is not None:
-                committed = hold in {"committed_pause", "committed_observation_ack_unknown"}
                 proof = probe.ResearchOnlyState(
                     **state.model_dump(exclude={"admitting", "reason", "stage"}),
                     clean_stop="a" * 64,
@@ -420,9 +425,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     reason="READ_PROBE_DEADLINE" if committed else probe.DENY_REASON,
                     pause_outcome=None if committed else "commit_unknown",
                 )
-                if slot_refused:
-                    proof = proof.model_copy(update={"pause_outcome": "rejected"})
-                if saturation or manual_unknown:
+                if saturation or manual_unknown or denied:
                     proof = proof.model_copy(
                         update={
                             "reason": "RESEARCH_ONLY_ACTIVE",
@@ -432,7 +435,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                             "pause_outcome": None,
                         }
                     )
-                if manual_unknown:
+                if manual_unknown or denied:
                     probe._append_bark_hold(
                         session, pointer.account_id, operation, proof.sealed_history
                     )
@@ -450,8 +453,6 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     )
                 state = proof
                 expected_probe = proof
-                if hold == "stale_proof":
-                    expected_probe = proof.model_copy(update={"total": 2})
             await probe._store_state(
                 session,
                 pointer.account_id,
@@ -559,7 +560,43 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                         },
                     )
             job_count = await session.scalar(select(func.count()).select_from(Job))
-        if manual_unknown:
+        if denied:
+            from nexus.ops.pending_probe import ReadProbeDeadline
+
+            async with factory.begin() as session:
+                state = expected_probe = await probe.publish_probe_denial(
+                    session,
+                    account_id=pointer.account_id,
+                    worker=worker,
+                    started=now,
+                    version=state.version,
+                    previous=state,
+                    deadline=ReadProbeDeadline("manual_requests", 10, 10),
+                    operation_id=uuid4(),
+                    pause_outcome="rejected",
+                )
+            assert type(expected_probe) is probe.ResearchOnlyState
+            first_restricted_bucket = bucket + timedelta(minutes=5)
+            same = await invoke(
+                scheduled_at=bucket,
+                calendar_id=calendar_id,
+                restricted_worker=worker,
+                expected_probe=expected_probe,
+                first_restricted_bucket=first_restricted_bucket,
+            )
+            assert same["status"] == "unknown" and same["provider_requests"] == 0
+            assert not calls
+            async with factory() as session:
+                assert (
+                    await session.scalar(
+                        select(AuditEvent).where(
+                            AuditEvent.action == refresh.CLAIM,
+                            AuditEvent.payload["restricted_worker"].astext == worker,
+                        )
+                    )
+                    is None
+                )
+        elif manual_unknown:
             from unittest.mock import AsyncMock
 
             from nexus.paper import manual_unknown_hold
@@ -576,7 +613,13 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 worker=worker,
                 repo_root=tmp_path,
             )
+        if manual_unknown or denied or unconfirmed:
             bucket += timedelta(minutes=5)
+            if denied or unconfirmed:
+                # Give both cases the same valid time floor. An unknown commit
+                # must still be rejected on its own evidence after the boundary.
+                invoke = partial(invoke, first_restricted_bucket=bucket)
+            end = bucket + timedelta(minutes=5)
             async with factory.begin() as session:
                 now = await clock.set(session, bucket + timedelta(seconds=2), running=False)
                 heartbeat = await session.scalar(
@@ -585,6 +628,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 heartbeat.seen_at = now
                 for gate in (
                     probe.require_host_admitting,
+                    probe.require_observation_host,
                     lambda db, account: probe.require_host_send(db, account, native_research=True),
                 ):
                     with pytest.raises(ValueError):
@@ -593,6 +637,8 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     await probe.require_bark_send(session)
                 assert await probe.latest_probe_state(session, pointer.account_id) == expected_probe
 
+        if hold == "stale_proof":
+            expected_probe = state.model_copy(update={"total": state.total + 1})
         captured["clock"][0] = now
 
         if source in {"missing_event", "mismatched_event"}:
@@ -611,7 +657,14 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     dumped["events"].append(wrong)
                 else:
                     prior["entry"] = wrong_entry
-                return SimpleNamespace(**dict(original), model_dump=lambda **_: dumped)
+                return SimpleNamespace(
+                    model_dump=lambda **_: dumped,
+                    events=original.events,
+                    interval_end=original.interval_end,
+                    result=original.result,
+                    coverage=original.coverage,
+                    reason=original.reason,
+                )
 
             monkeypatch.setattr(storage, "evaluate_discovery", wrong_check_events)
 
@@ -1067,13 +1120,104 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 return await record(session, **kwargs)
 
             monkeypatch.setattr(host, "record_restricted_discovery", record_in_next_bucket)
+            monkeypatch.setattr(
+                refresh,
+                "refresh_disclosure_observations",
+                partial(
+                    refresh.refresh_disclosure_observations, only_instrument=rule.instrument_id
+                ),
+            )
         result = await invoke(
             scheduled_at=bucket,
             calendar_id=calendar_id,
-            only_instrument=rule.instrument_id if source == "late_check" else None,
             restricted_worker=worker,
             expected_probe=expected_probe,
         )
+
+        async def assert_resume_without_delivery():
+            resumed_operation = uuid4()
+            resumed_worker = f"agent-paper-loop-{resumed_operation}:manual:{'e' * 64}"
+            await factory.kw["bind"].dispose()
+            async with factory.begin() as session:
+                resumed_at = await clock.set(session, now + timedelta(seconds=2), running=False)
+                original_beat = await session.scalar(
+                    select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == worker)
+                )
+                await record_host_exit(
+                    session,
+                    worker_id=worker,
+                    started_at=original_beat.started_at,
+                    process_version=original_beat.process_version,
+                )
+                session.add(
+                    WorkerHeartbeat(
+                        worker_id=resumed_worker,
+                        queue="agent_paper",
+                        started_at=resumed_at,
+                        seen_at=resumed_at,
+                        process_version=host_version,
+                        migration_head=CURRENT_MIGRATION_HEAD,
+                    )
+                )
+                recovered = probe.MonitorOnlyState(
+                    worker=resumed_worker,
+                    started=resumed_at.isoformat(),
+                    version=host_version,
+                    consecutive=1,
+                    total=1,
+                    reason=probe.MONITOR_REASON,
+                    stage="monitor_only_startup",
+                    elapsed_ms=0,
+                    stage_ms=0,
+                    operation_id=str(resumed_operation),
+                    recorded_at=resumed_at.isoformat(),
+                    admitting=False,
+                )
+                await probe._store_state(
+                    session,
+                    pointer.account_id,
+                    recovered,
+                    probe.MONITOR_SCHEMA,
+                    same=False,
+                    expected=state,
+                )
+            async with factory.begin() as session:
+                await probe.require_bark_sec_host_send(
+                    session, pointer.account_id, monitor_operation_id=str(resumed_operation)
+                )
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _: pytest.fail("a fault observation must not reach transport")
+                )
+            ) as transport:
+                assert (
+                    await run_bark_sec_worker(
+                        sender, run_forever=False, client=transport, clock=clock.now
+                    )
+                    == 0
+                )
+
+        if unconfirmed:
+            # An indeterminate pause is not a denial and cannot authorize observation.
+            assert result["status"] == "unknown" and not calls
+            assert result["provider_requests"] == result["model_requests"] == 0
+            async with factory() as session:
+                assert await session.scalar(select(SecDiscoveryCheck.id)) is None
+                assert await session.scalar(select(SecDiscoveryEvent.id)) is None
+                assert await session.scalar(select(OutboxEvent.id)) is None
+                assert await session.scalar(select(SecNotificationClaim.id)) is None
+                assert await session.scalar(select(func.count()).select_from(Job)) == job_count
+                assert (
+                    await session.scalar(
+                        select(AuditEvent).where(
+                            AuditEvent.action.in_((refresh.CLAIM, refresh.RESULT))
+                        )
+                    )
+                    is None
+                )
+            if fault_case:
+                await assert_resume_without_delivery()
+            return
         if source == "late_check":
             assert result["status"] == "unknown", result
             (item,) = result["items"]
@@ -1096,7 +1240,6 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             repeated = await invoke(
                 scheduled_at=bucket,
                 calendar_id=calendar_id,
-                only_instrument=rule.instrument_id,
                 restricted_worker=worker,
             )
             assert repeated["status"] == "missed_bucket" and repeated["provider_requests"] == 0
@@ -1243,6 +1386,8 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             or notice_case == "notice_missing_binding"
         ):
             assert result["status"] == "unknown", result
+            assert result["items"][0]["status"] == "refreshed"
+            assert result["items"][0]["check_status"] == "unknown"
             assert "check_id" not in result["items"][0]
             assert result["items"][0]["check_reason"] == "SEC_OBSERVATION_CHECK_UNAVAILABLE"
             async with factory() as session:
@@ -1282,6 +1427,8 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
             assert check.observation["observation_receipt_id"] == str(receipt.id)
             if hold is not None:
                 assert receipt.payload["restricted_probe_total"] == state.total
+                assert receipt.payload["restricted_worker"] == state.worker
+                assert "managed_capture" not in receipt.payload
             if use_reviewed_closures:
                 evidence = {
                     "proof_version": "sec_directory_failure_closure_v1",
@@ -1374,28 +1521,42 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                 )
                 assert await session.scalar(select(func.count()).select_from(OutboxEvent)) == 0
             return
-        if manual_unknown:
-            await check_downgrade_is_refused()
+        if manual_unknown or hold == "denial":
+            if manual_unknown:
+                await check_downgrade_is_refused()
             # Exercise the installed production trigger directly. Corrupt inputs are
             # confined to a disposable database and rolled back after each rejection.
             mutations = (
-                "UPDATE public.idempotency_records SET response_payload="
-                "jsonb_set(response_payload,'{operation_id}','\"%\"') "
-                "WHERE schema_version='host_manual_unknown_hold_v1'",
-                "UPDATE public.audit_events SET payload=payload-'scheduled_at' "
-                "WHERE action='research.monitor.disclosure_refresh_result'",
-                "UPDATE public.audit_events SET payload=jsonb_set(payload,'{scheduled_at}',"
-                "to_jsonb((clock_timestamp()+interval '1 hour')::text)) "
-                "WHERE action='research.monitor.disclosure_refresh_result'",
-                "UPDATE public.audit_events SET payload=jsonb_set(payload,'{scheduled_at}',"
-                "(SELECT to_jsonb(occurred_at::text) FROM public.audit_events "
-                "WHERE action='paper.host.manual_unknown_hold')) "
-                "WHERE action='research.monitor.disclosure_refresh_result'",
-                "UPDATE public.audit_events SET payload=jsonb_set(payload,'{scheduled_at}',"
-                "to_jsonb((clock_timestamp()-interval '1 day')::text)) "
-                "WHERE action='research.monitor.disclosure_refresh_result'",
-                "UPDATE public.idempotency_records SET schema_version='unknown-hold' "
-                "WHERE schema_version='host_manual_unknown_hold_v1'",
+                (
+                    "UPDATE public.idempotency_records SET response_payload="
+                    "jsonb_set(response_payload,'{total}','999') "
+                    "WHERE schema_version='host_research_only_v1'",
+                    "UPDATE public.idempotency_records SET response_payload="
+                    "jsonb_set(response_payload,'{notifications_allowed}','true') "
+                    "WHERE schema_version='host_research_only_v1'",
+                    "UPDATE public.audit_events SET payload=payload-'restricted_probe_total' "
+                    "WHERE action='research.monitor.disclosure_refresh_result'",
+                )
+                if hold == "denial"
+                else (
+                    "UPDATE public.idempotency_records SET response_payload="
+                    "jsonb_set(response_payload,'{operation_id}','\"%\"') "
+                    "WHERE schema_version='host_manual_unknown_hold_v1'",
+                    "UPDATE public.audit_events SET payload=payload-'scheduled_at' "
+                    "WHERE action='research.monitor.disclosure_refresh_result'",
+                    "UPDATE public.audit_events SET payload=jsonb_set(payload,'{scheduled_at}',"
+                    "to_jsonb((clock_timestamp()+interval '1 hour')::text)) "
+                    "WHERE action='research.monitor.disclosure_refresh_result'",
+                    "UPDATE public.audit_events SET payload=jsonb_set(payload,'{scheduled_at}',"
+                    "(SELECT to_jsonb(occurred_at::text) FROM public.audit_events "
+                    "WHERE action='paper.host.manual_unknown_hold')) "
+                    "WHERE action='research.monitor.disclosure_refresh_result'",
+                    "UPDATE public.audit_events SET payload=jsonb_set(payload,'{scheduled_at}',"
+                    "to_jsonb((clock_timestamp()-interval '1 day')::text)) "
+                    "WHERE action='research.monitor.disclosure_refresh_result'",
+                    "UPDATE public.idempotency_records SET schema_version='unknown-hold' "
+                    "WHERE schema_version='host_manual_unknown_hold_v1'",
+                )
             )
 
             async def trigger_insert(session):
@@ -1622,67 +1783,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     assert view.events[0].notice.failure_reason == "READ_TIMEOUT"
                     assert view.events[0].notice.server_result == "unconfirmed"
         if fault_case:
-            resumed_operation = uuid4()
-            resumed_worker = f"agent-paper-loop-{resumed_operation}:manual:{'e' * 64}"
-            await factory.kw["bind"].dispose()
-            async with factory.begin() as session:
-                resumed_at = await clock.set(session, now + timedelta(seconds=2), running=False)
-                original_beat = await session.scalar(
-                    select(WorkerHeartbeat).where(WorkerHeartbeat.worker_id == worker)
-                )
-                await record_host_exit(
-                    session,
-                    worker_id=worker,
-                    started_at=original_beat.started_at,
-                    process_version=original_beat.process_version,
-                )
-                session.add(
-                    WorkerHeartbeat(
-                        worker_id=resumed_worker,
-                        queue="agent_paper",
-                        started_at=resumed_at,
-                        seen_at=resumed_at,
-                        process_version=host_version,
-                        migration_head=CURRENT_MIGRATION_HEAD,
-                    )
-                )
-                recovered = probe.MonitorOnlyState(
-                    worker=resumed_worker,
-                    started=resumed_at.isoformat(),
-                    version=host_version,
-                    consecutive=1,
-                    total=1,
-                    reason=probe.MONITOR_REASON,
-                    stage="monitor_only_startup",
-                    elapsed_ms=0,
-                    stage_ms=0,
-                    operation_id=str(resumed_operation),
-                    recorded_at=resumed_at.isoformat(),
-                    admitting=False,
-                )
-                await probe._store_state(
-                    session,
-                    pointer.account_id,
-                    recovered,
-                    probe.MONITOR_SCHEMA,
-                    same=False,
-                    expected=state,
-                )
-            async with factory.begin() as session:
-                await probe.require_bark_sec_host_send(
-                    session, pointer.account_id, monitor_operation_id=str(resumed_operation)
-                )
-            async with httpx.AsyncClient(
-                transport=httpx.MockTransport(
-                    lambda _: pytest.fail("a fault observation must not reach transport")
-                )
-            ) as transport:
-                assert (
-                    await run_bark_sec_worker(
-                        sender, run_forever=False, client=transport, clock=clock.now
-                    )
-                    == 0
-                )
+            await assert_resume_without_delivery()
         if notice_case:
             # An event already committed cannot be granted a second notice or
             # given its first one retrospectively even with a real permit.

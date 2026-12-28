@@ -147,6 +147,49 @@ async def require_synthesis_not_accepted(session: AsyncSession, run_id: UUID) ->
         raise ValueError(BLOCKED)
 
 
+async def _display_job_rows(
+    session: AsyncSession, ids: set[UUID]
+) -> dict[UUID, tuple[Job, JobAttempt, JobLease]]:
+    """One complete association per run, including jobs with missing children."""
+    keys = {str(identity): identity for identity in ids}
+    key = Job.payload["run_id"].astext
+    # Partition by the persisted value. Already-loaded entities can disagree
+    # with SQL (including a bare JSON edit not tracked by session.dirty).
+    models = (Job, JobAttempt, JobLease)
+    columns = [col for model in models for col in model.__table__.columns]
+    result = await session.execute(
+        select(Job, JobAttempt, JobLease, key, *columns)
+        .select_from(Job)
+        .outerjoin(JobAttempt, JobAttempt.job_id == Job.id)
+        .outerjoin(JobLease, JobLease.job_id == Job.id)
+        .where(key.in_(keys))
+        .limit(len(keys) + 1)
+    )
+    grouped: dict[UUID, tuple[Job, JobAttempt, JobLease]] = {}
+    for job, attempt, lease, persisted_key, *stored in result:
+        identity = keys.get(persisted_key)
+        if (
+            identity is None
+            or identity in grouped
+            or attempt is None
+            or lease is None
+            or job.payload != {"run_id": persisted_key}
+            or attempt.job_id != job.id
+            or lease.job_id != job.id
+            or stored
+            != [
+                getattr(row, col.key)
+                for row in (job, attempt, lease)
+                for col in row.__table__.columns
+            ]
+        ):
+            raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
+        grouped[identity] = (job, attempt, lease)
+    if grouped.keys() != ids:
+        raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
+    return grouped
+
+
 async def _collect_proof(
     session: AsyncSession,
     *,
@@ -228,7 +271,14 @@ async def _collect_proof(
         or events[-1].result_code != "PORTFOLIO_SYNTHESIS_UNAVAILABLE"
     ):
         raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
-    authority = await load_synthesis_read_authority(session, cycle=cycle, read_as_of=now)
+    # Only an already disposed failed synthesis needs execution history here.
+    # Creating a disposition and reading an investment result keep full verification.
+    from nexus.paper.synthesis_prepared_disposition import _records
+
+    disposed = monitor_exit_at is not None and len(await _records(session, run.id)) == 1
+    authority = await load_synthesis_read_authority(
+        session, cycle=cycle, read_as_of=now, closed_execution=disposed
+    )
     if authority is None or authority.run.id != run_id or authority.intent is not None:
         raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
     frozen = authority.frozen
@@ -356,13 +406,28 @@ async def _collect_proof(
         raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
     monitor_execution_proof = None
     # Query the entire associated sets, not just IDs recorded by the original audit.
-    for identity in sorted(research_ids | {run_id}, key=str):
-        jobs = list(
-            await session.scalars(select(Job).where(Job.payload["run_id"].astext == str(identity)))
-        )
-        if len(jobs) != 1:
+    from nexus.workbench.history_delta import historical_display
+
+    identities = research_ids | {run_id}
+    display = historical_display(session, now) if monitor_exit_at is None else None
+    state = display.delta if display else None
+    grouped = None
+    if display is not None and state is not None and state.account == cycle.account_id:
+        grouped = await _display_job_rows(session, identities)
+        if historical_display(session, now) is not display or display.delta is not state:
             raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
-        job = jobs[0]
+    for identity in sorted(identities, key=str):
+        if grouped is None:
+            jobs = list(
+                await session.scalars(
+                    select(Job).where(Job.payload["run_id"].astext == str(identity))
+                )
+            )
+            if len(jobs) != 1:
+                raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
+            job = jobs[0]
+        else:
+            job = grouped[identity][0]
         synthesis = identity == run_id
         if (
             job.payload != {"run_id": str(identity)}
@@ -378,13 +443,16 @@ async def _collect_proof(
             raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
         if synthesis and not _synthesis_job_matches(job, run, cycle):
             raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
-        attempts = list(
-            await session.scalars(select(JobAttempt).where(JobAttempt.job_id == job.id))
-        )
-        leases = list(await session.scalars(select(JobLease).where(JobLease.job_id == job.id)))
-        if len(attempts) != 1 or len(leases) != 1:
-            raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
-        attempt, lease = attempts[0], leases[0]
+        if grouped is None:
+            attempts = list(
+                await session.scalars(select(JobAttempt).where(JobAttempt.job_id == job.id))
+            )
+            leases = list(await session.scalars(select(JobLease).where(JobLease.job_id == job.id)))
+            if len(attempts) != 1 or len(leases) != 1:
+                raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
+            attempt, lease = attempts[0], leases[0]
+        else:
+            _, attempt, lease = grouped[identity]
         if (
             attempt.attempt_no != 1
             or attempt.outcome
@@ -444,6 +512,12 @@ async def _collect_proof(
         elif synthesis and monitor_exit_at is not None:
             raise ValueError(BLOCKED)
         rows.extend([job, attempt, lease])
+    if grouped is not None and (
+        display is None
+        or historical_display(session, now) is not display
+        or display.delta is not state
+    ):
+        raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
     if any(getattr(row, "created_at", now) > now for row in rows):
         raise SynthesisUsageDiagnosticError("synthesis_history", "BINDING_INVALID")
     return {
@@ -546,9 +620,20 @@ async def _require_canonical_audit_event(session: AsyncSession, event: AuditEven
             payload=event.payload,
         )
     )
-    previous = await session.scalar(
-        select(AuditEvent.event_hash).where(AuditEvent.event_seq == event.event_seq - 1)
+    from nexus.workbench.snapshot_mode import display_mode
+
+    # Only a same-snapshot raw predecessor hash may replace this one SELECT.
+    # Never reuse the canonical body, chain decision or SDK disposition.
+    mode = display_mode(session)
+    previous = (
+        mode.predecessors.pop((event.id, event.event_seq), None)
+        if mode is not None and mode.predecessors
+        else None
     )
+    if previous is None:
+        previous = await session.scalar(
+            select(AuditEvent.event_hash).where(AuditEvent.event_seq == event.event_seq - 1)
+        )
     if (
         event.chain_version != "audit_jcs_sha256_v1"
         or event.canonical_event != canonical
@@ -591,7 +676,6 @@ async def inspect_monitor_synthesis_hold(
     source_started: datetime,
     exited_at: datetime,
     now: datetime,
-    historical_prepared: bool = False,
 ) -> MonitorSynthesisHold | None:
     """Prove a stopped scheduled attempt for monitoring; grant no scheduling disposition."""
     rows = (
@@ -639,9 +723,7 @@ async def inspect_monitor_synthesis_hold(
                     run_id=run.id,
                     now=now,
                     monitor_exit_at=exited_at,
-                    # Only the archived disposition reader can inspect a prepared orphan.
-                    # Live recovery and paid acceptance retain their original requirements.
-                    monitor_source_started=source_started if historical_prepared else None,
+                    monitor_source_started=source_started,
                 )
     except ValueError:
         raise ValueError(BLOCKED) from None
@@ -1225,6 +1307,18 @@ async def _settled_synthesis_lease_boundary(
 async def _eligibility(
     session: AsyncSession, *, account_id: UUID, cycle_id: UUID, run_id: UUID, now: datetime
 ) -> dict[str, object]:
+    proof = await _proof(session, cycle_id=cycle_id, run_id=run_id, now=now)
+    if proof["account_id"] != str(account_id):
+        raise SynthesisUsageDiagnosticError("synthesis_occupancy", "ACCOUNT_NOT_IDLE")
+    await require_other_synthesis_maintenance_history(
+        session, account_id=account_id, cycle_id=cycle_id, now=now
+    )
+    return proof
+
+
+async def require_other_synthesis_maintenance_history(
+    session: AsyncSession, *, account_id: UUID, cycle_id: UUID, now: datetime
+) -> None:
     from nexus.paper.manual_request import (
         _require_cycle_jobs_settled,
         require_manual_request_history,
@@ -1236,9 +1330,6 @@ async def _eligibility(
         require_no_unknown_cancel_requests,
     )
 
-    proof = await _proof(session, cycle_id=cycle_id, run_id=run_id, now=now)
-    if proof["account_id"] != str(account_id):
-        raise SynthesisUsageDiagnosticError("synthesis_occupancy", "ACCOUNT_NOT_IDLE")
     await require_manual_request_history(session, account_id=account_id, now=now)
     await require_acknowledged_native_claims(session, account_id=account_id, now=now)
     cycles = list(
@@ -1266,7 +1357,6 @@ async def _eligibility(
     await require_activation_projection_unoccupied(
         session, account_id=account_id, projection=projection
     )
-    return proof
 
 
 @dataclass(frozen=True)
@@ -1412,7 +1502,6 @@ async def _native_maintenance_source(
         worker_id=f"agent-paper-loop-{attempt_id}",
         account_id=account_id,
     )
-    ancestry = resolve_monitor_synthesis_ancestry(settings, account_id, raw_ancestry)
     origin = await monitor_only_origin_hash(
         session,
         account_id=account_id,
@@ -1422,16 +1511,46 @@ async def _native_maintenance_source(
         exited_at=exited_at,
         source_schema=CURRENT_MIGRATION_HEAD,
     )
-    _, _, hold = await inspect_monitor_synthesis_successor(
-        session,
-        account_id=account_id,
-        worker=worker,
-        attempt=attempt_id,
-        source_schema=CURRENT_MIGRATION_HEAD,
-        ancestry=ancestry,
-        direct_origin=origin,
-        exited_at=exited_at,
-    )
+    if "clean_synthesis" in raw_ancestry:
+        from nexus.paper.host_probe_state import (
+            MonitorCleanSynthesis,
+            inspect_clean_monitor_synthesis,
+        )
+
+        clean = raw_ancestry["clean_synthesis"]
+        if (
+            set(raw_ancestry) != {"clean_synthesis"}
+            or not isinstance(clean, dict)
+            or not isinstance(clean.get("ancestry"), dict)
+        ):
+            raise ValueError(BLOCKED)
+        lineage = MonitorCleanSynthesis(
+            resolve_monitor_synthesis_ancestry(settings, account_id, clean["ancestry"]),
+            clean,
+        )
+        _, _, hold, _ = await inspect_clean_monitor_synthesis(
+            session,
+            account_id=account_id,
+            lineage=lineage,
+            attempt=attempt_id,
+            worker=worker,
+            source_schema=CURRENT_MIGRATION_HEAD,
+            exited_at=exited_at,
+            direct_origin=origin,
+            clean_stop=source[1],
+        )
+    else:
+        ancestry = resolve_monitor_synthesis_ancestry(settings, account_id, raw_ancestry)
+        _, _, hold = await inspect_monitor_synthesis_successor(
+            session,
+            account_id=account_id,
+            worker=worker,
+            attempt=attempt_id,
+            source_schema=CURRENT_MIGRATION_HEAD,
+            ancestry=ancestry,
+            direct_origin=origin,
+            exited_at=exited_at,
+        )
     if (hold.cycle_id, hold.run_id) != (cycle_id, run_id):
         raise ValueError(BLOCKED)
     return source

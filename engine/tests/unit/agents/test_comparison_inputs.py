@@ -151,6 +151,34 @@ def source_member(*, instrument=None, private=None, candidate_ids=None, symbol=N
     return member
 
 
+def test_rebinding_preserves_the_independent_quote_reference_in_valuation():
+    instrument = str(uuid4())
+    at = "2026-10-27T13:30:00Z"
+    quote = dict(
+        instrument_id=instrument,
+        quote_id=str(uuid4()),
+        artifact_id=str(uuid4()),
+        content_hash="0" * 64,
+        source="schwab",
+        feed="l1",
+        currency="USD",
+        price_basis="unadjusted_bid_ask_midpoint",
+        delivery_mode="real_time",
+        evidence_status="verified",
+        bid="10",
+        ask="11",
+        observed_at=at,
+        received_at=at,
+        available_at=at,
+    )
+    source = source_member(instrument=instrument, private=dict(decision_quote=quote))
+    previous = source["inputs"]["security_snapshot"]["items"][1]["evidence_ref_id"]
+    source["inputs"]["trailing_valuation"] = {"price": {"evidence_ref_id": previous}}
+    rebound = prepare_comparison_input(source, experiment_id=uuid4()).payload["inputs"]
+    ref = rebound["security_snapshot"]["items"][1]["evidence_ref_id"]
+    assert previous != ref == rebound["trailing_valuation"]["price"]["evidence_ref_id"]
+
+
 def test_rebinding_is_deterministic_preserves_company_evidence_and_historical_scope():
     source = source_member()
     original = copy.deepcopy(source)

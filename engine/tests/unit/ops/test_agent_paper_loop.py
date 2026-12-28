@@ -166,7 +166,7 @@ def test_opening_preparation_is_once_per_session_and_never_triggers_early() -> N
         (25, 28, "completed"),
     ],
 )
-def test_after_formal_slot_waits_for_next_bound_market_open(
+def test_after_formal_slot_waits_for_next_bound_preparation(
     session_day: int, next_session_day: int, cycle_status: str
 ) -> None:
     next_market_open = datetime(2026, 9, next_session_day, 13, 30, tzinfo=UTC)
@@ -183,7 +183,7 @@ def test_after_formal_slot_waits_for_next_bound_market_open(
 
     action = loop.choose_loop_action(state)
     assert action == A.WAIT_FOR_SESSION
-    assert loop._normal_wait_until(state, action) == next_market_open
+    assert loop._normal_wait_until(state, action) == state.next_decision_window_start_at
 
 
 def test_weekend_wait_prepares_monday_open_without_early_trigger() -> None:
@@ -201,6 +201,16 @@ def test_weekend_wait_prepares_monday_open_without_early_trigger() -> None:
         cycle_status="completed",
     )
 
+    start = state.decision_window_start_at
+    assert start is not None
+    before = replace(state, now=start - timedelta(days=1))
+    assert loop.choose_loop_action(before) == A.WAIT_FOR_SESSION
+    assert loop._normal_wait_until(before, A.WAIT_FOR_SESSION) == start
+    early = replace(state, now=start)
+    assert loop.choose_loop_action(early) == A.PREPARE_INPUTS
+    assert loop.choose_loop_action(early, prepared_market_open_at=start) == A.WAIT_FOR_SESSION
+    assert loop._normal_wait_until(early, A.WAIT_FOR_SESSION) == monday_open
+    assert loop.choose_loop_action(state, prepared_market_open_at=start) == A.PREPARE_INPUTS
     assert loop.choose_loop_action(state) == A.PREPARE_INPUTS
     assert loop.choose_loop_action(state, prepared_market_open_at=monday_open) == A.WAIT_FOR_SESSION
     assert loop._normal_wait_until(state, A.WAIT_FOR_SESSION) == monday_slot
@@ -306,10 +316,13 @@ def test_multi_candidate_executor_prepares_exact_scope_before_trigger(monkeypatc
         ]
 
 
-@pytest.mark.parametrize("identity_status", ["prepared", "unavailable"])
+@pytest.mark.parametrize("identity_status", ["prepared", "unavailable", "preopen", "woke_at_open"])
 def test_opening_preparation_binds_every_candidate_without_trigger(
     monkeypatch, identity_status
 ) -> None:
+    from nexus.ops import provider_worker_local
+
+    preopen = identity_status in {"preopen", "woke_at_open"}
     second = TEST_CANDIDATE.model_copy(update={"instrument_id": UUID(int=21), "symbol": "MSFT"})
     calls = []
 
@@ -317,15 +330,27 @@ def test_opening_preparation_binds_every_candidate_without_trigger(
         calls.append("batch")
         return (TEST_CANDIDATE, second)
 
+    async def prices(_root, *, instruments, batch_id, market_open, **_kwargs):
+        assert instruments == (TEST_CANDIDATE.instrument_id, second.instrument_id)
+        assert batch_id == UUID(int=30)
+        assert market_open == state.market_open_at
+        calls.append("prices")
+        if identity_status == "unavailable":
+            raise provider_worker_local.LocalProviderWorkerConfigurationError("NO_GATEWAY")
+
+    monkeypatch.setattr(provider_worker_local, "prepare_opening_prices", prices)
+
     async def daily(*_args, candidate, **_kwargs):
         calls.append(f"daily:{candidate.symbol}")
         return "prepared"
 
     async def macro(*_args, candidate, **_kwargs):
+        assert _kwargs["preopen"] is preopen
         calls.append(f"macro:{candidate.symbol}")
         return "prepared"
 
     async def trends(*_args, candidate, **_kwargs):
+        assert _kwargs["preopen"] is preopen
         calls.append(f"trends:{candidate.symbol}")
         return "prepared"
 
@@ -354,7 +379,13 @@ def test_opening_preparation_binds_every_candidate_without_trigger(
     monkeypatch.setattr(loop, "prepare_current_trends_once", trends)
     monkeypatch.setattr(loop, "trigger_once", forbidden)
     market_open = datetime(2026, 9, 23, 13, 30, tzinfo=UTC)
-    state = snapshot(now=market_open, market_open_at=market_open)
+    now = market_open - timedelta(hours=2) if preopen else market_open
+    state = snapshot(now=now, market_open_at=market_open)
+    monkeypatch.setattr(
+        loop,
+        "_utc_now",
+        lambda: market_open if identity_status == "woke_at_open" and len(calls) > 1 else now,
+    )
     assert (
         asyncio.run(
             loop.execute_agent_paper_loop_action(
@@ -363,10 +394,24 @@ def test_opening_preparation_binds_every_candidate_without_trigger(
                 repo_root=Path("/unused"),
                 action=A.PREPARE_INPUTS,
                 snapshot=state,
+                managed_attempt=UUID(int=100),
             )
         )
         is None
     )
+    if identity_status == "woke_at_open":
+        assert calls == ["batch", "daily:AAPL"]
+        return
+    if preopen:
+        assert calls == [
+            "batch",
+            "daily:AAPL",
+            "daily:MSFT",
+            "macro:AAPL",
+            "trends:AAPL",
+            "trends:MSFT",
+        ]
+        return
     assert calls == [
         "batch",
         "daily:AAPL",
@@ -376,6 +421,7 @@ def test_opening_preparation_binds_every_candidate_without_trigger(
         "macro:MSFT",
         "trends:AAPL",
         "trends:MSFT",
+        "prices",
     ]
 
 
@@ -603,12 +649,17 @@ def test_daily_wait_wakes_at_frozen_close_before_monday_without_busy_loop(close_
 
 @pytest.mark.parametrize("kind", ["daily", "trends"])
 @pytest.mark.parametrize("ready", [False, True])
+@pytest.mark.parametrize("broken_link", [False, True])
 def test_aapl_legacy_attempt_fences_provider_but_reuses_qualified_facts(
-    monkeypatch, tmp_path, kind, ready
+    monkeypatch, tmp_path, kind, ready, broken_link
 ):
     prior = date(2026, 9, 11)
     legacy = tmp_path / ".secrets" / "nexus-agent-paper" / kind / prior.isoformat()
-    legacy.mkdir(parents=True)
+    legacy.parent.mkdir(parents=True)
+    if broken_link:
+        legacy.symlink_to(legacy.parent / "missing")
+    else:
+        legacy.mkdir()
 
     async def inspect(*_args, **_kwargs):
         return SimpleNamespace(
@@ -696,7 +747,7 @@ def test_other_candidate_does_not_inherit_aapl_legacy_attempt(monkeypatch, tmp_p
                 expected_calendar_authority_id=CALENDAR_AUTHORITY_ID,
             )
         )
-    assert (legacy.parent / f"{prior}-{candidate.instrument_id}").exists()
+    assert not (legacy.parent / f"{prior}-{candidate.instrument_id}").exists()
 
 
 def test_agent_paper_lock_is_shared_across_spawned_worktrees(tmp_path: Path) -> None:
@@ -847,85 +898,9 @@ def test_policy_uses_bound_calendar_windows_across_sessions(
 
 
 @pytest.mark.asyncio
-async def test_busy_scan_keeps_independent_heartbeats_until_account_turn_released():
-    from nexus.monitoring.host import PriceMonitorCoordinator
-    from nexus.paper.account_transaction_turn import account_transaction_turn
-    from nexus.settings import EngineSettings
-
-    settings = EngineSettings.for_test().model_copy(
-        update={
-            "database_url": "postgresql+asyncpg://localhost/fixture",
-            "agent_paper_account_id": UUID(int=1),
-        }
-    )
-    started, release = asyncio.Event(), asyncio.Event()
-    elapsed = 0.0
-    beats, probes = [], []
-    states = iter(
-        (
-            loop.AgentPaperLoopSnapshot(
-                now=NOW - timedelta(minutes=2),
-                calendar_authority_id=CALENDAR_AUTHORITY_ID,
-                decision_window_start_at=NOW,
-                decision_window_end_at=NOW + timedelta(hours=6),
-                next_decision_window_start_at=NOW + timedelta(days=1),
-            ),
-            loop.AgentPaperLoopSnapshot(now=NOW, enabled=False),
-        )
-    )
-
-    async def scan():
-        started.set()
-        await release.wait()
-        return {"status": "scanned"}
-
-    monitor = PriceMonitorCoordinator(scan, scan_turn=lambda: account_transaction_turn(settings))
-
-    async def inspect():
-        return next(states)
-
-    async def heartbeat(seen_at):
-        beats.append(((seen_at - NOW).total_seconds(), monitor.busy))
-
-    async def pending():
-        probes.append(elapsed)
-        return True
-
-    async def sleep(seconds):
-        nonlocal elapsed
-        await started.wait()
-        elapsed += seconds
-        if elapsed >= 60:
-            release.set()
-            await monitor.close()
-
-    async def execute(*_):
-        pytest.fail("a busy monitor cannot admit work")
-
-    try:
-        async with asyncio.timeout(3):
-            result = await loop.run_foreground_loop(
-                inspect=inspect,
-                execute=execute,
-                sleep=sleep,
-                heartbeat=heartbeat,
-                wake_for_pending_work=pending,
-                kick_monitor=monitor.kick,
-                monitor_busy=lambda: monitor.busy,
-                clock=lambda: NOW + timedelta(seconds=elapsed),
-                monotonic=lambda: elapsed,
-            )
-    finally:
-        release.set()
-        await monitor.close()
-    assert result == A.STOP_DISABLED
-    assert beats[:5] == [(0, False), (15, True), (30, True), (45, True), (60, False)]
-    assert probes == [60]
-    assert monitor.last_diagnostic is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["overdue", "short", "failure", "shutdown", "cancel"])
+@pytest.mark.parametrize(
+    "case", ["overdue", "short", "supervised", "failure", "shutdown", "cancel"]
+)
 async def test_idle_heartbeat_does_not_postpone_or_trigger_pending_work(case):
     elapsed = 0.0
     shutdown = False
@@ -972,7 +947,7 @@ async def test_idle_heartbeat_does_not_postpone_or_trigger_pending_work(case):
         nonlocal elapsed
         checks.append(elapsed)
         if len(checks) == 1:
-            elapsed += 2 if case == "short" else 14
+            elapsed += 2 if case in {"short", "supervised"} else 14
             return False
         return True
 
@@ -982,6 +957,7 @@ async def test_idle_heartbeat_does_not_postpone_or_trigger_pending_work(case):
         sleep=sleep,
         heartbeat=heartbeat,
         wake_for_pending_work=pending,
+        supervised=case == "supervised",
         kick_monitor=lambda seen_at: monitors.append((seen_at - NOW).total_seconds()),
         shutdown_requested=lambda: shutdown,
         clock=lambda: NOW + timedelta(seconds=elapsed),
@@ -1005,6 +981,11 @@ async def test_idle_heartbeat_does_not_postpone_or_trigger_pending_work(case):
         assert sleeps == [15, 7]
         assert checks == [31, 68]
         assert monitors == [0, 23, 60]
+    elif case == "supervised":
+        assert beats == [0, 8, 23, 33, 48]
+        assert monitors == [0, 23, 48]
+        assert checks == [31, 56]
+        assert sleeps == [7, 7]
     elif case == "short":
         assert beats == monitors == [0, 23, 48]
         assert checks == [31, 56]
@@ -1114,6 +1095,7 @@ def test_foreground_loop_logs_safe_heartbeat_failure_kind(
     "phase",
     [
         "database_transaction",
+        "database_connection",
         "account_lock",
         "hold_validation",
         "heartbeat_write",
@@ -1123,7 +1105,7 @@ def test_foreground_loop_logs_safe_heartbeat_failure_kind(
 async def test_foreground_loop_preserves_heartbeat_phase_across_timeout(monkeypatch, capsys, phase):
     from unittest.mock import AsyncMock, MagicMock, Mock
 
-    from nexus.paper import host_probe_state
+    from nexus.paper import host_probe_state, manual_unknown_hold
 
     async def timeout(*_args, **_kwargs):
         await asyncio.Event().wait()
@@ -1131,19 +1113,38 @@ async def test_foreground_loop_preserves_heartbeat_phase_across_timeout(monkeypa
     settings = loop.EngineSettings(database_url="postgresql+asyncpg://localhost/offline")
     worker = f"agent-paper-loop-{UUID(int=1)}"
     account = UUID(int=2)
-    hold = SimpleNamespace(
-        worker=worker, consecutive=1, version=loop.AGENT_PAPER_LOOP_PROCESS_VERSION
+    hold = host_probe_state.ManualUnknownResearchHold(
+        worker=worker,
+        started=NOW.isoformat(),
+        version=loop.AGENT_PAPER_LOOP_PROCESS_VERSION,
+        consecutive=1,
+        total=1,
+        stage="manual_unknown",
+        stage_ms=0,
+        elapsed_ms=0,
+        reason="MANUAL_RESEARCH_CLOSED_UNKNOWN",
+        operation_id=str(UUID(int=1)),
+        recorded_at=NOW.isoformat(),
+        clean_stop="a" * 64,
+        source_hold="b" * 64,
+        sealed_history="c" * 64,
+        notifications_allowed=False,
+        request_id=str(UUID(int=3)),
+        proof_hash="d" * 64,
     )
     engine = SimpleNamespace(dispose=AsyncMock())
     transaction = MagicMock()
     session = transaction.__aenter__.return_value
+    session.connection = AsyncMock()
     session.execute = AsyncMock()
     latest = AsyncMock(return_value=hold)
+    audit = AsyncMock()
     write = AsyncMock()
     {
         "database_transaction": transaction.__aenter__,
+        "database_connection": session.connection,
         "account_lock": session.execute,
-        "hold_validation": latest,
+        "hold_validation": audit,
         "heartbeat_write": write,
         "database_cleanup": engine.dispose,
     }[phase].side_effect = timeout
@@ -1152,6 +1153,7 @@ async def test_foreground_loop_preserves_heartbeat_phase_across_timeout(monkeypa
         loop, "async_sessionmaker", lambda *a, **kw: SimpleNamespace(begin=lambda: transaction)
     )
     monkeypatch.setattr(host_probe_state, "latest_probe_state", latest)
+    monkeypatch.setattr(manual_unknown_hold, "require_manual_hold_audit", audit)
     monkeypatch.setattr(loop, "upsert_worker_heartbeat", write)
 
     async def heartbeat(seen_at):
@@ -1177,6 +1179,13 @@ async def test_foreground_loop_preserves_heartbeat_phase_across_timeout(monkeypa
     assert report["failure_kind"] == "timeout"
     assert report["heartbeat_phase"] == phase
     assert report["heartbeat_phase_elapsed_ms"] >= 0
+    assert session.connection.await_count == int(phase != "database_transaction")
+    assert session.execute.await_count == int(
+        phase not in {"database_transaction", "database_connection"}
+    )
+    assert audit.await_count == int(
+        phase not in {"account_lock", "database_transaction", "database_connection"}
+    )
     assert write.await_count == int(phase in {"heartbeat_write", "database_cleanup"})
     engine.dispose.assert_awaited_once()
 
@@ -2407,6 +2416,74 @@ def test_research_only_runner_needs_confirmed_first_heartbeat(
         assert order == ["activation", "calendar", "same_owner"]
 
 
+@pytest.mark.asyncio
+async def test_research_only_scan_cannot_reuse_owner_verification_after_failure(
+    monkeypatch, tmp_path
+):
+    from contextlib import nullcontext
+
+    from nexus.ops import agent_paper_research_only, research_monitor
+
+    now, attempts, scans = NOW, [], []
+
+    class Guard:
+        attempt_id = str(UUID(int=7))
+        monitor_replacement = object()
+
+        async def __call__(self, _settings):
+            return "research_only"
+
+        def verify_research_runtime(self):
+            attempts.append(now)
+            if now != NOW:
+                raise ValueError("AGENT_PAPER_RECOVERY_ACTIVATION_BLOCKED")
+
+    async def calendar(_settings):
+        return CALENDAR_AUTHORITY_ID
+
+    async def noop(*args, **kwargs):
+        pass
+
+    async def scan(_settings, *, scheduled_at, **kwargs):
+        scans.append(scheduled_at)
+        return {"status": "scanned"}
+
+    async def schedule(*, kick_monitor, monitor_busy, monitor_confirmed, **kwargs):
+        nonlocal now
+        for now in (NOW, NOW + timedelta(minutes=5)):
+            kick_monitor(now)
+            async with asyncio.timeout(5):
+                while monitor_busy():
+                    await asyncio.sleep(0)
+            assert monitor_confirmed() is (now == NOW)
+        return A.STOP_REQUESTED
+
+    monkeypatch.setattr(loop, "acquire_agent_paper_lock", lambda: nullcontext())
+    monkeypatch.setattr(loop, "_select_initial_service_calendar_authority_id", calendar)
+    monkeypatch.setattr(loop, "run_foreground_loop", schedule)
+    monkeypatch.setattr(agent_paper_research_only, "start_research_only", noop)
+    monkeypatch.setattr(research_monitor, "scan_host_once", scan)
+    monkeypatch.setattr(research_monitor, "refresh_host_observations", noop)
+    monkeypatch.setattr(research_monitor, "prepare_host_first_bucket_research", noop)
+    settings = loop.EngineSettings.for_test().model_copy(
+        update={
+            "database_url": "postgresql+asyncpg://localhost/fixture",
+            "agent_paper_cycle_enabled": True,
+            "agent_paper_manual_enabled": True,
+        }
+    )
+    result = await loop.run_local_agent_paper_loop(
+        settings,
+        account_id=UUID(int=1),
+        repo_root=tmp_path,
+        recovery_guard=Guard(),
+        clock=lambda: now,
+    )
+    assert result == A.STOP_REQUESTED
+    assert attempts == [NOW, NOW + timedelta(minutes=5)]
+    assert scans == [NOW]
+
+
 def test_local_runner_lock_contention_stops_before_calendar_selection(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -3499,8 +3576,9 @@ def settled_output_proof(expiry):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("supervised", [False, True])
 @pytest.mark.parametrize("failed_stage", [None, "hold_write", "release_reproof"])
-async def test_settled_synthesis_keeps_same_heartbeat_without_dispatch(failed_stage):
+async def test_settled_synthesis_keeps_same_heartbeat_without_dispatch(failed_stage, supervised):
     proof = settled_output_proof(NOW + timedelta(seconds=40))
     now = NOW
     calls, pulses, ordinary, restricted, holds, releases = [], [], [], [], [], []
@@ -3543,6 +3621,7 @@ async def test_settled_synthesis_keeps_same_heartbeat_without_dispatch(failed_st
         now += timedelta(seconds=seconds)
 
     result = await loop.run_foreground_loop(
+        supervised=supervised,
         inspect=inspect,
         execute=execute,
         sleep=sleep,
@@ -3561,11 +3640,9 @@ async def test_settled_synthesis_keeps_same_heartbeat_without_dispatch(failed_st
     assert A.RESUME == calls[0][0]
     if failed_stage != "hold_write":
         assert releases == [proof.lease_expires_at]
+        expected = [0, 7.5, 15, 22.5, 30, 37.5, 40] if supervised else [0, 15, 30, 40]
         assert sorted({at for at in pulses if at <= proof.lease_expires_at}) == [
-            NOW,
-            NOW + timedelta(seconds=15),
-            NOW + timedelta(seconds=30),
-            proof.lease_expires_at,
+            NOW + timedelta(seconds=offset) for offset in expected
         ]
     else:
         assert releases == []
@@ -3776,6 +3853,7 @@ def test_explicit_action_uses_registered_config_through_product_boundary(
     observed = []
 
     async def producer(settings, *args, **kwargs):
+        assert settings.release_revision == "a" * 40
         assert settings.database_url == enabled_environment()["DATABASE_URL"]
         assert settings.openai_api_key is None
         if action != A.RUN_RESEARCH_JOB:
@@ -3790,7 +3868,7 @@ def test_explicit_action_uses_registered_config_through_product_boundary(
     monkeypatch.setattr(loop, "run_cycle_job_once", producer)
     result = asyncio.run(
         loop.execute_agent_paper_loop_action(
-            loop.EngineSettings(),
+            loop.EngineSettings(release_revision="a" * 40),
             account_id=UUID(int=1),
             repo_root=tmp_path,
             env_file=env_file,
@@ -3806,16 +3884,83 @@ def test_explicit_action_uses_registered_config_through_product_boundary(
     assert observed == [action]
 
 
+@pytest.mark.parametrize("action", [A.TRIGGER, A.TRIGGER_MANUAL])
+@pytest.mark.parametrize("explicit_file", [True, False])
+def test_trigger_preserves_managed_worker_identity_after_reload(
+    monkeypatch, tmp_path, action, explicit_file
+):
+    from nexus.ops import manual_paper_host
+
+    path = explicit_service_config(tmp_path)
+    with path.open("a") as stream:
+        stream.write("\nNEXUS_AGENT_PAPER_MANUAL_ENABLED=true\n")
+        stream.write(f"NEXUS_AGENT_PAPER_FORMAL_MODEL_CONFIG_ID={UUID(int=8)}\n")
+    revision = "a" * 40
+    host = loop._FileEngineSettings.model_validate(
+        loop.load_agent_paper_service_environment(
+            tmp_path, {"NEXUS_RELEASE_REVISION": revision}, env_file=path
+        )
+    )
+    if not explicit_file:
+        for key, value in loop.load_agent_paper_service_environment(
+            tmp_path, {}, env_file=path
+        ).items():
+            monkeypatch.setenv(key, value)
+    monkeypatch.setenv("NEXUS_RELEASE_REVISION", "b" * 40)
+    account = UUID(int=1)
+    worker = f"agent-paper-loop-{UUID(int=3)}"
+
+    def identity(settings):
+        return loop.agent_paper_host_identity(settings, worker_id=worker, account_id=account)
+
+    expected = identity(host)
+    assert ":manual:" in expected[0]
+    observed = []
+
+    async def trigger(current, request, **kwargs):
+        observed.append(identity(current))
+
+    async def manual(original, current, **kwargs):
+        assert original is host
+        observed.append(identity(current))
+
+    monkeypatch.setattr(loop, "trigger_once", trigger)
+    monkeypatch.setattr(manual_paper_host, "dispatch_manual_request", manual)
+    state = (
+        snapshot()
+        if action == A.TRIGGER
+        else snapshot(
+            now=NOW + timedelta(minutes=10),
+            manual_pending_request_id=UUID(int=4),
+            manual_pending_status="queued",
+        )
+    )
+    assert loop.choose_loop_action(state) == action
+    asyncio.run(
+        loop.execute_agent_paper_loop_action(
+            host,
+            account_id=account,
+            repo_root=tmp_path,
+            env_file=path if explicit_file else None,
+            action=action,
+            snapshot=state,
+        )
+    )
+    assert observed == [expected]
+
+
 def test_explicit_trigger_forwards_registered_schwab_config_after_prerequisites(
     monkeypatch, tmp_path
 ):
     env_file = explicit_service_config(tmp_path)
     seen = []
 
-    async def ready(*args, **kwargs):
+    async def ready(current, *args, **kwargs):
+        assert current.release_revision == "a" * 40
         return "ready"
 
     async def trigger(settings, request, *, process_environment, **kwargs):
+        assert settings.release_revision == "a" * 40
         assert process_environment["NEXUS_SCHWAB_APP_KEY"] == "schwab-key"
         assert process_environment["NEXUS_SCHWAB_APP_SECRET"] == "schwab-secret"
         seen.append(request.account_id)
@@ -3830,7 +3975,7 @@ def test_explicit_trigger_forwards_registered_schwab_config_after_prerequisites(
     monkeypatch.setattr(loop, "_codex_sdk_preflight_blocker_async", unexpected_model_preflight)
     result = asyncio.run(
         loop.execute_agent_paper_loop_action(
-            loop.EngineSettings(),
+            loop.EngineSettings(release_revision="a" * 40),
             account_id=UUID(int=1),
             repo_root=tmp_path,
             action=A.TRIGGER,
@@ -3881,15 +4026,26 @@ def test_explicit_action_missing_schwab_config_never_falls_back(monkeypatch, tmp
 
 
 @pytest.mark.parametrize("explicit_file", [False, True])
+@pytest.mark.parametrize("dispatch_delay", [0, 300])
 def test_local_loop_reinspection_uses_service_environment_loader(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
     explicit_file: bool,
+    dispatch_delay: int,
 ) -> None:
     environment = enabled_environment()
     environment["NEXUS_RELEASE_REVISION"] = "b" * 40
     service_loads: list[object] = []
     monitor_calls: list[object] = []
+    prepared: list[datetime] = []
+    current = NOW
+
+    async def prepare_monitor(settings, **kwargs):
+        prepared.append(kwargs["scheduled_at"])
+        return {"status": "refreshed"}
+
+    async def after_scan(*args, **kwargs):
+        pass
 
     async def scan_monitor(settings, **kwargs):
         # This test isolates ordinary reinspection. The new scan's protected
@@ -3897,15 +4053,14 @@ def test_local_loop_reinspection_uses_service_environment_loader(
         assert kwargs["account_id"] == UUID(int=1)
         assert kwargs["calendar_authority_id"] == CALENDAR_AUTHORITY_ID
         assert kwargs["env_file"] == (tmp_path / "service.env" if explicit_file else None)
-        assert kwargs["scheduled_at"] == NOW.replace(
-            minute=NOW.minute // 5 * 5, second=0, microsecond=0
-        )
-        monitor_calls.append(settings)
+        monitor_calls.append(kwargs["scheduled_at"])
         return {"status": "scanned"}
 
     from nexus.ops import research_monitor
 
     monkeypatch.setattr(research_monitor, "scan_host_once", scan_monitor)
+    monkeypatch.setattr(research_monitor, "refresh_host_observations", prepare_monitor)
+    monkeypatch.setattr(research_monitor, "prepare_host_first_bucket_research", after_scan)
 
     @contextmanager
     def isolated_lock():
@@ -3930,9 +4085,11 @@ def test_local_loop_reinspection_uses_service_environment_loader(
         return CALENDAR_AUTHORITY_ID
 
     async def run_loop(*, inspect, heartbeat, kick_monitor, **_kwargs):
+        nonlocal current
         await inspect()
         await inspect()
         await heartbeat(NOW)
+        current = NOW + timedelta(seconds=dispatch_delay)
         kick_monitor(NOW)
         return A.STOP_SESSION_CLOSED
 
@@ -3966,12 +4123,12 @@ def test_local_loop_reinspection_uses_service_environment_loader(
             ),
             account_id=UUID(int=1),
             repo_root=tmp_path,
-            clock=lambda: NOW,
+            clock=lambda: current,
             **({"env_file": tmp_path / "service.env"} if explicit_file else {}),
         )
     )
 
-    assert len(monitor_calls) == 1
+    assert prepared == monitor_calls == ([NOW] if dispatch_delay == 0 else [])
     assert result == A.STOP_SESSION_CLOSED
     assert service_loads == ([{}, {}] if explicit_file else [os.environ, os.environ])
 
@@ -5195,8 +5352,9 @@ def test_macro_preparation_reuses_complete_visible_vintage_without_provider_call
     monkeypatch: pytest.MonkeyPatch, tmp_path: loop.Path
 ) -> None:
     async def inspect(
-        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None
+        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None, preopen=False
     ):
+        assert not preopen
         assert expected_calendar_authority_id == CALENDAR_AUTHORITY_ID
         assert account_id == UUID(int=1)
         return SimpleNamespace(
@@ -5274,8 +5432,9 @@ def test_macro_preparation_binds_complete_evidence_without_provider_call(
     snapshots: list[UUID] = []
 
     async def inspect(
-        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None
+        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None, preopen=False
     ):
+        assert not preopen
         assert expected_calendar_authority_id == CALENDAR_AUTHORITY_ID
         return next(scopes)
 
@@ -5311,8 +5470,9 @@ def test_macro_preparation_rejects_missing_archive_config_before_provider_call(
     monkeypatch: pytest.MonkeyPatch, tmp_path: loop.Path
 ) -> None:
     async def inspect(
-        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None
+        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None, preopen=False
     ):
+        assert not preopen
         assert expected_calendar_authority_id == CALENDAR_AUTHORITY_ID
         return SimpleNamespace(
             instrument_id=UUID(int=20),
@@ -5419,8 +5579,9 @@ def test_macro_preparation_collects_imports_rebuilds_and_reads_back_once(
     snapshots: list[UUID] = []
 
     async def inspect(
-        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None
+        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None, preopen=False
     ):
+        assert not preopen
         assert expected_calendar_authority_id == CALENDAR_AUTHORITY_ID
         assert account_id == UUID(int=1)
         return next(scopes)
@@ -5505,8 +5666,9 @@ def test_macro_preparation_attempts_provider_only_once_per_trading_day(
     attempts: list[str] = []
 
     async def inspect(
-        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None
+        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None, preopen=False
     ):
+        assert not preopen
         assert expected_calendar_authority_id == CALENDAR_AUTHORITY_ID
         return next(scopes)
 
@@ -5539,8 +5701,9 @@ def test_macro_preparation_degrades_only_known_provider_failure(
     monkeypatch: pytest.MonkeyPatch, tmp_path: loop.Path
 ) -> None:
     async def inspect(
-        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None
+        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None, preopen=False
     ):
+        assert not preopen
         assert expected_calendar_authority_id == CALENDAR_AUTHORITY_ID
         return SimpleNamespace(
             instrument_id=UUID(int=20),
@@ -5578,8 +5741,9 @@ def test_macro_preparation_degrades_archived_timeout_without_retry(
     calls = 0
 
     async def inspect(
-        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None
+        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None, preopen=False
     ):
+        assert not preopen
         return SimpleNamespace(
             instrument_id=UUID(int=20),
             vintage=date(2026, 9, 13),
@@ -5627,8 +5791,9 @@ def test_macro_preparation_propagates_timeout_without_failure_receipt(
     monkeypatch: pytest.MonkeyPatch, tmp_path: loop.Path
 ) -> None:
     async def inspect(
-        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None
+        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None, preopen=False
     ):
+        assert not preopen
         return SimpleNamespace(
             instrument_id=UUID(int=20),
             vintage=date(2026, 9, 13),
@@ -5660,8 +5825,9 @@ def test_macro_preparation_propagates_unknown_provider_failure(
     monkeypatch: pytest.MonkeyPatch, tmp_path: loop.Path
 ) -> None:
     async def inspect(
-        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None
+        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None, preopen=False
     ):
+        assert not preopen
         assert expected_calendar_authority_id == CALENDAR_AUTHORITY_ID
         return SimpleNamespace(
             instrument_id=UUID(int=20),
@@ -5703,8 +5869,9 @@ def test_macro_preparation_fails_closed_on_import_or_readback_mismatch(
     imported: dict[str, object],
 ) -> None:
     async def inspect(
-        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None
+        _settings, *, account_id, now, expected_calendar_authority_id, candidate=None, preopen=False
     ):
+        assert not preopen
         assert expected_calendar_authority_id == CALENDAR_AUTHORITY_ID
         return SimpleNamespace(
             instrument_id=UUID(int=20),
@@ -6791,7 +6958,9 @@ def test_research_executor_uses_frozen_binding_with_pending_default_configuratio
         "NEXUS_FORMAL_BUDGET_PROTECTION_ENABLED": "true",
         "NEXUS_AGENT_PAPER_FORMAL_MODEL_CONFIG_ID": str(frozen_model),
     }
-    settings = loop._FileEngineSettings.model_validate(environment)
+    settings = loop._FileEngineSettings.model_validate(
+        environment | {"NEXUS_RELEASE_REVISION": "a" * 40}
+    )
     observed = []
 
     async def bound(*_args, **_kwargs):
@@ -6807,6 +6976,7 @@ def test_research_executor_uses_frozen_binding_with_pending_default_configuratio
 
     async def run(current, **kwargs):
         loop.require_formal_host_configuration_match(settings, current)
+        assert current.release_revision == settings.release_revision
         assert current.agent_paper_formal_model_config_id == frozen_model
         assert current.openai_api_key is None
         assert not current.provider_jobs_enabled
@@ -6884,69 +7054,68 @@ def test_pending_work_failure_has_safe_inspection_site(capsys, failure):
     assert "private-wake" not in str(data)
 
 
-@pytest.mark.parametrize("confirmed", [True, False])
-def test_object_saturation_hold_cannot_resume_normal_dispatch(monkeypatch, confirmed):
-    from uuid import uuid4
-
-    from nexus.ops.pending_probe import ReadProbeSaturation
-
-    current = NOW
-    evidence = ReadProbeSaturation(uuid4(), 10, 15)
-    reads = []
-    holds = []
-    heartbeats = []
-    normal = []
-    restricted = []
-
-    async def sleep(seconds):
-        nonlocal current
-        current += timedelta(seconds=seconds)
-
-    async def heartbeat(seen):
-        heartbeats.append(seen)
-
-    async def read(*_):
-        reads.append(current)
-        return evidence
-
-    async def persist(proof):
-        holds.append(proof)
-        if not confirmed:
-            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["closed", "proof_rejected", "preparing", "monitor_busy"])
+async def test_closed_manual_unknown_keeps_only_restricted_monitoring(case):
+    request = UUID(int=55)
+    now = NOW
+    pulses, ordinary, restricted, holds, dispatched = [], [], [], [], []
 
     async def inspect():
-        return loop.AgentPaperLoopSnapshot(now=current, enabled=True)
-
-    async def execute(*_):
-        pytest.fail("the restricted loop attempted normal dispatch")
-
-    async def record_pause(*_):
-        pytest.fail("object saturation must not publish or resume a deadline pause")
-
-    monkeypatch.setattr(loop, "bounded_probe", read)
-    monkeypatch.setattr(loop, "choose_loop_action", lambda _: A.WAIT_FOR_SLOT)
-    assert asyncio.run(
-        loop.run_foreground_loop(
-            inspect=inspect,
-            execute=execute,
-            sleep=sleep,
-            heartbeat=heartbeat,
-            clock=lambda: current,
-            monotonic=lambda: (current - NOW).total_seconds(),
-            wake_for_pending_work=lambda: asyncio.sleep(0),
-            record_probe=record_pause,
-            record_saturation_hold=persist,
-            kick_monitor=normal.append,
-            kick_restricted_monitor=restricted.append,
-            shutdown_requested=lambda: len(restricted) == 2,
+        return snapshot(
+            now=now,
+            manual_research_only=True,
+            manual_pending_request_id=request,
+            manual_pending_status="preparing" if case == "preparing" else "unknown",
         )
-    ) == (A.STOP_REQUESTED if confirmed else A.STOP_RESULT_UNKNOWN)
-    assert len(reads) == 1
-    assert holds == [evidence]
-    assert normal == [NOW]
-    assert len(restricted) == (2 if confirmed else 0)
-    if confirmed:
-        assert heartbeats[-2:] == restricted
+
+    async def execute(*args):
+        dispatched.append(args)
+        raise AssertionError("Unknown request must never be dispatched")
+
+    async def hold(identity):
+        holds.append(identity)
+        if case == "proof_rejected":
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+
+    async def heartbeat(seen_at):
+        pulses.append(seen_at)
+
+    async def sleep(seconds):
+        nonlocal now
+        now += timedelta(seconds=seconds)
+
+    result = await loop.run_foreground_loop(
+        inspect=inspect,
+        execute=execute,
+        sleep=sleep,
+        heartbeat=heartbeat,
+        clock=lambda: now,
+        kick_monitor=ordinary.append,
+        kick_restricted_monitor=restricted.append,
+        record_manual_unknown_hold=hold,
+        monitor_busy=lambda: case == "monitor_busy",
+        shutdown_requested=lambda: len(restricted) == 3,
+    )
+    assert not dispatched and ordinary == [NOW]
+    if case == "closed":
+        assert result == A.STOP_REQUESTED and holds == [request]
+        assert len(pulses) >= 5 and len(restricted) == 3
+        assert pulses == sorted(pulses)
+    else:
+        assert result == A.STOP_RESULT_UNKNOWN and not restricted
+        assert holds == ([request] if case == "proof_rejected" else [])
+
+
+def test_unrelated_monitor_unknown_keeps_priority_over_manual_hold():
+    current = snapshot(
+        manual_research_only=True,
+        manual_pending_request_id=UUID(int=55),
+        manual_pending_status="unknown",
+        monitor_trigger_id=UUID(int=56),
+        monitor_trigger_status="unknown",
+    )
+    assert loop.choose_loop_action(current) == A.STOP_RESULT_UNKNOWN
 
 
 @pytest.mark.parametrize("durable", [True, False])
@@ -7036,64 +7205,593 @@ def test_only_confirmed_pause_failure_can_schedule_restricted_monitor(monkeypatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["closed", "proof_rejected", "preparing", "monitor_busy"])
-async def test_closed_manual_unknown_keeps_only_restricted_monitoring(case):
-    request = UUID(int=55)
-    now = NOW
-    pulses, ordinary, restricted, holds, dispatched = [], [], [], [], []
+@pytest.mark.parametrize("case", ["slow", "shutdown", "failed", "cancel"])
+async def test_supervised_wait_preserves_wake_and_does_not_expire_progress(case):
+    # A 2 s pending check, a 15 s idle interval, and a 6 s write are each
+    # admissible. Together they previously expired the supervisor's 23 s clock.
+    from nexus.ops.split_process import _PULSE_LIMIT
+
+    elapsed = 0.0
+    shutdown = False
+    pulses = []
+    probes = []
+    kicks = []
 
     async def inspect():
-        return snapshot(
-            now=now,
-            manual_research_only=True,
-            manual_pending_request_id=request,
-            manual_pending_status="preparing" if case == "preparing" else "unknown",
+        if probes:
+            return loop.AgentPaperLoopSnapshot(now=NOW, enabled=False)
+        return loop.AgentPaperLoopSnapshot(
+            now=NOW - timedelta(minutes=2),
+            calendar_authority_id=UUID(int=9),
+            decision_window_start_at=NOW,
+            decision_window_end_at=NOW + timedelta(hours=6),
+            next_decision_window_start_at=NOW + timedelta(days=1),
         )
 
-    async def execute(*args):
-        dispatched.append(args)
-        raise AssertionError("Unknown request must never be dispatched")
-
-    async def hold(identity):
-        holds.append(identity)
-        if case == "proof_rejected":
-            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-
-    async def heartbeat(seen_at):
-        pulses.append(seen_at)
+    async def execute(*_):
+        raise AssertionError("idle renewals must not dispatch")
 
     async def sleep(seconds):
-        nonlocal now
-        now += timedelta(seconds=seconds)
+        nonlocal elapsed
+        elapsed += seconds
+
+    async def heartbeat(seen_at):
+        nonlocal elapsed, shutdown
+        if probes and elapsed < 32:
+            if case == "failed":
+                raise TimeoutError
+            if case == "cancel":
+                raise asyncio.CancelledError
+            shutdown = case == "shutdown"
+        elapsed += 6 if elapsed >= 32 else 0.1
+        pulses.append(elapsed)
+
+    async def pending():
+        nonlocal elapsed
+        probes.append(elapsed)
+        elapsed += 2
+        return len(probes) > 1
+
+    run = loop.run_foreground_loop(
+        inspect=inspect,
+        execute=execute,
+        sleep=sleep,
+        heartbeat=heartbeat,
+        wake_for_pending_work=pending,
+        supervised=True,
+        kick_monitor=lambda _: kicks.append(elapsed),
+        shutdown_requested=lambda: shutdown,
+        clock=lambda: NOW + timedelta(seconds=elapsed),
+        monotonic=lambda: elapsed,
+    )
+    if case == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    elif case == "slow":
+        assert await run == A.STOP_DISABLED
+        assert max(b - a for a, b in zip(pulses, pulses[1:])) < _PULSE_LIMIT
+        assert probes == pytest.approx([15.2, 38.2])
+    else:
+        assert await run == (A.STOP_REQUESTED if case == "shutdown" else A.STOP_RESULT_UNKNOWN)
+    assert kicks == pytest.approx([pulses[0], *(probe + 2 for probe in probes)])
+    if case != "slow":
+        assert probes == pytest.approx([15.2])
+
+
+@pytest.mark.asyncio
+async def test_supervised_action_wait_preserves_scan_cadence_and_original_deadline():
+    from nexus.ops.split_process import _PULSE_LIMIT
+
+    elapsed = 0.0
+    completed, actions, kicks = [], [], []
+    original_deadline = 24.0
+    end = asyncio.Event()
+
+    async def inspect():
+        return snapshot()
+
+    async def execute(action, _):
+        actions.append(action)
+        await end.wait()
+        assert elapsed == original_deadline
+        return A.STOP_DISABLED
+
+    async def heartbeat(_):
+        nonlocal elapsed
+        if elapsed == 15:
+            elapsed += 9
+        completed.append(elapsed)
+        if elapsed >= original_deadline:
+            end.set()
+
+    async def sleep(delay):
+        nonlocal elapsed
+        if end.is_set():
+            return
+        elapsed += delay
+        if elapsed > original_deadline:
+            end.set()
 
     result = await loop.run_foreground_loop(
         inspect=inspect,
         execute=execute,
         sleep=sleep,
         heartbeat=heartbeat,
-        clock=lambda: now,
-        kick_monitor=ordinary.append,
-        kick_restricted_monitor=restricted.append,
-        record_manual_unknown_hold=hold,
-        monitor_busy=lambda: case == "monitor_busy",
-        shutdown_requested=lambda: len(restricted) == 3,
+        clock=lambda: NOW + timedelta(seconds=elapsed),
+        monotonic=lambda: elapsed,
+        kick_monitor=lambda at: kicks.append((at - NOW).total_seconds()),
+        supervised=True,
     )
-    assert not dispatched and ordinary == [NOW]
-    if case == "closed":
-        assert result == A.STOP_REQUESTED and holds == [request]
-        assert len(pulses) >= 5 and len(restricted) == 3
-        assert pulses == sorted(pulses)
+    assert result == A.STOP_DISABLED and actions == [A.TRIGGER]
+    assert max(b - a for a, b in zip(completed, completed[1:])) < _PULSE_LIMIT
+    assert kicks == [0.0, 15.0, original_deadline]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["slow", "failed", "shutdown", "cancel"])
+async def test_supervised_snapshot_starts_after_fresh_pending_boundary(case):
+    from nexus.ops.split_process import _PULSE_LIMIT
+
+    elapsed = 0.0
+    completed, kicks, requests, reads = [], [], [], []
+    shutdown = False
+
+    async def inspect():
+        nonlocal elapsed
+        reads.append(elapsed)
+        if not requests:
+            return loop.AgentPaperLoopSnapshot(
+                now=NOW - timedelta(minutes=2),
+                calendar_authority_id=UUID(int=9),
+                decision_window_start_at=NOW,
+                decision_window_end_at=NOW + timedelta(hours=6),
+                next_decision_window_start_at=NOW + timedelta(days=1),
+            )
+        elapsed += 12
+        assert elapsed - completed[-1] < _PULSE_LIMIT
+        return loop.AgentPaperLoopSnapshot(now=NOW, enabled=False)
+
+    async def pending():
+        nonlocal elapsed
+        requests.append(elapsed)
+        elapsed += 12
+        return True
+
+    async def beat(_):
+        nonlocal shutdown
+        if requests:
+            if case == "cancel":
+                raise asyncio.CancelledError
+            if case == "failed":
+                raise TimeoutError
+            shutdown = case == "shutdown"
+        completed.append(elapsed)
+
+    async def sleep(delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    async def execute(*args):
+        raise AssertionError("inspection must not grant an action")
+
+    run = loop.run_foreground_loop(
+        inspect=inspect,
+        execute=execute,
+        sleep=sleep,
+        heartbeat=beat,
+        supervised=True,
+        wake_for_pending_work=pending,
+        kick_monitor=lambda at: kicks.append(elapsed),
+        shutdown_requested=lambda: shutdown,
+        clock=lambda: NOW + timedelta(seconds=elapsed),
+        monotonic=lambda: elapsed,
+    )
+    if case == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await run
     else:
-        assert result == A.STOP_RESULT_UNKNOWN and not restricted
-        assert holds == ([request] if case == "proof_rejected" else [])
+        assert (
+            await run
+            == {
+                "slow": A.STOP_DISABLED,
+                "failed": A.STOP_RESULT_UNKNOWN,
+                "shutdown": A.STOP_REQUESTED,
+            }[case]
+        )
+    assert len(reads) == (2 if case == "slow" else 1)
+    assert requests == [15]
+    assert kicks == [0, 27]
 
 
-def test_unrelated_monitor_unknown_keeps_priority_over_manual_hold():
-    current = snapshot(
-        manual_research_only=True,
-        manual_pending_request_id=UUID(int=55),
-        manual_pending_status="unknown",
-        monitor_trigger_id=UUID(int=56),
-        monitor_trigger_status="unknown",
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["slow", "stale", "stuck", "shutdown", "cleanup"])
+async def test_read_checkpoints_require_finished_steps_and_current_bucket(case):
+    elapsed = 299.0 if case == "stale" else 0.0
+    completed, inspected = [], []
+    shutdown = False
+
+    async def beat(_):
+        completed.append(elapsed)
+
+    async def unexpected(*_):
+        raise AssertionError("no task dispatch on a stale or incomplete read")
+
+    async def inspect(boundary):
+        nonlocal elapsed, shutdown
+        inspected.append(elapsed)
+        if case in ("stale", "stuck"):
+            if len(inspected) == 2 and case == "stale":
+                return loop.AgentPaperLoopSnapshot(
+                    now=NOW + timedelta(seconds=elapsed), enabled=False
+                )
+            prior = elapsed
+            elapsed += 2 if case == "stale" else 23
+            return snapshot(now=NOW + timedelta(seconds=prior))
+        for n in range(3):
+            elapsed += 10
+            if case == "cleanup" and n == 1:
+                raise OSError("incomplete")
+            if case == "shutdown" and n == 1:
+                shutdown = True
+            await boundary()
+        return loop.AgentPaperLoopSnapshot(now=NOW, enabled=False)
+
+    run = loop.run_foreground_loop(
+        inspect=unexpected,
+        staged_inspect=inspect,
+        supervised=True,
+        execute=unexpected,
+        sleep=unexpected,
+        heartbeat=beat,
+        clock=lambda: NOW + timedelta(seconds=elapsed),
+        monotonic=lambda: elapsed,
+        shutdown_requested=lambda: shutdown,
     )
-    assert loop.choose_loop_action(current) == A.STOP_RESULT_UNKNOWN
+    if case == "cleanup":
+        with pytest.raises(OSError):
+            await run
+        assert completed == [0, 10]
+    elif case == "shutdown":
+        assert await run == A.STOP_REQUESTED and completed == [0, 10]
+    elif case == "slow":
+        assert await run == A.STOP_DISABLED
+        assert completed == [0, 10, 20, 30] and inspected == [0]
+    else:
+        assert await run == (A.STOP_DISABLED if case == "stale" else A.STOP_RESULT_UNKNOWN)
+        assert len(inspected) == (2 if case == "stale" else 1)
+        if case == "stuck":
+            assert completed == [0]
+
+
+@pytest.mark.parametrize("guard", ["pass", "blocked", "unknown"])
+def test_research_process_precheck_has_no_model_or_runtime_effects(
+    tmp_path, monkeypatch, capsys, guard
+):
+    from nexus.ops import agent_paper_recovery as recovery
+    from nexus.paper import history_seal
+
+    env_file = explicit_service_config(tmp_path)
+    observed = []
+
+    def check(settings):
+        observed.append("check")
+        if guard == "blocked":
+            raise history_seal.ResearchProcessDiagnosticError("HOST_IDENTITY_UNCONFIRMED")
+        if guard == "unknown":
+            raise OSError("sensitive-sentinel")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("precheck reached model or runtime")
+
+    monkeypatch.setattr(history_seal, "require_research_intake_processes_quiescent", check)
+    monkeypatch.setattr(
+        recovery, "require_research_bark_disabled", lambda path: observed.append("bark")
+    )
+    monkeypatch.setattr(loop, "refresh_subscription", unexpected)
+    monkeypatch.setattr(loop, "acquire_agent_paper_lock", unexpected)
+    exit_code = loop.main(
+        [
+            "--service-research-process-check",
+            "--repo-root",
+            str(tmp_path),
+            "--env-file",
+            str(env_file),
+        ]
+    )
+    assert observed == ["bark", "check"]
+    out = capsys.readouterr()
+    assert "sensitive-sentinel" not in out.out + out.err
+    report = json.loads(out.out)
+    assert report["execution_locked"] is True and report["external_requests"] == 0
+    if guard == "pass":
+        assert exit_code == 0 and report["status"] == "processes_checked"
+    else:
+        assert exit_code == 1 and report["status"] == "blocked"
+        if guard == "blocked":
+            assert report["diagnostic_code"] == "HOST_IDENTITY_UNCONFIRMED"
+
+
+def test_research_process_precheck_cannot_replace_post_stop_identity_check(
+    tmp_path, monkeypatch, capsys
+):
+    from contextlib import nullcontext
+
+    from nexus.ops import agent_paper_recovery as recovery
+    from nexus.ops import managed_exit_reconciliation as receipts
+    from nexus.paper import history_seal
+
+    env_file = explicit_service_config(tmp_path)
+    calls = []
+
+    def check(settings):
+        calls.append("processes")
+        if len(calls) > 1:
+            raise history_seal.ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
+
+    monkeypatch.setattr(history_seal, "require_research_intake_processes_quiescent", check)
+    monkeypatch.setattr(recovery, "require_research_bark_disabled", lambda path: None)
+    monkeypatch.setattr(loop, "acquire_agent_paper_lock", nullcontext)
+    monkeypatch.setattr(receipts, "published_monitor_replacement", lambda *a: None)
+    monkeypatch.setattr(receipts, "read_clean_monitor_stop", lambda *a, **kw: ("clean",))
+    monkeypatch.setattr(
+        loop, "refresh_subscription", lambda *a: pytest.fail("unexpected quota check")
+    )
+    args = ["--repo-root", str(tmp_path), "--env-file", str(env_file)]
+    assert loop.main(["--service-research-process-check", *args]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "processes_checked"
+    assert loop.main(["--service-research-only-check", *args]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert calls == ["processes", "processes"]
+    assert result["status"] == "blocked" and result["execution_locked"] is True
+    assert result["blocking_codes"] == ["AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"]
+    assert result["diagnostic_code"] == "HOST_CHANGED_DURING_CHECK"
+    assert result["external_requests"] == 0
+
+
+@pytest.mark.parametrize("fault", ["proof", "process", "lock"])
+def test_research_precheck_preserves_first_refusal_without_a_second_probe(
+    fault, tmp_path, monkeypatch, capsys
+):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from nexus.ops import agent_paper_recovery as recovery
+    from nexus.ops import managed_exit_reconciliation as receipts
+    from nexus.paper import history_seal
+    from sqlalchemy.exc import DBAPIError
+
+    env_file = explicit_service_config(tmp_path)
+    calls = []
+
+    def proof(*args, **kwargs):
+        calls.append("clean_stop_proof")
+        return None if fault == "proof" else ("clean", {}, "schema", None)
+
+    def processes(settings):
+        calls.append("research_processes")
+        if fault == "process":
+            raise history_seal.ResearchProcessDiagnosticError("HOST_SNAPSHOT_UNCONFIRMED")
+
+    async def replacement(*args, **kwargs):
+        calls.append("monitor_replacement")
+        raise DBAPIError("sensitive", None, SimpleNamespace(sqlstate="55P03"))
+
+    monkeypatch.setattr(loop, "acquire_agent_paper_lock", nullcontext)
+    monkeypatch.setattr(receipts, "published_monitor_replacement", lambda *args: None)
+    monkeypatch.setattr(receipts, "read_clean_monitor_stop", proof)
+    monkeypatch.setattr(recovery, "require_research_bark_disabled", lambda _: None)
+    monkeypatch.setattr(history_seal, "require_research_intake_processes_quiescent", processes)
+    monkeypatch.setattr(recovery, "inspect_monitor_replacement", replacement)
+    args = ["--repo-root", str(tmp_path), "--env-file", str(env_file)]
+    assert loop.main(["--service-research-only-check", *args]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["failed_stage"] == calls[-1]
+    assert (
+        calls
+        == ["clean_stop_proof", "research_processes", "monitor_replacement"][
+            : {"proof": 1, "process": 2, "lock": 3}[fault]
+        ]
+    )
+    assert result["execution_locked"] and result["external_requests"] == 0
+    assert result["stage_elapsed_ms"] >= 0 and "sensitive" not in str(result)
+    if fault == "lock":
+        assert result["safe_code"] == "RECOVERY_DB_LOCK_UNAVAILABLE"
+    elif fault == "process":
+        assert result["diagnostic_code"] == "HOST_SNAPSHOT_UNCONFIRMED"
+
+
+@pytest.mark.parametrize("receipt", ["matched", "wrong", "empty"])
+def test_preopen_import_requires_the_exact_projected_observations(monkeypatch, tmp_path, receipt):
+    vintage = date(2026, 12, 27)
+    day = vintage + timedelta(days=1)
+    original = loop.MacroScope(
+        TEST_CANDIDATE.instrument_id, vintage, loop._PAPER_MACRO_SERIES - {"DFF"}, False, day
+    )
+    projected = replace(
+        original, ready_series=loop._PAPER_MACRO_SERIES, observation_ids=frozenset({"a"})
+    )
+    reads = iter((original, projected))
+
+    async def inspect(*args, **kwargs):
+        assert kwargs["preopen"]
+        return next(reads)
+
+    async def collect(request, **kwargs):
+        assert request.series == "DFF" and request.vintage == vintage
+        return {"status": "collected", "observation_count": 1}
+
+    async def imported(*args, **kwargs):
+        return {
+            "status": "imported",
+            "visible_observation_count": 0,
+            "observation_ids": {"matched": ["a"], "empty": [], "wrong": ["b"]}[receipt],
+        }
+
+    monkeypatch.setattr(loop, "_inspect_macro_scope", inspect)
+    monkeypatch.setattr(loop, "collect_fred", collect)
+    monkeypatch.setattr(loop, "load_fred_collection", lambda path: object())
+    monkeypatch.setattr(loop, "import_fred_collection", imported)
+    monkeypatch.setattr(loop, "validate_local_import", lambda settings: None)
+    monkeypatch.setattr(
+        loop,
+        "_prepare_current_trends_research_snapshot",
+        lambda *a, **k: pytest.fail("premature snapshot"),
+    )
+    operation = loop.prepare_macro_once(
+        SimpleNamespace(),
+        candidate=TEST_CANDIDATE,
+        fred_key=object(),
+        account_id=UUID(int=1),
+        repo_root=tmp_path,
+        now=datetime(2026, 12, 28, 12, tzinfo=UTC),
+        expected_calendar_authority_id=CALENDAR_AUTHORITY_ID,
+        preopen=True,
+    )
+    if receipt == "matched":
+        assert asyncio.run(operation) == "prepared"
+    else:
+        with pytest.raises(RuntimeError, match="AGENT_PAPER_LOOP_RESULT_UNKNOWN"):
+            asyncio.run(operation)
+
+
+@pytest.mark.asyncio
+async def test_busy_scan_keeps_independent_heartbeats_until_account_turn_released():
+    from nexus.monitoring.host import PriceMonitorCoordinator
+    from nexus.paper.account_transaction_turn import account_transaction_turn
+    from nexus.settings import EngineSettings
+
+    settings = EngineSettings.for_test().model_copy(
+        update={
+            "database_url": "postgresql+asyncpg://localhost/fixture",
+            "agent_paper_account_id": UUID(int=1),
+        }
+    )
+    started, release = asyncio.Event(), asyncio.Event()
+    elapsed = 0.0
+    beats, probes = [], []
+    states = iter(
+        (
+            loop.AgentPaperLoopSnapshot(
+                now=NOW - timedelta(minutes=2),
+                calendar_authority_id=CALENDAR_AUTHORITY_ID,
+                decision_window_start_at=NOW,
+                decision_window_end_at=NOW + timedelta(hours=6),
+                next_decision_window_start_at=NOW + timedelta(days=1),
+            ),
+            loop.AgentPaperLoopSnapshot(now=NOW, enabled=False),
+        )
+    )
+
+    async def scan():
+        started.set()
+        await release.wait()
+        return {"status": "scanned"}
+
+    monitor = PriceMonitorCoordinator(scan, scan_turn=lambda: account_transaction_turn(settings))
+
+    async def inspect():
+        return next(states)
+
+    async def heartbeat(seen_at):
+        beats.append(((seen_at - NOW).total_seconds(), monitor.busy))
+
+    async def pending():
+        probes.append(elapsed)
+        return True
+
+    async def sleep(seconds):
+        nonlocal elapsed
+        await started.wait()
+        elapsed += seconds
+        if elapsed >= 60:
+            release.set()
+            await monitor.close()
+
+    async def execute(*_):
+        pytest.fail("a busy monitor cannot admit work")
+
+    try:
+        async with asyncio.timeout(3):
+            result = await loop.run_foreground_loop(
+                inspect=inspect,
+                execute=execute,
+                sleep=sleep,
+                heartbeat=heartbeat,
+                wake_for_pending_work=pending,
+                kick_monitor=monitor.kick,
+                monitor_busy=lambda: monitor.busy,
+                clock=lambda: NOW + timedelta(seconds=elapsed),
+                monotonic=lambda: elapsed,
+            )
+    finally:
+        release.set()
+        await monitor.close()
+    assert result == A.STOP_DISABLED
+    assert beats[:5] == [(0, False), (15, True), (30, True), (45, True), (60, False)]
+    assert probes == [60]
+    assert monitor.last_diagnostic is None
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_object_saturation_hold_cannot_resume_normal_dispatch(monkeypatch, confirmed):
+    from uuid import uuid4
+
+    from nexus.ops.pending_probe import ReadProbeSaturation
+
+    current = NOW
+    evidence = ReadProbeSaturation(uuid4(), 10, 15)
+    reads = []
+    holds = []
+    heartbeats = []
+    normal = []
+    restricted = []
+
+    async def sleep(seconds):
+        nonlocal current
+        current += timedelta(seconds=seconds)
+
+    async def heartbeat(seen):
+        heartbeats.append(seen)
+
+    async def read(*_):
+        reads.append(current)
+        return evidence
+
+    async def persist(proof):
+        holds.append(proof)
+        if not confirmed:
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+
+    async def inspect():
+        return loop.AgentPaperLoopSnapshot(now=current, enabled=True)
+
+    async def execute(*_):
+        pytest.fail("the restricted loop attempted normal dispatch")
+
+    async def record_pause(*_):
+        pytest.fail("object saturation must not publish or resume a deadline pause")
+
+    monkeypatch.setattr(loop, "bounded_probe", read)
+    monkeypatch.setattr(loop, "choose_loop_action", lambda _: A.WAIT_FOR_SLOT)
+    assert asyncio.run(
+        loop.run_foreground_loop(
+            inspect=inspect,
+            execute=execute,
+            sleep=sleep,
+            heartbeat=heartbeat,
+            clock=lambda: current,
+            monotonic=lambda: (current - NOW).total_seconds(),
+            wake_for_pending_work=lambda: asyncio.sleep(0),
+            record_probe=record_pause,
+            record_saturation_hold=persist,
+            kick_monitor=normal.append,
+            kick_restricted_monitor=restricted.append,
+            shutdown_requested=lambda: len(restricted) == 2,
+        )
+    ) == (A.STOP_REQUESTED if confirmed else A.STOP_RESULT_UNKNOWN)
+    assert len(reads) == 1
+    assert holds == [evidence]
+    assert normal == [NOW]
+    assert len(restricted) == (2 if confirmed else 0)
+    if confirmed:
+        assert heartbeats[-2:] == restricted

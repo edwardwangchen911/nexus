@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import { ResearchPanel } from "../../../app/(protected)/research/[instrumentId]/page";
 import { ResearchMonitoring, type PriceMonitoringView } from "../../../app/components/research-monitoring";
-import { researchData } from "./fixtures";
+import { sanitizeEngineResponse } from "../../../app/lib/engine/client";
+import { researchData, researchEnvelope, runId } from "./fixtures";
 
 const instrumentId = "0198d500-1000-7000-8000-000000009001";
 const replacement = "0198d500-1000-7000-8000-000000009011";
@@ -59,9 +60,31 @@ describe("a missing price plan and its original research", () => {
   const gap = monitoring({ state: "not_installed", plan_id: null, condition: null, valid_until: null, review_due_at: null, coverage_reason: "no_condition" });
   const claim = { text: "日线趋势不足以支持实时价格阈值。", evidence_refs: researchData().evidence };
   const role = { role: "market_state", claims: [claim], reviewed_claim_ids: [] };
-  const stage = { stage: "research", status: "complete", roles: [role], input_tokens: 1, output_tokens: 1 };
+  const stage = { stage: "research", status: "complete", roles: [role], input_tokens: 1, output_tokens: 1, input_hash: null, frozen_inputs_hash: null };
   const trace = { status: "verified", evidence_hash: "b".repeat(64), stages: [stage] };
   const action = "查看本轮市场状态分析";
+
+  it.each([
+    ["price_not_proposed", "没有提出价格复核条件", "not_installed"],
+    ["price_rejected", "未通过审核", "not_installed"],
+    ["price_not_adopted", "已通过双审，综合研究未采纳", "not_installed"],
+    ["price_install_failed", "监控计划安装失败", "withdrawn"],
+  ] as const)("shows the saved %s reason and opens the original analysis", async (coverage_reason, text, state) => {
+    const data = researchData({ monitoring: { ...gap, coverage_reason, state }, stage_trace: trace });
+    const response = await sanitizeEngineResponse(
+      Response.json(researchEnvelope(data)), undefined, `/internal/v1/research-runs/${runId}`,
+    );
+    expect(response.status).toBe(200);
+    render(<ResearchPanel {...props} research={(await response.json()).data} />);
+    const price = within(screen.getByRole("region", { name: "价格监控记录" }));
+    expect(price.getByText(new RegExp(text))).toBeVisible();
+    expect(price.queryByText(coverage_reason)).not.toBeInTheDocument();
+    expect(price.queryByText(/研究整体审计/)).not.toBeInTheDocument();
+    fireEvent.click(price.getByRole("button", { name: action }));
+    expect(screen.getByText(claim.text)).toBeVisible();
+    expect(props.onRun).not.toHaveBeenCalled();
+    expect(props.onRefresh).not.toHaveBeenCalled();
+  });
 
   it.each([
     ["no_condition", "support", "支持"],
@@ -129,6 +152,8 @@ describe("saved price monitoring readback", () => {
     ["audit_rejected", "研究审查未通过"], ["source_invalid", "监控所需来源未通过核验"],
     ["no_condition", "未提供可安装的价格复核条件"], ["run_failed", "研究运行失败"],
     ["usage_unknown", "预算继续保留"], ["awaiting_reconciliation", "研究结果仍待核对"],
+    ["events_unresolved", "仍有事件尚未解决"], ["review_unverified", "事件处理提案未通过完整复核"],
+    ["replacement_rejected", "监控计划接替未完成"],
   ] as const)("preserves the %s coverage gap without exposing internal codes", (coverage_reason, text) => {
     render(<ResearchMonitoring instrumentId={instrumentId} monitoring={monitoring({ state: "not_installed", condition: null, coverage_reason })} />);
     expect(screen.getByText(new RegExp(text))).toBeVisible();

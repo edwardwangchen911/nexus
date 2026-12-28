@@ -1,11 +1,13 @@
 """Bounded request-aware selection, using persisted facts and no admission locks."""
 
+from contextlib import ExitStack
 from datetime import UTC, date, datetime, time, timedelta
 from typing import cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import String, exists, func, or_, select
+from sqlalchemy.exc import MultipleResultsFound, NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.elements import ColumnElement
@@ -40,16 +42,20 @@ from nexus.persistence.models.manual_paper import (
     ResearchRequestManifest,
     ResearchRequestMember,
 )
+from nexus.persistence.models.monitoring import MonitorIncrement
 from nexus.persistence.models.paper import AgentPaperCycleEventRecord, AgentPaperCycleRecord
 from nexus.persistence.models.runtime import Job, JobLease
+from nexus.research.durable_sec_index import durable_sec_row_parse_scope
+from nexus.research.identity_sources import identity_source_parse_scope
 from nexus.workbench.activity import ActivityObject, choose_activity
 from nexus.workbench.activity_schema import (
     WorkbenchActivityResponse,
     WorkbenchActivityScopeResponse,
 )
 from nexus.workbench.cycle_display_rows import cycle_display_rows
-from nexus.workbench.history_delta import HistoryRead
-from nexus.workbench.manual_rows import load_manual_rows, use_manual_rows
+from nexus.workbench.history_delta import FullCheckRequired, HistoryRead, reviewing_history
+from nexus.workbench.history_versions import inputs_supported
+from nexus.workbench.manual_rows import load_manual_rows, prefetch_manual_history, use_manual_rows
 from nexus.workbench.research_summary import cycle_candidates, research_candidates
 
 _LIMIT = 20
@@ -163,6 +169,37 @@ async def _scheduled_inputs(
     return await _load_terminal_cycle_runs(session, valid, facts, now)
 
 
+async def _event_owners(
+    session: AsyncSession, groups: dict[UUID, _TerminalCycleRuns], eligible: set[UUID]
+) -> dict[UUID, UUID]:
+    """Associate only uniquely owned failed runs that cannot be a monitor source."""
+    owners: dict[UUID, UUID] = {}
+    seen: set[UUID] = set()
+    shared: set[UUID] = set()
+    for cycle, group in groups.items():
+        shared.update(group.research_ids & seen)
+        seen.update(group.research_ids)
+        if cycle not in eligible:
+            continue
+        for run in group.research:
+            if (
+                run.status == "failed"
+                and run.settled_cost_usd is None
+                and run.actor_id == "local-agent-paper-cycle"
+                and run.id in group.research_ids
+                and run.idempotency_key == f"agent-paper:{cycle}:{run.instrument_id}"
+            ):
+                owners[run.id] = cycle
+    if not owners:
+        return {}
+    shared.update(
+        await session.scalars(
+            select(MonitorIncrement.run_id).where(MonitorIncrement.run_id.in_(owners.keys()))
+        )
+    )
+    return {run: cycle for run, cycle in owners.items() if run not in shared}
+
+
 async def _cycle_settled(
     session: AsyncSession,
     cycle_id: UUID,
@@ -185,6 +222,39 @@ async def _cycle_settled(
         return False
 
 
+async def _sdk_release(
+    session: AsyncSession,
+    account_id: UUID,
+    now: datetime,
+    displays: dict[UUID, AgentPaperCycleResponse],
+) -> UUID | None:
+    """Recheck the exact scheduling disposition in this workbench snapshot."""
+    from nexus.paper import sdk_crossday
+
+    if not any(
+        item.status == "unavailable" and item.result_code == "RESEARCH_OUTPUT_NOT_ACTIONABLE"
+        for item in displays.values()
+    ):
+        return None
+    try:
+        cycle_id = await sdk_crossday.display_disposed_cycle(
+            session, account=account_id, read_at=now
+        )
+    except (KeyError, NoResultFound, MultipleResultsFound):
+        raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED") from None
+    if cycle_id is None or cycle_id not in displays:
+        return None
+    display = displays[cycle_id]
+    if (
+        display.cycle_id != cycle_id
+        or display.execution_locked is not True
+        or display.status != "unavailable"
+        or display.result_code != "RESEARCH_OUTPUT_NOT_ACTIONABLE"
+    ):
+        raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
+    return cycle_id
+
+
 async def read_activity(
     session: AsyncSession, *, read_at: datetime, decision_session: date | None
 ) -> WorkbenchActivityResponse:
@@ -200,7 +270,15 @@ async def read_activity(
             batch_cycle_members=True,
             reuse_daily_sec_parses=True,
         ):
-            return await _read_activity(session, read_at=read_at, decision_session=decision_session)
+            with ExitStack() as syntax:
+                # Single-event and grouped reads share the same task-bound syntax.
+                # Each still verifies its own originals, receipts and filing ownership.
+                if (parses := current_daily_sec_parses(session)) is not None:
+                    syntax.enter_context(identity_source_parse_scope(reuse=parses.mappings))
+                    syntax.enter_context(durable_sec_row_parse_scope(reuse=parses.index))
+                return await _read_activity(
+                    session, read_at=read_at, decision_session=decision_session
+                )
 
 
 async def _read_activity(
@@ -222,6 +300,9 @@ async def _read_activity(
 
     scopes = []
     history = HistoryRead()
+    if reviewing_history(session) and await history.open(session, account.id, read_at) is None:
+        # A changed witness must never fall through to an implicit full read.
+        raise FullCheckRequired
     for mode in ("research_and_paper", "research_only", "research_and_monitor"):
         try:
             scopes.append(
@@ -238,6 +319,8 @@ async def _read_activity(
         except (ValueError, TypeError, NexusError):
             scopes.append(unverified(cast(ManualMode, mode)))
     if not await history.finish(session):
+        if reviewing_history(session):
+            raise FullCheckRequired
         scopes = [unverified(item.mode) if item.mode in history.used else item for item in scopes]
     return WorkbenchActivityResponse(
         read_at=read_at,
@@ -370,6 +453,7 @@ async def _scope(
             )
         )
     inputs = await load_manual_rows(session, requests)
+    prefetched = False
     for row in requests.values():
         with use_manual_rows(inputs.get(row.id)):
             view = await read_manual_request(session, row)
@@ -398,6 +482,21 @@ async def _scope(
             views[row.id] = view
             released[row.id] = view.status == "unknown"
             continue
+        # A cross-request witness can be unavailable (e.g. version capacity).
+        # The current snapshot still permits batching raw inputs, never verdicts.
+        if (
+            historical
+            and view.research is not None
+            and not prefetched
+            and (manual is not None or inputs_supported(session))
+        ):
+            prefetched = True
+            await prefetch_manual_history(
+                session,
+                inputs,
+                before=min(start, datetime.combine(now.date(), time.min, now.tzinfo)),
+                released=manual.manual if manual is not None else set(),
+            )
         with use_manual_rows(inputs.get(row.id)):
             disposition = (
                 await read_independent_disposition(session, row, now=now)
@@ -493,6 +592,7 @@ async def _scope(
     scan_owner = current_daily_sec_parses(session) if mode == "research_and_paper" else None
     cycle_rows = {}
     displays: dict[UUID, AgentPaperCycleResponse] = {}
+    sdk_release = None
     if mode == "research_and_paper":
         status = (
             select(AgentPaperCycleEventRecord.to_status)
@@ -577,13 +677,17 @@ async def _scope(
         from nexus.agents.research_stages.proof_rows import terminal_proof_rows
         from nexus.paper.history_seal import history_seal_rows
 
+        # This disposition is never part of the cross-request occupancy cache.
+        if scan_owner is not None and current_daily_sec_parses(session) is scan_owner:
+            sdk_release = await _sdk_release(session, account_id, now, displays)
         # Unknown cost keeps the run in the candidate set. A previously
         # released historical cycle can reuse only its display disposition,
         # after rechecking its dependencies in this exact snapshot.
         eligible = {
             key
             for key, group in groups.items()
-            if isinstance(group, _TerminalCycleRuns)
+            if key != sdk_release
+            and isinstance(group, _TerminalCycleRuns)
             and _previous_budget_day(cycle_rows[key], group, displays[key].status, now, day)
             and not group.live_leases
             and (
@@ -592,25 +696,58 @@ async def _scope(
             )
         }
         delta = await history.open(session, account_id, now) if eligible else None
+        if delta is not None and not reviewing_history(session):
+            # The cycle events, run state and current jobs remain globally
+            # stamped. Only research event rows may have changed independently.
+            owners = await _event_owners(session, groups, eligible)
+            members = {c: frozenset(groups[c].research_ids) for c in eligible}
+            if delta.partial and (owners != delta.owners or members != delta.members):
+                delta.released.clear()
+            delta.owners = owners
+            delta.members = members
         reused = delta.released.intersection(eligible) if delta is not None else set()
         if reused:
             history.used.add(mode)
+        # The independently checked SDK disposition below still verifies live
+        # leases. It never calls _cycle_settled, so do not preload its proofs.
         unknown = {
             run.id
             for key, group in groups.items()
-            if key not in reused
+            if key != sdk_release and key not in reused
             for run in group.research
             if run.settled_cost_usd is None
         }
         staged = {
             run.id
             for key, group in groups.items()
-            if key not in reused
+            if key != sdk_release
+            and key not in reused
             and isinstance(group, _TerminalCycleRuns)
             and group.stage_jobs is not None
             for run in group.research
         }
-        async with history_seal_rows(session, unknown), terminal_proof_rows(session, staged):
+        from nexus.workbench.history_selectors import history_selectors
+
+        # A missing cross-request witness must not force one-query-per-run
+        # expansion inside an otherwise eligible repeatable-read snapshot.
+        cold = (
+            {key: groups[key] for key in eligible - reused}
+            if delta is not None or inputs_supported(session)
+            else {}
+        )
+        # Unsettled synthesis also reads the underlying security outputs.
+        # These extra IDs are only lookup hints, never research seal candidates.
+        output_runs = unknown | {
+            run_id
+            for group in cold.values()
+            if any(run.settled_cost_usd is None for run in group.synthesis)
+            for run_id in group.research_ids
+        }
+        async with (
+            history_selectors(session, cold, output_runs=output_runs),
+            history_seal_rows(session, unknown),
+            terminal_proof_rows(session, staged, display=bool(cold)),
+        ):
             for cycle_row in cycle_rows.values():
                 if overflow is not None and current_daily_sec_parses(session) is not scan_owner:
                     return overflow
@@ -620,13 +757,22 @@ async def _scope(
                 display = displays.get(cycle_row.id) or await _cycle_display(paper, cycle_row.id)
                 if reused and (delta is None or not delta.active(session)):
                     raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
-                with history.display(mode, eligible=cycle_row.id in eligible):
-                    unresolved = display.status not in _CLOSED or (
-                        cycle_row.id not in reused
-                        and not await _cycle_settled(
-                            session, cycle_row.id, now, groups.get(cycle_row.id)
+                if cycle_row.id == sdk_release:
+                    if (
+                        current_daily_sec_parses(session) is not scan_owner
+                        or display.status != "unavailable"
+                        or (cycle_row.id in groups and groups[cycle_row.id].live_leases)
+                    ):
+                        raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
+                    unresolved = False
+                else:
+                    with history.display(mode, eligible=cycle_row.id in eligible):
+                        unresolved = display.status not in _CLOSED or (
+                            cycle_row.id not in reused
+                            and not await _cycle_settled(
+                                session, cycle_row.id, now, groups.get(cycle_row.id)
+                            )
                         )
-                    )
                 if not unresolved and delta is not None and cycle_row.id in eligible:
                     delta.released.add(cycle_row.id)
                 if overflow is not None and (
@@ -682,11 +828,27 @@ async def _scope(
                 raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
         elif view.research is not None:
             with use_manual_rows(inputs.get(row.id)):
-                result.candidates = await research_candidates(session, row, view, read_at=now)
+                proof = history.delta
+                if (
+                    mode == "research_and_monitor"
+                    and not selected.unresolved
+                    and result.historical
+                    and proof is not None
+                    and row.id in proof.manual
+                    and proof.active(session)
+                ):
+                    history.used.add(mode)
+                    result.candidates = await research_candidates(
+                        session, row, view, read_at=now, history=proof
+                    )
+                else:
+                    result.candidates = await research_candidates(session, row, view, read_at=now)
     else:
         cycle = cycle_rows[selected.identity]
         result.cycle_id = cycle.id
         result.trigger = "scheduled"
+        if cycle.id == sdk_release:
+            result.occupancy = "released"
     if cycle is not None:
         selected_display = (
             displays.get(cycle.id)
@@ -718,6 +880,9 @@ async def _scope(
                 or result.request_id in delta.manual
                 or result.trigger == "scheduled"
                 and result.historical
+                # SDK dispositions are proved again above on every read.
+                # Only their exact historical candidate bindings may be reused.
+                and (cycle.id == sdk_release or not reviewing_history(session))
             )
         ):
             if delta.bindings:
@@ -755,4 +920,6 @@ async def _scope(
             )
     if overflow is not None and current_daily_sec_parses(session) is not scan_owner:
         return overflow
+    if sdk_release is not None and current_daily_sec_parses(session) is not scan_owner:
+        raise ValueError("WORKBENCH_ACTIVITY_UNVERIFIED")
     return result

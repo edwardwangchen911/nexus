@@ -14,6 +14,7 @@ def session(monkeypatch):
     monkeypatch.setattr(routes, "stage_send_account", AsyncMock(return_value=None))
     return SimpleNamespace(
         scalar=AsyncMock(return_value=None),
+        execute=AsyncMock(return_value=SimpleNamespace(one_or_none=lambda: None)),
         begin=AsyncMock(),
         rollback=AsyncMock(),
         close=AsyncMock(),
@@ -139,6 +140,18 @@ async def test_prior_trace_callback_cannot_cross_final_work_deadline(monkeypatch
         await request.extensions["trace"]("http11.send_request_headers.started", {})
     assert gate.await_count == 1
     await fence.release()
+
+
+@pytest.mark.asyncio
+async def test_native_request_rejects_stopped_scope_after_wait(session):
+    session.execute.return_value = SimpleNamespace(one_or_none=lambda: (UUID(int=2), True))
+    request = SimpleNamespace(extensions={})
+    fence = permission.SecRequestFence(lambda: session, UUID(int=1), native_research=True)
+    with pytest.raises(ValueError, match="PLATFORM_NATIVE_ROUTE_INVALID"):
+        await fence.acquire(request)
+    assert request.extensions == {}
+    session.rollback.assert_awaited_once()
+    session.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio

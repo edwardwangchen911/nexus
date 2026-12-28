@@ -6,9 +6,11 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.agents.budget import BudgetExhausted
 from nexus.agents.sol_price_authority import PRICE_ERRORS
 from nexus.audit.service import append_audit_event
 from nexus.jobs.repository import job_lease_consumed
+from nexus.paper.independent_history_scope import BUDGET
 from nexus.paper.independent_history_scope import SAFE_CODES as HISTORY_SCOPE_CODES
 from nexus.paper.manual_request import ResearchMemberView, read_manual_request
 from nexus.paper.research_request import database_now, require_research_jobs_settled
@@ -171,6 +173,20 @@ async def record_research_failure(
         and str(error) in HISTORY_SCOPE_CODES | {"SINGLE_SOL_BUDGET_SCOPE_INVALID"}
     ):
         code = str(error)
+    if (
+        preparation
+        and not cleanup
+        and row.contract_version == 3
+        and type(error) is BudgetExhausted
+        and len(error.args) == 1
+        and str(error)
+        in {
+            "ROUTINE_NATURAL_BUDGET_PROTECTED",
+            "FORMAL_BUDGET_PROTECTED",
+            "daily research budget exhausted",
+        }
+    ):
+        code = BUDGET
     if not preparation and not cleanup:
         from nexus.agents.research_stages.protocol import ProtocolRejected
 
@@ -215,6 +231,88 @@ async def require_unused_request_closed(session: AsyncSession, *, request_id: UU
         await require_unused_research_member_closed(
             session, owner_id=row.id, member=member, now=now
         )
+
+
+async def unused_cancellation_facts(
+    session: AsyncSession,
+    run: AgentResearchRunRecord,
+    now: datetime,
+    *,
+    output: AgentResearchOutputRecord | None = None,
+) -> tuple[Job, ResearchMemberView]:
+    """Read the unique cancellation receipt. The caller still proves ownership and closure."""
+    from nexus.agents.execution import _hash
+
+    invalid = "STAGED_TERMINAL_PROOF_INVALID"
+    reason = {"reason": "manual_unused_research_cancelled"}
+    jobs = tuple(
+        await session.scalars(select(Job).where(Job.payload["run_id"].astext == str(run.id)))
+    )
+    events = tuple(
+        await session.scalars(
+            select(AgentResearchEventRecord)
+            .where(AgentResearchEventRecord.run_id == run.id)
+            .order_by(AgentResearchEventRecord.sequence)
+        )
+    )
+    outputs = tuple(
+        await session.scalars(
+            select(AgentResearchOutputRecord).where(AgentResearchOutputRecord.run_id == run.id)
+        )
+    )
+    if len(outputs) != 1 or (output is not None and output.id != outputs[0].id):
+        raise ValueError(invalid)
+    if output is None:
+        output = outputs[0]
+    if (
+        len(jobs) != 1
+        or not events
+        or output.payload != reason
+        or output.run_id != run.id
+        or output.status != "abstained"
+        or output.sequence != 1
+        or output.role is not None
+        or output.prompt_hash is not None
+        or output.intent is not None
+        or output.created_at > now
+        or run.created_at > now
+        or output.content_hash
+        != _hash({"status": "abstained", "role": None, "payload": reason, "intent": None})
+    ):
+        raise ValueError(invalid)
+    job = jobs[0]
+    if (
+        job.payload != {"run_id": str(run.id)}
+        or job.job_type != "agent.paper.research"
+        or job.scope_kind != "instrument"
+        or job.scope_id != str(run.instrument_id)
+        or job.effective_at != run.decision_time
+        or job.created_at > now
+        or job.finished_at is None
+        or job.finished_at > now
+    ):
+        raise ValueError(invalid)
+    for sequence, event in enumerate(events, 1):
+        state, details = ("abstained", reason) if sequence == len(events) else ("prepared", {})
+        if (
+            event.sequence != sequence
+            or event.state != state
+            or event.details != details
+            or event.created_at > now
+            or event.event_hash != _hash({"state": state, "details": details})
+        ):
+            raise ValueError(invalid)
+    return (
+        job,
+        ResearchMemberView(
+            instrument_id=run.instrument_id,
+            run_id=run.id,
+            job_id=job.id,
+            status=run.status,
+            quality=None,
+            usage_known=True,
+        ),
+    )
 
 
 async def require_unused_research_member_closed(

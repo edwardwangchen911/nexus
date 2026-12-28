@@ -3609,6 +3609,7 @@ async def test_nonfixture_raw_fosun_prices_expose_close_but_reject_return_featur
         assert inputs["price_features"] == derived
     assert close["status"] == "ok"
     assert close["items"][0]["source"] == "fosun"
+    assert "currency" not in close["items"][0]  # Legacy snapshot has no frozen denomination.
     assert close["items"][0]["features"] == {"close": "100.000000000000"}
     assert (
         derived["tool"],

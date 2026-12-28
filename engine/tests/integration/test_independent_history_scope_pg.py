@@ -281,13 +281,20 @@ async def test_normal_independent_queue_preserves_accepted_unknown_and_deduplica
                 )
             ),
         )
+        from unittest.mock import AsyncMock
+
         from nexus.paper.manual_entry import check_configured_independent_admission
 
+        capture = AsyncMock(wraps=scope.capture)
+        capacity = AsyncMock(wraps=scope._checked_capacity)
+        monkeypatch.setattr(scope, "capture", capture)
+        monkeypatch.setattr(scope, "_checked_capacity", capacity)
         async with factory.begin() as db:
             await db.execute(text("SET TRANSACTION READ ONLY"))
             checked = await check_configured_independent_admission(db, settings)
             assert checked.status == "independent_request_queueable"
             assert checked.budget_reserved is False and checked.external_requests == 0
+        assert capture.await_count == capacity.await_count == 1
         async with factory.begin() as db:
             before = await db.scalar(
                 text("SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM audit_events a")
@@ -300,6 +307,7 @@ async def test_normal_independent_queue_preserves_accepted_unknown_and_deduplica
             same = await start_configured_manual_request(
                 db, settings, mode="research_and_monitor", idempotency_key="new-independent"
             )
+            assert capture.await_count == capacity.await_count == 2
             assert same == receipt
             row = await db.get(ManualPaperRequest, receipt.request_id)
             assert row.research_profile["historical_exception"]["version"] == (
@@ -510,6 +518,30 @@ async def test_accepted_history_three_stock_preparation_worker_and_close(
                         )
                     await point.rollback()
 
+            if late_stage is None and zero_stage_check is None:
+                from nexus.paper import manual_request
+                from nexus.paper.recovery_history_inputs import pinned_inputs_active
+
+                history = manual_request.require_manual_request_history
+                checked = []
+
+                async def check_inputs(session, **kwargs):
+                    checked.append(pinned_inputs_active(session))
+                    await history(session, **kwargs)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(manual_request, "require_manual_request_history", check_inputs)
+                    async with factory.begin() as db:
+                        db.info["sec_exhibit_store"] = store
+                        row = await db.get(ManualPaperRequest, receipt.request_id)
+                        await scope.recheck(
+                            db,
+                            row,
+                            now=await db.scalar(text("SELECT clock_timestamp()")),
+                            run_id=prepared.research.members[0].run_id,
+                        )
+                        assert checked == [True] and not pinned_inputs_active(db)
+
             async def change_history(payload):
                 previous = {2: "research", 3: "critique"}.get(late_stage)
                 if payload["stage"] == previous:
@@ -558,13 +590,17 @@ async def test_accepted_history_three_stock_preparation_worker_and_close(
                 from nexus.paper.research_failure import CapacityPreclaimRejected
 
                 with pytest.raises(
-                    CapacityPreclaimRejected, match="^PLATFORM_NATIVE_POOL_NOT_READY$"
+                    CapacityPreclaimRejected, match="^PLATFORM_NATIVE_ROUTE_INVALID$"
                 ):
                     await worker.run_agent_worker_once(
                         live, job_ids=(second.job_id,), formal_stage_capacity=True
                     )
                 assert calls == before == ["research"]
                 async with factory() as db:
+                    assert await db.scalar(
+                        text("SELECT stopped FROM research_stage_scope WHERE id=:id"),
+                        {"id": receipt.request_id},
+                    )
                     hold = await db.scalar(
                         select(AgentDailyBudgetReservationRecord).where(
                             AgentDailyBudgetReservationRecord.run_id == first.run_id
@@ -722,6 +758,101 @@ async def test_accepted_history_three_stock_preparation_worker_and_close(
         history_symbols=("HST1", "HST2", "HST3"),
         include_scheduled_history=True,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1, 2, 3, 4, 5])
+async def test_manifest_capacity_requires_a_proven_non_session(
+    migrated_database_url, monkeypatch, tmp_path, count
+):
+    from datetime import timedelta
+    from uuid import uuid4
+
+    from integration.test_formal_budget_protection_pg import controlled_clock
+    from integration.test_single_sol_budget_pg import ledger_fixture
+    from nexus.paper import independent_history_scope as scope
+    from nexus.paper import routine_budget
+    from nexus.persistence.models.backtest import (
+        ExchangeCalendarAuthorityRecord,
+        ExchangeCalendarSessionRecord,
+    )
+
+    factory, settings, now, _, maximum, _, _ = await ledger_fixture(
+        migrated_database_url,
+        tmp_path,
+        monkeypatch,
+        symbols=("AAPL", "NVDA", "AVGO", "MSFT", "AMD")[:count],
+    )
+    # Leave enough time to prepare and run the batch before the opening.
+    now -= timedelta(hours=3)
+    try:
+        async with factory.begin() as db:
+            controlled_clock(db, monkeypatch, now)
+            args = dict(
+                account_id=settings.agent_paper_account_id,
+                batch_id=settings.agent_paper_candidate_batch_id,
+                model_id=settings.agent_paper_formal_model_config_id,
+                now=now,
+            )
+
+            async def check(limit):
+                return await scope.require_capacity(db, daily_limit=limit, **args)
+
+            with pytest.raises(ValueError, match=scope.BUDGET):
+                await check(count * maximum)
+            # A complete newer calendar moves the next opening beyond this UTC day.
+            cid = uuid4()
+            db.add(
+                ExchangeCalendarAuthorityRecord(
+                    id=cid,
+                    exchange="XNYS",
+                    version="closed-day",
+                    source="fixture",
+                    range_start=now.date() - timedelta(days=1),
+                    range_end=now.date() + timedelta(days=4),
+                    query_parameters={},
+                    completeness_status="complete",
+                    content_hash="d" * 64,
+                    published_at=now,
+                    created_at=now,
+                )
+            )
+            await db.flush()
+            for offset in (2, 3):
+                start = now + timedelta(days=offset, hours=3, minutes=30)
+                end = start + timedelta(hours=6)
+                db.add(
+                    ExchangeCalendarSessionRecord(
+                        calendar_authority_id=cid,
+                        session=start.date(),
+                        market_open_at=start,
+                        market_close_at=end,
+                        decision_at=end,
+                        created_at=now,
+                    )
+                )
+            await db.flush()
+            assert await check(count * maximum) is None
+            with pytest.raises(ValueError, match=scope.BUDGET):
+                await check((count - 1) * maximum)
+            assert await routine_budget.scope(db, now.date()) is None
+
+            async def conflicting(*args):
+                return {"calendar_id": cid, "day_is_session": True}
+
+            with monkeypatch.context() as patch:
+                patch.setattr(routine_budget, "scope", conflicting)
+                with pytest.raises(ValueError, match=scope.BUDGET):
+                    await check(count * maximum)
+
+            async def missing(*args):
+                return None
+
+            monkeypatch.setattr(routine_budget, "off_session_window", missing)
+            with pytest.raises(ValueError, match=scope.BUDGET):
+                await check(count * maximum)
+    finally:
+        await factory.kw["bind"].dispose()
 
 
 @pytest.mark.asyncio

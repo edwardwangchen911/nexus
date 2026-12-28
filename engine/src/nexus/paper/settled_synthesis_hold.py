@@ -77,13 +77,16 @@ async def require_settled_synthesis_wait(
 async def require_settled_synthesis_release(
     session: AsyncSession, state: ResearchOnlyState
 ) -> None:
+    from nexus.paper.host_probe_state import ASTRA_SCHEMA, AstraIntakeHold
+
+    schema = ASTRA_SCHEMA if isinstance(state, AstraIntakeHold) else RESEARCH_SCHEMA
     record = (
         await session.scalars(
             select(IdempotencyRecord)
             .where(
                 IdempotencyRecord.route == ROUTE,
                 IdempotencyRecord.idempotency_key == state.worker,
-                IdempotencyRecord.schema_version == RESEARCH_SCHEMA,
+                IdempotencyRecord.schema_version == schema,
                 IdempotencyRecord.response_payload == state.model_dump(mode="json"),
             )
             .limit(2)
@@ -91,6 +94,8 @@ async def require_settled_synthesis_release(
     ).one_or_none()
     if record is None or not record.actor_id.startswith("host-read-probe:"):
         raise ValueError(INVALID)
+    if isinstance(state, AstraIntakeHold):
+        state = state.prior
     account_id = UUID(record.actor_id.removeprefix("host-read-probe:"))
     event = (
         await session.scalars(

@@ -184,7 +184,8 @@ export function validActivity(value: unknown): value is WorkbenchActivity {
       && [null, "manual", "scheduled"].includes(scope.trigger as null | string) && typeof scope.historical === "boolean"
       && ["unresolved", "released", "not_indicated", "unverified"].includes(String(scope.occupancy))
       && ["decision_session", "request_id", "cycle_id", "requested_at", "status", "reason_code", "portfolio_status", "portfolio_reason_code", "href"].every((key) => nullableString(scope[key]))
-      && Array.isArray(scope.candidates) && scope.candidates.length <= 5 && scope.candidates.every(validCandidate));
+      && Array.isArray(scope.candidates) && (scope.mode === "research_and_monitor" || scope.candidates.length <= 5)
+      && scope.candidates.every(validCandidate));
 }
 function validCandidate(value: unknown): boolean {
   return plain(value) && typeof value.instrument_id === "string" && typeof value.symbol === "string"

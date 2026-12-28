@@ -48,15 +48,16 @@ def stage_catalog_scope(session: AsyncSession) -> Iterator[None]:
 
 async def uses_current_stage_schema(session: AsyncSession) -> bool:
     scope = _CATALOG.get()
-    if (
-        scope is None
-        or not scope.active
-        or scope.owner is not session
-        or not session.is_active
-        or session.in_nested_transaction()
-    ):
+    if scope is None or not scope.active or scope.owner is not session or not session.is_active:
         return False
     transaction = session.sync_session.get_transaction()
+    if session.in_nested_transaction():
+        from nexus.paper.recovery_history_inputs import pinned_inputs_active
+
+        # Only a locked preparation read can own a savepoint-local catalog.
+        if not pinned_inputs_active(session):
+            return False
+        transaction = session.sync_session.get_nested_transaction()
     if transaction is None or not transaction.is_active:
         return False
     if scope.transaction is not transaction:

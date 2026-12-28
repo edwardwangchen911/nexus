@@ -3,8 +3,9 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from threading import Thread
 from time import monotonic
 from uuid import UUID
 
@@ -61,6 +62,7 @@ class PauseCheck(StrEnum):
     PRICE_HISTORY = "price_history"
     MARKET_HISTORY = "market_history"
     MATERIAL_HISTORY = "material_history"
+    DISCLOSURE_QUIESCENCE = "disclosure_quiescence"
     DISCLOSURE_EVENT_COUNT = "disclosure_event_count"
     DISCLOSURE_PAIR = "disclosure_pair"
     DISCLOSURE_AUDIT = "disclosure_audit"
@@ -91,6 +93,7 @@ class PauseDiagnostic:
     started: float = field(default_factory=monotonic)
     since: float = 0.0
     phase: PauseWritePhase | None = None
+    first_failure: dict[str, str | int] | None = None
 
     def write_failure_fields(self) -> dict[str, str | int] | None:
         if not isinstance(self.phase, PauseWritePhase):
@@ -121,6 +124,8 @@ class ReadProbeDeadline:
     independent_proof_step: str | None = None
     terminal_proof_step: str | None = None
     read_phase_ms: tuple[tuple[str, int], ...] = ()
+    reader_drain_ms: int | None = None
+    cleanup_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +140,7 @@ class ProbeTrace:
     stage: str = "manual_requests"
     since: float = field(default_factory=monotonic)
     closed_cancel: asyncio.CancelledError | None = None
+    cancelled_pool_idle: bool | None = None
     interrupted: ReadProbeDeadline | None = None
     refused_baseline_read: ObjectIOSlotUnavailable | None = None
     closed_saturation: ReadProbeSaturation | None = None
@@ -211,6 +217,63 @@ def record_baseline_slot_refusal(error: ObjectIOSlotUnavailable) -> bool:
     return True
 
 
+# Includes the time spent unwinding since the original timeout. Never extend the
+# read itself or let this cleanup borrow a second engine-disposal grace period.
+_READER_DRAIN_SECONDS = 0.5
+
+
+@dataclass(frozen=True)
+class ProbeTimeout:
+    timer_expired: bool
+    cleanup_confirmed: bool
+    same_cancel: bool
+    interrupted: bool
+    active_readers: bool
+    pool_idle: bool | None
+    drain_ms: int | None
+    read_phase_ms: tuple[tuple[str, int], ...]
+    cleanup_ms: int | None = None
+
+
+async def _drain_readers(readers: list[Thread], deadline: float) -> bool:
+    """Only observe the original workers. Never join on the event loop or issue more IO."""
+    loop = asyncio.get_running_loop()
+    existing = tuple(readers)
+    cutoff = deadline + _READER_DRAIN_SECONDS
+    while (remaining := cutoff - loop.time()) > 0 and len(readers) == len(existing):
+        if not any(reader.is_alive() for reader in existing):
+            return loop.time() <= cutoff
+        await asyncio.sleep(min(0.01, remaining))
+    return False
+
+
+def _mark_timeout(
+    error: Exception, current: ProbeTrace, readers: list[Thread], drain_ms: int | None
+) -> None:
+    """Explain a rejected pause without logging the exception or any read inputs."""
+    try:
+        closed = current.closed_cancel
+        interrupted = current.interrupted
+        setattr(
+            error,
+            "_nexus_probe_timeout",
+            ProbeTimeout(
+                timer_expired=current.timer is not None and current.timer.expired(),
+                cleanup_confirmed=closed is not None,
+                same_cancel=closed is not None and closed is error.__cause__,
+                interrupted=interrupted is not None,
+                active_readers=any(reader.is_alive() for reader in readers),
+                pool_idle=current.cancelled_pool_idle,
+                drain_ms=drain_ms,
+                cleanup_ms=interrupted.cleanup_ms if interrupted else None,
+                read_phase_ms=interrupted.read_phase_ms if interrupted else (),
+            ),
+        )
+    except Exception:
+        # Metadata must not mask the original failure.
+        pass
+
+
 async def bounded_probe(
     read: Callable[[], Awaitable[bool]], timer: asyncio.Timeout
 ) -> bool | ReadProbeDeadline | ReadProbeSaturation:
@@ -232,14 +295,50 @@ async def bounded_probe(
                     return current.closed_saturation
                 raise
             except TimeoutError as error:
+                drain_ms = None
+                # The interrupted read has already unwound. Report that time
+                # separately from any wait for still-active object readers.
+                if current.interrupted is not None:
+                    elapsed = int((monotonic() - started) * 1000)
+                    current.interrupted = replace(
+                        current.interrupted,
+                        cleanup_ms=max(0, elapsed - current.interrupted.elapsed_ms),
+                    )
                 if (
                     timer.expired()
                     and current.closed_cancel is not None
                     and error.__cause__ is current.closed_cancel
                     and current.interrupted is not None
-                    and not any(thread.is_alive() for thread in readers)
+                    and current.cancelled_pool_idle is True
                 ):
-                    return current.interrupted
+                    if not any(thread.is_alive() for thread in readers):
+                        return current.interrupted
+                    owner = current.owner
+                    deadline = timer.when()
+                    if (
+                        deadline is not None
+                        and owner is not None
+                        and owner is asyncio.current_task()
+                        and not owner.cancelling()
+                    ):
+                        start = monotonic()
+                        interrupted = current.interrupted
+                        drained = await _drain_readers(readers, deadline)
+                        drain_ms = int((monotonic() - start) * 1000)
+                        if (
+                            drained
+                            and current.interrupted is interrupted
+                            and current.cancelled_pool_idle is True
+                            and not owner.cancelling()
+                            and error.__cause__ is current.closed_cancel
+                            and not any(thread.is_alive() for thread in readers)
+                        ):
+                            return replace(interrupted, reader_drain_ms=drain_ms)
+                _mark_timeout(error, current, readers, drain_ms)
+                raise
+            except Exception as error:
+                if timer.expired():
+                    _mark_timeout(error, current, readers, None)
                 raise
             if timer.expired() or not isinstance(result, bool):
                 raise RuntimeError("MANUAL_RESULT_UNKNOWN")

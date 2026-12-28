@@ -903,7 +903,7 @@ async def run_staged_worker(settings, *, monkeypatch, fixture, **worker_options)
         return result
 
 
-async def require_staged_monitor_account_available(session, *, account_id, now):
+async def require_staged_monitor_account_available(session, *, account_id, now, scheduled=False):
     if await session.scalar(text("SELECT to_regclass('stage_proto_scope')")) is not None:
         occupied = await session.scalar(
             text(
@@ -915,4 +915,4 @@ async def require_staged_monitor_account_available(session, *, account_id, now):
         )
         if occupied:
             raise ProtocolRejected("MONITOR_ACCOUNT_BUSY_OR_UNKNOWN")
-    await native_monitor_available(session, account_id=account_id, now=now)
+    await native_monitor_available(session, account_id=account_id, now=now, scheduled=scheduled)

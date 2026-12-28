@@ -5,6 +5,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal, localcontext
 from typing import cast
 from uuid import UUID
 
@@ -27,7 +28,7 @@ from nexus.agents.portfolio_context import (
     PortfolioResearchContext,
     read_portfolio_context,
 )
-from nexus.agents.price_features import compute_price_features
+from nexus.agents.price_features import compute_price_features, raw_close_history
 from nexus.agents.proposal_context import assess_frozen_comparison
 from nexus.agents.tools import ReadOnlyTools, ToolExecutor, ToolInputError
 from nexus.market.price_bar_authority import (
@@ -64,6 +65,7 @@ from nexus.quality.source_policy import (
     SOURCE_POLICY_V2_VERSION,
     SOURCE_POLICY_VERSION,
 )
+from nexus.research.alpaca_actions import action_status
 from nexus.research.alpaca_actions_storage import action_tool_payload, read_action_observations
 from nexus.research.current_identity_storage import CAPACITY_REASON, read_identity_bindings
 from nexus.research.current_identity_storage import SOURCE as RESEARCH_IDENTITY_SOURCE
@@ -82,6 +84,112 @@ from nexus.research.ssga_fund_observations import read_fund_observations
 from nexus.research.ssga_nav_storage import nav_tool_payload, read_nav_histories
 
 
+def _cash_flow_comparison(
+    records: tuple[FinancialFactRecord, ...],
+    *,
+    amendment_ids: tuple[UUID, ...] = (),
+    comparative: bool = False,
+) -> dict[str, object] | None:
+    """Keep arithmetic separate from the amendment review of reported facts."""
+    if amendment_ids and not comparative:
+        return None  # Reproduce the original frozen input.
+    latest = max((r.period_end for r in records), default=None)
+    rows = [r for r in records if r.period_end == latest]
+    cash = [r for r in rows if r.canonical_fact == "operating_cash_flow"]
+    if len(cash) != 1:
+        return None
+    flow = cash[0]
+    income = [
+        r for r in rows if r.canonical_fact == "net_income" and r.period_start == flow.period_start
+    ]
+    if len(income) != 1 or flow.period_start is None:
+        return None
+    profit = income[0]
+    if (
+        flow.filing_id != profit.filing_id
+        or flow.evidence_ref_id != profit.evidence_ref_id
+        or flow.revision != profit.revision
+        or flow.unit != "USD"
+        or profit.unit != "USD"
+    ):
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 50
+        gap = flow.value - profit.value
+    comparison: dict[str, object] = {
+        "evidence_ref_id": str(flow.evidence_ref_id),
+        "period_start": flow.period_start.isoformat(),
+        "period_end": flow.period_end.isoformat(),
+        "operating_cash_flow_minus_net_income_usd": format(gap, "f"),
+        "basis": "Same filing, as disclosed. Difference only, not a reconciliation or cause.",
+    }
+    if amendment_ids:
+        comparison.update(
+            amendment_review_status="unverified",
+            amendment_evidence_ref_ids=[str(ref) for ref in amendment_ids],
+            accounting_limitations=(
+                "As disclosed only, for all periods and changes. Amendment effects on cash flows "
+                "remain unverified. EPS review does not cover these amounts. Arithmetic cannot "
+                "establish the cause or persistence of changes."
+            ),
+        )
+    return comparison
+
+
+def _review_cash_flow(
+    details: dict[str, object],
+    rows: tuple[FinancialFactRecord, ...],
+    amendment_ids: tuple[UUID, ...],
+    reviews: dict[UUID, dict[str, object]],
+) -> None:
+    """Only cover the actual source amounts, including each comparative-period input."""
+    from nexus.research.accounting_adoption import fact_review_fields
+
+    refs: set[str] = set()
+    statuses: set[str] = set()
+    periods = [details]
+    prior = details.get("prior_year")
+    if isinstance(prior, dict):
+        periods.append(prior)
+    for period in periods:
+        adjustments = period.get("adjustments")
+        if not isinstance(adjustments, dict):
+            return
+        amounts = {tag: item["reported_usd"] for tag, item in adjustments.items()}
+        amounts["NetIncomeLoss"] = period["net_income_usd"]
+        amounts["NetCashProvidedByUsedInOperatingActivities"] = period["operating_cash_flow_usd"]
+        for tag, value in amounts.items():
+            exact = [
+                r
+                for r in rows
+                if r.raw_taxonomy == "us-gaap"
+                and r.raw_tag == tag
+                and str(r.evidence_ref_id) == details["evidence_ref_id"]
+                and r.period_start
+                and r.period_start.isoformat() == period["period_start"]
+                and r.period_end.isoformat() == period["period_end"]
+                and r.unit == "USD"
+            ]
+            if len(exact) != 1 or exact[0].value != Decimal(str(value)):
+                statuses.add("unverified")
+                continue
+            fields = fact_review_fields(exact[0].id, amendment_ids, reviews)
+            statuses.add(str(fields["amendment_review_status"]))
+            refs.update(cast(list[str], fields["accounting_review_evidence_ref_ids"]))
+    if "conflict" in statuses:
+        details["amendment_review_status"] = "conflict"
+    elif statuses == {"as_disclosed_not_replaced"} and refs:
+        details.update(
+            amendment_review_status="as_disclosed_not_replaced",
+            accounting_review_evidence_ref_ids=sorted(refs),
+            accounting_limitations=(
+                "Reviewed amendments did not replace the exact disclosed net income, operating "
+                "cash flows or listed adjustments in the periods shown. Changes are arithmetic "
+                "only. No audit assurance, timing clearance or exclusion of economic effects."
+            ),
+        )
+
+
 async def database_read_only_tools(
     session: AsyncSession,
     run: AgentResearchRunRecord,
@@ -90,6 +198,23 @@ async def database_read_only_tools(
     allow_fixture_price_evidence: bool = False,
 ) -> ReadOnlyTools:
     """Build all fixed executors from immutable run authority, never caller authority."""
+    tools, _ = await database_tools_with_evidence(
+        session,
+        run,
+        allow_fixture_evidence=allow_fixture_evidence,
+        allow_fixture_price_evidence=allow_fixture_price_evidence,
+    )
+    return tools
+
+
+async def database_tools_with_evidence(
+    session: AsyncSession,
+    run: AgentResearchRunRecord,
+    *,
+    allow_fixture_evidence: bool,
+    allow_fixture_price_evidence: bool = False,
+) -> tuple[ReadOnlyTools, tuple[ResearchEvidenceRef, ...]]:
+    """Return the exact evidence checked for this set of bound tools."""
     frozen_evidence = _frozen_evidence_authority(run, allow_fixture_evidence=allow_fixture_evidence)
     if frozen_evidence is None:
         raise ToolInputError("frozen evidence authority is unavailable")
@@ -122,7 +247,7 @@ async def database_read_only_tools(
             .limit(1)
         )
     )
-    return ReadOnlyTools(executors=bound.executors, allow_sec_amendments=amendment_bound)
+    return ReadOnlyTools(executors=bound.executors, allow_sec_amendments=amendment_bound), evidence
 
 
 @dataclass(frozen=True)
@@ -306,7 +431,7 @@ class _BoundDatabaseExecutors:
                 or paper_context is not None
             ):
                 return self._invalid_frozen_evidence_authority("get_security_snapshot")
-        from nexus.monitoring.independent_storage import read_independent_context
+        from nexus.monitoring.independent_storage import archived_release, read_independent_context
 
         independent = (
             await read_independent_context(
@@ -323,6 +448,24 @@ class _BoundDatabaseExecutors:
             and independent is None
         ):
             return self._invalid_frozen_evidence_authority("get_security_snapshot")
+        filing = None
+        if independent and independent[0].archived_filing:
+            verified = await archived_release(self._session, independent[0].disclosure_monitoring)
+            if (
+                verified is None
+                or (verified.snapshot_id, verified.canonical_hash) != independent[0].archived_filing
+            ):
+                return self._invalid_frozen_evidence_authority("get_security_snapshot")
+            filing = verified.archive.model_dump(
+                mode="json",
+                include={
+                    "issuer_cik",
+                    "entry",
+                    "documents",
+                    "accounting_revision_status",
+                    "amendment_relation_status",
+                },
+            )
         result = self._result(
             "get_security_snapshot",
             [
@@ -333,6 +476,11 @@ class _BoundDatabaseExecutors:
                     "revision": record.revision,
                     "available_at": _timestamp(record.available_at),
                     "content_hash": record.content_hash,
+                    **(
+                        {"archived_filing": filing}
+                        if filing and independent and record.id == independent[1].id
+                        else {}
+                    ),
                     **(
                         {"issuer_distribution": distributions[record.id].model_dump(mode="json")}
                         if record.id in distributions
@@ -402,6 +550,22 @@ class _BoundDatabaseExecutors:
                 for record in self._evidence
             ],
         )
+        if snapshot is not None and snapshot.payload.get("disclosure_context_citation") is True:
+            result = {**result, "disclosure_context_citation": True}
+        if snapshot is not None and snapshot.payload.get("raw_close_window_sessions") == 20:
+            result = {**result, "raw_close_window_sessions": 20}
+            if "corporate_action_window" in snapshot.payload:
+                action = next(iter(actions.values()), None)
+                result = {
+                    **result,
+                    "corporate_action_window": {
+                        "requested_process_dates": snapshot.payload["corporate_action_window"],
+                        "status": action_status(action, self._decision_time),
+                        "source_completeness": "unknown",
+                        "bound_events": len(action.events) if action else None,
+                        "unbound_events": action.unbound_event_count if action else None,
+                    },
+                }
         if (
             snapshot is not None
             and paper_context is not None
@@ -532,8 +696,12 @@ class _BoundDatabaseExecutors:
                 select(fact).order_by(ranked.c.field_rank, fact.canonical_fact).limit(50)
             )
         )
+        from nexus.research.accounting_adoption import (
+            EPS_CONTRACT,
+            USD_CONTRACT,
+            fact_review_fields,
+        )
         from nexus.research.accounting_adoption import SOURCE as REVIEW_SOURCE
-        from nexus.research.accounting_adoption import fact_review_fields
         from nexus.research.accounting_adoption_storage import read_adoptions
 
         review_ids = tuple(ref.id for ref in self._evidence if ref.source == REVIEW_SOURCE)
@@ -546,12 +714,22 @@ class _BoundDatabaseExecutors:
             )
         except ValueError:
             return self._invalid_frozen_evidence_authority("get_financial_facts")
+        snapshot = await self._session.get(DataSnapshot, self._snapshot_id)
+        detailed = snapshot is not None and snapshot.payload.get("raw_close_window_sessions") == 20
+        scope = snapshot.payload.get("financial_fact_scope") if snapshot is not None else None
+        comparative = scope == "comparative_periods"
+        filing_period = comparative or scope == "filing_period"
         result = self._result(
             "get_financial_facts",
             [
                 {
                     "evidence_ref_id": str(record.evidence_ref_id),
                     "fact": record.canonical_fact,
+                    **(
+                        {"form": record.form, "fiscal_period": record.fiscal_period}
+                        if detailed and record.canonical_fact == "diluted_eps"
+                        else {}
+                    ),
                     "raw_taxonomy": record.raw_taxonomy,
                     "raw_tag": record.raw_tag,
                     "value": format(record.value, "f"),
@@ -575,14 +753,72 @@ class _BoundDatabaseExecutors:
                         if amendment_ids
                         else {}
                     ),
-                    **(fact_review_fields(record.id, amendment_ids, reviews) if reviews else {}),
+                    **(
+                        fact_review_fields(
+                            record.id, amendment_ids, reviews, filing_period=filing_period
+                        )
+                        if reviews
+                        else {}
+                    ),
                 }
                 for record in records
             ],
         )
 
+        if detailed and (
+            details := _cash_flow_comparison(
+                records, amendment_ids=amendment_ids, comparative=comparative
+            )
+        ):
+            if filing_period:
+                from nexus.research.sec_exhibit_storage import configured_exhibit_store
+                from nexus.research.sec_fact_projection import cash_flow_adjustments
+
+                ref = next(r for r in self._evidence if str(r.id) == details["evidence_ref_id"])
+                pair = {
+                    row.canonical_fact: row
+                    for row in records
+                    if row.evidence_ref_id == ref.id
+                    and row.period_start is not None
+                    and row.period_start.isoformat() == details["period_start"]
+                    and row.period_end.isoformat() == details["period_end"]
+                }
+                if ref.source == "sec" and pair["operating_cash_flow"].form in {"10-K", "10-Q"}:
+                    raw = await configured_exhibit_store(self._session).read_evidence(
+                        f"evidence/sec/{ref.provider_object_id}/{ref.content_hash}.json",
+                        uri=ref.location,
+                    )
+                    if bridge := cash_flow_adjustments(
+                        raw,
+                        ref,
+                        pair["operating_cash_flow"],
+                        pair["net_income"],
+                        comparative_records=records if comparative else None,
+                    ):
+                        details.update(bridge)
+                        amounts = {
+                            k: v for k, v in reviews.items() if v["contract"] == USD_CONTRACT
+                        }
+                        if comparative and amendment_ids and amounts:
+                            source = pair["operating_cash_flow"]
+                            rows = tuple(
+                                await self._session.scalars(
+                                    select(FinancialFactRecord).where(
+                                        FinancialFactRecord.instrument_id == self._instrument_id,
+                                        FinancialFactRecord.filing_id == source.filing_id,
+                                        FinancialFactRecord.evidence_ref_id == ref.id,
+                                        FinancialFactRecord.revision == ref.revision,
+                                        FinancialFactRecord.accepted_at <= self._decision_time,
+                                        FinancialFactRecord.created_at <= self._decision_time,
+                                    )
+                                )
+                            )
+                            _review_cash_flow(details, rows, amendment_ids, amounts)
+            result = {**result, "cash_flow_comparison": details}
         return (
-            {**result, "accounting_review_contract": "as_disclosed_eps_v1"} if reviews else result
+            {**result, "accounting_review_contract": EPS_CONTRACT}
+            if any(v["contract"] == EPS_CONTRACT for v in reviews.values())
+            else result
         )
 
     async def filing_evidence(self, payload: Mapping[str, object]) -> Mapping[str, object]:
@@ -907,6 +1143,54 @@ class _BoundDatabaseExecutors:
             "as_of_session": max(bar.session for bar in bars).isoformat(),
             "features": features.values,
         }
+        if manifest.source == "fosun" and manifest.adjustment == "raw":
+            snapshot = await self._session.get(DataSnapshot, self._snapshot_id)
+            if snapshot is not None and "instrument_currency" in snapshot.payload:
+                if (
+                    snapshot.payload.get("instrument_id") != str(self._instrument_id)
+                    or snapshot.available_at > self._decision_time
+                    or snapshot.observed_at > self._decision_time
+                    or snapshot.payload["instrument_currency"] != "USD"
+                    or snapshot.revision
+                    != hashlib.sha256(
+                        json.dumps(snapshot.payload, sort_keys=True).encode()
+                    ).hexdigest()
+                ):
+                    return self._invalid_price_authority()
+                item["currency"] = snapshot.payload["instrument_currency"]
+                item["currency_source"] = "instruments.currency"
+                if snapshot.payload.get("raw_close_window_sessions") == 20:
+                    actions = await read_action_observations(
+                        self._session,
+                        instrument_id=self._instrument_id,
+                        as_of=self._decision_time,
+                        evidence_ids=self._evidence_ids,
+                    )
+                    current = "corporate_action_window" in snapshot.payload
+                    doc = next(iter(actions.values()), None)
+                    cash = bool(
+                        current
+                        and doc
+                        and action_status(doc, self._decision_time) == "queried"
+                        and not doc.unbound_event_count
+                    )
+                    item["raw_close_history"] = raw_close_history(
+                        bars,
+                        action_dates=(
+                            event.ex_date
+                            for observation in actions.values()
+                            for event in observation.events
+                            if not cash or event.category != "cash_dividends"
+                        ),
+                        cash_dates=(
+                            event.ex_date
+                            for observation in actions.values()
+                            for event in observation.events
+                            if cash and event.category == "cash_dividends"
+                        ),
+                        unbound=bool(current and doc and doc.unbound_event_count),
+                        as_of=self._decision_time.date(),
+                    )
         if features.missing:
             item["missing_features"] = list(features.missing)
         return self._result(

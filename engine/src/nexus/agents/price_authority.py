@@ -1,6 +1,6 @@
 """Point-in-time selection of one database-resident price authority."""
 
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 from uuid import UUID
 
@@ -544,6 +544,11 @@ async def freeze_price_authority(
     if selected is None:
         return
     authority, evidence, manifest, policy = selected
+    if manifest.source == "fosun":
+        from nexus.paper.agent_cycle_authority import last_completed_session
+
+        if authority.last_session != await last_completed_session(session, as_of=selected_at):
+            return
     if not _valid_owner(
         authority,
         evidence,
@@ -578,6 +583,40 @@ async def freeze_price_authority(
         )
         .on_conflict_do_nothing()
     )
+
+
+async def research_closes_ready(
+    session: AsyncSession, instruments: tuple[UUID, ...], *, day: date, now: datetime
+) -> bool:
+    """Check the exact rows that a new research freeze would select."""
+    for instrument_id in instruments:
+        row = (
+            await session.execute(
+                _authority_statement(
+                    instrument_id=instrument_id, selected_at=now, allow_fixture=False
+                ).limit(1)
+            )
+        ).one_or_none()
+        if row is None:
+            return False
+        authority, evidence, manifest, policy = row
+        if (
+            authority.last_session != day
+            or not _valid_owner(
+                authority,
+                evidence,
+                manifest,
+                policy,
+                instrument_id=instrument_id,
+                selected_at=now,
+                allow_fixture=False,
+            )
+            or not await _prepared_owner_matches(
+                session, authority=authority, manifest=manifest, selected_at=now
+            )
+        ):
+            return False
+    return bool(instruments)
 
 
 async def _prepared_owner_matches(

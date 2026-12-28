@@ -357,10 +357,14 @@ class PaperReadService:
 
     async def latest_agent_cycle(self) -> AgentPaperCycleResponse | None:
         account, _ = await self.account()
-        cycle = await self._session.scalar(
+        cycle = await self._latest_agent_cycle_record(account.id)
+        return None if cycle is None else await self._agent_cycle(cycle)
+
+    async def _latest_agent_cycle_record(self, account_id: UUID) -> AgentPaperCycleRecord | None:
+        cycle: AgentPaperCycleRecord | None = await self._session.scalar(
             select(AgentPaperCycleRecord)
             .where(
-                AgentPaperCycleRecord.account_id == account.id,
+                AgentPaperCycleRecord.account_id == account_id,
                 AgentPaperCycleRecord.decision_time <= self._request_time,
                 AgentPaperCycleRecord.created_at <= self._request_time,
             )
@@ -370,9 +374,7 @@ class PaperReadService:
             )
             .limit(1)
         )
-        if cycle is None:
-            return None
-        return await self._agent_cycle(cycle)
+        return cycle
 
     async def agent_cycle_detail(self, cycle_id: UUID) -> AgentPaperCycleDetailResponse | None:
         account, _ = await self.account()
@@ -1164,27 +1166,83 @@ class PaperReadService:
             account_id=account.id,
             challenger_available=version_evaluation is not None,
         )
+        items, summary = await self._cycle_window(
+            account_id=account.id, decision_session=decision_session, limit=limit
+        )
+        return AgentPaperCyclePageResponse(
+            items=items,
+            summary=summary,
+            version_observation=version_history[0] if version_history else None,
+            version_history=version_history,
+            version_evaluation=version_evaluation,
+        )
+
+    async def workbench_cycles(
+        self,
+    ) -> tuple[UUID, tuple[AgentPaperCycleResponse, ...], AgentPaperSessionSummaryResponse]:
+        """The two visible cycles, full session counts and no history-page version rollups."""
+        account, _ = await self.account()
+        items, summary = await self._cycle_window(
+            account_id=account.id, decision_session=None, limit=2
+        )
+        if summary.decision_session is None and not await self._calendar_covers_gap(summary):
+            summary = summary.model_copy(
+                update={
+                    "status": "calendar_unavailable",
+                    "next_eligible_reason": "CALENDAR_UNAVAILABLE",
+                    "next_eligible_at": None,
+                }
+            )
+        return account.id, items, summary
+
+    async def _calendar_covers_gap(self, summary: AgentPaperSessionSummaryResponse) -> bool:
+        # A future session on its own cannot prove that today is a non-session.
+        if summary.next_eligible_at is None or summary.next_eligible_reason != "NEXT_SESSION":
+            return False
+        exchange_tz = ZoneInfo("America/New_York")
+        today = self._request_time.astimezone(exchange_tz).date()
+        following = summary.next_eligible_at.astimezone(exchange_tz).date()
+        return (
+            await self._session.scalar(
+                select(ExchangeCalendarSessionRecord.session)
+                .join(
+                    ExchangeCalendarAuthorityRecord,
+                    ExchangeCalendarAuthorityRecord.id
+                    == ExchangeCalendarSessionRecord.calendar_authority_id,
+                )
+                .where(
+                    ExchangeCalendarAuthorityRecord.exchange == "XNYS",
+                    ExchangeCalendarAuthorityRecord.completeness_status == "complete",
+                    ExchangeCalendarAuthorityRecord.published_at <= self._request_time,
+                    ExchangeCalendarAuthorityRecord.created_at <= self._request_time,
+                    ExchangeCalendarAuthorityRecord.range_start <= today,
+                    ExchangeCalendarAuthorityRecord.range_end >= following,
+                    ExchangeCalendarSessionRecord.created_at <= self._request_time,
+                    ExchangeCalendarSessionRecord.session == following,
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
+    async def _cycle_window(
+        self, *, account_id: UUID, decision_session: date | None, limit: int
+    ) -> tuple[tuple[AgentPaperCycleResponse, ...], AgentPaperSessionSummaryResponse]:
         resolved_session = decision_session
         if resolved_session is None:
             resolved_session = await self._current_xnys_session()
         if resolved_session is None:
-            return AgentPaperCyclePageResponse(
-                items=(),
-                summary=await self._agent_session_summary(
-                    account_id=account.id,
-                    decision_session=None,
-                    cycles=(),
-                    historical=False,
-                ),
-                version_observation=version_history[0] if version_history else None,
-                version_history=version_history,
-                version_evaluation=version_evaluation,
+            return (), await self._agent_session_summary(
+                account_id=account_id,
+                decision_session=None,
+                cycles=(),
+                historical=False,
             )
         cycles = tuple(
             await self._session.scalars(
                 select(AgentPaperCycleRecord)
                 .where(
-                    AgentPaperCycleRecord.account_id == account.id,
+                    AgentPaperCycleRecord.account_id == account_id,
                     AgentPaperCycleRecord.decision_session == resolved_session,
                     AgentPaperCycleRecord.decision_time <= self._request_time,
                     AgentPaperCycleRecord.created_at <= self._request_time,
@@ -1200,11 +1258,21 @@ class PaperReadService:
         historical = decision_session is not None
         if historical:
             summary_items = items
+        elif any(cycle.candidate_batch_id is not None for cycle in cycles):
+            # Same account, visibility and ordering as the portfolio-only query.
+            # If its first match is already displayed, don't expand it twice.
+            summary_items = (
+                next(
+                    item
+                    for cycle, item in zip(cycles, items, strict=True)
+                    if cycle.candidate_batch_id is not None
+                ),
+            )
         else:
             summary_cycle = await self._session.scalar(
                 select(AgentPaperCycleRecord)
                 .where(
-                    AgentPaperCycleRecord.account_id == account.id,
+                    AgentPaperCycleRecord.account_id == account_id,
                     AgentPaperCycleRecord.decision_session == resolved_session,
                     AgentPaperCycleRecord.candidate_batch_id.is_not(None),
                     AgentPaperCycleRecord.decision_time <= self._request_time,
@@ -1220,23 +1288,17 @@ class PaperReadService:
                 () if summary_cycle is None else (await self._agent_cycle(summary_cycle),)
             )
         cycle_count, completed_count = await self._agent_session_counts(
-            account_id=account.id,
+            account_id=account_id,
             decision_session=resolved_session,
             portfolio_only=not historical,
         )
-        return AgentPaperCyclePageResponse(
-            items=items,
-            summary=await self._agent_session_summary(
-                account_id=account.id,
-                decision_session=resolved_session,
-                cycles=summary_items,
-                cycle_count=cycle_count,
-                completed_count=completed_count,
-                historical=historical,
-            ),
-            version_observation=version_history[0] if version_history else None,
-            version_history=version_history,
-            version_evaluation=version_evaluation,
+        return items, await self._agent_session_summary(
+            account_id=account_id,
+            decision_session=resolved_session,
+            cycles=summary_items,
+            cycle_count=cycle_count,
+            completed_count=completed_count,
+            historical=historical,
         )
 
     async def _agent_version_evaluation(

@@ -143,7 +143,8 @@ def test_submission_requires_exact_complete_pairs_and_evidence(tmp_path):
     assert json.loads(checked.model_dump_json())["authority_status"] == "unverified"
 
 
-def test_xbrl_check_rejects_semantic_mismatch_even_when_file_hash_is_correct(tmp_path):
+@pytest.mark.parametrize("amount", [False, True])
+def test_xbrl_check_rejects_semantic_mismatch_even_when_file_hash_is_correct(tmp_path, amount):
     import xml.etree.ElementTree as ET
 
     from nexus.research.accounting_review import build_material, verify_xbrl_contexts
@@ -161,6 +162,14 @@ def test_xbrl_check_rejects_semantic_mismatch_even_when_file_hash_is_correct(tmp
         b'contextRef="c" unitRef="u" scale="0" decimals="2">7.46</ix:nonFraction></html>'
     )
     data = manifest(tmp_path)
+    if amount:
+        raw = (
+            raw[: raw.index(b"<x:divide>")]
+            + b"<x:measure>iso4217:USD</x:measure>"
+            + raw[raw.index(b"</x:unit>") :]
+        )
+        raw = raw.replace(b"EarningsPerShareDiluted", b"NetIncomeLoss")
+        data["facts"][0]["binding"]["unit"] = "USD"
     (tmp_path / "source.txt").write_bytes(raw)
     source_hash = sha256(raw).hexdigest()
     data["sources"][0].update(sha256=source_hash, byte_length=len(raw))
@@ -171,7 +180,7 @@ def test_xbrl_check_rejects_semantic_mismatch_even_when_file_hash_is_correct(tmp
     fact.update(original_source_sha256=source_hash, context_sha256=context_hash)
     fact["binding"].update(
         period_start="2024-09-29",
-        raw_tag="EarningsPerShareDiluted",
+        raw_tag="NetIncomeLoss" if amount else "EarningsPerShareDiluted",
         raw_taxonomy="us-gaap",
         xbrl_nodes_json=json.dumps(
             [
@@ -184,7 +193,12 @@ def test_xbrl_check_rejects_semantic_mismatch_even_when_file_hash_is_correct(tmp
     )
     package = build_material(data, source_root=tmp_path, now=NOW)
     assert verify_xbrl_contexts(package, source_root=tmp_path, now=NOW) == 1
-    for field, value in (("value", "7.47"), ("period_start", "2024-10-01"), ("unit", "EUR/shares")):
+    for field, value in (
+        ("value", "7.47"),
+        ("period_start", "2024-10-01"),
+        ("unit", "EUR/shares"),
+        ("unit", "USD/shares" if amount else "USD"),
+    ):
         wrong = deepcopy(data)
         wrong["facts"][0]["binding"][field] = value
         invalid = build_material(wrong, source_root=tmp_path, now=NOW)

@@ -7,6 +7,7 @@ import json
 import re
 from datetime import date, datetime
 from hashlib import sha256
+from itertools import batched
 from typing import Literal
 from uuid import UUID
 
@@ -16,6 +17,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.domain.time import require_utc
+from nexus.market.current_identity import identity_original_digest
 from nexus.market.current_identity_storage import ArtifactBinding, CurrentIdentityProof
 from nexus.persistence.models.data import DataArtifact, DataSnapshot
 from nexus.persistence.models.market import Instrument, InstrumentAlias
@@ -31,6 +33,7 @@ from nexus.research.current_identity_storage import (
     _binding,
     _clock,
     _payload_hash,
+    _prefetch_identity_originals,
     _read_artifact,
     _read_registered_artifact,
 )
@@ -102,22 +105,15 @@ def _rows(
     )
 
 
-def _batch_read(session: AsyncSession) -> bool:
-    from nexus.agents.paper_context import can_reuse_batch_registrations
-    from nexus.paper.history_seal import terminal_proof_read_session
-
-    return terminal_proof_read_session.get() is session and can_reuse_batch_registrations(session)
-
-
 async def _prefetch_documents(
     session: AsyncSession, rows: list[Row[tuple[DataSnapshot, ResearchEvidenceRef]]]
 ) -> None:
     # This is only a hint for a bounded database lookup. Never open a URI
     # from unvalidated JSON. Every caller still checks canonical bytes, the
     # outer-joined evidence row, sources, availability and alias bindings.
-    if not rows or len(rows) > 256 or not _batch_read(session):
+    if not rows or len(rows) > 256:
         return
-    from nexus.research.artifact_read_scope import prefetch_registrations
+    from nexus.research.artifact_read_scope import prefetch_artifact_rows
 
     digests = set()
     for snapshot, _ in rows:
@@ -137,7 +133,7 @@ async def _prefetch_documents(
                     digests.add(value)
                     if len(digests) > 256:
                         return
-    await prefetch_registrations(session, digests)
+    await prefetch_artifact_rows(session, digests)
 
 
 class _OriginalChecks:
@@ -176,6 +172,9 @@ class _OriginalChecks:
         await prefetch_registrations(
             self.session, (item.sha256 for item in document.source_artifacts)
         )
+        await _prefetch_identity_originals(
+            self.session, self.store, document.source_artifacts, self.cutoff
+        )
         raw = [
             await _read_artifact(self.session, self.store, item, self.cutoff)
             for item in document.source_artifacts
@@ -208,13 +207,10 @@ async def _verify_document(
     digest = sha256(content).hexdigest()
     from nexus.research.artifact_read_scope import read_artifact
 
-    canonical = (
-        await read_artifact(session, digest)
-        if _batch_read(session)
-        else await session.scalar(select(DataArtifact).where(DataArtifact.sha256 == digest))
-    )
+    canonical = await read_artifact(session, digest)
     if (
         canonical is None
+        or canonical.sha256 != digest
         or canonical.source != snapshot.source
         or canonical.schema_version != document.schema_version
         or snapshot.schema_version != document.schema_version
@@ -237,7 +233,9 @@ async def _verify_document(
             canonical.observed_at,
         )
         != (document.available_at,) * 7
-        or await _read_artifact(session, store, _binding(canonical), cutoff, canonical=True)
+        or await _read_registered_artifact(
+            store, canonical, _binding(canonical), cutoff, canonical=True
+        )
         != content
     ):
         raise ValueError("RESEARCH_OBSERVATION_DOCUMENT_INVALID")
@@ -287,14 +285,30 @@ async def _check_known_sources(
     directory_url = "https://www.sec.gov/files/company_tickers_exchange.json"
     submissions_url = f"https://data.sec.gov/submissions/CIK{document.issuer_cik}.json"
     relevant = []
-    for artifact in receipts:
-        receipt_raw = await _read_registered_artifact(store, artifact, _binding(artifact), cutoff)
-        receipt = parse_identity_source(receipt_raw)
-        url = receipt.get("source_url")
-        if url not in {directory_url, submissions_url}:
-            continue
-        received = require_utc(datetime.fromisoformat(receipt["received_at"]))
-        relevant.append((receipt, url, received))
+    from nexus.workbench.evidence_read_scope import can_group_originals, prefetch_bound_originals
+
+    # Only receipts from this query, all of which must be checked below.
+    # Never open a source named by a receipt before verifying the receipt.
+    for group in batched(receipts, 4 if can_group_originals(session, store) else 1):
+        if len(group) > 1 and all(
+            row.source == "sec"
+            and row.schema_version == RECEIPT_SCHEMA
+            and max(row.created_at, row.available_at, row.received_at, row.observed_at) <= cutoff
+            for row in group
+        ):
+            await prefetch_bound_originals(
+                session, store, tuple((row.uri, row.sha256, row.byte_size) for row in group)
+            )
+        for artifact in group:
+            receipt_raw = await _read_registered_artifact(
+                store, artifact, _binding(artifact), cutoff
+            )
+            receipt = parse_identity_source(receipt_raw)
+            url = receipt.get("source_url")
+            if url not in {directory_url, submissions_url}:
+                continue
+            received = require_utc(datetime.fromisoformat(receipt["received_at"]))
+            relevant.append((receipt, url, received))
     # Read every currently visible receipt again on each invocation. Batch only
     # registration lookup; no successful identity/qualification result is cached.
     originals = {
@@ -319,7 +333,7 @@ async def _check_known_sources(
                 "source_url": url,
                 "http_status": 200,
                 "received_at": receipt["received_at"],
-                "sha256": sha256(raw).hexdigest(),
+                "sha256": identity_original_digest(raw),
                 "byte_length": len(raw),
             }
         ):
@@ -420,6 +434,7 @@ async def register_observation_identity_binding(
     instrument_id: UUID,
     store: ExhibitStore | None = None,
     identity_evidence_id: UUID | None = None,
+    writer: ExhibitStore | None = None,
 ) -> ResearchEvidenceRef:
     """Derive a new purpose from existing originals; never collect or backdate."""
     store = store or configured_exhibit_store(session)
@@ -442,7 +457,7 @@ async def register_observation_identity_binding(
     )
     content = document.canonical_bytes()
     digest = sha256(content).hexdigest()
-    uri = await store.put_if_absent(
+    uri = await (writer or store).put_if_absent(
         key=f"evidence/research-observation-identity/{digest}.json", content=content
     )
     await session.execute(
@@ -524,33 +539,38 @@ async def read_observation_identity_bindings(
         if cutoff > await _clock(session):
             return {}
         store = store or configured_exhibit_store(session)
-        checks = _OriginalChecks(session, store, cutoff)
-        originals, alias = await _known_originals(checks, instrument_id)
-        original_docs = {ref.id: doc for _, ref, doc in originals}
-        rows = list(await session.execute(_rows(instrument_id, SOURCE, cutoff)))
-        await _prefetch_documents(session, rows)
-        verified = {}
-        for snapshot, evidence in rows:
-            document = ResearchObservationIdentityBinding.model_validate(snapshot.payload)
-            if (
-                document.policy_hash != POLICY_HASH
-                or document.original_evidence_id not in original_docs
-                or document.alias_valid_from != alias.valid_from
-                or document.alias_valid_to != alias.valid_to
-            ):
-                raise ValueError("RESEARCH_OBSERVATION_MAPPING_CONFLICT")
-            old = original_docs[document.original_evidence_id]
-            shared = set(ResearchIdentityBinding.model_fields) - {
-                "schema_version",
-                "policy_id",
-                "policy_hash",
-                "decision_session",
-                "purpose",
-            }
-            if any(getattr(document, key) != getattr(old, key) for key in shared):
-                raise ValueError("RESEARCH_OBSERVATION_ORIGINAL_INVALID")
-            await _verify_document(checks, snapshot, evidence, document)
-            verified[evidence.id] = document
+        from nexus.research.artifact_read_scope import artifact_read_scope
+
+        # A short worker read can arrive without an enclosing batch. Keep
+        # registrations local to this read in that case, including on failure.
+        with artifact_read_scope(session, max_entries=512, reuse_active=True):
+            checks = _OriginalChecks(session, store, cutoff)
+            originals, alias = await _known_originals(checks, instrument_id)
+            original_docs = {ref.id: doc for _, ref, doc in originals}
+            rows = list(await session.execute(_rows(instrument_id, SOURCE, cutoff)))
+            await _prefetch_documents(session, rows)
+            verified = {}
+            for snapshot, evidence in rows:
+                document = ResearchObservationIdentityBinding.model_validate(snapshot.payload)
+                if (
+                    document.policy_hash != POLICY_HASH
+                    or document.original_evidence_id not in original_docs
+                    or document.alias_valid_from != alias.valid_from
+                    or document.alias_valid_to != alias.valid_to
+                ):
+                    raise ValueError("RESEARCH_OBSERVATION_MAPPING_CONFLICT")
+                old = original_docs[document.original_evidence_id]
+                shared = set(ResearchIdentityBinding.model_fields) - {
+                    "schema_version",
+                    "policy_id",
+                    "policy_hash",
+                    "decision_session",
+                    "purpose",
+                }
+                if any(getattr(document, key) != getattr(old, key) for key in shared):
+                    raise ValueError("RESEARCH_OBSERVATION_ORIGINAL_INVALID")
+                await _verify_document(checks, snapshot, evidence, document)
+                verified[evidence.id] = document
         if evidence_ids is not None:
             return (
                 {key: verified[key] for key in evidence_ids}

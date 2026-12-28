@@ -328,6 +328,7 @@ async def invoke_http_stage(
                     ticket.run_id,
                     price_check=platform_price_check,
                     native_research=platform_requested,
+                    dispatch_guard=dispatch_guard,
                 )
                 if getattr(protocol, "factory", None) is not None
                 else None

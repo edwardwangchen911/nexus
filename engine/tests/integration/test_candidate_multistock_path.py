@@ -55,6 +55,7 @@ async def test_fresh_multistock_candidate_cycle_freezes_native_jobs(
     monitoring_lifetime_days=None,
     independent=False,
     before_downgrade=None,
+    brief_parent=False,
 ):
     if sdk_lifecycle_case == "legacy_success":
         # Reproduce an old immutable admission through its original v1 version;
@@ -166,12 +167,17 @@ async def test_fresh_multistock_candidate_cycle_freezes_native_jobs(
             response = {
                 "synthesis_assessment": {
                     "stance": "buy_candidate" if trade else "watch",
-                    "claims": [{"text": "受控来源支持本场景保持观察。", "citations": [0]}],
+                    "claims": [
+                        {
+                            "text": "观察" if brief_parent else "受控来源支持本场景保持观察。",
+                            "citations": [0],
+                        }
+                    ],
                     "reviews": [
                         {
                             "claim_id": claim,
                             "status": "accepted",
-                            "rationale": "冻结证据已核对。",
+                            "rationale": "相符" if brief_parent else "冻结证据已核对。",
                             "citations": [0],
                             "resolved": True,
                             "missing_evidence": [],
@@ -190,7 +196,12 @@ async def test_fresh_multistock_candidate_cycle_freezes_native_jobs(
                     {
                         "role": prompt["role"],
                         "vote": "support",
-                        "claims": [{"text": "受控证据引用在冻结输入中。", "citations": [0]}],
+                        "claims": [
+                            {
+                                "text": "有据" if brief_parent else "受控证据引用在冻结输入中。",
+                                "citations": [0],
+                            }
+                        ],
                         "reviewed_claim_ids": [] if stage == "research" else ["bull:0"],
                         "conflicting_facts": False,
                     }
@@ -208,6 +219,8 @@ async def test_fresh_multistock_candidate_cycle_freezes_native_jobs(
                     )
                     if row["monitoring_proposal"] is not None:
                         row["monitoring_proposal"]["condition"]["threshold"] = monitoring_threshold
+                        if brief_parent:
+                            row["monitoring_proposal"]["rationale"] = "触价"
                         if monitoring_lifetime_days is not None:
                             row["monitoring_proposal"]["review_due_at"] = (
                                 AT + timedelta(days=monitoring_lifetime_days - 1)
@@ -226,7 +239,9 @@ async def test_fresh_multistock_candidate_cycle_freezes_native_jobs(
                             "decision": "rejected"
                             if monitoring_rejected and row["role"] == "evidence_audit"
                             else "accepted",
-                            "rationale": "核对冻结证据、价格口径和复核时限。",
+                            "rationale": "相符"
+                            if brief_parent
+                            else "核对冻结证据、价格口径和复核时限。",
                             "citations": [0],
                         }
                     )
@@ -269,7 +284,9 @@ async def test_fresh_multistock_candidate_cycle_freezes_native_jobs(
                                 "time_authority": "frozen_index_vs_local_receipt",
                             },
                             "baseline_hash": baseline["snapshot_hash"],
-                            "rationale": "新收录披露仅触发复核，正文影响仍需核验。",
+                            "rationale": "待核"
+                            if brief_parent
+                            else "新收录披露仅触发复核，正文影响仍需核验。",
                             "citations": [reference],
                             "review_due_at": (
                                 AT + timedelta(days=wire_lifetime_days - 1)
@@ -284,7 +301,9 @@ async def test_fresh_multistock_candidate_cycle_freezes_native_jobs(
                         else {
                             "proposal_hash": payload["disclosure_proposal"]["content_hash"],
                             "decision": "accepted",
-                            "rationale": "复核原件基线、截止和指定类别。",
+                            "rationale": "吻合"
+                            if brief_parent
+                            else "复核原件基线、截止和指定类别。",
                             "citations": [reference],
                         }
                     )

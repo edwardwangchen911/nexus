@@ -1,6 +1,7 @@
 """Pending-read failures remain fail closed while preserving bounded diagnostics."""
 
 import asyncio
+import hashlib
 import json
 from datetime import UTC, datetime
 
@@ -72,6 +73,7 @@ def test_untrusted_pending_diagnostics_are_not_emitted(capsys):
         ("direct_timeout", None, None),
         ("direct_mismatch", None, None),
         ("missing_result", "rejected", "disclosure_event_count"),
+        ("retired_capture", "rejected", "disclosure_quiescence"),
         ("unknown_check", "rejected", None),
         ("write_failed", "commit_unknown", None),
         ("unconfirmed", None, None),
@@ -94,7 +96,8 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
     from nexus.paper import host_probe_state as state
 
     now = start = datetime(2026, 11, 16, tzinfo=UTC)
-    attempt = str(uuid4())
+    operation = uuid4()
+    attempt = str(operation)
     active = state.ResearchOnlyState(
         worker=f"agent-paper-loop-{attempt}:manual:private-worker",
         version="private-version",
@@ -126,7 +129,9 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
     direct = failure.startswith("direct")
     session = SimpleNamespace(
         scalar=AsyncMock(return_value=True if direct else start),
-        scalars=AsyncMock(return_value=[claim]),
+        scalars=AsyncMock(
+            side_effect=[[claim], ["private-operation"] if failure == "retired_capture" else []]
+        ),
         execute=AsyncMock(),
     )
     saved = []
@@ -207,6 +212,7 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
     )
     restricted = []
     result = await loop.run_foreground_loop(
+        managed_attempt=operation,
         inspect=AsyncMock(
             return_value=loop.AgentPaperLoopSnapshot(
                 now=start, enabled=True, next_decision_window_start_at=start + timedelta(hours=2)
@@ -247,6 +253,9 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
     logs = capsys.readouterr().err
     assert "private-" not in logs and attempt not in logs
     events = [json.loads(line) for line in logs.splitlines()]
+    assert {item["attempt_tag"] for item in events} == {
+        hashlib.sha256(operation.bytes).hexdigest()[:12]
+    }
     (timing,) = [event for event in events if event["event"] == "agent_paper_pending_read_deadline"]
     if outcome:
         assert len(events) == 1
@@ -261,6 +270,17 @@ async def test_pause_diagnostic_requires_exact_denial_readback(
             assert failed["failure_kind"] == "timeout"
         else:
             assert failed["pending_probe_code"] == "HOST_READ_PROBE_STATE_INVALID"
+    first = timing.get("pause_first_failure")
+    if failure in {"verify_idle_timeout", "write_failed", "direct_commit_unknown"}:
+        assert first["phase"] == (
+            "denial_commit" if failure == "direct_commit_unknown" else "verify_idle"
+        )
+        assert first["kind"] == ("timeout" if failure == "verify_idle_timeout" else "os_error")
+        assert 0 <= first["phase_ms"] <= first["elapsed_ms"]
+    elif direct:
+        assert first is None
+    else:
+        assert first["phase"] == "verify_idle" and first["kind"] == "validation"
     assert "pending_pause_write" not in timing
     assert timing.get("pause_outcome") == outcome
     assert timing.get("pause_check") == check

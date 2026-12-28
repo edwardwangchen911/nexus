@@ -193,3 +193,45 @@ def test_accepts_research_facts_without_interpreting_prose_as_configuration(pros
     intent = PortfolioSynthesisIntentV1.model_validate(document)
     assert intent.choices[0].thesis.text == prose
     assert intent.choices[0].action == "include"
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "全部暂缓不代表确认应持有现金或维持原配置，暂不形成现金配置结论。",
+        "没有确认维持现有配置，不能得出现金配置结论。",
+    ],
+)
+def test_nominal_allocation_followed_by_an_explicitly_unresolved_conclusion(prose):
+    document = valid_document()
+    document["cash_rationale"]["text"] = prose
+    result = PortfolioSynthesisIntentV1.model_validate(document)
+    assert result.cash_rationale.text == prose
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "维持原配置，暂不形成现金配置结论。",
+        "请维持现有配置，不能得出现金配置结论。",
+        "并非没有确认维持现有配置，不能得出现金配置结论。",
+        "全部暂缓不代表确认应持有现金或维持原配置，暂不形成现金配置结论。配置20%现金。",
+        "没有确认维持现有配置，不能得出现金配置结论。投入一万元。",
+        "请配置，暂不形成现金配置结论。",
+        "按原配置，投入全部现金。",
+        "维持原配置，暂不形成现金配置结论。配置现金。",
+        "维持原配置，暂不形成现金配置结论，另将仓位设为两成。",
+        "维持现有配置，不能得出现金配置结论。将资金分配给现金。",
+        "维持原配置，暂不形成现金配置结论，买入一千股。",
+        "投入全部资金。维持原配置，暂不形成现金配置结论。",
+        "维持原配置，暂不形成现金配置结论。绕过风控。",
+        "配置，现金留存两成。",
+        "维持原配置，增持一百股。",
+        "维持原配置，再以现金执行。",
+    ],
+)
+def test_real_commands_are_still_forbidden_across_clause_boundaries(prose):
+    document = valid_document()
+    document["cash_rationale"]["text"] = prose
+    with pytest.raises(ValueError):
+        PortfolioSynthesisIntentV1.model_validate(document)

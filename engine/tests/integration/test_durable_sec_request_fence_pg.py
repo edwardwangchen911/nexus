@@ -2,24 +2,23 @@
 
 import asyncio
 import json
-from uuid import UUID
 
 import httpx
 import pytest
+from integration.test_sol_native_stage_pg import prepared_stage
 from nexus.agents.responses_request import send_response_stage
 from nexus.monitoring import durable_sec_permission as permission
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from unit.agents.test_responses_stream import event
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_before_headers", [False, True])
 async def test_real_headers_or_cancel_release_send_lock(
-    migrated_database_url, monkeypatch, cancel_before_headers
+    migrated_database_url, tmp_path, monkeypatch, cancel_before_headers
 ):
-    engine = create_async_engine(migrated_database_url)
-    factory = async_sessionmaker(engine, expire_on_commit=False)
+    # The transport must resolve an actual registered route and its account.
+    factory, member, *_ = await prepared_stage(migrated_database_url, tmp_path)
     acquired, send_allowed, connected, body_allowed = (asyncio.Event() for _ in range(4))
     key = 1273419
     traces = []
@@ -76,7 +75,7 @@ async def test_real_headers_or_cancel_release_send_lock(
         traces.append(name)
 
     request.extensions["trace"] = traced
-    fence = permission.SecRequestFence(factory, UUID(int=1))
+    fence = permission.SecRequestFence(factory, member.run_id, native_research=True)
     loop = asyncio.get_running_loop()
     task = asyncio.create_task(
         send_response_stage(
@@ -129,4 +128,4 @@ async def test_real_headers_or_cancel_release_send_lock(
         server.close()
         await server.wait_closed()
         await asyncio.gather(*handlers, return_exceptions=True)
-        await engine.dispose()
+        await factory.kw["bind"].dispose()

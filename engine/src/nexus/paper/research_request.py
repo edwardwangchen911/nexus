@@ -16,16 +16,20 @@ from nexus.agents.models import ResearchRequest
 from nexus.agents.persistence import admit_research_run
 from nexus.jobs.models import JobType, job_input_hash
 from nexus.paper.candidate_batch import (
+    _result as candidate_batch_result,
+)
+from nexus.paper.candidate_batch import (
     load_agent_paper_candidate_batch,
-    validate_agent_paper_candidate_batch,
 )
 from nexus.paper.manual_request import (
     ManualRequestView,
     ResearchManifestView,
     ResearchMemberView,
+    account_history_evidence_scope,
+    preparation_batch,
     read_manual_request,
     record_manual_request_event,
-    require_manual_account_available,
+    uses_independent_manifest,
 )
 from nexus.paper.single_sol_owner import OFF_SESSION_VERSION, binding_for, research_identity
 from nexus.paper.target_service import lock_portfolio_account
@@ -42,6 +46,7 @@ from nexus.persistence.models.manual_paper import (
     ResearchRequestManifest,
     ResearchRequestMember,
 )
+from nexus.persistence.models.paper import AgentPaperCandidateBatchRecord
 from nexus.persistence.models.runtime import Job, JobAttempt, JobLease
 from nexus.settings import EngineSettings
 
@@ -103,7 +108,7 @@ _pending_reader: ContextVar[AsyncSession | None] = ContextVar("pending_reader", 
 
 @contextmanager
 def pending_manifest_reads(session: AsyncSession) -> Iterator[None]:
-    """Use a fresh joined statement per manifest only inside the read-only wake probe."""
+    """Use a fresh joined statement per manifest in read-only host queue probes."""
     token = _pending_reader.set(session)
     try:
         yield
@@ -111,26 +116,86 @@ def pending_manifest_reads(session: AsyncSession) -> Iterator[None]:
         _pending_reader.reset(token)
 
 
+def pending_manifest_active(session: AsyncSession) -> bool:
+    """Only the clean session of the current read-only host queue check."""
+    return _pending_reader.get() is session and not (
+        session.new or session.dirty or session.deleted or session.in_nested_transaction()
+    )
+
+
+_ObservedMember = tuple[
+    ResearchRequestMember, AgentResearchRunRecord | None, Job | None, object, object
+]
+_LATEST_QUALITY = (
+    select(AgentResearchOutputRecord.payload["quality_status"])
+    .where(AgentResearchOutputRecord.run_id == ResearchRequestMember.run_id)
+    .order_by(AgentResearchOutputRecord.sequence.desc())
+    .limit(1)
+    .correlate(ResearchRequestMember)
+    .scalar_subquery()
+)
+
+
+_JoinedManifest = tuple[
+    ResearchRequestManifest, AgentPaperCandidateBatchRecord | None, list[_ObservedMember]
+]
+
+
+async def _joined_manifests(
+    session: AsyncSession, request_ids: list[UUID]
+) -> dict[UUID, _JoinedManifest]:
+    # A fresh statement on every call, never a cache of the previous proof.
+    # Start at the manifest so a missing batch or empty member set cannot
+    # look like a request for which no manifest has been published yet.
+    statement = (
+        select(
+            ResearchRequestManifest,
+            AgentPaperCandidateBatchRecord,
+            ResearchRequestMember,
+            AgentResearchRunRecord,
+            Job,
+            DataSnapshot.payload["purpose"],
+            _LATEST_QUALITY,
+        )
+        .select_from(ResearchRequestManifest)
+        .join(ManualPaperRequest, ManualPaperRequest.id == ResearchRequestManifest.request_id)
+        .outerjoin(
+            AgentPaperCandidateBatchRecord,
+            AgentPaperCandidateBatchRecord.id == ManualPaperRequest.candidate_batch_id,
+        )
+        .outerjoin(
+            ResearchRequestMember,
+            ResearchRequestMember.manifest_id == ResearchRequestManifest.id,
+        )
+        .outerjoin(
+            AgentResearchRunRecord, AgentResearchRunRecord.id == ResearchRequestMember.run_id
+        )
+        .outerjoin(Job, Job.id == ResearchRequestMember.job_id)
+        .outerjoin(DataSnapshot, DataSnapshot.id == ResearchRequestMember.data_snapshot_id)
+        .where(ResearchRequestManifest.request_id.in_(request_ids))
+        .order_by(ResearchRequestManifest.request_id, ResearchRequestMember.ordinal)
+        .execution_options(populate_existing=True)
+    )
+    groups: dict[UUID, _JoinedManifest] = {}
+    for manifest, candidate, member, run, job, purpose, quality in await session.execute(statement):
+        group = groups.setdefault(manifest.request_id, (manifest, candidate, []))
+        if group[0].id != manifest.id:
+            raise ValueError("MANUAL_RESULT_UNKNOWN")
+        if member is not None:
+            group[2].append((member, run, job, purpose, quality))
+    return groups
+
+
 async def _observed_members(
     session: AsyncSession, manifest_id: UUID | tuple[UUID, ...], *, refresh: bool
-) -> list[tuple[ResearchRequestMember, AgentResearchRunRecord | None, Job | None, object, object]]:
-    # Keep missing bindings visible to the same validation below. Only purpose
-    # and latest quality are needed from the potentially large JSON documents.
-    latest_quality = (
-        select(AgentResearchOutputRecord.payload["quality_status"])
-        .where(AgentResearchOutputRecord.run_id == ResearchRequestMember.run_id)
-        .order_by(AgentResearchOutputRecord.sequence.desc())
-        .limit(1)
-        .correlate(ResearchRequestMember)
-        .scalar_subquery()
-    )
+) -> list[_ObservedMember]:
     statement = (
         select(
             ResearchRequestMember,
             AgentResearchRunRecord,
             Job,
             DataSnapshot.payload["purpose"],
-            latest_quality,
+            _LATEST_QUALITY,
         )
         .select_from(ResearchRequestMember)
         .outerjoin(
@@ -153,44 +218,77 @@ async def _observed_members(
 
 
 async def read_research_manifest(
-    session: AsyncSession, row: ManualPaperRequest
+    session: AsyncSession, row: ManualPaperRequest, *, _history: _JoinedManifest | None = None
 ) -> ResearchManifestView | None:
+    from nexus.agents.paper_context import can_reuse_batch_registrations
+    from nexus.agents.research_dispatch import current_dispatch
+    from nexus.paper.recovery_history_inputs import pinned_inputs_active
     from nexus.workbench.manual_rows import current_manual_rows
 
-    prepared = current_manual_rows(session, row)
-    manifest = (
-        prepared.manifest
-        if prepared is not None
-        else await session.scalar(
-            select(ResearchRequestManifest).where(ResearchRequestManifest.request_id == row.id)
-        )
-    )
-    if manifest is None:
-        return None
-    from nexus.agents.paper_context import can_reuse_batch_registrations
-
     joined = None
-    wake = _pending_reader.get() is session
-    # The workbench has one verified snapshot. A READ COMMITTED wake must
-    # refresh bindings at every use, even for an already loaded member.
-    if (wake or can_reuse_batch_registrations(session)) and not (
-        session.new or session.dirty or session.deleted
+    dispatch = current_dispatch()
+    # Each preclaim, preparation and authorization still reads fresh membership.
+    dispatch_read = (
+        dispatch is not None
+        and dispatch.request_id == row.id
+        and not (session.new or session.dirty or session.deleted or session.in_nested_transaction())
+    )
+    prepared = current_manual_rows(session, row)
+    manifest_read = (
+        prepared is None
+        and uses_independent_manifest(row)
+        and not (session.new or session.dirty or session.deleted)
+    )
+    if (
+        dispatch_read
+        or manifest_read
+        or pending_manifest_active(session)
+        or pinned_inputs_active(session)
     ):
-        joined = (
-            prepared.members
-            if prepared is not None
-            else await _observed_members(session, manifest.id, refresh=wake)
-        )
+        observed = _history if pinned_inputs_active(session) else None
+        if observed is None:
+            observed = (await _joined_manifests(session, [row.id])).get(row.id)
+        if observed is None:
+            return None
+        manifest, candidate, joined = observed
+        if (
+            manifest.request_id != row.id
+            or candidate is not None
+            and candidate.id != row.candidate_batch_id
+        ):
+            raise ValueError("MANUAL_RESULT_UNKNOWN")
         members = [item[0] for item in joined]
+        batch = None if candidate is None else candidate_batch_result(candidate)
     else:
-        members = list(
-            await session.scalars(
-                select(ResearchRequestMember)
-                .where(ResearchRequestMember.manifest_id == manifest.id)
-                .order_by(ResearchRequestMember.ordinal)
+        stored = (
+            prepared.manifest
+            if prepared is not None
+            else await session.scalar(
+                select(ResearchRequestManifest).where(ResearchRequestManifest.request_id == row.id)
             )
         )
-    batch = await load_agent_paper_candidate_batch(session, batch_id=row.candidate_batch_id)
+        if stored is None:
+            return None
+        manifest = stored
+        wake = _pending_reader.get() is session
+        if (wake or can_reuse_batch_registrations(session)) and not (
+            session.new or session.dirty or session.deleted
+        ):
+            joined = (
+                prepared.members
+                if prepared is not None
+                else await _observed_members(session, manifest.id, refresh=wake)
+            )
+            members = [item[0] for item in joined]
+        else:
+            members = list(
+                await session.scalars(
+                    select(ResearchRequestMember)
+                    .where(ResearchRequestMember.manifest_id == manifest.id)
+                    .order_by(ResearchRequestMember.ordinal)
+                )
+            )
+        batch = await load_agent_paper_candidate_batch(session, batch_id=row.candidate_batch_id)
     if (
         row.contract_version not in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}
         or row.mode
@@ -206,6 +304,7 @@ async def read_research_manifest(
         or batch.batch_hash != row.batch_hash
         or batch.account_id != row.account_id
         or len(members) != manifest.member_count
+        or (manifest.member_count > 5 and not uses_independent_manifest(row))
         or tuple(member.instrument_id for member in members)
         != (
             (binding_for(row).instrument_id,)
@@ -285,15 +384,25 @@ async def read_research_manifest(
 
 
 async def prepare_research_request(
-    session: AsyncSession, settings: EngineSettings, *, request_id: UUID
+    session: AsyncSession,
+    settings: EngineSettings,
+    *,
+    request_id: UUID,
+    quote_bindings: dict[UUID, tuple[UUID, UUID]] | None = None,
 ) -> ManualRequestView:
     """All members roll back even if the host catches a refusal and commits its receipt."""
     async with session.begin_nested():
-        return await _prepare_research_request(session, settings, request_id=request_id)
+        return await _prepare_research_request(
+            session, settings, request_id=request_id, quote_bindings=quote_bindings
+        )
 
 
 async def _prepare_research_request(
-    session: AsyncSession, settings: EngineSettings, *, request_id: UUID
+    session: AsyncSession,
+    settings: EngineSettings,
+    *,
+    request_id: UUID,
+    quote_bindings: dict[UUID, tuple[UUID, UUID]] | None = None,
 ) -> ManualRequestView:
     row = await session.get(ManualPaperRequest, request_id)
     if (
@@ -345,20 +454,27 @@ async def _prepare_research_request(
         )
 
         async with asyncio.timeout(BATCH_PREPARATION_HEADROOM_SECONDS):
-            prepared = await _prepare_members(session, settings, row)
+            prepared = await _prepare_members(session, settings, row, quote_bindings)
+            assert prepared.research is not None
             now = await database_now(session)
             await recheck(
                 session,
                 row,
                 now=now,
-                cleanup_deadline=now + timedelta(seconds=3 * INCREMENT_ACTION_HEADROOM_SECONDS),
+                cleanup_deadline=now
+                + timedelta(
+                    seconds=len(prepared.research.members) * INCREMENT_ACTION_HEADROOM_SECONDS
+                ),
             )
             return prepared
-    return await _prepare_members(session, settings, row)
+    return await _prepare_members(session, settings, row, quote_bindings)
 
 
 async def _prepare_members(
-    session: AsyncSession, settings: EngineSettings, row: ManualPaperRequest
+    session: AsyncSession,
+    settings: EngineSettings,
+    row: ManualPaperRequest,
+    quote_bindings: dict[UUID, tuple[UUID, UUID]] | None = None,
 ) -> ManualRequestView:
     from nexus.agents.research_maintenance import require_research_open
     from nexus.agents.snapshots import prepare_research_snapshot
@@ -366,15 +482,7 @@ async def _prepare_members(
 
     require_research_open()
     now = await database_now(session)
-    from nexus.paper.independent_history_scope import recheck
-
-    await recheck(session, row, now=now)
-    await require_manual_account_available(
-        session, account_id=row.account_id, now=now, excluding_request_id=row.id
-    )
-    batch, _ = await validate_agent_paper_candidate_batch(
-        session, batch_id=row.candidate_batch_id, account_id=row.account_id, as_of=now
-    )
+    batch = await preparation_batch(session, row, now=now)
     if (
         batch.batch_hash != row.batch_hash
         or settings.agent_paper_formal_model_config_id != row.model_config_id
@@ -400,115 +508,131 @@ async def _prepare_members(
     )
     if any(instrument_id not in batch.instrument_ids for instrument_id in selected_ids):
         raise ValueError("SINGLE_SOL_REQUEST_BINDING_INVALID")
-    for instrument_id in selected_ids:
-        await register_observation_identity_binding(session, instrument_id=instrument_id)
-    await session.flush()
-    at = await database_now(session)
-    native = []
-    frozen_allocation: PlatformAllocation | None = None
-    for instrument_id in selected_ids:
-        snapshot = await prepare_research_snapshot(
-            session, instrument_id, as_of=at, research_only=True
-        )
-        if snapshot is None:
-            raise ValueError("RESEARCH_SNAPSHOT_MISSING")
-        if row.contract_version in {3, 6}:
-            from nexus.monitoring.independent_storage import freeze_independent_snapshot
+    from nexus.research.sec_exhibit_storage import configured_exhibit_store
 
-            snapshot = await freeze_independent_snapshot(session, request=row, base=snapshot)
-        request = ResearchRequest(
-            instrument_id=instrument_id, data_snapshot_id=snapshot.id, decision_time=at
-        )
-        admission = await admit_research_run(
-            session,
-            actor_id=research_identity(row.contract_version)[0],
-            route={
-                2: "research-only-v2",
-                3: "independent-monitor-research-v1",
-                4: "single-sol-research-v1",
-                5: "budgeted-single-sol-research-v1",
-                6: "single-monitor-sol-v1",
-                OFF_SESSION_VERSION: "off-session-single-sol-v1",
-            }[row.contract_version],
-            idempotency_key=f"{research_identity(row.contract_version)[1]}:{row.id}:{instrument_id}",
-            request_hash=job_input_hash(request.model_dump(mode="json")),
-            request=request,
-            prompt_version_id=prompts["orchestrator"].id,
-            model_config_id=row.model_config_id,
-            daily_limit_usd=settings.agent_daily_budget_usd,
-            now=at,
-            job_type=JobType.AGENT_PAPER_RESEARCH,
-            formal_stage_capacity=True,
-            research_only=row.contract_version in {2, 4, 5, OFF_SESSION_VERSION},
-            independent_monitor=row.contract_version in {3, 6},
-        )
-        run = await session.get(AgentResearchRunRecord, admission.run_id)
-        job = await session.scalar(
-            select(Job).where(
-                Job.payload["run_id"].as_string() == str(admission.run_id),
-                Job.job_type == "agent.paper.research",
+    # Only writes use the original store. Both identity checks and freezing
+    # still verify each version, time and binding within this preparation.
+    writer = configured_exhibit_store(session)
+    with account_history_evidence_scope(session, registration_limit=512):
+        for instrument_id in selected_ids:
+            await register_observation_identity_binding(
+                session, instrument_id=instrument_id, writer=writer
             )
-        )
-        if run is None or job is None or run.model_hash != row.model_hash:
-            raise ValueError("MANUAL_RESULT_UNKNOWN")
-        if row.contract_version == OFF_SESSION_VERSION:
-            frozen_allocation = admission.native_allocation
-        native.append((run, job))
-    hashes = [member_hash(run, job) for run, job in native]
-    manifest = ResearchRequestManifest(
-        request_id=row.id,
-        research_as_of=at,
-        member_count=len(native),
-        manifest_hash=manifest_hash(row, at, hashes),
-    )
-    session.add(manifest)
-    await session.flush()
-    for index, (run, job) in enumerate(native):
-        session.add(
-            ResearchRequestMember(
-                manifest_id=manifest.id,
-                ordinal=index,
-                instrument_id=run.instrument_id,
-                data_snapshot_id=run.data_snapshot_id,
-                run_id=run.id,
-                job_id=job.id,
-                member_hash=hashes[index],
+        await session.flush()
+        at = await database_now(session)
+        native = []
+        allocations: dict[UUID, PlatformAllocation] = {}
+        for instrument_id in selected_ids:
+            snapshot = await prepare_research_snapshot(
+                session, instrument_id, as_of=at, research_only=True
             )
-        )
-    await session.flush()
-    if row.contract_version == 4:
-        from nexus.paper.single_sol_budget import freeze_single_sol_budget
+            if snapshot is None:
+                raise ValueError("RESEARCH_SNAPSHOT_MISSING")
+            if row.contract_version in {3, 6}:
+                from nexus.monitoring.independent_storage import freeze_independent_snapshot
 
-        binding = binding_for(row)
-        await freeze_single_sol_budget(
-            session,
-            settings,
-            run_id=native[0][0].id,
-            instrument_id=binding.instrument_id,
-            calendar_authority_id=binding.calendar_id,
-        )
-    elif row.contract_version in {5, 6}:
-        from nexus.paper.budgeted_single_sol import freeze_or_reuse_protection
-
-        await freeze_or_reuse_protection(session, settings, row=row, run_id=native[0][0].id)
-    if row.contract_version in {3, 4, 5, 6, OFF_SESSION_VERSION}:
-        from nexus.agents.research_stages.routes import register_new_prepared_runs
-
-        if frozen_allocation is not None:
-            await register_new_prepared_runs(
+                snapshot = await freeze_independent_snapshot(
+                    session,
+                    request=row,
+                    base=snapshot,
+                    quote_binding=quote_bindings.get(instrument_id) if quote_bindings else None,
+                )
+            request = ResearchRequest(
+                instrument_id=instrument_id, data_snapshot_id=snapshot.id, decision_time=at
+            )
+            admission = await admit_research_run(
                 session,
-                (native[0][0].id,),
-                platform_credential=platform_credential,
-                frozen_allocation=frozen_allocation,
+                actor_id=research_identity(row.contract_version)[0],
+                route={
+                    2: "research-only-v2",
+                    3: "independent-monitor-research-v1",
+                    4: "single-sol-research-v1",
+                    5: "budgeted-single-sol-research-v1",
+                    6: "single-monitor-sol-v1",
+                    OFF_SESSION_VERSION: "off-session-single-sol-v1",
+                }[row.contract_version],
+                idempotency_key=f"{research_identity(row.contract_version)[1]}:{row.id}:{instrument_id}",
+                request_hash=job_input_hash(request.model_dump(mode="json")),
+                request=request,
+                prompt_version_id=prompts["orchestrator"].id,
+                model_config_id=row.model_config_id,
+                daily_limit_usd=settings.agent_daily_budget_usd,
+                now=at,
+                job_type=JobType.AGENT_PAPER_RESEARCH,
+                formal_stage_capacity=True,
+                research_only=row.contract_version in {2, 4, 5, OFF_SESSION_VERSION},
+                independent_monitor=row.contract_version in {3, 6},
             )
-        elif platform_credential is not None:
-            await register_new_prepared_runs(
+            run = await session.get(AgentResearchRunRecord, admission.run_id)
+            job = await session.scalar(
+                select(Job).where(
+                    Job.payload["run_id"].as_string() == str(admission.run_id),
+                    Job.job_type == "agent.paper.research",
+                )
+            )
+            if run is None or job is None or run.model_hash != row.model_hash:
+                raise ValueError("MANUAL_RESULT_UNKNOWN")
+            if admission.native_allocation is not None:
+                allocations[run.id] = admission.native_allocation
+            native.append((run, job))
+        hashes = [member_hash(run, job) for run, job in native]
+        manifest = ResearchRequestManifest(
+            request_id=row.id,
+            research_as_of=at,
+            member_count=len(native),
+            manifest_hash=manifest_hash(row, at, hashes),
+        )
+        session.add(manifest)
+        await session.flush()
+        for index, (run, job) in enumerate(native):
+            session.add(
+                ResearchRequestMember(
+                    manifest_id=manifest.id,
+                    ordinal=index,
+                    instrument_id=run.instrument_id,
+                    data_snapshot_id=run.data_snapshot_id,
+                    run_id=run.id,
+                    job_id=job.id,
+                    member_hash=hashes[index],
+                )
+            )
+        await session.flush()
+        if row.contract_version == 4:
+            from nexus.paper.single_sol_budget import freeze_single_sol_budget
+
+            binding = binding_for(row)
+            await freeze_single_sol_budget(
                 session,
-                tuple(run.id for run, _ in native),
-                platform_credential=platform_credential,
+                settings,
+                run_id=native[0][0].id,
+                instrument_id=binding.instrument_id,
+                calendar_authority_id=binding.calendar_id,
             )
-        else:
-            await register_new_prepared_runs(session, tuple(run.id for run, _ in native))
+        elif row.contract_version in {5, 6}:
+            from nexus.paper.budgeted_single_sol import freeze_or_reuse_protection
+
+            await freeze_or_reuse_protection(session, settings, row=row, run_id=native[0][0].id)
+        if row.contract_version in {3, 4, 5, 6, OFF_SESSION_VERSION}:
+            from nexus.agents.research_stages.routes import register_new_prepared_runs
+
+            if allocations:
+                if len(allocations) != len(native):
+                    raise ValueError("PLATFORM_NATIVE_MODEL_BINDING_INVALID")
+                for run, _ in native:
+                    await register_new_prepared_runs(
+                        session,
+                        (run.id,),
+                        platform_credential=platform_credential,
+                        frozen_allocation=allocations[run.id],
+                    )
+            elif platform_credential is not None:
+                await register_new_prepared_runs(
+                    session,
+                    tuple(run.id for run, _ in native),
+                    platform_credential=platform_credential,
+                )
+            else:
+                await register_new_prepared_runs(session, tuple(run.id for run, _ in native))
     return await record_manual_request_event(
         session, row, status="active", code="MANUAL_RESEARCH_STARTED"
     )
@@ -689,9 +813,9 @@ async def require_research_profile(
 
     profile = row.research_profile
     from nexus.agents.independent_monitor import INSTRUCTIONS, prompts_valid
-    from nexus.agents.research_dispatch import uses_two_flight
+    from nexus.agents.research_dispatch import uses_dispatch
 
-    parallel = uses_two_flight(profile)
+    parallel = uses_dispatch(profile)
     from nexus.agents.platform_profile import sol_business_model_matches
 
     model = await session.get(AgentModelConfigRecord, row.model_config_id)

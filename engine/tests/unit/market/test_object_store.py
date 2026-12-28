@@ -595,3 +595,150 @@ async def test_normalized_writer_is_content_addressed_and_create_only() -> None:
     assert client.get_calls == [{"Bucket": "nexus-fixtures", "Key": f"provider/market/{key}"}]
     with pytest.raises(ValueError, match="normalized market object key"):
         await store.put_normalized(f"raw/market/{digest}.json", payload)
+
+
+@pytest.mark.asyncio
+async def test_sequential_manifest_workers_are_per_task_and_retire_on_exit():
+    from nexus.market.object_store import (
+        _run_object_io,
+        sequential_object_reads,
+        track_object_readers,
+    )
+
+    with track_object_readers() as active:
+        with sequential_object_reads():
+            worker = await _run_object_io(threading.current_thread)
+            for _ in range(5):
+                assert await _run_object_io(threading.current_thread) is worker
+            child = await asyncio.create_task(_run_object_io(threading.current_thread))
+            assert child is not worker
+        assert len(active) == 2
+        for thread in active:
+            thread.join(0.5)
+            assert not thread.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_sequential_reader_never_enqueues_behind_a_timed_out_operation(monkeypatch):
+    from nexus.market import object_store as store
+
+    release = threading.Event()
+    monkeypatch.setattr(store, "_OBJECT_IO_TIMEOUT_SECONDS", 0.15)
+    try:
+        with store.track_object_readers() as active, store.sequential_object_reads():
+            with pytest.raises(store.ProviderObjectIOUnavailable):
+                await store._run_object_io(release.wait, 3)
+            assert len(active) == 1 and active[0].is_alive()
+            assert await store._run_object_io(lambda: True)
+            assert len(active) == 2
+    finally:
+        release.set()
+        for thread in active:
+            thread.join(0.5)
+            assert not thread.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_reused_daemon_is_visible_to_nested_cleanup():
+    from nexus.market import object_store as store
+
+    entered = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    threads = []
+
+    def blocked():
+        loop.call_soon_threadsafe(entered.set)
+        release.wait(3)
+
+    async def inspect():
+        with store.sequential_object_reads():
+            await store._run_object_io(lambda: None)
+            with store.track_object_readers() as nested:
+                try:
+                    await store._run_object_io(blocked)
+                finally:
+                    threads.extend(nested)
+
+    task = asyncio.create_task(inspect())
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(threads) == 1 and threads[0].is_alive()
+    finally:
+        release.set()
+        for worker in threads:
+            worker.join(0.5)
+            assert not worker.is_alive()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["busy", "failed", "cancelled", "timeout"])
+async def test_completed_only_worker_handoff_excludes_incomplete_tasks(monkeypatch, fault):
+    from nexus.market import object_store as store
+
+    slot = store.ScopedObjectReads()
+    entered, finish = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+
+    async def use():
+        with slot.operation(reuse_completed=True):
+            return await store._run_object_io(threading.current_thread)
+
+    async def previous():
+        with slot.operation(reuse_completed=True):
+            await store._run_object_io(threading.current_thread)
+            entered.set()
+            if fault == "failed":
+                raise ValueError("fixture")
+            if fault == "timeout":
+                monkeypatch.setattr(store, "_OBJECT_IO_TIMEOUT_SECONDS", 0.1)
+                with pytest.raises(store.ProviderObjectIOUnavailable):
+                    await store._run_object_io(release.wait, 2)
+            else:
+                await finish.wait()
+
+    with store.track_object_readers() as workers:
+        task = asyncio.create_task(previous())
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            if fault == "cancelled":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            elif fault == "failed":
+                with pytest.raises(ValueError, match="fixture"):
+                    await task
+            elif fault == "timeout":
+                await task
+            assert await asyncio.create_task(use()) is not workers[0]
+            assert len(workers) == 2
+        finally:
+            release.set()
+            finish.set()
+            await asyncio.gather(task, return_exceptions=True)
+            slot.close()
+            for thread in workers:
+                thread.join(0.5)
+                assert not thread.is_alive()
+
+
+def test_frozen_versions_reject_every_literal_and_decoded_ascii_control() -> None:
+    from nexus.market.object_store import _version_id_from_frozen_uri
+
+    def decode(version: str) -> str:
+        return _version_id_from_frozen_uri(
+            f"s3://example/raw/item?versionId={version}", bucket="example", storage_key="raw/item"
+        )
+
+    for byte in (*range(32), 127):
+        for encoded in (chr(byte), f"%{byte:02X}", f"%{byte:02x}"):
+            with pytest.raises(ValueError, match="raw object URI"):
+                decode("v" + encoded + "2")
+    for invalid in ("%", "v%A", "x%0g", "%41%4", "%%2F", "%E2%82"):
+        with pytest.raises(ValueError, match="raw object URI"):
+            decode(invalid)
+    assert decode("v%2F%25%E2%82%AC%3d") == "v/%€="

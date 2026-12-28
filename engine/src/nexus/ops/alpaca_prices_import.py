@@ -32,6 +32,7 @@ async def import_trends(
     *,
     instrument_id: UUID,
     collection_dir: Path,
+    expected_manifest_hash: str | None = None,
     store: S3ProviderEvidenceStore | None = None,
     include_liquidity_observation: bool = False,
 ) -> dict[str, object]:
@@ -54,6 +55,11 @@ async def import_trends(
     ):
         raise ValueError("CURRENT_TRENDS_LOCAL_STORAGE_REQUIRED")
     archive = load_price_collection(collection_dir, instrument_id=instrument_id)
+    if (
+        expected_manifest_hash is not None
+        and archive.manifest_content_hash != expected_manifest_hash
+    ):
+        raise ValueError("ALPACA_PRICES_ARCHIVE_INVALID")
     object_store = store or S3ProviderEvidenceStore(settings, disable_environment_proxies=True)
     assert settings.database_url is not None
     engine = create_async_engine(

@@ -253,6 +253,7 @@ async def reconcile_account_results(
     instrument_ids: tuple[UUID, ...],
     now: datetime,
     reconcile_earlier_daily_sec: bool = False,
+    completed_run_ids: frozenset[UUID] | None = None,
 ) -> dict[str, object]:
     with (
         identity_parse_scope(),
@@ -266,6 +267,7 @@ async def reconcile_account_results(
             instrument_ids=instrument_ids,
             now=now,
             reconcile_earlier_daily_sec=reconcile_earlier_daily_sec,
+            completed_run_ids=completed_run_ids,
         )
 
 
@@ -403,6 +405,7 @@ async def _reconcile_candidates(
     instrument_ids: tuple[UUID, ...],
     now: datetime,
     reconcile_earlier_daily_sec: bool,
+    completed_run_ids: frozenset[UUID] | None,
 ) -> dict[str, object]:
     from nexus.paper.candidate_batch import CandidateBatchInput
 
@@ -440,11 +443,8 @@ async def _reconcile_candidates(
                 AgentResearchRunRecord.decision_time.desc(),
                 AgentResearchRunRecord.id.desc(),
             )
-            .limit(6)
         )
     )
-    if len(candidates) > 5:
-        raise ValueError("MONITOR_SCOPE_EXCEEDED")
     counts = {
         "recorded": 0,
         "installed": 0,
@@ -456,6 +456,9 @@ async def _reconcile_candidates(
         "awaiting_native_finish": 0,
     }
     for run in candidates:
+        # Select latest first so a late completion cannot revive a superseded run.
+        if completed_run_ids is not None and run.id not in completed_run_ids:
+            continue
         snapshot = await session.get(DataSnapshot, run.data_snapshot_id)
         paper = (
             None
@@ -767,29 +770,6 @@ async def _require_independent_predecessor_pair(
             None if current is None else current.generation
         ) != frozen.generation:
             raise _OrdinaryReplacementRejected("MONITOR_SOURCE_SUPERSEDED")
-
-
-async def _reconcile_run(
-    session: AsyncSession,
-    *,
-    account_id: UUID,
-    run: AgentResearchRunRecord,
-    now: datetime,
-    kind: Literal["price", "disclosure"] = "price",
-    atomic_pair: bool = False,
-) -> MonitorCoverageReceipt | None:
-    await lock_security(session, account_id=account_id, instrument_id=run.instrument_id)
-    # Revalidate frozen lineage before recording even an unavailable result.
-    scope = await _scope_evidence(session, run=run, account_id=account_id)
-    return await _record_validated_kind(
-        session,
-        account_id=account_id,
-        run=run,
-        now=now,
-        kind=kind,
-        atomic_pair=atomic_pair,
-        scope=scope,
-    )
 
 
 async def _record_validated_kind(

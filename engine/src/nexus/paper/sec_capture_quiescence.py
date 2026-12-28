@@ -1,4 +1,4 @@
-"""Verify archived SEC capture markers and their original owner bounds without writing."""
+"""Execution disposition of a durable SEC capture, separate from its result."""
 
 import json
 import re
@@ -10,6 +10,7 @@ from uuid import UUID
 from sqlalchemy import literal_column, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.audit.service import append_audit_event
 from nexus.jobs.models import job_input_hash
 from nexus.paper.sec_capture_close import ACTOR, BLOCKED, CLAIM_ACTION, RESULT_ACTION, _canonical
 from nexus.persistence.models.data import DataSnapshot
@@ -310,6 +311,19 @@ async def unique_unprojected_snapshot(
     return rows[0]
 
 
+class CaptureQuiesced(ValueError):
+    """The operation cannot publish an ordinary result after its retirement."""
+
+
+async def lock_capture_outcome(session: AsyncSession, operation: str) -> None:
+    if await session.scalar(text("SHOW transaction_isolation")) != "read committed":
+        raise ValueError(BLOCKED)
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+        {"key": f"sec-capture-outcome:{operation}"},
+    )
+
+
 async def _receipt(session: AsyncSession, operation: str) -> IdempotencyRecord | None:
     return cast(
         IdempotencyRecord | None,
@@ -323,6 +337,52 @@ async def _receipt(session: AsyncSession, operation: str) -> IdempotencyRecord |
             .execution_options(populate_existing=True)
         ),
     )
+
+
+async def quiesced_operations(session: AsyncSession) -> frozenset[str]:
+    return frozenset(
+        await session.scalars(
+            select(IdempotencyRecord.idempotency_key).where(
+                IdempotencyRecord.actor_id == ACTOR,
+                IdempotencyRecord.route == ROUTE,
+            )
+        )
+    )
+
+
+async def require_capture_can_finish(session: AsyncSession, operation: str) -> None:
+    if operation != str(UUID(operation)):
+        raise ValueError(BLOCKED)
+    await lock_capture_outcome(session, operation)
+    if await _receipt(session, operation) is not None:
+        raise CaptureQuiesced(BLOCKED)
+
+
+async def require_discovery_can_finish(
+    session: AsyncSession, *, rule_id: UUID, scheduled_at: datetime
+) -> None:
+    """Called under the same security lock as capture retirement."""
+    if await session.scalar(text("SHOW transaction_isolation")) != "read committed":
+        raise ValueError(BLOCKED)
+    retired = await session.scalar(
+        select(IdempotencyRecord.idempotency_key)
+        .join(
+            AuditEvent,
+            AuditEvent.payload["operation_id"].astext == IdempotencyRecord.idempotency_key,
+        )
+        .where(
+            IdempotencyRecord.actor_id == ACTOR,
+            IdempotencyRecord.route == ROUTE,
+            AuditEvent.actor_id == "research-monitor",
+            AuditEvent.action == CLAIM_ACTION,
+            AuditEvent.schema_version == CLAIM_SCHEMA,
+            AuditEvent.payload["rule_id"].astext == str(rule_id),
+            AuditEvent.payload["scheduled_at"].astext == scheduled_at.isoformat(),
+        )
+        .limit(1)
+    )
+    if retired is not None:
+        raise CaptureQuiesced(BLOCKED)
 
 
 async def original_markers(
@@ -543,3 +603,65 @@ async def quiescences_for_origin(
                 raise ValueError(BLOCKED)
             found.append((claim, close))
     return tuple(sorted(found, key=lambda pair: pair[0].event_seq))
+
+
+async def append_quiescence(
+    session: AsyncSession,
+    claim: AuditEvent,
+    evidence: dict[str, object],
+    *,
+    now: datetime,
+    check_only: bool,
+) -> AuditEvent | None:
+    """The maintenance caller owns the lifecycle, account and source fences."""
+    operation = str(claim.payload["operation_id"])
+    await lock_capture_outcome(session, operation)
+    current, original_result = await original_markers(session, operation)
+    if current.event_hash != claim.event_hash:
+        raise ValueError(BLOCKED)
+    ordinary_capture_bucket(current, UUID(str(current.payload["account_id"])))
+    prior = await read_quiescence(session, current)
+    if original_result is not None:
+        return original_result
+    validate_evidence(current, evidence, now)
+    await require_evidence_bindings(session, current, evidence, now)
+    payload = {
+        "claim_id": str(current.id),
+        "claim_hash": current.event_hash,
+        "account_id": current.payload["account_id"],
+        "operation_id": operation,
+        "execution": "quiesced",
+        "collection_result": "unknown",
+        "evidence": evidence,
+    }
+    if prior is not None:
+        if prior.payload != payload:
+            raise ValueError(BLOCKED)
+        return prior
+    if check_only:
+        return None
+    schema = UNPROJECTED_SCHEMA if evidence.get("projection") == "absent" else SCHEMA
+    event = await append_audit_event(
+        session,
+        actor_id=ACTOR,
+        action=ACTION,
+        schema_version=schema,
+        payload=payload,
+        occurred_at=now,
+    )
+    session.add(
+        IdempotencyRecord(
+            actor_id=ACTOR,
+            route=ROUTE,
+            idempotency_key=operation,
+            request_hash=job_input_hash(payload),
+            schema_version=schema,
+            response_payload={
+                "audit_id": str(event.id),
+                "audit_hash": event.event_hash,
+                "account_id": str(current.payload["account_id"]),
+            },
+        )
+    )
+    await session.flush()
+    return event

@@ -71,7 +71,7 @@ def frozen(monkeypatch, tmp_path):
         key: SimpleNamespace(model_id=name, units=COMPACT_PLATFORM_UNITS_VERSION)
         for name, _, key in (_SOL, _ASTRA)
     }
-    db = AsyncMock()
+    db = AsyncMock(info={})
     db.get.side_effect = lambda _, key: records.get(key)
     db.scalars.return_value = [UUID(int=99), _SOL[2], _ASTRA[2]]
 

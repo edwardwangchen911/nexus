@@ -45,12 +45,8 @@ async def test_normal_root_selects_formal_protocol_without_test_registration(
 async def test_formal_roots_real_worker_sdk_and_public_closeout(
     migrated_database_url, monkeypatch, tmp_path, independent
 ):
-    import asyncio
-    from datetime import timedelta
-
     from helpers import disclosure_observations
     from integration import test_candidate_multistock_path as candidates
-    from nexus import worker
     from nexus.agents.research_stages.proof import read_terminal_proof
     from nexus.persistence.models.agents import AgentResearchRunRecord
     from sqlalchemy import select
@@ -102,25 +98,7 @@ async def test_formal_roots_real_worker_sdk_and_public_closeout(
         kwargs["before_downgrade"] = stop_before_old_downgrade
         return await native_cycle(*args, **kwargs)
 
-    async def run(settings, **kwargs):
-        clock = captured["clock"]
-        base = worker.datetime
-        at, anchor = clock[0], asyncio.get_running_loop().time()
-
-        class Clock(base):
-            @classmethod
-            def now(cls, tz=None):
-                clock[0] = max(
-                    clock[0], at + timedelta(seconds=asyncio.get_running_loop().time() - anchor)
-                )
-                return clock[0] if tz is None else clock[0].astimezone(tz)
-
-        monkeypatch.setattr(worker, "datetime", Clock)
-        try:
-            return await native_worker(settings, **kwargs)
-        finally:
-            Clock.now()
-            monkeypatch.setattr(worker, "datetime", base)
+    run = _with_worker_clock(native_worker)
 
     monkeypatch.setattr(disclosure_observations, "normal_cycle", cycle)
     monkeypatch.setattr(candidates, "run_agent_worker_once", run)
@@ -220,10 +198,25 @@ async def check_batched_proofs(factory, expected, now):
             assert await execution_rows(session, first) is None
 
 
-def advancing_formal_clock(monkeypatch):
-    import asyncio
-    from datetime import timedelta
+def _with_worker_clock(native_worker):
+    from datetime import UTC
 
+    from nexus import worker
+
+    async def run(settings, **kwargs):
+        # WorkerClock also drives dated database reads. Register explicit fixture
+        # jumps before dispatch and publish elapsed stage time even on failure.
+        clock = worker.datetime
+        clock.now(UTC)
+        try:
+            return await native_worker(settings, **kwargs)
+        finally:
+            clock.now(UTC)
+
+    return run
+
+
+def advancing_formal_clock(monkeypatch):
     from helpers import disclosure_observations
     from integration import test_candidate_multistock_path as candidates
     from nexus import worker
@@ -242,30 +235,54 @@ def advancing_formal_clock(monkeypatch):
         kwargs["before_research"] = prepare
         return await native_cycle(*args, **kwargs)
 
-    async def run(settings, **kwargs):
-        clock = captured["clock"]
-        base = worker.datetime
-        at, anchor = clock[0], asyncio.get_running_loop().time()
-
-        class Clock(base):
-            @classmethod
-            def now(cls, tz=None):
-                clock[0] = max(
-                    clock[0], at + timedelta(seconds=asyncio.get_running_loop().time() - anchor)
-                )
-                return clock[0] if tz is None else clock[0].astimezone(tz)
-
-        monkeypatch.setattr(worker, "datetime", Clock)
-        try:
-            return await native_worker(settings, **kwargs)
-        finally:
-            Clock.now()
-            monkeypatch.setattr(worker, "datetime", base)
+    run = _with_worker_clock(native_worker)
 
     monkeypatch.setattr(disclosure_observations, "normal_cycle", cycle)
     monkeypatch.setattr(candidates, "run_agent_worker_once", run)
     monkeypatch.setattr(worker, "run_agent_worker_once", run)
     return captured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True])
+async def test_formal_clock_preserves_elapsed_time_after_explicit_jump(monkeypatch, failed):
+    from datetime import UTC, datetime, timedelta
+
+    from integration import test_candidate_multistock_path as candidates
+    from nexus import worker
+
+    clock = [datetime(2026, 10, 9, 14, tzinfo=UTC)]
+    current = clock[0]
+    stage_time = clock[0] + timedelta(seconds=48)
+    closed_at = stage_time + timedelta(microseconds=247_322)
+
+    class FixtureClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            clock[0] = max(clock[0], current)
+            return clock[0] if tz is None else clock[0].astimezone(tz)
+
+    async def work(settings):
+        nonlocal current
+        # The dated DB read advances the shared fixture past the worker's start.
+        current = stage_time
+        assert FixtureClock.now(UTC) == stage_time
+        current = closed_at
+        if failed:
+            raise BeforeWorker
+        return True
+
+    monkeypatch.setattr(worker, "datetime", FixtureClock)
+    monkeypatch.setattr(worker, "run_agent_worker_once", work)
+    captured = advancing_formal_clock(monkeypatch)
+    captured["clock"] = clock
+    if failed:
+        with pytest.raises(BeforeWorker):
+            await candidates.run_agent_worker_once(None)
+    else:
+        assert await candidates.run_agent_worker_once(None)
+    assert captured["clock"][0] == closed_at
+    assert worker.datetime is FixtureClock
 
 
 @pytest.mark.asyncio
@@ -285,7 +302,7 @@ async def test_formal_increment_scan_settlement_and_next_admission(
         tmp_path,
         outcome,
         independent=True,
-        native_responses=outcome != "capacity",
+        formal_responses=outcome != "capacity",
     )
     async with captured["factory"]() as session:
         assert await session.scalar(text("SELECT count(*) FROM research_stage_route")) == 4
@@ -330,6 +347,118 @@ async def test_zero_call_receipt_cannot_override_unknown_trigger(
                 await require_monitor_account_available(
                     session, account_id=member.account_id, now=captured["clock"][0]
                 )
+
+
+@pytest.mark.asyncio
+async def test_formal_known_usage_cleanup_failure_keeps_admission_closed(
+    migrated_database_url, monkeypatch
+):
+    from datetime import UTC
+    from uuid import UUID
+
+    from helpers.paper_batch import CALENDAR_ID
+    from integration.test_monitor_increment_pg import ready_trigger
+    from nexus import worker
+    from nexus.agents import codex_sdk
+    from nexus.monitoring.admission import finish_increment, require_monitor_account_available
+    from nexus.monitoring.durable_sec_permission import has_sec_dependencies
+    from nexus.ops.research_monitor import parser, run
+    from nexus.persistence.models.agents import (
+        AgentDailyBudgetReservationRecord,
+        AgentResearchRunRecord,
+    )
+    from nexus.persistence.models.monitoring import MonitorIncrement
+    from sqlalchemy import select
+
+    calls = controlled_sdk(monkeypatch)
+    advancing_formal_clock(monkeypatch)
+    create = codex_sdk.AsyncCodex
+    created = []
+
+    def sdk(config):
+        client = create(config)
+        created.append(client)
+        if len(created) == 10:  # Nine completed root stages, first child stage.
+
+            async def failed_close():
+                raise RuntimeError("controlled SDK cleanup failure")
+
+            client.close.side_effect = failed_close
+        return client
+
+    monkeypatch.setattr(codex_sdk, "AsyncCodex", sdk)
+
+    # The legacy SDK cannot send SEC-bound jobs. A price-only child reaches its
+    # SDK close path; the HTTP transport has different cleanup receipts.
+    factory, settings, trigger, _, _ = await ready_trigger(migrated_database_url, monkeypatch)
+    assert len(created) == len(calls) == 9
+    args = parser().parse_args(
+        ["admit", "--trigger-id", str(trigger.id), "--calendar-authority-id", str(CALENDAR_ID)]
+    )
+    admitted = await run(settings, args)
+    assert admitted["status"] == "admitted" and admitted["execution_locked"] is True
+    job_id = UUID(admitted["job_id"])
+    assert await worker.run_agent_worker_once(
+        settings, job_ids=(job_id,), formal_stage_capacity=True
+    )
+    async with factory() as session:
+        member = await session.scalar(
+            select(MonitorIncrement).where(MonitorIncrement.job_id == job_id)
+        )
+        assert member.trigger_id == trigger.id
+        assert not await has_sec_dependencies(session, member.run_id)
+        child = await session.get(AgentResearchRunRecord, member.run_id)
+        budget = await session.scalar(
+            select(AgentDailyBudgetReservationRecord).where(
+                AgentDailyBudgetReservationRecord.run_id == child.id
+            )
+        )
+        assert child.status == "failed"
+        assert (child.input_tokens, child.output_tokens) == (100, 100)
+        assert budget.state == "settled" and budget.settled_usd == child.settled_cost_usd
+        assert (
+            await session.scalar(
+                text("SELECT known FROM research_stage_terminal WHERE run_id=:run"),
+                {"run": child.id},
+            )
+            is True
+        )
+        assert (
+            await session.scalar(
+                text("SELECT count(*) FROM research_stage_cleanup WHERE run_id=:run"),
+                {"run": child.id},
+            )
+            == 0
+        )
+    async with factory.begin() as session:
+        trigger = await finish_increment(
+            session,
+            account_id=member.account_id,
+            trigger_id=member.trigger_id,
+            now=worker.datetime.now(UTC),
+        )
+        assert trigger.status == "admitted"
+        with pytest.raises(ValueError, match="MONITOR_ACCOUNT_BUSY_OR_UNKNOWN"):
+            await require_monitor_account_available(
+                session, account_id=member.account_id, now=worker.datetime.now(UTC)
+            )
+    assert len(created) == len(calls) == 10
+    await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_unselected_v11_fixture_retains_original_output_downgrade_fence(
+    migrated_database_url, monkeypatch, tmp_path
+):
+    """A legacy preparation still reaches the original V11 immutable-output fence."""
+    from integration.test_candidate_multistock_path import test_v11_manual_entry_to_result
+    from nexus.agents.research_stages import routes
+
+    async def legacy_preparation(session, run_ids):
+        return None
+
+    monkeypatch.setattr(routes, "register_new_prepared_runs", legacy_preparation)
+    await test_v11_manual_entry_to_result(migrated_database_url, monkeypatch, tmp_path, 3, False)
 
 
 @pytest.mark.asyncio
@@ -419,20 +548,5 @@ async def test_formal_durable_sec_sdk_is_refused_before_first_send(
             tmp_path,
             "unresolved",
             independent=True,
-            native_responses=False,
+            formal_responses=False,
         )
-
-
-@pytest.mark.asyncio
-async def test_unselected_v11_fixture_retains_original_output_downgrade_fence(
-    migrated_database_url, monkeypatch, tmp_path
-):
-    """A legacy preparation still reaches the original V11 immutable-output fence."""
-    from integration.test_candidate_multistock_path import test_v11_manual_entry_to_result
-    from nexus.agents.research_stages import routes
-
-    async def legacy_preparation(session, run_ids):
-        return None
-
-    monkeypatch.setattr(routes, "register_new_prepared_runs", legacy_preparation)
-    await test_v11_manual_entry_to_result(migrated_database_url, monkeypatch, tmp_path, 3, False)

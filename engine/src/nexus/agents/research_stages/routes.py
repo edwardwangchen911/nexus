@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from sqlalchemy import Boolean, String, Uuid, select, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -38,12 +39,19 @@ if TYPE_CHECKING:
     from nexus.agents.platform_wire import PlatformAllocation
 
 VERSION = "research-stages-v1"
-_CURRENT_ROUTE = text("""
+_CURRENT_COLUMNS = """
     SELECT r.run_id, r.job_id, r.scope_id, r.kind, r.version, r.platform_binding,
            CASE WHEN r.platform_binding IS NULL OR r.platform_binding = 'null'::jsonb
                 THEN true ELSE public.nexus_sol_native_route_valid(r) END AS binding_valid
-    FROM public.research_stage_route r WHERE r.job_id = :job
-""")
+    FROM public.research_stage_route r WHERE """
+_CURRENT_BY_JOB = _CURRENT_COLUMNS + "r.job_id = :job"
+_CURRENT_ROUTE = text(_CURRENT_BY_JOB)
+_PENDING_ROUTE = text(
+    "SELECT route.*, EXISTS (SELECT 1 FROM public.research_stage_member m "
+    "WHERE m.run_id = route.run_id) AS member_present "
+    f"FROM ({_CURRENT_BY_JOB}) AS route"
+)
+_CURRENT_BY_RUN = text(_CURRENT_COLUMNS + "r.run_id = :run")
 _LEGACY_ROUTE = text("""
     SELECT run_id,job_id,scope_id,kind,version,
            to_jsonb(r)->'platform_binding' AS platform_binding
@@ -98,14 +106,24 @@ async def stage_send_account(session: AsyncSession, run_id: UUID) -> UUID | None
 
 
 async def owner(session: AsyncSession, run: AgentResearchRunRecord, job: Job) -> tuple[UUID, str]:
+    return await _resolve_owner(session, run, job, increment_absent=False)
+
+
+async def _resolve_owner(
+    session: AsyncSession, run: AgentResearchRunRecord, job: Job, *, increment_absent: bool
+) -> tuple[UUID, str]:
     from nexus.agents.comparison_routes import comparison_owner
 
     comparison = await comparison_owner(session, run, job)
     if comparison is not None:
         return comparison, "comparison"
-    increment = await session.scalar(
-        select(MonitorIncrement).where(
-            MonitorIncrement.run_id == run.id, MonitorIncrement.job_id == job.id
+    increment = (
+        None
+        if increment_absent
+        else await session.scalar(
+            select(MonitorIncrement).where(
+                MonitorIncrement.run_id == run.id, MonitorIncrement.job_id == job.id
+            )
         )
     )
     if increment is not None:
@@ -188,25 +206,43 @@ async def register_prepared_runs(
     *,
     platform_credential: Any = None,
     frozen_allocation: PlatformAllocation | None = None,
+    _new_only: bool = False,
 ) -> None:
     """Called inside the original preparation transaction, before Jobs become visible."""
     await ensure_routes(session)
     if frozen_allocation is not None and len(run_ids) != 1:
         raise ProtocolRejected("PLATFORM_NATIVE_OWNER_REQUIRED")
     for run_id in run_ids:
+        target = select(Job).where(Job.payload["run_id"].astext == str(run_id))
+        if _new_only:
+            # Do not take a new Job lock on historical or unselected work.
+            job_id, born = (
+                await session.execute(
+                    target.with_only_columns(
+                        Job.id,
+                        text(
+                            "EXISTS(SELECT 1 FROM research_stage_prepared_job WHERE "
+                            "job_id=jobs.id AND pg_xact_status(xmin::text::xid8)='in progress')"
+                        ),
+                    )
+                )
+            ).one()
+            if not born:
+                if await selected_route(session, job_id) is None and frozen_allocation is not None:
+                    raise ProtocolRejected("STAGED_PREPARATION_NOT_QUALIFIED")
+                continue
+            target = target.where(Job.id == job_id)
         run = required(await session.get(AgentResearchRunRecord, run_id))
-        job = (
-            await session.scalars(
-                select(Job).where(Job.payload["run_id"].astext == str(run_id)).with_for_update()
-            )
-        ).one()
+        job = (await session.scalars(target.with_for_update())).one()
         existing = await selected_route(session, job.id)
         if existing is not None:
             # Exact immutable selection is read-only on replay, never a new send right.
             continue
-        if job.job_type != "agent.research.comparison" and not await formal_stage_job_qualified(
-            session, job
-        ):
+        if (
+            _new_only or job.job_type != "agent.research.comparison"
+        ) and not await formal_stage_job_qualified(session, job):
+            if _new_only and frozen_allocation is None:
+                continue
             raise ProtocolRejected("STAGED_PREPARATION_NOT_QUALIFIED")
         scope, kind = await owner(session, run, job)
         if kind == "comparison":
@@ -226,8 +262,7 @@ async def register_prepared_runs(
             from nexus.agents.platform_native import freeze_native_route_binding
 
             if kind not in {"formal", "independent", "increment"} or (
-                frozen_allocation is not None
-                and (kind != "independent" or run.actor_id != OFF_SESSION_ACTOR)
+                frozen_allocation is not None and kind != "independent"
             ):
                 raise ProtocolRejected("PLATFORM_NATIVE_OWNER_REQUIRED")
             binding = await freeze_native_route_binding(
@@ -274,23 +309,19 @@ async def _register_business_scope(session: AsyncSession, scope: UUID, kind: str
     )
 
 
-async def _selected_route_row(session: AsyncSession, job_id: UUID) -> Mapping[str, Any] | None:
+async def _selected_route_row(
+    session: AsyncSession, job_id: UUID, *, with_member: bool = False
+) -> Mapping[str, Any] | None:
     current = await uses_current_stage_schema(session)
     if (
         not current
         and await session.scalar(text("SELECT to_regclass('research_stage_route')")) is None
     ):
         return None
-    row = (
-        (
-            await session.execute(
-                _CURRENT_ROUTE if current else _LEGACY_ROUTE,
-                {"job": job_id},
-            )
-        )
-        .mappings()
-        .one_or_none()
-    )
+    statement = _CURRENT_ROUTE if current else _LEGACY_ROUTE
+    if current and with_member:
+        statement = _PENDING_ROUTE
+    row = (await session.execute(statement, {"job": job_id})).mappings().one_or_none()
     if row is None:
         return None
     result = dict(row)
@@ -368,6 +399,105 @@ async def selected_route(session: AsyncSession, job_id: UUID) -> Mapping[str, An
     row = await _selected_route_row(session, job_id)
     if row is None:
         return None
+    return await _validate_selected_route(session, row, job_id)
+
+
+async def selected_run_route(session: AsyncSession, run_id: UUID) -> Mapping[str, Any] | None:
+    """Resolve the unique job and perform the live native check in one statement."""
+    if not await uses_current_stage_schema(session):
+        job_id = await session.scalar(
+            text("SELECT job_id FROM research_stage_route WHERE run_id=:run"), {"run": run_id}
+        )
+        return None if job_id is None else await selected_route(session, job_id)
+    from nexus.paper.recovery_history_inputs import pinned_inputs_active
+
+    if pinned_inputs_active(session):
+        return await _admission_route(session, run_id)
+    from nexus.agents.research_stages.proof_rows import display_owner
+
+    if (reader := display_owner(session)) is not None:
+        return await _display_route(session, run_id, reader)
+    raw = (await session.execute(_CURRENT_BY_RUN, {"run": run_id})).mappings().one_or_none()
+    if raw is None:
+        return None
+    row = dict(raw)
+    if row.pop("binding_valid") is not True:
+        raise ProtocolRejected("PLATFORM_NATIVE_ROUTE_INVALID")
+    return await _validate_selected_route(session, row, row["job_id"])
+
+
+# One READ COMMITTED statement per lookup. No cache of a missing row,
+# allocation, ownership or route validity. SQLAlchemy keeps the same Job
+# identity semantics as session.get. No other job is an acceptable owner.
+_ADMISSION_ROUTE = _CURRENT_BY_RUN.columns(
+    run_id=Uuid(),
+    job_id=Uuid(),
+    scope_id=Uuid(),
+    kind=String(),
+    version=String(),
+    platform_binding=JSONB(),
+    binding_valid=Boolean(),
+).subquery()
+_HAS_INCREMENT = (
+    select(MonitorIncrement.run_id)
+    .where(
+        MonitorIncrement.run_id == _ADMISSION_ROUTE.c.run_id,
+        MonitorIncrement.job_id == _ADMISSION_ROUTE.c.job_id,
+    )
+    .correlate(_ADMISSION_ROUTE)
+    .exists()
+)
+# Include the increment existence check in each fresh route query. Unlike
+# locking admission, keep the original session.get semantics for Job and run.
+_DISPLAY_ROUTE = select(_ADMISSION_ROUTE, _HAS_INCREMENT)
+
+
+async def _display_route(
+    session: AsyncSession, run_id: UUID, reader: object
+) -> Mapping[str, Any] | None:
+    from nexus.agents.research_stages.proof_rows import display_owner
+
+    found = (await session.execute(_DISPLAY_ROUTE, {"run": run_id})).one_or_none()
+    if found is None:
+        return None
+    row = {c.key: found._mapping[c] for c in _ADMISSION_ROUTE.c}
+    if row.pop("binding_valid") is not True:
+        raise ProtocolRejected("PLATFORM_NATIVE_ROUTE_INVALID")
+    job = required(await session.get(Job, row["job_id"]))
+    actual = research_run_id(job)
+    run = required(await session.get(AgentResearchRunRecord, actual))
+    absent = actual == run_id and found[-1] is False and display_owner(session) is reader
+    scope, kind = await _resolve_owner(session, run, job, increment_absent=absent)
+    return _bind_selected_route(row, run, job, scope, kind)
+
+
+_ADMISSION_JOB = (
+    select(_ADMISSION_ROUTE, Job, _HAS_INCREMENT)
+    .select_from(_ADMISSION_ROUTE)
+    .outerjoin(Job, Job.id == _ADMISSION_ROUTE.c.job_id)
+    .execution_options(populate_existing=True)
+)
+
+
+async def _admission_route(session: AsyncSession, run_id: UUID) -> Mapping[str, Any] | None:
+    found = (await session.execute(_ADMISSION_JOB, {"run": run_id})).one_or_none()
+    if found is None:
+        return None
+    row = {c.key: found._mapping[c] for c in _ADMISSION_ROUTE.c}
+    if row.pop("binding_valid") is not True:
+        raise ProtocolRejected("PLATFORM_NATIVE_ROUTE_INVALID")
+    job = required(found[-2])
+    actual = research_run_id(job)
+    run = required(await session.get(AgentResearchRunRecord, actual))
+    scope, kind = await _resolve_owner(
+        session, run, job, increment_absent=actual == run_id and found[-1] is False
+    )
+    return _bind_selected_route(row, run, job, scope, kind)
+
+
+async def _validate_selected_route(
+    session: AsyncSession, row: Mapping[str, Any], job_id: UUID
+) -> Mapping[str, Any]:
     job = required(await session.get(Job, job_id))
     run = required(await session.get(AgentResearchRunRecord, research_run_id(job)))
     scope, kind = await owner(session, run, job)
@@ -383,32 +513,10 @@ async def register_new_prepared_runs(
 ) -> None:
     if frozen_allocation is not None and (len(run_ids) != 1 or platform_credential is None):
         raise ProtocolRejected("PLATFORM_NATIVE_OWNER_REQUIRED")
-    for run_id in run_ids:
-        job = (
-            await session.scalars(select(Job).where(Job.payload["run_id"].astext == str(run_id)))
-        ).one()
-        if await selected_route(session, job.id) is not None:
-            continue
-        born = await session.scalar(
-            text(
-                "SELECT EXISTS(SELECT 1 FROM research_stage_prepared_job WHERE job_id=:job AND "
-                "pg_xact_status(xmin::text::xid8)='in progress')"
-            ),
-            {"job": job.id},
-        )
-        if born and await formal_stage_job_qualified(session, job):
-            if frozen_allocation is not None:
-                await register_prepared_runs(
-                    session,
-                    (run_id,),
-                    platform_credential=platform_credential,
-                    frozen_allocation=frozen_allocation,
-                )
-            elif platform_credential is None:
-                await register_prepared_runs(session, (run_id,))
-            else:
-                await register_prepared_runs(
-                    session, (run_id,), platform_credential=platform_credential
-                )
-        elif frozen_allocation is not None:
-            raise ProtocolRejected("STAGED_PREPARATION_NOT_QUALIFIED")
+    await register_prepared_runs(
+        session,
+        run_ids,
+        platform_credential=platform_credential,
+        frozen_allocation=frozen_allocation,
+        _new_only=True,
+    )

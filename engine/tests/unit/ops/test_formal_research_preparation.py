@@ -23,6 +23,13 @@ async def test_prepare_orders_sources_and_requires_exact_final_snapshot(monkeypa
         return "prepared"
 
     from nexus.ops import agent_paper_loop as loop
+    from nexus.ops import alpaca_actions_import as actions
+    from nexus.ops import sec_local
+
+    monkeypatch.setattr(
+        sec_local, "prepare_research_filings", lambda *a, **kw: step("filings", **kw)
+    )
+    monkeypatch.setattr(actions, "prepare_research_actions", lambda *a, **kw: step("actions", **kw))
 
     monkeypatch.setattr(loop, "prepare_prior_daily_once", lambda *a, **kw: step("daily", **kw))
     monkeypatch.setattr(loop, "prepare_macro_once", lambda *a, **kw: step("macro", **kw))
@@ -41,7 +48,15 @@ async def test_prepare_orders_sources_and_requires_exact_final_snapshot(monkeypa
     await preparation.prepare_formal_trigger_inputs(
         SimpleNamespace(), context=context, repo_root=tmp_path, process_environment={}
     )
-    assert events == ["daily", "identity", "macro", "trends", "freeze_readback"]
+    assert events == [
+        "daily",
+        "identity",
+        "macro",
+        "trends",
+        "filings",
+        "actions",
+        "freeze_readback",
+    ]
 
 
 @pytest.mark.asyncio
@@ -74,10 +89,20 @@ async def test_required_preparation_failure_never_freezes_or_retries(monkeypatch
     context = SimpleNamespace(
         account_id=UUID(int=3), reservation=SimpleNamespace(candidate_batch_id=UUID(int=4))
     )
-    with pytest.raises(ValueError, match="AGENT_PAPER_TRIGGER_FAILED"):
+    with pytest.raises(ValueError, match="AGENT_PAPER_TRIGGER_FAILED") as caught:
         await preparation.prepare_formal_trigger_inputs(
             SimpleNamespace(), context=context, repo_root=tmp_path, process_environment={}
         )
+    from nexus.ops.preparation_diagnostics import preparation_failure_fields
+
+    assert (
+        preparation_failure_fields(caught.value)["failure_phase"]
+        == {
+            "daily": "prior_daily",
+            "identity": "research_identity",
+            "trends": "current_trends",
+        }[phase]
+    )
     assert calls.count(phase) == 1
     freeze.assert_not_called()
 
@@ -236,6 +261,8 @@ async def test_native_trigger_prepares_after_claim_once_and_preserves_failure(
             assert rows[-1]["failure_code"] == "AGENT_PAPER_TRIGGER_FAILED"
             assert rows[-1]["failure_kind"] == "validation"
             assert rows[-1]["failure_phase"] == "trigger_provider"
+            assert rows[-1]["preparation_phase"] == "research_identity"
+            assert rows[-1]["preparation_point"] == "readback"
             assert rows[-1]["failure_action"] == "trigger"
         else:
             assert caught.value is original

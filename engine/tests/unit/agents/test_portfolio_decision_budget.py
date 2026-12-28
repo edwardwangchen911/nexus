@@ -2,12 +2,14 @@
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
 from nexus.agents.budget import BudgetExhausted
 from nexus.agents.persistence import reserve_daily_budget, reserve_portfolio_decision_budget
+from nexus.agents.portfolio_synthesis_persistence import reserve_portfolio_synthesis_budget
+from nexus.paper import formal_budget_protection, routine_budget
 from nexus.persistence.models.agents import (
     AgentDailyBudgetReservationRecord,
     PortfolioDecisionBudgetReservationRecord,
@@ -121,3 +123,66 @@ async def test_portfolio_decision_budget_uses_the_shared_daily_total() -> None:
     assert reservation.reserved_usd == Decimal("1.25")
     assert reservation.state == "reserved"
     assert session.added == [reservation]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reserve",
+    (reserve_daily_budget, reserve_portfolio_decision_budget, reserve_portfolio_synthesis_budget),
+)
+async def test_routine_total_is_read_once_per_reservation_and_never_reused(monkeypatch, reserve):
+    guard = {"budget_day": _NOW.date(), "maximum": Decimal(2), "day_is_session": False}
+    monkeypatch.setattr(routine_budget, "ensure_scope", AsyncMock(return_value=guard))
+    monkeypatch.setattr(routine_budget, "remaining", AsyncMock(return_value=(set(), set())))
+    session = _BudgetSession((Decimal(1), Decimal("0.75"), Decimal(0)))
+    args = dict(
+        now=_NOW,
+        daily_limit_usd=Decimal(3),
+        worst_case_usd=Decimal("1.25"),
+        pricing_version="pricing-v1",
+        pricing_fresh=True,
+    )
+    first = await reserve(session, run_id=_RUN_ID, **args)
+    assert first.reserved_usd == Decimal("1.25")
+    # The next hold has its own locked check, even in the same session.
+    session._usage = (Decimal("2.25"), Decimal("0.75"), Decimal(0))
+    with pytest.raises(BudgetExhausted, match="ROUTINE_NATURAL_BUDGET_PROTECTED"):
+        await reserve(session, run_id=UUID(int=2), **args)
+    assert session.added == [first]
+    assert sum("agent_daily_budget_reservations.business_date =" in q for q in session.queries) == 2
+    assert session.queries.count("SELECT to_regclass('research_stage_terminal')") == 2
+
+
+@pytest.mark.asyncio
+async def test_formal_binding_still_checks_the_native_ledger(monkeypatch):
+    demand = formal_budget_protection.ProtectedDemand(
+        binding_id=UUID(int=3),
+        daily_limit_usd=Decimal(3),
+        native_usd=Decimal(0),
+        hold_usd=Decimal(0),
+        future_usd=Decimal(0),
+        future_tasks=(),
+    )
+    monkeypatch.setattr(
+        formal_budget_protection, "protected_demand", AsyncMock(return_value=demand)
+    )
+    session = _BudgetSession((Decimal(1), Decimal(0), Decimal(0)))
+    session.get = AsyncMock(return_value=object())
+    from nexus.agents import persistence
+
+    monkeypatch.setattr(
+        persistence,
+        "_shared_daily_budget_used",
+        AsyncMock(side_effect=ValueError("RESEARCH_USAGE_SETTLEMENT_INVALID")),
+    )
+    with pytest.raises(ValueError, match="RESEARCH_USAGE_SETTLEMENT_INVALID"):
+        await reserve_portfolio_decision_budget(
+            session,
+            run_id=_RUN_ID,
+            now=_NOW,
+            daily_limit_usd=Decimal(3),
+            worst_case_usd=Decimal(1),
+            pricing_version="pricing-v1",
+            pricing_fresh=True,
+        )
+    assert session.added == []

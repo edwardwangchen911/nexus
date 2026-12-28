@@ -1262,6 +1262,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/internal/v1/workbench/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Review Internal Paper Activity */
+        get: operations["reviewInternalPaperActivity"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -6691,6 +6708,8 @@ export interface components {
         };
         /** ResearchBudgetPreview */
         ResearchBudgetPreview: {
+            /** Billing Mode */
+            billing_mode?: ("codex_sdk" | "responses") | null;
             /**
              * Budget Day
              * Format: date
@@ -6800,7 +6819,8 @@ export interface components {
             /** Baseline As Of */
             baseline_as_of: string | null;
             condition: components["schemas"]["DisclosureReviewCondition"] | null;
-            coverage_reason: components["schemas"]["CoverageReason"] | null;
+            /** Coverage Reason */
+            coverage_reason: components["schemas"]["CoverageReason"] | ("sec_not_proposed" | "sec_review_rejected" | "sec_audit_veto" | "sec_missing_baseline_citation" | "sec_not_adopted" | "sec_not_installed") | null;
             /**
              * Execution Locked
              * @default true
@@ -7977,7 +7997,8 @@ export interface components {
         /** ResearchMonitoringView */
         ResearchMonitoringView: {
             condition: components["schemas"]["PriceReviewCondition"] | null;
-            coverage_reason: components["schemas"]["CoverageReason"] | null;
+            /** Coverage Reason */
+            coverage_reason: components["schemas"]["CoverageReason"] | ("price_not_proposed" | "price_rejected" | "price_not_adopted" | "price_install_failed") | null;
             /**
              * Execution Locked
              * @default true
@@ -9426,7 +9447,7 @@ export interface components {
             /** Last Seen At */
             last_seen_at: string | null;
             /** Reason Code */
-            reason_code: ("HEARTBEAT_MISSING" | "HEARTBEAT_STALE" | "HEARTBEAT_INCOMPATIBLE" | "HEARTBEAT_INVALID" | "READ_PROBE_DEADLINE" | "READ_PROBE_PAUSE_UNCONFIRMED" | "READ_PROBE_OBJECT_SATURATED" | "RESEARCH_SETTLEMENT_HOLD" | "SYNTHESIS_TIMEOUT_WAITING" | "SYNTHESIS_TIMEOUT_SEC_ONLY" | "SYNTHESIS_TIMEOUT_STOPPED") | null;
+            reason_code: ("HEARTBEAT_MISSING" | "HEARTBEAT_STALE" | "HEARTBEAT_INCOMPATIBLE" | "HEARTBEAT_INVALID" | "READ_PROBE_DEADLINE" | "READ_PROBE_PAUSE_UNCONFIRMED" | "READ_PROBE_OBJECT_SATURATED" | "RESEARCH_SETTLEMENT_HOLD" | "SYNTHESIS_TIMEOUT_WAITING" | "SYNTHESIS_TIMEOUT_SEC_ONLY" | "SYNTHESIS_TIMEOUT_STOPPED" | "RESEARCH_PROCESS_UNAVAILABLE" | "ASTRA_NO_RELOAD_UNCONFIRMED" | "ASTRA_SUBSCRIPTION_UNCONFIRMED") | null;
             /**
              * Stale After Seconds
              * @constant
@@ -9487,6 +9508,69 @@ export interface components {
             recent_requests?: components["schemas"]["SavedRequestSummary"][] | null;
             research_preview?: components["schemas"]["ResearchBudgetPreview"] | null;
             session: components["schemas"]["AgentPaperSessionSummaryResponse"];
+        };
+        /** WorkbenchReviewEnvelope */
+        WorkbenchReviewEnvelope: {
+            data: components["schemas"]["WorkbenchReviewResponse"];
+            meta: components["schemas"]["SuccessMetaResponse"];
+        };
+        /**
+         * WorkbenchReviewResponse
+         * @description Current activity and a reference to a prior check, never startup authority.
+         */
+        WorkbenchReviewResponse: {
+            /**
+             * Can Start
+             * @constant
+             */
+            can_start: false;
+            /**
+             * Execution Locked
+             * @constant
+             */
+            execution_locked: true;
+            /**
+             * Historical Originals Rechecked
+             * @constant
+             */
+            historical_originals_rechecked: false;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "incremental" | "full_required";
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /** Originals Verified At */
+            originals_verified_at: string | null;
+            /**
+             * Portfolio Id
+             * Format: uuid
+             */
+            portfolio_id: string;
+            /** Scopes */
+            scopes: components["schemas"]["WorkbenchReviewScope"][];
+        };
+        /** WorkbenchReviewScope */
+        WorkbenchReviewScope: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "research_and_paper" | "research_only" | "research_and_monitor";
+            /**
+             * Occupancy
+             * @enum {string}
+             */
+            occupancy: "unresolved" | "released" | "not_indicated" | "unverified";
+            /**
+             * Selection
+             * @enum {string}
+             */
+            selection: "active" | "historical_unresolved" | "today" | "historical" | "none" | "ambiguous" | "unavailable";
         };
     };
     responses: never;
@@ -13688,6 +13772,53 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WorkbenchEnvelope"];
+                };
+            };
+            /** @description Stable NEXUS error envelope. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NexusErrorEnvelope"];
+                };
+            };
+            /** @description Stable NEXUS error envelope. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NexusErrorEnvelope"];
+                };
+            };
+            /** @description Stable NEXUS error envelope. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NexusErrorEnvelope"];
+                };
+            };
+        };
+    };
+    reviewInternalPaperActivity: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkbenchReviewEnvelope"];
                 };
             };
             /** @description Stable NEXUS error envelope. */

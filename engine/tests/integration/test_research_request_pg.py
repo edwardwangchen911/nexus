@@ -161,7 +161,7 @@ async def prepare_scope(
                 instrument_id=instrument,
                 seed_instrument=False,
                 provider_object_id=f"filing:{symbol}",
-                accession_number=f"000000000{index}-26-000001",
+                accession_number=f"{index:010d}-26-000001",
             )
             await import_identity_binding(
                 session, store, identity_snapshot_id=base.snapshot_id, collection_dir=source
@@ -409,7 +409,7 @@ async def test_normal_v11_bounded_host_three_stages_each_without_calendar_or_sch
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
     monkeypatch.setattr(
         "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
-        lambda _settings, *, disable_environment_proxies=False: store,
+        lambda _, *, disable_environment_proxies: store,
     )
 
     async def no_calendar(*a, **kw):
@@ -421,6 +421,16 @@ async def test_normal_v11_bounded_host_three_stages_each_without_calendar_or_sch
     monkeypatch.setattr(
         "nexus.ops.manual_paper_host.select_agent_paper_service_calendar_authority", no_calendar
     )
+    reconciliations = []
+
+    async def reconcile(_, args):
+        async with factory.begin() as session:
+            row = await session.scalar(select(ManualPaperRequest))
+            settled = await read_manual_request(session, row)
+            reconciliations.append((args.action, args.completed_run_ids, settled.status))
+        raise ValueError("MONITOR_SOURCE_INVALID")
+
+    monkeypatch.setattr("nexus.ops.research_monitor.run", reconcile)
     try:
         # Existing four-field requests retain their serial execution policy.
         # The separate two-flight test exercises today's normal new admission.
@@ -445,6 +455,10 @@ async def test_normal_v11_bounded_host_three_stages_each_without_calendar_or_sch
         assert view.status == "completed" and view.cycle_id is None
         assert {m.instrument_id for m in view.research.members} == set(ids)
         assert all(m.status == "completed" and m.usage_known for m in view.research.members)
+        expected_runs = frozenset(m.run_id for m in view.research.members)
+        assert reconciliations == (
+            [("reconcile", expected_runs, "completed")] if mode == "research_and_monitor" else []
+        )
         assert calls == ["research", "critique", "synthesis"] * 3
         assert len(processes) == 9 and all(p.poll() == 0 for p in processes)
         assert original_close.await_count == 9
@@ -610,7 +624,7 @@ async def test_secondary_close_failure_preserves_primary_and_committed_unused_ca
     monkeypatch.setattr("nexus.paper.research_request.finish_research_request", close)
     monkeypatch.setattr(
         "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
-        lambda _settings, *, disable_environment_proxies=False: store,
+        lambda _, *, disable_environment_proxies: store,
     )
     try:
         with pytest.raises(RuntimeError) as captured:
@@ -770,7 +784,7 @@ async def test_pure_expired_native_attempt_preserves_unknown_budget_and_blocks_n
     monkeypatch.setattr(executor, "execute_and_finalize_job", disappear)
     monkeypatch.setattr(
         "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
-        lambda _settings, *, disable_environment_proxies=False: store,
+        lambda _, *, disable_environment_proxies: store,
     )
     try:
         with pytest.raises(type(failure)) as captured:
@@ -990,7 +1004,7 @@ async def test_preclaim_refusal_records_safe_reason_and_only_continues_after_nat
 
     monkeypatch.setattr(
         "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
-        lambda _settings, *, disable_environment_proxies=False: store,
+        lambda _, *, disable_environment_proxies: store,
     )
     monkeypatch.setattr("nexus.agents.capacity_cycle.prepare_cycle_capacity_pool", reject)
     if not typed:
@@ -1038,6 +1052,13 @@ async def test_preclaim_refusal_records_safe_reason_and_only_continues_after_nat
             from nexus.ops import agent_paper_loop as loop
             from nexus.ops.manual_paper_host import dispatch_manual_request, inspect_manual_queue
 
+            # A v3 host prepares quotes before the capacity rejection under test.
+            # This isolated queue has no live calendar or quote provider.
+            async def no_quotes(_factory, _settings, row, **kwargs):
+                assert row.id == receipt.request_id and row.contract_version == 3
+                return {}
+
+            monkeypatch.setattr("nexus.ops.manual_paper_host._collect_research_quotes", no_quotes)
             inspections, heartbeats, dispatched = [], [], []
             host_task = asyncio.current_task()
 

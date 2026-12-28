@@ -16,6 +16,39 @@ from tempfile import NamedTemporaryFile
 from uuid import UUID, uuid4
 
 LABEL = "com.nexus.agent-paper-recovery"
+PROCESS_CODES = (
+    "HOST_IDENTITY_UNCONFIRMED",
+    "HOST_CHANGED_DURING_CHECK",
+    "HOST_MAPPING_UNCONFIRMED",
+    "HOST_SNAPSHOT_UNCONFIRMED",
+    "HOST_SIGNATURE_UNCONFIRMED",
+    "CONTAINER_LIST_UNCONFIRMED",
+    "CONTAINER_PROCESSES_UNCONFIRMED",
+)
+_PROCESS_DETAILS = {
+    "diagnostic_issue": (
+        "timeout",
+        "command_error",
+        "nonzero_exit",
+        "candidates_changed",
+        "process_identity_changed",
+        "cwd_changed",
+        "cwd_metadata_changed",
+        "executable_changed",
+        "research_process_present",
+    ),
+    "diagnostic_command": ("ps", "lsof", "codesign", "docker_ps", "docker_top"),
+    "diagnostic_signature": ("running_process", "executable_file"),
+    "diagnostic_reason": (
+        "ANCESTOR_MISSING",
+        "ANCESTOR_CYCLE",
+        "OWNER_MISMATCH",
+        "EXECUTABLE_MISMATCH",
+    ),
+    "diagnostic_chain": ("direct", "nested"),
+    "diagnostic_hop": ("candidate", "repl", "node", "ancestor_codex", "desktop", "aperitif"),
+    "diagnostic_observed": ("codex", "chatgpt", "repl", "node", "aperitif", "other", "missing"),
+}
 _READINESS_CODES = frozenset(
     {
         "AGENT_PAPER_RECOVERY_BARK_NOT_DISABLED",
@@ -42,15 +75,14 @@ _READINESS_CODES = frozenset(
 )
 _RESEARCH_CHECK_STAGES = frozenset(
     {
-        "configuration",
-        "host_lock",
-        "monitor_origin",
+        "engine_lock",
         "clean_stop_proof",
-        "bark_isolation",
         "research_processes",
         "monitor_replacement",
-        "recovery_readiness",
         "clean_stop_recheck",
+        "bark",
+        "readiness",
+        "configuration",
     }
 )
 _READINESS_STAGES = _RESEARCH_CHECK_STAGES | frozenset(
@@ -68,19 +100,16 @@ _READINESS_STAGES = _RESEARCH_CHECK_STAGES | frozenset(
         "sec_observation_closeout",
     }
 )
-_READINESS_DETAIL_CODES = _READINESS_CODES | {
-    "HOST_SNAPSHOT_UNCONFIRMED",
-    "HOST_MAPPING_UNCONFIRMED",
-    "HOST_SIGNATURE_UNCONFIRMED",
-    "HOST_IDENTITY_UNCONFIRMED",
-    "HOST_CHANGED_DURING_CHECK",
-    "CONTAINER_LIST_UNCONFIRMED",
-    "CONTAINER_PROCESSES_UNCONFIRMED",
-    "RECOVERY_CHECK_DEADLINE_EXCEEDED",
-    "RECOVERY_DB_LOCK_UNAVAILABLE",
-    "RECOVERY_DEPENDENCY_TIMEOUT",
-    "RECOVERY_QUERY_CANCELLED",
-}
+_READINESS_DETAIL_CODES = (
+    _READINESS_CODES
+    | frozenset(PROCESS_CODES)
+    | {
+        "RECOVERY_CHECK_DEADLINE_EXCEEDED",
+        "RECOVERY_DB_LOCK_UNAVAILABLE",
+        "RECOVERY_DEPENDENCY_TIMEOUT",
+        "RECOVERY_QUERY_CANCELLED",
+    }
+)
 _START_DIAGNOSTIC_CHECKS = frozenset(
     {
         "engine_readiness",
@@ -113,13 +142,16 @@ _HEALTH_DIAGNOSTIC_CODES = frozenset(_HEARTBEAT_STATUS_CODES.values()) | {
 class StartInspectionFailed(ValueError):
     """The child did not deliver a usable reply. Never forward its output or command."""
 
-    def __init__(self, inspection, error):
+    def __init__(self, error, *, recheck=False):
         super().__init__(
-            "AGENT_PAPER_RECOVERY_INSPECTION_FAILED"
-            if inspection == "initial"
-            else "AGENT_PAPER_SERVICE_START_FAILED"
+            "AGENT_PAPER_SERVICE_START_FAILED"
+            if recheck
+            else "AGENT_PAPER_RECOVERY_INSPECTION_FAILED"
         )
-        self.diagnostic = {"check": "engine_inspection", "inspection": inspection}
+        self.diagnostic = {
+            "check": "engine_inspection",
+            "inspection": "recheck" if recheck else "initial",
+        }
         if isinstance(error, subprocess.TimeoutExpired):
             self.diagnostic["safe_code"] = "RECOVERY_ENGINE_TIMEOUT"
             # TimeoutExpired can carry partial bytes even when text=True.
@@ -154,6 +186,16 @@ class StartDependencyBlocked(ValueError):
                     code for code in codes if isinstance(code, str) and code in _READINESS_CODES
                 )
             )
+        if (
+            result.get("diagnostic_stage") == "research_processes"
+            and result.get("diagnostic_code") in PROCESS_CODES
+        ):
+            self.diagnostic.update(
+                diagnostic_stage="research_processes", diagnostic_code=result["diagnostic_code"]
+            )
+            for key, allowed in _PROCESS_DETAILS.items():
+                if result.get(key) in allowed:
+                    self.diagnostic[key] = result[key]
         stage = result.get("failed_stage")
         if isinstance(stage, str) and stage in _READINESS_STAGES:
             self.diagnostic["failed_stage"] = stage
@@ -161,7 +203,7 @@ class StartDependencyBlocked(ValueError):
         if isinstance(code, str) and code in _READINESS_DETAIL_CODES:
             self.diagnostic["safe_code"] = code
         elapsed = result.get("stage_elapsed_ms")
-        if type(elapsed) is int and 0 <= elapsed <= 45_000:
+        if type(elapsed) is int and 0 <= elapsed <= 100_000:
             self.diagnostic["stage_elapsed_ms"] = elapsed
 
 
@@ -333,7 +375,12 @@ def identity(service, root, env_file, project):
     return value
 
 
-def engine_check(service, root, env_file, argument):
+def engine_check(service, root, env_file, argument, *, deadline=None):
+    timeout = 120 if argument == "--service-recovery-check" else 45
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise ValueError("AGENT_PAPER_RECOVERY_START_UNCONFIRMED")
     result = subprocess.run(
         [
             service._runtime_executable(),
@@ -346,7 +393,7 @@ def engine_check(service, root, env_file, argument):
         env=service._engine_environment(root),
         capture_output=True,
         text=True,
-        timeout=45,
+        timeout=timeout,
         check=False,
     )
     value = json.loads(result.stdout)
@@ -355,7 +402,16 @@ def engine_check(service, root, env_file, argument):
     return value
 
 
+def _dispatch_matches(check, *, research_only):
+    subscription = check.get("subscription_dispatch_ready", False)
+    return (subscription is False or research_only and subscription is True) and check.get(
+        "paid_dispatch_ready"
+    ) is (research_only and not subscription)
+
+
 def ready_to_start(check):
+    if check.get("subscription_dispatch_ready", False) is not False:
+        return False
     return check.get("status") == "ready" or (
         check.get("status") == "monitor_only"
         and check.get("paid_dispatch_ready") is False
@@ -367,16 +423,20 @@ def ready_to_start(check):
 def _ready_for_start(check, *, research_only):
     if not research_only:
         return ready_to_start(check)
+    subscription = check.get("subscription_dispatch_ready") is True
     return (
         check.get("status") == "research_only"
-        and check.get("paid_dispatch_ready") is True
+        and _dispatch_matches(check, research_only=True)
         and check.get("execution_locked") is True
-        and check.get("external_requests") == 0
+        and type(check.get("external_requests")) is int
+        and check.get("external_requests") == (1 if subscription else 0)
+        and check.get("subscription_probe") == ("account_limits_only" if subscription else None)
     )
 
 
-def inspect_health(service, root, env_file):
-    value = engine_check(service, root, env_file, "--service-status")
+def inspect_health(service, root, env_file, *, deadline=None):
+    options = {} if deadline is None else {"deadline": deadline}
+    value = engine_check(service, root, env_file, "--service-status", **options)
     heartbeat = value.get("heartbeat", {})
     preflight = value.get("preflight", {})
     if not isinstance(heartbeat, dict) or not isinstance(preflight, dict):
@@ -398,6 +458,9 @@ def inspect_health(service, root, env_file):
         and heartbeat.get("dispatch_ready") is False
         and heartbeat.get("dispatch_reason")
         in {
+            "ASTRA_NO_RELOAD_UNCONFIRMED",
+            "ASTRA_SUBSCRIPTION_UNCONFIRMED",
+            "RESEARCH_PROCESS_UNAVAILABLE",
             "READ_PROBE_DEADLINE",
             "READ_PROBE_PAUSE_UNCONFIRMED",
             "RESEARCH_SETTLEMENT_HOLD",
@@ -523,8 +586,105 @@ def recheck_prior_boot_active(service, root, env_file, project, expected):
         raise ValueError("AGENT_PAPER_RECOVERY_EXIT_UNCONFIRMED")
 
 
+def rejected_sdk_transition(root, state, failed, proof, source_hash):
+    """Bind a failed switch to the unchanged original monitor and the same rejection."""
+    active = state.get("active_attempt") or {}
+    staged = state.get("research_profile_transition")
+    previous = state.get("rejected_sdk_transition")
+    transition = staged if staged is not None else previous
+    if (
+        proof is None
+        or not isinstance(transition, dict)
+        or transition.get("sdk_astra") is not True
+        or state.get("desired") != "enabled"
+        or state.get("project") != "nexus-fosun-live"
+        or state.get("boot") != boot_id()
+        or state.get("generation") != failed.get("generation")
+        or state.get("revision") != failed.get("revision")
+        or state.get("revision") != active.get("revision")
+        or transition.get("attempt") != active.get("id")
+        or transition.get("stop") != proof[0]
+        or transition.get("source") != source_hash
+        or transition.get("target") == source_hash
+        or not isinstance(transition.get("target"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", transition["target"]) is None
+        or type(transition.get("subscription")) is not bool
+        or transition["subscription"] == (state.get("sdk_astra_config_hash") == source_hash)
+        or "renewal_from" in transition
+        and (
+            transition["subscription"]
+            or not isinstance(transition["renewal_from"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", transition["renewal_from"]) is None
+            or transition["renewal_from"] in (source_hash, transition["target"])
+        )
+        or not transition["subscription"]
+        and transition.get("renewal_from", transition["target"])
+        != state.get("previous_research_config_hash")
+        or state.get("config_hash") != (transition.get("target") if staged else source_hash)
+        or failed.get("clean_monitor_stop") != proof[0]
+        or failed.get("clean_monitor_seal") != active.get("clean_monitor_seal")
+        or "clean_synthesis_parent" in failed
+        or "clean_synthesis_parent" in active
+        or "exit_reconciliation_sha256" in active
+        or not _research_attempt_never_published(root, state, failed, state["boot"])
+    ):
+        return None
+    identity = activation_receipt(root, state, failed, include_file_identity=True)
+    if identity is None or not _research_rejection_proven(identity[0]):
+        return None
+    receipt_hash = hashlib.sha256(
+        json.dumps([failed, identity], sort_keys=True).encode()
+    ).hexdigest()
+    evidence = {**transition, "rejected": failed["id"], "receipt_hash": receipt_hash}
+    if staged is None and previous != evidence:
+        return None
+    return evidence
+
+
+def _restore_rejected_sdk(service, root, env_file, project, state, *, report):
+    """Explicit monitor-only reentry after restoring the exact original file."""
+    target = binding(service, root, env_file, project)
+    if any(state.get(key) != target[key] for key in ("root", "env_file", "project", "revision")):
+        raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+    failed = state["attempt"]
+
+    def inspect():
+        status, code = service._launchctl_inspection("launchctl", root, env_file, project)
+        proof = unpublished_research_stop(root, state, status, code)
+        evidence = rejected_sdk_transition(root, state, failed, proof, target["config_hash"])
+        if (
+            evidence is None
+            or read(root) != state
+            or binding(service, root, env_file, project) != target
+        ):
+            raise ValueError("AGENT_PAPER_RECOVERY_START_UNCONFIRMED")
+        return proof, evidence
+
+    proof, evidence = inspect()
+    checked = engine_check(service, root, env_file, "--service-recovery-check")
+    if (
+        not ready_to_start(checked)
+        or not clean_monitor_readiness(state, proof, checked, fallback=True)
+        or checked.get("migration_head") != state["schema"]
+        or checked.get("clean_monitor_stop_hold") != failed.get("clean_monitor_stop_hold")
+        or checked.get("clean_monitor_seal") != failed.get("clean_monitor_seal")
+        or checked.get("profile_transition") is not None
+        or checked.get("clean_synthesis_parent") is not None
+        or inspect() != (proof, evidence)
+    ):
+        raise StartDependencyBlocked("engine_readiness", checked)
+    state["config_hash"] = target["config_hash"]
+    state["rejected_sdk_transition"] = evidence
+    del state["research_profile_transition"]
+    write(root, state)
+    return recover(service, root, env_file, project, report=report)
+
+
 def continue_unpublished_monitor(service, root, env_file, project, state, *, report):
     """Use the normal recovery gate while preserving the rejected activation and stop proof."""
+    staged = state.get("research_profile_transition")
+    if isinstance(staged, dict) and staged.get("sdk_astra") is True:
+        return _restore_rejected_sdk(service, root, env_file, project, state, report=report)
     status, last_exit = service._launchctl_inspection("launchctl", root, env_file, project)
     proof = unpublished_monitor_stop(root, state, status, last_exit)
     if proof is None or state["desired"] != "enabled":
@@ -585,17 +745,63 @@ def continue_unpublished_monitor(service, root, env_file, project, state, *, rep
 def _stage_research_profile(state, checked, clean_stop, target_hash, *, research_only):
     """Keep the pre-rebind digest through the second check and child activation."""
     staged = state.get("research_profile_transition")
+    sdk_astra = checked.get("sdk_astra_transition") is True
+    subscription = checked.get("subscription_dispatch_ready") is True
+    renewal = checked.get("renewal_from")
+    if renewal is not None and (
+        not sdk_astra
+        or subscription
+        or not isinstance(renewal, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", renewal)
+        or renewal != state.get("previous_research_config_hash")
+        or renewal in (state.get("sdk_astra_config_hash"), target_hash)
+    ):
+        raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+    if sdk_astra and checked.get("profile_transition") is not True:
+        raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
     if checked.get("profile_transition") is not True and staged is None:
+        if research_only and subscription != (state.get("sdk_astra_config_hash") == target_hash):
+            raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
         return
     active = state.get("active_attempt") or {}
+    prior_sdk = isinstance(staged, dict) and staged.get("sdk_astra") is True
+    if (
+        prior_sdk
+        and not research_only
+        and clean_stop is not None
+        and state.get("attempt") is None
+        and state.get("desired") == "disabled"
+        and state.get("stopped_confirmed") is True
+        and staged.get("source") == target_hash
+        and staged.get("target") == state.get("config_hash")
+        and staged.get("attempt") == active.get("id")
+        and staged.get("stop") == clean_stop[0] == checked.get("clean_monitor_stop")
+        and checked.get("profile_transition") is None
+        and checked.get("migration_head") == state.get("schema")
+        and active.get("clean_monitor_seal") == checked.get("clean_monitor_seal")
+        and checked.get("clean_monitor_seal") is not None
+        and checked.get("status") == "monitor_only"
+        and _dispatch_matches(checked, research_only=False)
+    ):
+        del state["research_profile_transition"]
+        return
     if (
         not research_only
         or clean_stop is None
         or state.get("attempt") is not None
         or active.get("runtime_mode") != "research_only"
+        and not ((sdk_astra or prior_sdk) and active.get("runtime_mode") == "monitor_only")
         or state.get("stopped_confirmed") is not True
         or checked.get("clean_monitor_stop") != clean_stop[0]
         or checked.get("checked_config_hash") != target_hash
+        or (sdk_astra or prior_sdk)
+        and (
+            checked.get("migration_head") != state.get("schema")
+            or not isinstance(state.get("schema"), str)
+            or checked.get("clean_monitor_seal") is None
+            or active.get("clean_monitor_seal") != checked.get("clean_monitor_seal")
+            or not _dispatch_matches(checked, research_only=True)
+        )
     ):
         raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
     if staged is not None:
@@ -607,6 +813,12 @@ def _stage_research_profile(state, checked, clean_stop, target_hash, *, research
         ):
             raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
         if checked.get("profile_transition") is True and target_hash == staged["target"]:
+            if (
+                sdk_astra != prior_sdk
+                or subscription != (staged.get("subscription") is True)
+                or renewal != staged.get("renewal_from")
+            ):
+                raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
             return
         # A failed install can be undone before launch by restoring the exact
         # original file. Never change the previous binding after a pending start.
@@ -616,11 +828,21 @@ def _stage_research_profile(state, checked, clean_stop, target_hash, *, research
         raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
     if target_hash == state["config_hash"]:
         raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+    if sdk_astra:
+        source_is_sdk = state.get("sdk_astra_config_hash") == state["config_hash"]
+        if source_is_sdk == subscription or (
+            source_is_sdk and (renewal or target_hash) != state.get("previous_research_config_hash")
+        ):
+            raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+    elif subscription or state.get("sdk_astra_config_hash") == state["config_hash"]:
+        raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
     state["research_profile_transition"] = {
         "source": state["config_hash"],
         "target": target_hash,
         "stop": clean_stop[0],
         "attempt": active["id"],
+        **({"sdk_astra": True, "subscription": subscription} if sdk_astra else {}),
+        **({"renewal_from": renewal} if renewal is not None else {}),
     }
 
 
@@ -632,7 +854,10 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
             return continue_unpublished_monitor(
                 service, root, env_file, project, previous, report=report
             )
-        raise ValueError("AGENT_PAPER_RECOVERY_START_UNCONFIRMED")
+        pair = _pair_target(service, root, env_file, project, previous)
+        return recover(
+            service, root, env_file, project, report=report, research_only=True, split_resume=pair
+        )
     status, last_exit = service._launchctl_inspection("launchctl", root, env_file, project)
     if research_only and (project != "nexus-fosun-live" or status != "stopped"):
         raise ValueError("AGENT_PAPER_RECOVERY_EXIT_UNCONFIRMED")
@@ -698,11 +923,22 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
         check_argument = (
             "--service-research-only-check" if research_only else "--service-recovery-check"
         )
+        active = previous.get("active_attempt") or {}
+        direct = (
+            research_only
+            and active.get("runtime_mode") == "research_only"
+            and active.get("exit_reconciliation_sha256") is None
+            and active.get("split_recovery_digest") is None
+            and previous.get("sdk_astra_config_hash") != previous.get("config_hash")
+            and previous.get("research_profile_transition") is None
+            and active.get("clean_synthesis_parent") is None
+        )
+        initial = binding(service, root, env_file, project) if direct else None
         try:
             checked = engine_check(service, root, env_file, check_argument)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             if research_only and not report:
-                raise StartInspectionFailed("initial", error) from None
+                raise StartInspectionFailed(error) from None
             raise
         if not _ready_for_start(checked, research_only=research_only):
             raise StartDependencyBlocked(
@@ -731,6 +967,15 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
         target_binding = binding(service, root, env_file, project)
         if research_only and checked.get("checked_config_hash") != target_binding["config_hash"]:
             raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+        if direct and (initial != target_binding or read(root) != previous):
+            raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+        direct = (
+            direct
+            and previous["config_hash"] == target_binding["config_hash"]
+            and checked.get("paid_dispatch_ready") is True
+            and checked.get("profile_transition") is None
+            and checked.get("clean_synthesis_parent") is None
+        )
         _stage_research_profile(
             previous,
             checked,
@@ -747,6 +992,18 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
             service._reconciliation_module().bind_enabled_target(root, previous)
         write(root, previous)
         install(service, root, env_file, project)
+        if direct:
+            # Never arm automatic monitor recovery between admission and registration.
+            return _recover(
+                service,
+                root,
+                env_file,
+                project,
+                report=report,
+                research_only=True,
+                split_resume=None,
+                handoff=(previous, checked),
+            )
         if reconciled:
             if read(root) != previous:
                 raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
@@ -830,6 +1087,8 @@ def enrolled_state(service, root, env_file, project, owner, health, previous):
         state["active_attempt"] = previous.get("active_attempt")
         if "previous_research_config_hash" in previous:
             state["previous_research_config_hash"] = previous["previous_research_config_hash"]
+        if "sdk_astra_config_hash" in previous:
+            state["sdk_astra_config_hash"] = previous["sdk_astra_config_hash"]
     if previous is not None:
         for key in ("exit_reconciliation", "exit_reconciliation_history"):
             if key in previous:
@@ -864,8 +1123,6 @@ def disable(root, *, maintenance=False):
 def clean_monitor_stop(root, state, *, pending=None):
     """Revalidate the original clean exit without conferring paid readiness."""
     attempt = state.get("active_attempt")
-    owner = state.get("instance")
-    proof = state.get("stop_proof")
     history = state["attempts"]
     target_boot = boot_id()
     rejected = None
@@ -886,6 +1143,16 @@ def clean_monitor_stop(root, state, *, pending=None):
         ):
             rejected = history[-2]
             history_matches = True
+    if not history_matches:
+        return None
+    return _clean_origin(root, state, pending=pending, rejected=rejected, target_boot=target_boot)
+
+
+def _clean_origin(root, state, *, pending, rejected, target_boot):
+    """Verify only the original stop, after proving the precise successor chain."""
+    attempt = state.get("active_attempt")
+    owner = state.get("instance")
+    proof = state.get("stop_proof")
     if (
         state.get("project") != "nexus-fosun-live"
         or any(
@@ -899,7 +1166,6 @@ def clean_monitor_stop(root, state, *, pending=None):
         or proof.get("instance") != owner
         or proof.get("exit") != 0
         or not isinstance(attempt, dict)
-        or not history_matches
         or attempt.get("runtime_mode") not in {"monitor_only", "research_only"}
         or attempt.get("boot") != state.get("boot")
         # A reused numeric PID on a new boot is not the original host. The
@@ -939,6 +1205,226 @@ def clean_monitor_stop(root, state, *, pending=None):
     return digest, file_identity[2]
 
 
+# Only the original split release had this exact pre-publication failure pair.
+_SPLIT_SOURCE = "4952764e2f26081a46a89b48564cf864ba877fe3"
+_PAIR_BLOCK = "AGENT_PAPER_RECOVERY_START_UNCONFIRMED"
+
+
+def _pair_read(target, limit=4096):
+    with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_nlink != 1
+            or not 0 < info.st_size <= limit
+        ):
+            raise ValueError(_PAIR_BLOCK)
+        data = stream.read(limit + 1)
+        identity = _receipt_file_identity(info)
+        if len(data) != info.st_size or _receipt_file_identity(target.lstat()) != identity:
+            raise ValueError(_PAIR_BLOCK)
+    return data, identity
+
+
+def _first_pulse_failure(attempt, exited_ns):
+    # This diagnostic has no attempt ID. Require exactly one within the
+    # activation window, immediately preceding the bound exit receipt. Database
+    # non-publication still has to be proved separately under the send fence.
+    from datetime import datetime
+
+    log = Path.home() / "Library/Logs/nexus-agent-paper/service.stderr.log"
+    raw, _ = _pair_read(log, 2_000_000)
+    end = exited_ns / 1e9
+    hits = []
+    for line in raw.splitlines():
+        if b"agent_paper.monitor_only.first_pulse_failed" not in line:
+            continue
+        diagnostic = json.loads(line)
+        observed = datetime.fromisoformat(diagnostic["observed_at"])
+        if observed.tzinfo is None:
+            raise ValueError(_PAIR_BLOCK)
+        at = observed.timestamp()
+        if attempt["at"] <= at <= end:
+            hits.append((at, diagnostic))
+    if len(hits) != 1:
+        raise ValueError(_PAIR_BLOCK)
+    at, failure = hits[0]
+    if (
+        end - at > 1
+        or failure["event"] != "agent_paper.monitor_only.first_pulse_failed"
+        or failure["commit_status"] != "not_attempted"
+        or failure["code"] != "TIMEOUT"
+        or failure["phase"] != "account_history"
+        or not 29000 <= failure["elapsed_ms"] <= 35000
+        or not 0 < failure["phase_elapsed_ms"] <= failure["elapsed_ms"]
+    ):
+        raise ValueError(_PAIR_BLOCK)
+    return failure
+
+
+def _unpublished_split_files(root, state, failed, receipt, exited):
+    from datetime import datetime
+
+    target = path(root).parent / f"research-process-{UUID(failed['id'])}.json"
+    original, binding_id = _pair_read(target.with_suffix(".binding"))
+    raw, report_id = _pair_read(target)
+    bind, report = json.loads(original), json.loads(raw)
+    if (
+        bind["revision"] != _SPLIT_SOURCE
+        or bind["attempt"] != failed["id"]
+        or bind["generation"] != failed["generation"]
+        or bind["config"] != state["config_hash"]
+        or bind["boot"] != state["boot"]
+        or bind["parent"] != receipt["pid"]
+        or bind["parent_start"] != receipt["process_started"]
+        or bind["child"] in (bind["parent"], state["instance"]["pid"])
+        or not bind["child_start"]
+        or process(bind["child"]) is not None
+        or report["child_pid"] != bind["child"]
+        or report["parent_pid"] != bind["parent"]
+        or report["version"] != 1
+        or report["state"] != "unknown"
+        or report["attempt_id"] != failed["id"]
+        or report["revision"] != _SPLIT_SOURCE
+        or not failed["at"] < binding_id[2] / 1e9 < report_id[2] / 1e9 <= exited / 1e9
+        or not 0 <= exited / 1e9 - datetime.fromisoformat(report["updated_at"]).timestamp() < 2
+    ):
+        raise ValueError(_PAIR_BLOCK)
+    return bind, binding_id, report, report_id
+
+
+def _split_lineage(root, state, pending, observed):
+    activating = pending is not None
+    history = state["attempts"]
+    if len(history) < 3 + int(activating):
+        return None
+    active, research, monitor = history[-4:-1] if activating else history[-3:]
+    if (
+        state["active_attempt"] != active
+        or active.get("runtime_mode") != "research_only"
+        or state.get("schema") != "0162_sdk_astra_budget"
+        or state.get("desired") != "enabled"
+        or state.get("stopped_confirmed") is not False
+        or state.get("research_profile_transition") is not None
+        or state.get("sdk_astra_config_hash") != state["config_hash"]
+        or state["boot"] != boot_id()
+        or not re.fullmatch("[0-9a-f]{64}", state["config_hash"])
+        or hashlib.sha256(Path(state["env_file"]).read_bytes()).hexdigest() != state["config_hash"]
+        or state["attempt"] != history[-1]
+        or state.get("last_resolved_attempt") != (monitor if activating else research)
+        or state.get("last_attempt_resolution") != "EXIT_CONFIRMED"
+        or research.get("runtime_mode") != "research_only"
+        or research.get("old_exit") is not None
+        or monitor.get("runtime_mode") != "monitor_only"
+        or monitor.get("old_exit") != 1
+        or any(item["revision"] != _SPLIT_SOURCE for item in (research, monitor))
+        or not active["at"] < research["at"] < monitor["at"] <= time.time()
+        or any(
+            a["generation"] != state["generation"]
+            or a["old_instance"] != state["instance"]
+            or a["boot"] != state["boot"]
+            or a.get("clean_synthesis_parent") is not None
+            or a.get("exit_reconciliation_sha256") is not None
+            or any(
+                a.get(k) != research.get(k) or not re.fullmatch("[0-9a-f]{64}", a[k])
+                for k in ("clean_monitor_stop", "clean_monitor_seal", "clean_monitor_stop_hold")
+            )
+            for a in history[(-3 if activating else -2) :]
+        )
+    ):
+        return None
+    if activating:
+        if (
+            pending != history[-1]
+            or pending["runtime_mode"] != "research_only"
+            or pending["old_exit"] != 1
+            or pending["revision"] != state["revision"]
+            or pending["at"] <= monitor["at"]
+            or observed is not None
+        ):
+            return None
+    elif observed != ("inactive", 1) or state["revision"] != _SPLIT_SOURCE:
+        return None
+    a, aid = activation_receipt(root, state, research, include_file_identity=True)
+    b, bid = activation_receipt(root, state, monitor, include_file_identity=True)
+    if (
+        not _research_rejection_proven(a)
+        or a["reason"] != "RESEARCH_HANDOFF_NOT_PUBLISHED"
+        or a["failed_stage"] != "research_handoff_budget_recheck"
+        or a["safe_code"] != "TIMEOUT"
+        or b["phase"] != "exited"
+        or b["reason"] != "unclassified"
+        or b["exit_stage"] != "host_loop"
+        or b["exit_code"] != "AGENT_PAPER_LOOP_RESULT_UNKNOWN"
+        or type(b["process_started"]) is not str
+        or not b["process_started"]
+        or process(b["pid"]) is not None
+        or len({a["pid"], b["pid"], state["instance"]["pid"]}) != 3
+        or not research["at"] < aid[2] / 1e9 < monitor["at"] < bid[2] / 1e9 <= time.time()
+    ):
+        return None
+    split = _unpublished_split_files(root, state, research, a, aid[2])
+    if split[0]["child"] == b["pid"]:
+        return None
+    failure = _first_pulse_failure(monitor, bid[2])
+    proof = _clean_origin(
+        root, state, pending=history[-1], rejected=research, target_boot=state["boot"]
+    )
+    if not proof or proof[0] != research["clean_monitor_stop"] or proof[1] / 1e9 >= research["at"]:
+        return None
+    digest = hashlib.sha256(
+        json.dumps(
+            [proof, research, monitor, a, aid, b, bid, split, failure], sort_keys=True
+        ).encode()
+    ).hexdigest()
+    uses = [x for x in history if x.get("split_recovery_digest") == digest]
+    if uses != ([pending] if activating else []):
+        return None
+    return proof, research, monitor, digest
+
+
+def split_unpublished_stop(root, state, *, pending=None, observed=None):
+    """Recognize a single exact pair. This never authorizes DB publication."""
+    try:
+        result = _split_lineage(root, state, pending, observed)
+        return result[:3] if result else None
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, subprocess.SubprocessError):
+        return None
+
+
+def _pair_target(service, root, env_file, project, state):
+    current = binding(service, root, env_file, project)
+    observed = service._launchctl_inspection("launchctl", root, env_file, project)
+    try:
+        pair = _split_lineage(root, state, None, observed)
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, subprocess.SubprocessError):
+        raise ValueError(_PAIR_BLOCK) from None
+    if (
+        not pair
+        or any(current[k] != state[k] for k in ("root", "project", "env_file", "config_hash"))
+        or current["revision"] == _SPLIT_SOURCE
+        or subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "merge-base",
+                "--is-ancestor",
+                _SPLIT_SOURCE,
+                current["revision"],
+            ],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        ).returncode
+        != 0
+    ):
+        raise ValueError(_PAIR_BLOCK)
+    return current["revision"], pair[0], pair[3]
+
+
 def stopped_monitor_proof(root, state, status, last_exit):
     if state is None or status != "stopped" or last_exit is not None:
         return None
@@ -968,14 +1454,14 @@ def clean_monitor_readiness(state, proof, checked, *, research_only=False, fallb
         proof is not None
         and checked.get("clean_monitor_stop") == proof[0]
         and checked.get("status") == ("research_only" if research_only else "monitor_only")
-        and checked.get("paid_dispatch_ready") is research_only
+        and _dispatch_matches(checked, research_only=research_only)
         and isinstance(hold, str)
         and re.fullmatch(r"[0-9a-f]{64}", hold) is not None
         and (
             seal is None
             and not research_only
             or isinstance(seal, str)
-            and re.fullmatch(r"[0-9a-f]{64}", seal)
+            and re.fullmatch(r"[0-9a-f]{64}", seal) is not None
         )
     )
 
@@ -1132,7 +1618,10 @@ def _research_attempt_never_published(root, state, attempt, current_boot):
         or attempt.get("old_instance") != state.get("instance")
     ):
         return False
-    receipt = activation_receipt(root, state, attempt)
+    return _research_rejection_proven(activation_receipt(root, state, attempt))
+
+
+def _research_rejection_proven(receipt):
     return bool(
         receipt is not None
         and receipt.get("phase") == "rejected"
@@ -1250,9 +1739,59 @@ def rejected_start_proven(root, state, attempt, current_boot, status, last_exit)
     )
 
 
-def recover(service, root, env_file, project, *, report=True, research_only=False):
+def recover(
+    service,
+    root,
+    env_file,
+    project,
+    *,
+    report=True,
+    research_only=False,
+    split_resume=None,
+    confirm=None,
+):
+    return _recover(
+        service,
+        root,
+        env_file,
+        project,
+        report=report,
+        research_only=research_only,
+        split_resume=split_resume,
+        handoff=None,
+        confirm=confirm,
+    )
+
+
+def _recover(
+    service, root, env_file, project, *, report, research_only, split_resume, handoff, confirm=None
+):
+    # Reuse only this enable call's successful result, under the same service lock.
+    enabling, check = handoff if handoff is not None else (None, None)
+    confirm, deadline = confirm if confirm is not None else (None, None)
     state = read(root)
-    if state is None or state["desired"] != "enabled":
+    if confirm is not None and (
+        not state
+        or state["desired"] != "enabled"
+        or state.get("generation") != confirm["generation"]
+        or (state.get("attempt") or state.get("active_attempt")) != confirm
+    ):
+        raise ValueError("AGENT_PAPER_RECOVERY_START_UNCONFIRMED")
+    if enabling is not None and (
+        not research_only
+        or split_resume is not None
+        or state != enabling
+        or state["desired"] != "disabled"
+        or state.get("attempt") is not None
+    ):
+        raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+    if split_resume is not None and (
+        not research_only
+        or not state
+        or _pair_target(service, root, env_file, project, state) != split_resume
+    ):
+        raise ValueError(_PAIR_BLOCK)
+    if state is None or (enabling is None and state["desired"] != "enabled"):
         if state is not None and state.get("attempt") is not None:
             bound(service, root, env_file, project, state)
             status, last_exit = service._launchctl_inspection("launchctl", root, env_file, project)
@@ -1293,14 +1832,33 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
         if report:
             service._emit({"status": "disabled", "label": LABEL})
         return 0
-    bound(service, root, env_file, project, state)
+    if split_resume is None:
+        bound(service, root, env_file, project, state)
     now = time.time()
     if now < state["checked_at"]:
         raise ValueError("AGENT_PAPER_RECOVERY_CLOCK_REVERSED")
     current_boot = boot_id()
     status, last_exit = service._launchctl_inspection("launchctl", root, env_file, project)
 
+    # Confirmation is observation only. A concurrent exit must never fall into launch.
+    if confirm is not None and (
+        status != "running" or last_exit == 75 or current_boot != confirm["boot"]
+    ):
+        raise ValueError("AGENT_PAPER_RECOVERY_START_UNCONFIRMED")
+    if enabling is not None and (
+        (status, last_exit) != ("stopped", None) or current_boot != state["boot"]
+    ):
+        raise ValueError("AGENT_PAPER_RECOVERY_EXIT_UNCONFIRMED")
+
     def finish(reason, *, health_code=None, health_started=None):
+        if confirm is not None and reason not in {"HEALTHY", "DEGRADED_INTAKE_BLOCKED"}:
+            if health_code in {"HEARTBEAT_MISSING", "HEARTBEAT_STALE"}:
+                return 1  # The first heartbeat may still be pending.
+            raise ValueError("AGENT_PAPER_RECOVERY_START_UNCONFIRMED")
+        if enabling is not None and read(root) != enabling:
+            raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
+        if split_resume is not None:
+            raise ValueError(_PAIR_BLOCK)
         state.update(reason=reason, checked_at=now)
         if health_code is not None and health_started is not None:
             state["last_health_diagnostic"] = {
@@ -1317,7 +1875,7 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
         blocked = StartDependencyBlocked(
             check_name,
             checked if checked is not None else {},
-            inspection="recheck" if research_only else None,
+            inspection="recheck" if research_only and enabling is None else None,
         )
         state["last_start_diagnostic"] = {
             **blocked.diagnostic,
@@ -1329,16 +1887,19 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
             raise blocked
         return result
 
+    if split_resume is not None and (status, last_exit) != ("inactive", 1):
+        raise ValueError(_PAIR_BLOCK)
     if status == "running":
         owner = identity(service, root, env_file, project)
-        if state.get("attempt") is not None:
-            receipt = activation_receipt(root, state, state["attempt"])
+        expected = state.get("attempt") or confirm
+        if expected is not None:
+            receipt = activation_receipt(root, state, expected)
             if (
                 receipt is None
                 or receipt.get("phase") != "activated"
                 or receipt.get("pid") != owner["pid"]
                 or receipt.get("process_started") != owner["started"]
-                or owner == state["attempt"].get("old_instance")
+                or owner == expected.get("old_instance")
             ):
                 return finish("START_RESULT_UNKNOWN")
         health_started = time.monotonic_ns()
@@ -1347,7 +1908,8 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
             return finish(reason, health_code=code, health_started=health_started)
 
         try:
-            verified, health_code = inspect_health(service, root, env_file)
+            options = {} if deadline is None else {"deadline": deadline}
+            verified, health_code = inspect_health(service, root, env_file, **options)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             state["healthy_since"] = None
             return unverified(
@@ -1379,6 +1941,19 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
             or verified.get("migration_head") != state.get("schema")
         ):
             return unverified("RUNNING_UNVERIFIED", "HEALTH_MONITOR_BINDING_UNCONFIRMED")
+        if confirm is not None:
+            bound(service, root, env_file, project, state)
+            if (
+                read(root) != state
+                or identity(service, root, env_file, project) != owner
+                or activation_receipt(root, state, confirm) != receipt
+                or time.monotonic() >= deadline
+                or receipt.get("reason") != "READY"
+                or (state.get("attempt") is None and state.get("instance") != owner)
+                or verified.get("dispatch_ready")
+                is not (confirm.get("runtime_mode") != "monitor_only")
+            ):
+                raise ValueError("AGENT_PAPER_RECOVERY_START_UNCONFIRMED")
         if state.get("attempt") is not None and state.get("exit_reconciliation") is not None:
             service._reconciliation_module().archive_consumed(
                 root,
@@ -1400,6 +1975,10 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
                 ):
                     raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
                 state["previous_research_config_hash"] = staged["source"]
+                if staged.get("subscription") is True:
+                    state["sdk_astra_config_hash"] = staged["target"]
+                else:
+                    state.pop("sdk_astra_config_hash", None)
             state["active_attempt"] = state["attempt"]
         state.update(instance=owner, boot=current_boot, attempt=None)
         since = state.get("healthy_since")
@@ -1418,8 +1997,37 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
         }
     if state.get("unconfirmed_exit") is not None:
         return finish("EXIT_UNCONFIRMED")
+    # The published V10 successor used the only monitor handoff. A stopped
+    # successor can enter research explicitly, but a failed second admission
+    # or an unpublished research attempt must never schedule a fresh monitor.
+    # Running instances have already taken the observation path above.
+    active = state.get("active_attempt") or {}
     pending = state.get("attempt")
-    unpublished = unpublished_research_stop(root, state, status, last_exit)
+    stop_proof = state.get("stop_proof")
+    if (
+        not research_only
+        and active.get("runtime_mode") == "monitor_only"
+        and active.get("exit_reconciliation_sha256") is not None
+        # A missing or damaged stop proof cannot undo the recorded transition.
+        # Before a research attempt, stopped_confirmed still records the stop.
+        # Creating that attempt clears the flag but preserves its pending mode.
+        and (
+            state.get("stopped_confirmed") is True
+            or (isinstance(pending, dict) and pending.get("runtime_mode") == "research_only")
+            or (
+                isinstance(stop_proof, dict) and stop_proof.get("instance") == state.get("instance")
+            )
+        )
+    ):
+        helper = service._reconciliation_module()
+        archived = helper._archived_monitor_proof(root, state, active, current_boot)
+        if archived is None or archived[0]["version"] == helper._IDLE_SUCCESSOR:
+            return finish("START_RESULT_UNKNOWN")
+    unpublished = (
+        split_resume[1]
+        if split_resume is not None
+        else unpublished_research_stop(root, state, status, last_exit)
+    )
     if not research_only and unpublished is None:
         unpublished = unpublished_monitor_stop(root, state, status, last_exit)
     if (
@@ -1510,18 +2118,19 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
     clean_stop = stopped_monitor_proof(root, state, status, last_exit) or unpublished
     if research_only and (clean_stop is None or state.get("boot") != current_boot):
         return start_blocked("clean_stop_proof")
-    try:
-        check = engine_check(
-            service,
-            root,
-            env_file,
-            "--service-research-only-check" if research_only else "--service-recovery-check",
-        )
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        result = finish("INSPECTION_UNAVAILABLE")
-        if research_only and not report and state.get("attempt") is None:
-            raise StartInspectionFailed("recheck", error) from None
-        return result
+    if enabling is None:
+        try:
+            check = engine_check(
+                service,
+                root,
+                env_file,
+                "--service-research-only-check" if research_only else "--service-recovery-check",
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            result = finish("INSPECTION_UNAVAILABLE")
+            if research_only and not report and state.get("attempt") is None:
+                raise StartInspectionFailed(error, recheck=True) from None
+            return result
     if not _ready_for_start(check, research_only=research_only):
         return start_blocked("engine_readiness", check)
     if check.get("migration_head") != state["schema"]:
@@ -1530,6 +2139,19 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
         return start_blocked("configuration_binding")
     if (state.get("research_profile_transition") is not None) != (
         research_only and check.get("profile_transition") is True
+    ):
+        return start_blocked("configuration_binding")
+    staged = state.get("research_profile_transition") or {}
+    if staged.get("renewal_from") != check.get("renewal_from"):
+        return start_blocked("configuration_binding")
+    if (staged.get("sdk_astra") is True) != (check.get("sdk_astra_transition") is True) or (
+        research_only
+        and (check.get("subscription_dispatch_ready") is True)
+        != (
+            staged.get("subscription") is True
+            if staged
+            else state.get("sdk_astra_config_hash") == state.get("config_hash")
+        )
     ):
         return start_blocked("configuration_binding")
     if (
@@ -1543,7 +2165,13 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
         )
     ):
         return start_blocked("clean_stop_lineage")
-    if research_only:
+    if split_resume is not None:
+        if (
+            read(root) != state
+            or _pair_target(service, root, env_file, project, state) != split_resume
+        ):
+            raise ValueError(_PAIR_BLOCK)
+    elif research_only:
         bound(service, root, env_file, project, state)
     if reconciled:
         if read(root) != state:
@@ -1602,7 +2230,21 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
             "launchctl", root, env_file, project
         )
         observed_state = read(root)
+        if enabling is not None and observed_state != enabling:
+            raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
         observed_clean = stopped_monitor_proof(root, observed_state, observed_status, observed_exit)
+        if split_resume is not None:
+            # Still under the original manager lock. Commit the digest, new
+            # revision and one new attempt together, strictly before kickstart.
+            if (
+                (observed_status, observed_exit) != ("inactive", 1)
+                or observed_state.get("attempt") != pending
+                or _pair_target(service, root, env_file, project, observed_state) != split_resume
+            ):
+                raise ValueError(_PAIR_BLOCK)
+            revision, observed_clean, digest = split_resume
+            state["revision"] = revision
+            attempt.update(revision=revision, split_recovery_digest=digest)
         if observed_clean is None and unpublished is not None:
             observed_clean = unpublished_research_stop(
                 root, observed_state, observed_status, observed_exit
@@ -1611,12 +2253,19 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
             return start_blocked("clean_stop_recheck")
         attempt["clean_monitor_stop"] = clean_stop[0]
         attempt["clean_monitor_stop_hold"] = check["clean_monitor_stop_hold"]
+        if check.get("clean_synthesis_parent") is not None:
+            if check.get("status") != (
+                "research_only" if research_only else "monitor_only"
+            ) or not _dispatch_matches(check, research_only=research_only):
+                return start_blocked("clean_synthesis_mode")
+            attempt["clean_synthesis_parent"] = check["clean_synthesis_parent"]
         if check.get("clean_monitor_seal") is not None:
             attempt["clean_monitor_seal"] = check["clean_monitor_seal"]
     if reconciled:
         pointer = state["exit_reconciliation"]
         attempt["exit_reconciliation_sha256"] = pointer["evidence_sha256"]
         pointer["consumed_by"] = attempt["id"]
+    state["desired"] = "enabled"
     state["attempts"].append(attempt)
     state["attempt"] = attempt
     state.pop("rejected_start", None)
@@ -1647,7 +2296,9 @@ def recover(service, root, env_file, project, *, report=True, research_only=Fals
         timeout=10,
         check=False,
     )
-    return finish("START_PENDING")
+    if report:
+        service._emit({"status": "observed", "reason": "START_PENDING", "label": LABEL})
+    return 0
 
 
 def activation_arguments(service, root, env_file):

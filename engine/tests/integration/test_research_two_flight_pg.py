@@ -4,17 +4,33 @@ import asyncio
 import json
 
 import pytest
-from integration.test_research_request_pg import isolated_host_lock as isolated_host_lock
 from integration.test_research_request_pg import prepare_scope
-from integration.test_research_request_pg import (
-    research_snapshot_uses_database_clock as research_snapshot_uses_database_clock,
-)
 from nexus.agents.persistence import try_lock_budget_day
 from nexus.agents.responses_budget import UsageSnapshot
 from nexus.ops.manual_paper_host import run_pure_research_once
 from nexus.persistence.models.agents import AgentDailyBudgetReservationRecord
 from sqlalchemy import select
 from unit.agents.test_codex_sdk import _assessment_payload, _staged_batch
+
+
+def _bind_store(monkeypatch, store):
+    def local_store(_, *, disable_environment_proxies):
+        assert disable_environment_proxies is True
+        return store
+
+    monkeypatch.setattr("nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore", local_store)
+
+
+@pytest.fixture(autouse=True)
+def isolated_host_lock(monkeypatch, tmp_path):
+    from nexus.ops import agent_paper_loop
+
+    native_lock = agent_paper_loop.acquire_agent_paper_lock
+    monkeypatch.setattr(
+        agent_paper_loop,
+        "acquire_agent_paper_lock",
+        lambda: native_lock(runtime_root=tmp_path / "isolated-runtime"),
+    )
 
 
 @pytest.mark.asyncio
@@ -61,10 +77,7 @@ async def test_two_flight_direct_worker_without_host_controller_never_calls_sdk(
         raise AssertionError("direct worker bypassed the two-flight controller")
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", forbidden)
-    monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
-        lambda _settings, *, disable_environment_proxies=False: store,
-    )
+    _bind_store(monkeypatch, store)
     try:
         async with factory.begin() as session:
             request = await admit_manual_request(
@@ -137,8 +150,10 @@ async def test_normal_entry_overlaps_two_stocks_and_settles_all_three(
                     async with factory.begin() as session:
                         row = await session.get(ManualPaperRequest, state.request_id)
                         assert row is not None
-                        await require_dispatch_pool(session, row, state.manifest, selected)
+                        await require_dispatch_pool(session, row, selected)
                         for changes in (
+                            {"job_id": uuid4()},
+                            {"attempt_no": 2},
                             {"fence_token": original.fence_token + 1},
                             {"lease_token": uuid4()},
                             {"worker_id": "wrong-synthetic-worker"},
@@ -148,9 +163,7 @@ async def test_normal_entry_overlaps_two_stocks_and_settles_all_three(
                                 with pytest.raises(
                                     ValueError, match="RESEARCH_ONLY_POOL_BINDING_INVALID"
                                 ):
-                                    await require_dispatch_pool(
-                                        session, row, state.manifest, selected
-                                    )
+                                    await require_dispatch_pool(session, row, selected)
                             finally:
                                 state.claims[first] = original
                         expected_request = state.request_id
@@ -159,10 +172,10 @@ async def test_normal_entry_overlaps_two_stocks_and_settles_all_three(
                             with pytest.raises(
                                 ValueError, match="RESEARCH_ONLY_POOL_BINDING_INVALID"
                             ):
-                                await require_dispatch_pool(session, row, state.manifest, selected)
+                                await require_dispatch_pool(session, row, selected)
                         finally:
                             state.request_id = expected_request
-                        await require_dispatch_pool(session, row, state.manifest, selected)
+                        await require_dispatch_pool(session, row, selected)
                     second_started.set()
                 await release.wait()
             body = (
@@ -177,10 +190,7 @@ async def test_normal_entry_overlaps_two_stocks_and_settles_all_three(
             in_flight -= 1
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
-    monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
-        lambda _settings, *, disable_environment_proxies=False: store,
-    )
+    _bind_store(monkeypatch, store)
     task = asyncio.create_task(run_pure_research_once(settings, idempotency_key="two-flight"))
     overlapped = False
     try:
@@ -290,10 +300,7 @@ async def test_first_failure_drains_peer_stage_and_never_starts_third(
         )
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
-    monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
-        lambda _settings, *, disable_environment_proxies=False: store,
-    )
+    _bind_store(monkeypatch, store)
     try:
         if unknown:
             # Existing unknown-usage protection requires lease expiry before closeout.
@@ -367,75 +374,6 @@ async def test_first_failure_drains_peer_stage_and_never_starts_third(
                 )
     finally:
         await factory.kw["bind"].dispose()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("release_fails", [False, True])
-async def test_legacy_budget_checkpoint_releases_only_its_locks(
-    migrated_database_url, monkeypatch, release_fails
-):
-    from datetime import UTC, datetime
-    from uuid import uuid4
-
-    from nexus.agents.research_dispatch import (
-        ResearchDispatch,
-        dispatch_failure_boundary,
-        dispatch_member,
-    )
-    from nexus.paper.manual_request import ResearchManifestView, ResearchMemberView
-    from nexus.paper.routine_budget import require_legacy_new_send
-    from nexus.persistence.session import session_factory
-    from nexus.settings import EngineSettings
-    from sqlalchemy import func, text
-
-    run_id = uuid4()
-    state = ResearchDispatch(
-        uuid4(),
-        ResearchManifestView(
-            manifest_id=uuid4(),
-            manifest_hash="a" * 64,
-            research_as_of=datetime.now(UTC),
-            members=[
-                ResearchMemberView(
-                    instrument_id=uuid4(),
-                    run_id=run_id,
-                    job_id=uuid4(),
-                    status="prepared",
-                    quality=None,
-                    usage_known=False,
-                )
-            ],
-        ),
-    )
-    state.start(run_id)
-    factory = session_factory(EngineSettings(database_url=migrated_database_url))
-    engine = factory.kw["bind"]
-    error = RuntimeError("synthetic budget savepoint rollback failure")
-
-    def fail_release(*_):
-        raise error
-
-    if release_fails:
-        monkeypatch.setattr(engine.dialect, "do_rollback_to_savepoint", fail_release)
-    try:
-        with dispatch_member(state, run_id):
-            async with factory() as session, dispatch_failure_boundary(session), session.begin():
-                now = await session.scalar(select(func.clock_timestamp()))
-                if release_fails:
-                    with pytest.raises(RuntimeError) as rejected:
-                        await require_legacy_new_send(session, business_date=now.date())
-                    assert rejected.value is error
-                    assert state.stopped and state.first_error is error
-                    return
-
-                await session.execute(text("SELECT pg_advisory_xact_lock(9132723)"))
-                await require_legacy_new_send(session, business_date=now.date())
-                assert not state.stopped
-                async with factory.begin() as peer:
-                    assert await try_lock_budget_day(peer, now.date().isoformat())
-                    assert not await peer.scalar(text("SELECT pg_try_advisory_xact_lock(9132723)"))
-    finally:
-        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -559,10 +497,7 @@ async def test_inflight_final_stage_survives_peer_failure(
         return json.dumps(body), UsageSnapshot(input_tokens=300, output_tokens=80, provider_calls=1)
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
-    monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
-        lambda _settings, *, disable_environment_proxies=False: store,
-    )
+    _bind_store(monkeypatch, store)
     try:
         view = await run_pure_research_once(settings, idempotency_key="peer-final-inflight")
         assert view.status == "unavailable"
@@ -601,10 +536,7 @@ async def test_cancel_two_workers_drains_before_exit_and_preserves_unknown(
             drained.append(payload["request"]["instrument_id"])
 
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
-    monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
-        lambda _settings, *, disable_environment_proxies=False: store,
-    )
+    _bind_store(monkeypatch, store)
     task = asyncio.create_task(run_pure_research_once(settings, idempotency_key="cancel-two"))
     try:
         await asyncio.wait_for(both_started.wait(), 60)
@@ -683,10 +615,7 @@ async def test_handler_commit_failure_never_refills_and_keeps_reservation(
 
     event.listen(Session, "before_commit", fail_once)
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
-    monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
-        lambda _settings, *, disable_environment_proxies=False: store,
-    )
+    _bind_store(monkeypatch, store)
     try:
         with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
             await run_pure_research_once(settings, idempotency_key="handler-commit-failed")
@@ -763,10 +692,7 @@ async def test_terminal_readback_failure_stops_before_rollback_and_retains_succe
 
     monkeypatch.setattr(manual_paper_host, "read_manual_request", read)
     monkeypatch.setattr("nexus.agents.codex_staged.invoke_codex", invoke)
-    monkeypatch.setattr(
-        "nexus.research.sec_exhibit_storage.S3ProviderEvidenceStore",
-        lambda _settings, *, disable_environment_proxies=False: store,
-    )
+    _bind_store(monkeypatch, store)
     task = asyncio.create_task(run_pure_research_once(settings, idempotency_key="readback-failure"))
     try:
         await asyncio.wait_for(rolling_back.wait(), 60)
@@ -790,3 +716,72 @@ async def test_terminal_readback_failure_stops_before_rollback_and_retains_succe
         for target, name, listener in listeners:
             event.remove(target, name, listener)
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release_fails", [False, True])
+async def test_legacy_budget_checkpoint_releases_only_its_locks(
+    migrated_database_url, monkeypatch, release_fails
+):
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from nexus.agents.research_dispatch import (
+        ResearchDispatch,
+        dispatch_failure_boundary,
+        dispatch_member,
+    )
+    from nexus.paper.manual_request import ResearchManifestView, ResearchMemberView
+    from nexus.paper.routine_budget import require_legacy_new_send
+    from nexus.persistence.session import session_factory
+    from nexus.settings import EngineSettings
+    from sqlalchemy import func, text
+
+    run_id = uuid4()
+    state = ResearchDispatch(
+        uuid4(),
+        ResearchManifestView(
+            manifest_id=uuid4(),
+            manifest_hash="a" * 64,
+            research_as_of=datetime.now(UTC),
+            members=[
+                ResearchMemberView(
+                    instrument_id=uuid4(),
+                    run_id=run_id,
+                    job_id=uuid4(),
+                    status="prepared",
+                    quality=None,
+                    usage_known=False,
+                )
+            ],
+        ),
+    )
+    state.start(run_id)
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    engine = factory.kw["bind"]
+    error = RuntimeError("synthetic budget savepoint rollback failure")
+
+    def fail_release(*_):
+        raise error
+
+    if release_fails:
+        monkeypatch.setattr(engine.dialect, "do_rollback_to_savepoint", fail_release)
+    try:
+        with dispatch_member(state, run_id):
+            async with factory() as session, dispatch_failure_boundary(session), session.begin():
+                now = await session.scalar(select(func.clock_timestamp()))
+                if release_fails:
+                    with pytest.raises(RuntimeError) as rejected:
+                        await require_legacy_new_send(session, business_date=now.date())
+                    assert rejected.value is error
+                    assert state.stopped and state.first_error is error
+                    return
+
+                await session.execute(text("SELECT pg_advisory_xact_lock(9132723)"))
+                await require_legacy_new_send(session, business_date=now.date())
+                assert not state.stopped
+                async with factory.begin() as peer:
+                    assert await try_lock_budget_day(peer, now.date().isoformat())
+                    assert not await peer.scalar(text("SELECT pg_try_advisory_xact_lock(9132723)"))
+    finally:
+        await engine.dispose()

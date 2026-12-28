@@ -3,7 +3,6 @@
 import hashlib
 import json
 from datetime import UTC, datetime
-from typing import cast
 from uuid import UUID
 
 from sqlalchemy import func, select
@@ -15,7 +14,10 @@ from nexus.agents.codex_versions import (
     FORMAL_STAGE_CAPACITY_CONFIG_VERSION,
     FULL_INPUT_CAPACITY_CONFIG_VERSION,
 )
-from nexus.agents.research_job_identity import research_run_job_input_hash
+from nexus.agents.research_job_identity import (
+    read_prepared_research_job,
+    research_run_job_input_hash,
+)
 from nexus.jobs.models import JobType, QueueName, RetryPolicy
 from nexus.jobs.models import job_input_hash as job_input_hash
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
@@ -82,52 +84,11 @@ async def formal_stage_job_qualified(
     claimed: bool = False,
 ) -> bool:
     """Re-read frozen authority under the caller's selected Job lock, before writes."""
-    if (
-        job.job_type != JobType.AGENT_PAPER_RESEARCH.value
-        or job.queue != QueueName.GENERAL.value
-        or job.schema_version != "agent_research_job_v1"
-        or job.retry_policy != RetryPolicy.AUTOMATIC_SAFE.value
-        or job.max_attempts != 1
-        or type(claimed) is not bool
-        or job.status != ("running" if claimed else "queued")
-        or job.attempt_count != (1 if claimed else 0)
-        or job.manual_retry_count != 0
-        or set(job.payload) != {"run_id"}
-        or type(job.payload.get("run_id")) is not str
-    ):
+    prepared = await read_prepared_research_job(session, job, claimed=claimed)
+    if prepared is None:
         return False
-    try:
-        run_id = UUID(cast(str, job.payload["run_id"]))
-    except (ValueError, TypeError):
-        return False
-    run = await session.scalar(
-        select(AgentResearchRunRecord)
-        .where(
-            AgentResearchRunRecord.id == run_id,
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if run is None or run.status != "prepared" or run.retry_count != 0:
-        return False
-    model = await session.scalar(
-        select(AgentModelConfigRecord)
-        .where(
-            AgentModelConfigRecord.id == run.model_config_id,
-        )
-        .execution_options(populate_existing=True)
-    )
-    checked_at = await session.scalar(select(func.clock_timestamp()))
-    if (
-        model is None
-        or not isinstance(checked_at, datetime)
-        or not formal_preparation_model_matches(model)
-        or run.model_hash != model.config_hash
-        or run.pricing_version != model.version
-        or job.scope_kind != "instrument"
-        or job.scope_id != str(run.instrument_id)
-        or job.effective_at != run.decision_time
-    ):
+    run, model, checked_at = prepared
+    if not formal_preparation_model_matches(model):
         return False
     from nexus.agents.sol_price_authority import require_configured_model_price
 
@@ -156,24 +117,37 @@ async def require_formal_stage_model_profile(
     owner_created_at: datetime | None = None,
     frozen_owner: tuple[datetime, datetime] | None = None,
 ) -> AgentModelConfigRecord:
+    from nexus.agents.platform_profile import sol_business_model_matches
+    from nexus.agents.sol_price_authority import (
+        frozen_sol_price_valid,
+        refresh_workbench_frozen_model,
+        require_configured_model_price,
+    )
+
+    if not isinstance(model_config_id, UUID):
+        raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
+    pair = None
+    if frozen_owner is not None:
+        pair = await refresh_workbench_frozen_model(
+            session, model_config_id, decision_at=frozen_owner[0], owner_created_at=frozen_owner[1]
+        )
     model = (
-        None
-        if not isinstance(model_config_id, UUID)
+        pair[0]
+        if pair is not None
         else await session.get(AgentModelConfigRecord, model_config_id, populate_existing=True)
     )
     if model is None or not formal_preparation_model_matches(model) or model.created_at > now:
         raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
-    from nexus.agents.platform_profile import sol_business_model_matches
-    from nexus.agents.sol_price_authority import (
-        frozen_sol_price_valid,
-        require_configured_model_price,
-    )
-
     if frozen_owner is not None and sol_business_model_matches(model):
         decision_at, created_at = frozen_owner
-        if not await frozen_sol_price_valid(
-            session, model.id, decision_at=decision_at, owner_created_at=created_at
-        ):
+        valid = (
+            pair[1]
+            if pair is not None
+            else await frozen_sol_price_valid(
+                session, model.id, decision_at=decision_at, owner_created_at=created_at
+            )
+        )
+        if not valid:
             raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
     else:
         await require_configured_model_price(
@@ -188,11 +162,14 @@ async def require_formal_stage_model_profile(
 
 def formal_preparation_model_matches(model: AgentModelConfigRecord) -> bool:
     """Exact preparation/Worker identity; output eligibility is checked separately."""
+    from nexus.agents.astra_sdk_profile import SDK_ASTRA_MODEL, sdk_astra_model_matches
     from nexus.agents.codex_versions import FULL_INPUT_CAPACITY_CONFIG_VERSION
     from nexus.agents.platform_profile import sol_business_model_matches
 
     if getattr(model, "platform_profile", None) is not None:
         return sol_business_model_matches(model)
+    if model.model_id == SDK_ASTRA_MODEL:
+        return sdk_astra_model_matches(model)
 
     if model.version in {
         FULL_INPUT_CAPACITY_CONFIG_VERSION,
@@ -344,12 +321,27 @@ async def formal_stage_output_qualified(
             return False
         if proof is None or not proof.known or not proof.cleanup_confirmed:
             return False
-    jobs = tuple(
-        await session.scalars(
-            select(Job)
-            .where(Job.payload["run_id"].astext == str(run.id))
-            .limit(2)
-            .execution_options(populate_existing=True)
+    from nexus.workbench.snapshot_mode import display_mode
+
+    paired = None
+    if (
+        owner is not None
+        and current_daily_sec_parses(session) is owner
+        and (mode := display_mode(session)) is not None
+    ):
+        paired = await _display_job_attempt(session, run.id)
+        if current_daily_sec_parses(session) is not owner or display_mode(session) is not mode:
+            paired = None
+    jobs = (
+        (paired[0],)
+        if paired is not None
+        else tuple(
+            await session.scalars(
+                select(Job)
+                .where(Job.payload["run_id"].astext == str(run.id))
+                .limit(2)
+                .execution_options(populate_existing=True)
+            )
         )
     )
     if len(jobs) != 1:
@@ -373,12 +365,16 @@ async def formal_stage_output_qualified(
         or job.input_hash != _formal_stage_job_hash(run)
     ):
         return False
-    attempts = tuple(
-        await session.scalars(
-            select(JobAttempt)
-            .where(JobAttempt.job_id == job.id)
-            .limit(2)
-            .execution_options(populate_existing=True)
+    attempts = (
+        (paired[1],)
+        if paired is not None
+        else tuple(
+            await session.scalars(
+                select(JobAttempt)
+                .where(JobAttempt.job_id == job.id)
+                .limit(2)
+                .execution_options(populate_existing=True)
+            )
         )
     )
     return (
@@ -389,3 +385,26 @@ async def formal_stage_output_qualified(
         and attempts[0].finished_at <= decision_time
         and attempts[0].error_code is None
     )
+
+
+async def _display_job_attempt(
+    session: AsyncSession, run_id: UUID
+) -> tuple[Job, JobAttempt] | None:
+    # One fresh read for adjacent explicit reloads. Keep the LEFT JOIN and
+    # apply the limit to the joined set: two jobs with missing attempts must
+    # not become one valid job. Non-unique results use the original queries.
+    rows = (
+        await session.execute(
+            select(Job, JobAttempt)
+            .outerjoin(JobAttempt, JobAttempt.job_id == Job.id)
+            .where(Job.payload["run_id"].astext == str(run_id))
+            .limit(2)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    if len(rows) != 1:
+        return None
+    job, attempt = rows[0]
+    if attempt is None or attempt.job_id != job.id:
+        return None
+    return job, attempt

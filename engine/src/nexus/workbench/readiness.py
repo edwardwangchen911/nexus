@@ -81,8 +81,21 @@ def runtime_readiness(
         stage, blocker, reason = "data", "data_missing", "CALENDAR_UNAVAILABLE"
     elif summary.status == "closed" and (latest is None or latest.status == "completed"):
         stage = "window"
+        if (
+            latest is None
+            and summary.decision_session is None
+            and summary.next_eligible_reason == "NEXT_SESSION"
+            and summary.next_eligible_at is not None
+        ):
+            blocker, reason = "none", "WAIT_FOR_SESSION"
     elif latest is None and summary.status == "not_started":
         stage = "window"
+        if (
+            summary.decision_session is not None
+            and summary.next_eligible_reason == "SESSION_OPEN"
+            and summary.next_eligible_at is not None
+        ):
+            blocker, reason = "none", "WAIT_FOR_SLOT"
     elif latest is None and summary.status == "ready":
         stage = "data"
     if latest is None and summary.status != "calendar_unavailable" and trigger_failure_code:

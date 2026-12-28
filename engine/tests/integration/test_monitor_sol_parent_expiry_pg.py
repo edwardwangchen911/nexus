@@ -190,6 +190,12 @@ async def test_completed_sol_source_survives_expiry_and_fee_change(
                     )
                 ).id == old_id
 
+                assert (
+                    await require_formal_stage_model_profile(
+                        session, model_config_id=new_id, now=expires
+                    )
+                ).id == new_id
+
                 async def no_terminal_proof(*args, **kwargs):
                     return None
 

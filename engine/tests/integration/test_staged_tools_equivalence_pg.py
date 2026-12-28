@@ -3,8 +3,8 @@
 from datetime import timedelta
 
 import pytest
-from helpers.staged_worker import ShortTools
 from nexus.agents.database_tools import database_read_only_tools
+from nexus.agents.research_stages.executor import ShortTools
 from nexus.jobs.models import QueueName
 from nexus.jobs.repository import claim_next_job
 from nexus.persistence.models.runtime import Job
@@ -157,5 +157,28 @@ async def test_all_fixed_tool_positive_results_match_native_frozen_readers(
                     text("SELECT id FROM jobs WHERE id=:job FOR UPDATE NOWAIT"), {"job": job.id}
                 )
         assert set(tools.reads) == expected
+        if scenario == "research":
+            from unittest.mock import AsyncMock
+
+            from nexus.agents.research_stages import executor
+            from nexus.jobs.repository import LeaseLostError
+
+            bind = AsyncMock(wraps=executor.database_read_only_tools)
+            monkeypatch.setattr(executor, "database_read_only_tools", bind)
+            async with tools.input_scope():
+                for name, payload, original in captured["calls"]:
+                    assert await tools.execute(name, payload) == original
+            assert bind.await_count == 1
+            async with factory.begin() as observer:
+                await observer.execute(
+                    text("SELECT id FROM jobs WHERE id=:job FOR UPDATE NOWAIT"), {"job": job.id}
+                )
+            name, payload, original = captured["calls"][0]
+            with pytest.raises(LeaseLostError):
+                async with tools.input_scope():
+                    assert await tools.execute(name, payload) == original
+                    now = claim.expires_at
+                    await tools.execute(name, payload)
+            assert bind.await_count == 2 and tools._bound is None
     finally:
         await factory.kw["bind"].dispose()

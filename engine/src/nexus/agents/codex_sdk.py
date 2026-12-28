@@ -27,6 +27,12 @@ from openai_codex.generated.v2_all import ChatgptAccount, ConfigReadResponse, Tu
 from openai_codex.models import JsonObject
 from pydantic import BaseModel, ConfigDict, Field
 
+from nexus.agents import astra_sdk_runtime as astra
+from nexus.agents.astra_sdk_profile import (
+    SDK_ASTRA_MAX_WIRE,
+    SDK_ASTRA_STAGE_INPUT,
+    sdk_model_options,
+)
 from nexus.agents.budget import ResearchAccountingBusy
 from nexus.agents.codex_token_budget import input_preflight_units
 from nexus.agents.codex_versions import (
@@ -148,6 +154,7 @@ class ResearchLifecycle:
     configure: Callable[["_InvocationState"], None]
     checked: Callable[[str, UsageSnapshot], None]
     close: Callable[..., Awaitable[None]]
+    rejected: Callable[[str, UsageSnapshot], None] | None = None
 
 
 @dataclass
@@ -426,10 +433,12 @@ def _require_offline_sdk_transport() -> None:
         )
 
 
-def sdk_config(directory: Path) -> CodexConfig:
+def sdk_config(
+    directory: Path, *, sdk_model: str = MODEL_ID, isolated_home: Path | None = None
+) -> CodexConfig:
     """SDK env merges with os.environ: env -i clears credentials before exec.
 
-    Use its pinned runtime, not the desktop application's moving CLI version.
+    Terra uses the bundled runtime. Astra uses a separately pinned executable.
     No auth files are copied; the runtime reuses its normal local login store.
     """
     config = {
@@ -455,14 +464,26 @@ def sdk_config(directory: Path) -> CodexConfig:
         f"model_providers.{_PROVIDER}.stream_idle_timeout_ms": "30000",
         "features.skip_host_skill_discovery": "true",
     }
+    environment = runtime_environment()
+    if sdk_model_options(sdk_model):
+        executable = astra.verified_runtime()
+        if isolated_home is None:
+            raise ValueError("ASTRA_SDK_HOME_REQUIRED")
+        environment["CODEX_HOME"] = str(isolated_home)
+        # This runtime rejects the legacy tools.view_image option. The
+        # matching feature remains disabled, as do all the other tools.
+        del config["tools.view_image"]
+        config["model_reasoning_effort"] = '"medium"'
+    else:
+        executable = bundled_codex_path()
     config.update({f"features.{name}": "false" for name in _DISABLED_FEATURES})
     return CodexConfig(
         cwd=str(directory),
         launch_args_override=(
             "/usr/bin/env",
             "-i",
-            *(f"{key}={value}" for key, value in runtime_environment().items()),
-            str(bundled_codex_path()),
+            *(f"{key}={value}" for key, value in environment.items()),
+            str(executable),
             *(item for key, value in config.items() for item in ("-c", f"{key}={value}")),
             "app-server",
             "--listen",
@@ -498,9 +519,13 @@ async def sdk_status() -> dict[str, object]:
     }
 
 
-def codex_request_hash(payload: Mapping[str, object], output_model: type[BaseModel]) -> str:
+def codex_request_hash(
+    payload: Mapping[str, object], output_model: type[BaseModel], *, sdk_model: str = MODEL_ID
+) -> str:
     """Fingerprint the submitted context and strict output schema, never model prose."""
-    return codex_request_schema_hash(payload, codex_output_schema(output_model))
+    return codex_request_schema_hash(
+        payload, codex_output_schema(output_model, **sdk_model_options(sdk_model))
+    )
 
 
 def codex_request_schema_hash(payload: Mapping[str, object], schema: JsonObject) -> str:
@@ -517,19 +542,29 @@ def codex_request_schema_hash(payload: Mapping[str, object], schema: JsonObject)
     ).hexdigest()
 
 
-def codex_request_wire(payload: Mapping[str, object]) -> str:
+def codex_request_wire(payload: Mapping[str, object], *, sdk_model: str = MODEL_ID) -> str:
     """The exact submitted JSON text; its UTF-8 size is not a token count."""
+    sdk_model_options(sdk_model)
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
-def codex_output_schema(output_model: type[BaseModel]) -> JsonObject:
-    return cast(JsonObject, pydantic_function_tool(output_model)["function"]["parameters"])
+def codex_output_schema(output_model: type[BaseModel], *, sdk_model: str = MODEL_ID) -> JsonObject:
+    """Keep historical SDK hashes stable. Astra sends the strict SEC array encoding."""
+    schema = cast(JsonObject, pydantic_function_tool(output_model)["function"]["parameters"])
+    if sdk_model_options(sdk_model):
+        from nexus.agents.platform_schema import strict_response_schema
+
+        return strict_response_schema(schema)
+    return schema
 
 
-def codex_input_allowance(wire: str, output_schema: JsonObject) -> int:
+def codex_input_allowance(
+    wire: str, output_schema: JsonObject, *, sdk_model: str = MODEL_ID
+) -> int:
+    sdk_model_options(sdk_model)
     return input_preflight_units(
         wire,
-        model=MODEL_ID,
+        model=sdk_model,
         output_schema=output_schema,
         base_instructions=BASE_INSTRUCTIONS,
         developer_instructions=DEVELOPER_INSTRUCTIONS,
@@ -539,6 +574,9 @@ def codex_input_allowance(wire: str, output_schema: JsonObject) -> int:
 async def invoke_codex(
     payload: Mapping[str, object],
     *,
+    sdk_input_limit: int | None = None,
+    sdk_output_remaining: int | None = None,
+    sdk_model: str = MODEL_ID,
     output_model: type[BaseModel] = _Batch,
     max_wire_bytes: int = 55808,
     timeout_seconds: float | None = None,
@@ -551,6 +589,20 @@ async def invoke_codex(
     dispatch_guard: Callable[[], None] | None = None,
     lifecycle: ResearchLifecycle | None = None,
 ) -> tuple[str, UsageSnapshot]:
+    if sdk_model == astra.ASTRA_MODEL:
+        if (
+            type(sdk_input_limit) is not int
+            or not 0 < sdk_input_limit <= SDK_ASTRA_STAGE_INPUT
+            or type(sdk_output_remaining) is not int
+            or not 0 < sdk_output_remaining <= MAX_OUTPUT_TOKENS
+            or max_wire_bytes != SDK_ASTRA_MAX_WIRE
+            or stage_budget_version != BOUNDED_STAGE_BUDGET_CONFIG_VERSION
+            or diagnostic_profile is not None
+            or lifecycle is None
+        ):
+            raise ValueError("ASTRA_SDK_BOUNDS_REQUIRED")
+    elif sdk_input_limit is not None or sdk_output_remaining is not None:
+        raise ValueError("ASTRA_SDK_BOUNDS_INVALID")
     if diagnostic_profile is not None:
         now = asyncio.get_running_loop().time()
         if (
@@ -629,9 +681,16 @@ async def invoke_codex(
             dispatch_guard()
         if lifecycle is not None:
             lifecycle.configure(state)
+        overrides: dict[str, Any] = dict(sdk_model_options(sdk_model))
+        if sdk_model == astra.ASTRA_MODEL:
+            overrides.update(
+                sdk_input_limit=sdk_input_limit, sdk_output_remaining=sdk_output_remaining
+            )
+        if lifecycle is not None:
+            overrides["lifecycle"] = lifecycle
         return await _invoke_codex(
             payload,
-            **({"lifecycle": lifecycle} if lifecycle is not None else {}),
+            **overrides,
             invocation_state=state,
             output_model=output_model,
             max_wire_bytes=max_wire_bytes,
@@ -642,6 +701,7 @@ async def invoke_codex(
 async def invoke_codex_portfolio(
     payload: Mapping[str, object],
     *,
+    sdk_model: str = MODEL_ID,
     output_model: type[BaseModel] = _Batch,
     max_wire_bytes: int = 55808,
     lifecycle_version: str | None = None,
@@ -650,6 +710,10 @@ async def invoke_codex_portfolio(
     on_usage: Callable[[UsageSnapshot], None] | None = None,
 ) -> tuple[str, UsageSnapshot]:
     """Run one portfolio turn without changing the default research deadline."""
+    if sdk_model == astra.ASTRA_MODEL and (
+        lifecycle_version is None or max_wire_bytes != MAX_INPUT_TOKENS or on_usage is None
+    ):
+        raise ValueError("ASTRA_SDK_BOUNDS_REQUIRED")
     if lifecycle_version is None:
         if deadline_at is not None or cleanup_deadline_at is not None or on_usage is not None:
             raise ValueError("CODEX_PORTFOLIO_LIFECYCLE_INVALID")
@@ -679,6 +743,7 @@ async def invoke_codex_portfolio(
     with _invocation_boundary("preflight", state=state):
         return await _invoke_codex(
             payload,
+            **sdk_model_options(sdk_model),
             invocation_state=state,
             output_model=output_model,
             max_wire_bytes=max_wire_bytes,
@@ -689,6 +754,9 @@ async def invoke_codex_portfolio(
 async def _invoke_codex(
     payload: Mapping[str, object],
     *,
+    sdk_input_limit: int | None = None,
+    sdk_output_remaining: int | None = None,
+    sdk_model: str = MODEL_ID,
     output_model: type[BaseModel],
     max_wire_bytes: int,
     timeout_seconds: float,
@@ -697,18 +765,25 @@ async def _invoke_codex(
 ) -> tuple[str, UsageSnapshot]:
     if invocation_state.stream_observer is None:
         invocation_state.stream_observer = SdkStreamObserver()
-    wire = codex_request_wire(payload)
-    if type(max_wire_bytes) is not int or max_wire_bytes not in {
-        55808,
-        64000,
-        FULL_INPUT_CAPACITY_MAX_WIRE_BYTES,
-    }:
+    sdk_options = sdk_model_options(sdk_model)
+    proof = astra.TurnProof() if sdk_options else None
+    wire = codex_request_wire(payload, **sdk_options)
+    input_limit = MAX_INPUT_TOKENS
+    output_limit = MAX_OUTPUT_TOKENS
+    wire_limits = {55808, 64000, FULL_INPUT_CAPACITY_MAX_WIRE_BYTES}
+    if proof is not None and lifecycle is not None:
+        if type(sdk_input_limit) is not int or type(sdk_output_remaining) is not int:
+            raise CodexInvocationError("CODEX_INPUT_TOO_LARGE", phase="preflight")
+        input_limit = sdk_input_limit
+        output_limit = sdk_output_remaining
+        wire_limits = {SDK_ASTRA_MAX_WIRE}
+    if type(max_wire_bytes) is not int or max_wire_bytes not in wire_limits:
         raise CodexInvocationError("CODEX_WIRE_LIMIT_INVALID", phase="preflight")
     # Bound submitted context; CLI harness usage is checked after the SDK reports it.
     if len(wire.encode()) > max_wire_bytes:
         raise CodexInvocationError("CODEX_INPUT_TOO_LARGE", phase="preflight")
-    output_schema = codex_output_schema(output_model)
-    if codex_input_allowance(wire, output_schema) > MAX_INPUT_TOKENS:
+    output_schema = codex_output_schema(output_model, **sdk_options)
+    if codex_input_allowance(wire, output_schema, **sdk_options) > input_limit:
         raise CodexInvocationError("CODEX_INPUT_TOO_LARGE", phase="preflight")
     stage_deadline = invocation_state.stage_deadline
     if stage_deadline is not None and asyncio.get_running_loop().time() >= stage_deadline:
@@ -719,7 +794,16 @@ async def _invoke_codex(
         directory = Path(temporary)
         with _invocation_boundary("client_init", state=invocation_state):
             _require_offline_sdk_transport()
-            client = AsyncCodex(sdk_config(directory))
+            if proof is not None:
+                home = astra.isolate_home(directory)
+                directory = directory / "work"
+                directory.mkdir(mode=0o700)
+                config = sdk_config(directory, isolated_home=home, **sdk_options)
+            else:
+                config = sdk_config(directory)
+            client = AsyncCodex(config)
+            if proof is not None:
+                proof.attach(client)
         run_task = None
         initialization_attempted = False
         work_failed = False
@@ -755,17 +839,29 @@ async def _invoke_codex(
                     servers = (resolved.config.model_extra or {}).get("mcp_servers", {})
                 phase = "thread_start"
                 with _invocation_boundary(phase, state=invocation_state):
-                    thread = await client.thread_start(
-                        config={"mcp_servers": {name: {"enabled": False} for name in servers}},
-                        model=MODEL_ID,
-                        model_provider=_PROVIDER,
-                        ephemeral=True,
-                        cwd=str(directory),
-                        sandbox=Sandbox.read_only,
-                        approval_mode=ApprovalMode.deny_all,
-                        base_instructions=BASE_INSTRUCTIONS,
-                        developer_instructions=DEVELOPER_INSTRUCTIONS,
-                    )
+                    allowance = None
+                    if proof is not None:
+                        astra.validate_config(resolved.config)
+                        thread = await astra.start_thread(
+                            client, directory, servers, BASE_INSTRUCTIONS, DEVELOPER_INSTRUCTIONS
+                        )
+                        allowance = await astra.read_allowance(
+                            client, account.account.root.plan_type, account=account.account.root
+                        )
+                        if proof.refused or proof.started or proof.completed:
+                            raise CodexInvocationError("CODEX_RESPONSE_INCOMPLETE", phase=phase)
+                    else:
+                        thread = await client.thread_start(
+                            config={"mcp_servers": {name: {"enabled": False} for name in servers}},
+                            model=MODEL_ID,
+                            model_provider=_PROVIDER,
+                            ephemeral=True,
+                            cwd=str(directory),
+                            sandbox=Sandbox.read_only,
+                            approval_mode=ApprovalMode.deny_all,
+                            base_instructions=BASE_INSTRUCTIONS,
+                            developer_instructions=DEVELOPER_INSTRUCTIONS,
+                        )
                 phase = "turn_run"
                 with (
                     _invocation_boundary(phase, state=invocation_state),
@@ -784,7 +880,7 @@ async def _invoke_codex(
                     if invocation_state.dispatch_guard is not None:
                         invocation_state.dispatch_guard()
 
-                    async def run_turn() -> Any:
+                    async def send_turn() -> Any:
                         if invocation_state.dispatch_guard is not None:
                             invocation_state.dispatch_guard()
                         invocation_state.provider_call_started = True
@@ -825,6 +921,19 @@ async def _invoke_codex(
                                     invocation_state.on_usage(invocation_state.measured_usage)
                         return response
 
+                    async def run_turn() -> Any:
+                        if proof is None:
+                            return await send_turn()
+                        if allowance is None:
+                            raise ValueError("ASTRA_SUBSCRIPTION_UNCONFIRMED")
+                        async with astra.authorized_turn(allowance):
+                            if invocation_timer.expired() or (
+                                stage_deadline is not None
+                                and asyncio.get_running_loop().time() >= stage_deadline
+                            ):
+                                raise _CodexInvocationTimeout("CODEX_TIMEOUT", phase="turn_run")
+                            return await send_turn()
+
                     run_task = asyncio.create_task(run_turn())
                     # Keep its queue registered until close wakes the reader;
                     # cancellation first would orphan the to_thread waiter.
@@ -840,6 +949,20 @@ async def _invoke_codex(
             # Reject an already known bad response before cleanup can await.
             with _invocation_boundary("response_check", state=invocation_state):
                 validated = _checked_codex_response(result, invocation_state)
+                if proof is not None:
+                    try:
+                        proof.require_terminal()
+                        used = validated[1]
+                        if used.input_tokens <= 0 or used.output_tokens <= 0:
+                            raise CodexInvocationError("CODEX_USAGE_INVALID", usage=used)
+                        if used.input_tokens > input_limit:
+                            raise CodexInvocationError("CODEX_INPUT_TOO_LARGE", usage=used)
+                        if used.output_tokens > output_limit:
+                            raise CodexInvocationError("CODEX_OUTPUT_TOO_LARGE", usage=used)
+                    except ValueError:
+                        if lifecycle is not None and lifecycle.rejected is not None:
+                            lifecycle.rejected(*validated)
+                        raise
                 if lifecycle is not None:
                     lifecycle.checked(*validated)
         except TimeoutError as error:

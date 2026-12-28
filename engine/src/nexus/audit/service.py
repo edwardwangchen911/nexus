@@ -19,6 +19,35 @@ _ZERO_HASH = "0" * 64
 _CHAIN_VERSION = "audit_jcs_sha256_v1"
 
 
+# Match every audit key used in sdk_execution_loss.evidence and sdk_crossday._events.
+_SDK_PROOF_KEYS = {
+    "research.formal.expired_sdk_execution": ("account", "cycle"),
+    "research.formal.sdk_new_slots_only": ("account",),
+    "research.stage_failure": ("run_id", "job_id"),
+    "research.routine_budget.sdk_subscription": ("scope_id",),
+}
+
+
+async def fence_sdk_proof(
+    session: AsyncSession, *, keys: set[tuple[str, str]], reading: bool
+) -> None:
+    """Serialize only conflicting events, never retain the global chain lock during inference."""
+    if not keys:
+        return
+    lock = "pg_try_advisory_xact_lock_shared" if reading else "pg_try_advisory_xact_lock"
+    if (
+        await session.scalar(
+            text(f"""
+          SELECT bool_and({lock}(hashtextextended(item, 0)))
+          FROM unnest(CAST(:keys AS text[])) AS items(item)
+        """),
+            {"keys": [f"nexus:sdk-proof:{field}:{value}" for field, value in sorted(keys)]},
+        )
+        is not True
+    ):
+        raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+
+
 async def append_audit_event(
     session: AsyncSession,
     *,
@@ -29,10 +58,20 @@ async def append_audit_event(
     occurred_at: datetime,
 ) -> AuditEvent:
     """Append and flush one event while holding the global transaction lock."""
+    if fields := _SDK_PROOF_KEYS.get(action):
+        await fence_sdk_proof(
+            session,
+            keys={(k, str(payload[k])) for k in fields if payload.get(k) is not None},
+            reading=False,
+        )
     if action == "research.stage_failure":
         from nexus.monitoring.original_occupancy import fence_failure_append
 
         await fence_failure_append(session, payload.get("run_id"))
+    if action == "research.monitor.disclosure_refresh_result":
+        from nexus.paper.sec_capture_quiescence import require_capture_can_finish
+
+        await require_capture_can_finish(session, str(payload["operation_id"]))
     await session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended('nexus:audit-chain', 2020))")
     )

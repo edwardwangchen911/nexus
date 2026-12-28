@@ -62,6 +62,142 @@ async def test_historical_capture_bound_does_not_hide_late_original_owner(
 
 
 @pytest.mark.asyncio
+async def test_prepared_disposition_conflicts_with_old_worker_row_locks(
+    migrated_database_url, monkeypatch, tmp_path
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from integration.test_sol_native_stage_pg import (
+        test_normal_sol_formal_research_reconciles_monitor_plans_once as normal_research,
+    )
+    from nexus.jobs.models import QueueName
+    from nexus.jobs.repository import upsert_worker_heartbeat
+    from nexus.paper import synthesis_prepared_disposition as disposition
+    from nexus.paper import synthesis_usage_acceptance as usage
+    from nexus.paper.host_probe_state import _SEND_SCOPE
+    from nexus.persistence.models.agents import AgentPortfolioSynthesisRunRecord
+    from nexus.persistence.models.paper import AgentPaperCycleRecord
+    from nexus.persistence.models.runtime import Job, JobAttempt, JobLease, WorkerHeartbeat
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+
+    await normal_research(migrated_database_url, monkeypatch, tmp_path, "prepared_orphan")
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    try:
+        async with factory.begin() as session:
+            run = await session.scalar(select(AgentPortfolioSynthesisRunRecord))
+            cycle = await session.get(AgentPaperCycleRecord, run.cycle_id)
+            job = await session.scalar(
+                select(Job).where(Job.payload["run_id"].astext == str(run.id))
+            )
+        settings = EngineSettings(
+            database_url=migrated_database_url, agent_paper_account_id=cycle.account_id
+        )
+        monkeypatch.setattr(usage, "require_preparation_host_stopped", lambda *a, **k: None)
+        source = AsyncMock(side_effect=AssertionError("row fence was not enforced"))
+        monkeypatch.setattr(disposition, "_source", source)
+        for model, condition in (
+            (Job, Job.id == job.id),
+            (JobLease, JobLease.job_id == job.id),
+            (JobAttempt, JobAttempt.job_id == job.id),
+        ):
+            async with factory.begin() as owner:
+                await owner.execute(select(model).where(condition).with_for_update())
+                with pytest.raises(DBAPIError) as error:
+                    async with factory.begin() as session:
+                        now = await session.scalar(select(func.clock_timestamp()))
+                        await disposition.dispose_prepared_synthesis(
+                            session,
+                            account_id=cycle.account_id,
+                            cycle_id=cycle.id,
+                            run_id=run.id,
+                            now=now,
+                            repo_root=tmp_path,
+                            env_file=tmp_path / "synthetic.env",
+                            native_maintenance_settings=settings,
+                            preserve_unknown_reserve=True,
+                        )
+                assert error.value.orig.sqlstate == "55P03"
+        source.assert_not_awaited()
+        # The shared sender lock and audit append lock are independent of the
+        # worker rows. Each must reject before any source/proof collection.
+        for sql, params in (
+            (
+                "SELECT pg_advisory_xact_lock_shared(hashtextextended(:scope,0))",
+                {"scope": _SEND_SCOPE + str(cycle.account_id)},
+            ),
+            (
+                "SELECT pg_advisory_xact_lock(hashtextextended('nexus:audit-chain',2020))",
+                {},
+            ),
+        ):
+            async with factory.begin() as owner:
+                await owner.execute(text(sql), params)
+                with pytest.raises(ValueError, match=disposition.BLOCKED):
+                    async with factory.begin() as session:
+                        now = await session.scalar(select(func.clock_timestamp()))
+                        await disposition.dispose_prepared_synthesis(
+                            session,
+                            account_id=cycle.account_id,
+                            cycle_id=cycle.id,
+                            run_id=run.id,
+                            now=now,
+                            repo_root=tmp_path,
+                            env_file=tmp_path / "synthetic.env",
+                            native_maintenance_settings=settings,
+                            preserve_unknown_reserve=True,
+                        )
+        source.assert_not_awaited()
+        root_worker, source_worker = f"root-{uuid4()}", f"source-{uuid4()}"
+        async with factory.begin() as session:
+            now = await session.scalar(select(func.clock_timestamp()))
+            for worker in (root_worker, source_worker):
+                await upsert_worker_heartbeat(
+                    session,
+                    queue=QueueName.AGENT_PAPER,
+                    worker_id=worker,
+                    process_version="isolated-lock-proof",
+                    migration_head="isolated",
+                    started_at=now - timedelta(hours=1),
+                    seen_at=now - timedelta(minutes=30),
+                )
+        source.side_effect = None
+        source.return_value = SimpleNamespace(
+            worker=source_worker, ancestry=SimpleNamespace(root_worker=root_worker)
+        )
+        facts = AsyncMock(side_effect=AssertionError("heartbeat row fence was not enforced"))
+        monkeypatch.setattr(disposition, "_facts", facts)
+        for worker in (root_worker, source_worker):
+            async with factory.begin() as owner:
+                await owner.execute(
+                    select(WorkerHeartbeat)
+                    .where(WorkerHeartbeat.worker_id == worker)
+                    .with_for_update()
+                )
+                with pytest.raises(DBAPIError) as error:
+                    async with factory.begin() as session:
+                        now = await session.scalar(select(func.clock_timestamp()))
+                        await disposition.dispose_prepared_synthesis(
+                            session,
+                            account_id=cycle.account_id,
+                            cycle_id=cycle.id,
+                            run_id=run.id,
+                            now=now,
+                            repo_root=tmp_path,
+                            env_file=tmp_path / "synthetic.env",
+                            native_maintenance_settings=settings,
+                            preserve_unknown_reserve=True,
+                        )
+                assert error.value.orig.sqlstate == "55P03"
+        facts.assert_not_awaited()
+        async with factory.begin() as session:
+            assert await disposition._records(session, run.id) == []
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("identity", ["restricted", "managed_worker", "managed_activation"])
 @pytest.mark.parametrize("completed", [False, True])
 async def test_late_owner_claim_conflicts_even_after_result(
@@ -106,6 +242,31 @@ async def test_late_owner_claim_conflicts_even_after_result(
             await require_no_capture_after_owner_exits(
                 session, account, (("other", uuid4(), exited),)
             )
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_shared_single_send_rejects_orphan_audit(migrated_database_url):
+    from nexus.paper import independent_unknown_acceptance as acceptance
+
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    try:
+        async with factory.begin() as session:
+            account = uuid4()
+            now = await session.scalar(select(func.clock_timestamp()))
+            await append_audit_event(
+                session,
+                actor_id="other",
+                action="other",
+                schema_version=acceptance.SHARED_SINGLE_SOL_SCHEMA,
+                payload={"account_id": str(account), "request_id": str(uuid4())},
+                occurred_at=now,
+            )
+            with pytest.raises(ValueError, match=acceptance.BLOCKED):
+                await acceptance.require_shared_single_sol_send_history(
+                    session, account_id=account, now=now
+                )
     finally:
         await factory.kw["bind"].dispose()
 

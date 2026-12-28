@@ -654,6 +654,7 @@ async def _seed_universe(
     session: AsyncSession,
     *,
     extra_instruments: int = 0,
+    universe_version: str = "us_liquid_v1",
 ) -> None:
     session.add(
         Instrument(
@@ -687,7 +688,7 @@ async def _seed_universe(
         UniverseSnapshot(
             id=UNIVERSE_ID,
             key="us_liquid",
-            version="provider-collection-v1",
+            version=universe_version,
             effective_from=date(2026, 8, 28),
             source="fixture",
             content_hash="a" * 64,
@@ -812,6 +813,62 @@ def _add_benchmark_calendar_sessions(
         for session_date in sessions
         if session_date != date(2026, 8, 28)
     )
+
+
+@pytest.mark.asyncio
+async def test_research_prices_schedule_only_the_approved_universe_once(migrated_database_url):
+    from nexus.jobs.daily_local import build_local_daily_pipeline_registry
+    from nexus.jobs.daily_profiles import RESEARCH_PRICES_PROFILE
+
+    factory = session_factory(EngineSettings(database_url=migrated_database_url))
+    now = datetime.now(UTC)
+    frozen = _fosun_authority(checked_at=now, delivery_mode="delayed")
+    async with factory.begin() as db:
+        await _seed_universe(db, extra_instruments=2, universe_version="research_only")
+        _add_fosun_authority_rows(db, frozen, last_success_at=now)
+        await db.flush()
+        ordinary = await schedule_due_daily_pipeline(db, now=now, profile_id="local_safe_v1")
+        assert ordinary.payload["universe_snapshot_id"] is None
+        root = await schedule_due_daily_pipeline(
+            db, now=now, profile_id=RESEARCH_PRICES_PROFILE, research_universe_id=UNIVERSE_ID
+        )
+        assert root.id != ordinary.id
+    assert await run_job_worker_once(
+        factory,
+        registry=build_local_daily_pipeline_registry(),
+        queue=QueueName.GENERAL,
+        worker_id="research-price-test",
+        worker_started_at=now,
+        process_version="test",
+        migration_head=CURRENT_MIGRATION_HEAD,
+        clock=lambda: now,
+        job_ids=(root.id,),
+    )
+    async with factory.begin() as db:
+        same = await schedule_due_daily_pipeline(
+            db, now=now, profile_id=RESEARCH_PRICES_PROFILE, research_universe_id=UNIVERSE_ID
+        )
+        assert same.id == root.id and same.status == "succeeded"
+        assert (await db.get(Job, ordinary.id)).status == "queued"
+        children = list(
+            await db.scalars(
+                select(Job).where(Job.payload["root_job_id"].as_string() == str(root.id))
+            )
+        )
+        assert len(children) == 4 and all(c.queue == "provider" for c in children)
+        (publish,) = [c for c in children if c.job_type == JobType.PUBLISH_FOSUN_DAILY]
+        shards = [c for c in children if c.job_type == JobType.COLLECT_FOSUN_DAILY_INSTRUMENT]
+        assert len(shards) == 3 and all(
+            c.retry_policy == "never" and c.max_attempts == 1 for c in shards
+        )
+        payload = FosunDailyPublishPayload.model_validate(publish.payload)
+        assert payload.universe_snapshot_id == str(UNIVERSE_ID)
+        assert {UUID(child.job_id) for child in payload.children} == {c.id for c in shards}
+        with pytest.raises(RuntimeError, match="logical root"):
+            await schedule_due_daily_pipeline(
+                db, now=now, profile_id=RESEARCH_PRICES_PROFILE, research_universe_id=INSTRUMENT_ID
+            )
+    await factory.kw["bind"].dispose()
 
 
 async def _materialize_fosun_daily_jobs(
@@ -1302,9 +1359,7 @@ async def test_fosun_daily_child_archives_response_when_permit_exit_fails(
         assert persisted is not None
         assert persisted.status == "dead_letter"
         assert persisted.last_error_code == expected_error_code
-        staged_kinds = list(
-            await session.scalars(select(FosunDailyBarStaging.record_kind))
-        )
+        staged_kinds = list(await session.scalars(select(FosunDailyBarStaging.record_kind)))
         assert staged_kinds == ["reservation"]
         assert (
             await session.scalar(
@@ -1552,9 +1607,13 @@ async def test_fosun_daily_publisher_atomically_publishes_all_staged_children(
         worker_id="fosun-daily-fetch",
     )
     async with factory() as session:
-        before_staging = dict((await session.execute(text(
-            "SELECT id::text,md5(row_to_json(t)::text) FROM fosun_daily_bar_staging t"
-        ))).all())
+        before_staging = dict(
+            (
+                await session.execute(
+                    text("SELECT id::text,md5(row_to_json(t)::text) FROM fosun_daily_bar_staging t")
+                )
+            ).all()
+        )
     assert await _run_provider_once(
         factory,
         registry=registry,
@@ -1565,9 +1624,13 @@ async def test_fosun_daily_publisher_atomically_publishes_all_staged_children(
     assert len(provider.calls) == provider.normalized == 1
     assert provider.daily_session_counts == [1]
     async with factory() as session:
-        after_staging = dict((await session.execute(text(
-            "SELECT id::text,md5(row_to_json(t)::text) FROM fosun_daily_bar_staging t"
-        ))).all())
+        after_staging = dict(
+            (
+                await session.execute(
+                    text("SELECT id::text,md5(row_to_json(t)::text) FROM fosun_daily_bar_staging t")
+                )
+            ).all()
+        )
         assert before_staging and all(after_staging.get(k) == v for k, v in before_staging.items())
         publisher = await session.scalar(
             select(Job).where(Job.job_type == JobType.PUBLISH_FOSUN_DAILY.value)
@@ -1858,9 +1921,7 @@ async def test_fosun_daily_child_preserves_object_io_stop_code_without_retry(
         assert persisted.last_error_code == error_code
         assert persisted.attempt_count == 1
         assert await session.scalar(select(func.count()).select_from(DataArtifact)) == 0
-        staged_kinds = list(
-            await session.scalars(select(FosunDailyBarStaging.record_kind))
-        )
+        staged_kinds = list(await session.scalars(select(FosunDailyBarStaging.record_kind)))
         assert staged_kinds == ["reservation"]
         assert await session.scalar(select(func.count()).select_from(PriceSeriesManifest)) == 0
         assert await session.scalar(select(func.count()).select_from(PriceBarRecord)) == 0
@@ -3281,7 +3342,8 @@ async def test_alpaca_market_collection_requires_explicit_page_exhaustion(
         await _seed_universe(session)
     client = RecordingFixedOriginClient(
         payload=b'{"symbol":"AAPL","bars":[],"next_page_token":null}'
-        if terminal_present else b'{"symbol":"AAPL","bars":[]}'
+        if terminal_present
+        else b'{"symbol":"AAPL","bars":[]}'
     )
     provider = AlpacaMarketDataProvider(
         AlpacaHttpTransport(
@@ -3395,9 +3457,7 @@ async def test_sec_macro_rejects_unsafe_accession_before_any_object_or_fact(
 
     async with factory() as session, session.begin():
         with pytest.raises(RuntimeError, match="SEC_SUBMISSIONS_INVALID"):
-            await spec.handler(
-                _context(session, _payload(), job_type=JobType.COLLECT_SEC_MACRO)
-            )
+            await spec.handler(_context(session, _payload(), job_type=JobType.COLLECT_SEC_MACRO))
 
     assert raw_store.objects == {}
     async with factory() as session:
@@ -3432,9 +3492,7 @@ async def test_sec_macro_preserves_retryable_object_io_stop_code(
 
     async with factory() as session, session.begin():
         with pytest.raises(RetryableJobError, match=error_code):
-            await spec.handler(
-                _context(session, _payload(), job_type=JobType.COLLECT_SEC_MACRO)
-            )
+            await spec.handler(_context(session, _payload(), job_type=JobType.COLLECT_SEC_MACRO))
 
     async with factory() as session:
         assert await session.scalar(select(func.count()).select_from(MacroObservation)) == 0

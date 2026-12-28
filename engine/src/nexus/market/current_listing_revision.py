@@ -54,18 +54,9 @@ def _fingerprint(row: Instrument | InstrumentAlias) -> str:
     return sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _revision(inputs: IdentityInputs, instrument: Instrument, alias: InstrumentAlias) -> str:
-    return sha256(
-        (
-            SCHEMA
-            + ":"
-            + inputs.revision
-            + ":"
-            + _fingerprint(instrument)
-            + ":"
-            + _fingerprint(alias)
-        ).encode()
-    ).hexdigest()
+def _revision(inputs: IdentityInputs, instrument_fingerprint: str, alias_fingerprint: str) -> str:
+    value = f"{SCHEMA}:{inputs.revision}:{instrument_fingerprint}:{alias_fingerprint}"
+    return sha256(value.encode()).hexdigest()
 
 
 def _base_identity_statement() -> Select[tuple[InstrumentAlias, Instrument, bool, bool, Any, Any]]:
@@ -128,26 +119,44 @@ def _base_identity_statement() -> Select[tuple[InstrumentAlias, Instrument, bool
 
 
 _BASE_IDENTITY_ROWS = _base_identity_statement()
+_TIMED_IDENTITY_ROWS = _BASE_IDENTITY_ROWS.add_columns(func.clock_timestamp())
 
 
 async def _base_identity(
-    session: AsyncSession, identity: CurrentCommonStockIdentity, cutoff: datetime
+    session: AsyncSession,
+    identity: CurrentCommonStockIdentity,
+    cutoff: datetime,
+    *,
+    live_clock: bool = False,
 ) -> tuple[Instrument, InstrumentAlias]:
     member = member_for(identity.symbol)
     day = cutoff.date()
     # The workbench may reuse these rows within one verified read-only snapshot
     # for this day and issuer. Recheck the exact cutoff and proof on every call.
-    bindings = (
-        await session.execute(
-            _BASE_IDENTITY_ROWS,
-            {
-                "expected_instrument_id": member.instrument_id,
-                "ticker": member.symbol,
-                "listing_day": day,
-                "identity_object_id": f"identity:{identity.symbol}",
-            },
-        )
-    ).all()
+    params = {
+        "expected_instrument_id": member.instrument_id,
+        "ticker": member.symbol,
+        "listing_day": day,
+        "identity_object_id": f"identity:{identity.symbol}",
+    }
+    bindings: list[Any]
+    if live_clock:
+        # READ COMMITTED: a conflicting ticker, identifier or previous proof
+        # may have appeared since the last call. Always rerun the entire query.
+        timed = (await session.execute(_TIMED_IDENTITY_ROWS, params)).all()
+        if not timed:
+            raise ValueError("CURRENT_LISTING_MASTER_CONFLICT")
+        current_clock = require_utc(timed[0][-1])
+        if current_clock < cutoff:
+            raise ValueError("CURRENT_LISTING_READBACK_INVALID")
+        if current_clock.date() != day:
+            # The day parameter was chosen before midnight. Discard the
+            # intermediate set and evaluate every date predicate on the new day.
+            return await _base_identity(session, identity, current_clock)
+        cutoff = current_clock
+        bindings = [row[:-1] for row in timed]
+    else:
+        bindings = list(await session.execute(_BASE_IDENTITY_ROWS, params))
     current = [
         row
         for row in bindings
@@ -219,7 +228,7 @@ async def import_listing_revision(
             symbol=symbol, fmp_archive=fmp_archive, sec_archive=sec_archive, now=cutoff
         )
         instrument, alias = await _base_identity(session, inputs.identity, cutoff)
-        revision = _revision(inputs, instrument, alias)
+        revision = _revision(inputs, _fingerprint(instrument), _fingerprint(alias))
         previous = await session.scalar(
             select(DataSnapshot).where(
                 DataSnapshot.source == SOURCE,
@@ -278,14 +287,19 @@ async def read_listing_revision(
         # The workbench brackets all such reads with two database clocks and
         # discards the entire affected display on a date change or regression.
         history = historical_display(session, as_of) if as_of is not None else None
-        now = (
-            history.delta.versions.clock
-            if history is not None and history.delta is not None
-            else await session.scalar(select(func.clock_timestamp()))
-        )
+        from nexus.paper.recovery_history_inputs import identity_snapshot, listing_floor
+
+        now: datetime | None
+        floor = None
+        if history is not None and history.delta is not None:
+            now = history.delta.versions.clock
+        else:
+            if as_of is not None:
+                floor = await listing_floor(session, require_utc(as_of))
+            now = floor or await session.scalar(select(func.clock_timestamp()))
         assert isinstance(now, datetime)
         cutoff = require_utc(as_of or now)
-        snapshot = await session.get(DataSnapshot, snapshot_id)
+        snapshot = await identity_snapshot(session, snapshot_id)
         if (
             snapshot is None
             or snapshot.source != SOURCE
@@ -318,19 +332,27 @@ async def read_listing_revision(
             contents=(contents[0], contents[1], contents[2], contents[3]),
             now=proof.checked_at,
         )
-        instrument, alias = await _base_identity(session, inputs.identity, now)
+        instrument, alias = await _base_identity(
+            session, inputs.identity, now, live_clock=floor is not None
+        )
         if (
             inputs.identity != proof.identity
             or inputs.sec_url != proof.sec_url
             or snapshot.provider_object_id != f"identity:{proof.identity.symbol}"
-            or snapshot.revision != _revision(inputs, instrument, alias)
+        ):
+            raise ValueError
+        # Compare both bindings against the same two rows, only within this read.
+        instrument_fingerprint = _fingerprint(instrument)
+        alias_fingerprint = _fingerprint(alias)
+        if (
+            snapshot.revision != _revision(inputs, instrument_fingerprint, alias_fingerprint)
             or proof.instrument_id != instrument.id
             or proof.alias_id != alias.id
             or proof.alias_valid_from != alias.valid_from
             or proof.definition_instrument_id != member_for(proof.identity.symbol).instrument_id
             or proof.original_exchange != instrument.exchange
-            or proof.instrument_fingerprint != _fingerprint(instrument)
-            or proof.alias_fingerprint != _fingerprint(alias)
+            or proof.instrument_fingerprint != instrument_fingerprint
+            or proof.alias_fingerprint != alias_fingerprint
         ):
             raise ValueError
         return proof

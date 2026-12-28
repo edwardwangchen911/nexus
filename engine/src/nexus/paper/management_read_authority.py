@@ -149,6 +149,7 @@ async def load_synthesis_read_authority(
     *,
     cycle: AgentPaperCycleRecord,
     read_as_of: datetime,
+    closed_execution: bool = False,
 ) -> SynthesisReadAuthority | None:
     run = await session.scalar(
         select(AgentPortfolioSynthesisRunRecord).where(
@@ -192,7 +193,7 @@ async def load_synthesis_read_authority(
             expected_formal_model_id=run.model_config_id,
             now=frozen.admitted_at,
         )
-        await require_frozen_sol_sources(session, frozen)
+        await require_frozen_sol_sources(session, frozen, closed_execution=closed_execution)
     elif run.pricing_version == FORMAL_STAGE_CAPACITY_CONFIG_VERSION or formal_full:
         from nexus.paper.agent_cycle import _require_cycle_candidate_profile
 
@@ -204,19 +205,26 @@ async def load_synthesis_read_authority(
             expected_formal_model_id=run.model_config_id,
             now=frozen.admitted_at,
         )
+        from nexus.agents.astra_sdk_profile import sdk_astra_config_hash
         from nexus.agents.codex_bounded_budget import bounded_stage_config_hash
         from nexus.agents.codex_capacity import capacity_config_hash
         from nexus.agents.codex_flexible_budget import flexible_stage_config_hash
 
-        expected_hash = (
-            bounded_stage_config_hash()
-            if run.pricing_version == BOUNDED_STAGE_BUDGET_CONFIG_VERSION
-            else flexible_stage_config_hash()
-            if run.pricing_version == FLEXIBLE_STAGE_BUDGET_CONFIG_VERSION
-            else capacity_config_hash()
-            if formal_full
-            else formal_stage_config_hash()
-        )
+        if run.pricing_version == BOUNDED_STAGE_BUDGET_CONFIG_VERSION:
+            # The caller above checked this exact cycle, model row, hash and admission time.
+            expected_hash = (
+                sdk_astra_config_hash()
+                if events[0].fact_ids.get("formal_model_hash") == sdk_astra_config_hash()
+                else bounded_stage_config_hash()
+            )
+        else:
+            expected_hash = (
+                flexible_stage_config_hash()
+                if run.pricing_version == FLEXIBLE_STAGE_BUDGET_CONFIG_VERSION
+                else capacity_config_hash()
+                if formal_full
+                else formal_stage_config_hash()
+            )
         if run.model_hash != expected_hash or frozen.admitted_at > read_as_of:
             raise ValueError("PORTFOLIO_SYNTHESIS_AUTHORITY_CONFLICT")
         for source in frozen.security_outputs:

@@ -2,7 +2,7 @@
 
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -22,6 +22,9 @@ from nexus.persistence.models.manual_paper import ManualPaperRequest, ManualPape
 from nexus.persistence.models.paper import AgentPaperCycleEventRecord, AgentPaperCycleRecord
 from nexus.persistence.models.runtime import AuditEvent, IdempotencyRecord
 from nexus.settings import AgentRuntimeMode, EngineSettings
+
+if TYPE_CHECKING:
+    from nexus.paper.manual_request import ManualRequestView
 
 ACTION = "paper.preparation.unknown_acknowledged"
 SCHEMA = "paper_prep_unknown_ack_v1"
@@ -47,11 +50,10 @@ class UnknownPreparationReceipt(BaseModel):
 async def _proof(
     session: AsyncSession, row: ManualPaperRequest, claim_ids: tuple[UUID, ...], *, at: datetime
 ) -> dict[str, object]:
-    from nexus.paper.manual_request import read_manual_request
+    from nexus.paper.manual_request import _manual_view
 
     if at.utcoffset() is None or len(claim_ids) != 4 or len(set(claim_ids)) != 4:
         raise ValueError(BLOCKED)
-    view = await read_manual_request(session, row)
     events = tuple(
         await session.scalars(
             select(ManualPaperRequestEvent)
@@ -59,6 +61,7 @@ async def _proof(
             .order_by(ManualPaperRequestEvent.sequence)
         )
     )
+    view = await _manual_view(session, row, events)
     if (
         view.status != "unknown"
         or view.cycle_id is not None
@@ -215,16 +218,76 @@ async def _validate(
 
 
 async def acknowledged_request(
-    session: AsyncSession, row: ManualPaperRequest, *, now: datetime
+    session: AsyncSession, row: ManualPaperRequest, *, now: datetime, queue_read_only: bool = False
 ) -> bool:
-    audits = await _audits(session, row.account_id)
+    return await _validate_request_audits(
+        session,
+        row,
+        await _audits(session, row.account_id),
+        now=now,
+        queue_read_only=queue_read_only,
+    )
+
+
+async def _validate_request_audits(
+    session: AsyncSession,
+    row: ManualPaperRequest,
+    audits: tuple[AuditEvent, ...],
+    *,
+    now: datetime,
+    queue_read_only: bool,
+) -> bool:
     if not audits:
         return False
     # One explicit five-item exception, not an expanding account-wide ignore list.
     if len(audits) != 1:
         raise ValueError(BLOCKED)
+    if queue_read_only:
+        # This is only a negative match. A positive disposition still needs the
+        # full proof here, and the queue always revalidates the account at exit.
+        try:
+            key = audits[0].payload["request_id"]
+            target = UUID(str(key))
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(BLOCKED) from None
+        if str(target) != key:
+            raise ValueError(BLOCKED)
+        if target != row.id:
+            return False
     proof = await _validate(session, audits[0], now=now)
     return proof["request_id"] == str(row.id)
+
+
+async def _pending_manual_receipt(
+    session: AsyncSession, *, account_id: UUID, request_id: UUID, cycle_id: UUID
+) -> bool:
+    """Read each explicit claim afresh, including its immutable first event."""
+    from nexus.paper.manual_request import _check_manual_cycle_binding
+
+    statement = (
+        select(ManualPaperRequest, AgentPaperCycleRecord, AgentPaperCycleEventRecord)
+        .select_from(AgentPaperCycleRecord)
+        .join(ManualPaperRequest, ManualPaperRequest.id == request_id)
+        .join(
+            AgentPaperCycleEventRecord,
+            AgentPaperCycleEventRecord.cycle_id == AgentPaperCycleRecord.id,
+        )
+        .where(
+            AgentPaperCycleRecord.id == cycle_id,
+            AgentPaperCycleRecord.account_id == account_id,
+            AgentPaperCycleEventRecord.sequence == 1,
+        )
+        .execution_options(populate_existing=True)
+    )
+    bound = (await session.execute(statement)).one_or_none()
+    if bound is None:
+        return False
+    row, cycle, first = bound
+    try:
+        _check_manual_cycle_binding(row, cycle, first)
+    except ValueError:
+        return False
+    return True
 
 
 async def _terminal_claim(
@@ -286,6 +349,16 @@ async def _terminal_claim(
             and saved[1].get("manual_request_id") is None
             and claim.idempotency_key == saved[0].isoformat()
         )
+    if claim.route == "agent-paper-explicit-manual-v1":
+        from nexus.paper.research_request import pending_manifest_active
+
+        if pending_manifest_active(session):
+            return await _pending_manual_receipt(
+                session,
+                account_id=account_id,
+                request_id=UUID(claim.idempotency_key),
+                cycle_id=result.cycle_id,
+            )
     cycle = await session.get(AgentPaperCycleRecord, result.cycle_id)
     if cycle is None or cycle.account_id != account_id:
         return False
@@ -389,6 +462,14 @@ async def _read_scheduled_receipt_facts(
 ) -> _ScheduledReceiptFacts:
     if await session.scalar(text("SHOW transaction_read_only")) != "on":
         raise ValueError(BLOCKED)
+    return await _first_event_facts(session, claims, account_id=account_id)
+
+
+async def _first_event_facts(
+    session: AsyncSession, claims: tuple[IdempotencyRecord, ...], *, account_id: UUID
+) -> _ScheduledReceiptFacts:
+    # Both the account binding and the unique sequence-one facts are immutable.
+    # Missing or malformed receipts never authorize a claim.
     cycle_ids: set[UUID] = set()
     for claim in claims:
         payload = claim.response_payload
@@ -436,12 +517,36 @@ async def require_acknowledged_native_claims(
     successor_slot: datetime | None = None,
     read_only: bool = False,
 ) -> None:
-    audits = await _audits(session, account_id)
+    await _require_native_claims(
+        session,
+        account_id=account_id,
+        now=now,
+        excluding_request_id=excluding_request_id,
+        audits=await _audits(session, account_id),
+        current_trigger_key=current_trigger_key,
+        successor_slot=successor_slot,
+        read_only=read_only,
+    )
+
+
+async def _require_native_claims(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    now: datetime,
+    audits: tuple[AuditEvent, ...],
+    scheduled_audits: list[AuditEvent] | None = None,
+    checked_request: "ManualRequestView | None" = None,
+    excluding_request_id: UUID | None = None,
+    current_trigger_key: str | None = None,
+    successor_slot: datetime | None = None,
+    read_only: bool = False,
+) -> None:
     from nexus.paper.current_preparation_acceptance import accepted_claim_ids
-    from nexus.paper.scheduled_unknown_acceptance import accepted_scheduled_claim_ids
+    from nexus.paper.scheduled_unknown_acceptance import _accepted_claims
 
     allowed = await accepted_claim_ids(session, account_id)
-    allowed.update(await accepted_scheduled_claim_ids(session, account_id))
+    allowed.update(await _accepted_claims(session, account_id, scheduled_audits))
     prior_request_id = None
     if audits:
         if len(audits) != 1:
@@ -475,7 +580,11 @@ async def require_acknowledged_native_claims(
         if (
             row is not None
             and row.account_id == account_id
-            and (await read_manual_request(session, row)).status == "preparing"
+            and (
+                checked_request.status == "preparing"
+                if checked_request is not None and checked_request.request_id == row.id
+                else (await read_manual_request(session, row)).status == "preparing"
+            )
         ):
             allowed_current = str(row.id)
             current_route, current_schema = (
@@ -489,11 +598,15 @@ async def require_acknowledged_native_claims(
             )
         )
     )
-    scheduled_facts = (
-        await _read_scheduled_receipt_facts(session, claims, account_id=account_id)
-        if read_only
-        else None
-    )
+    from nexus.paper.recovery_history_inputs import pinned_inputs_active
+
+    scheduled_facts = None
+    if read_only:
+        scheduled_facts = await _read_scheduled_receipt_facts(
+            session, claims, account_id=account_id
+        )
+    elif pinned_inputs_active(session):
+        scheduled_facts = await _first_event_facts(session, claims, account_id=account_id)
     for claim in claims:
         if claim.id in allowed:
             continue
@@ -668,10 +781,10 @@ async def require_formal_grant_history(
     from nexus.agents.research_stages.formal_defer import FormalGrantLockBusy
     from nexus.paper.target_service import try_lock_portfolio_account
 
-    if not await try_lock_portfolio_account(
-        session, cycle.account_id
-    ) or not await try_lock_budget_day(session, now.date().isoformat()):
-        raise FormalGrantLockBusy()
+    if not await try_lock_portfolio_account(session, cycle.account_id):
+        raise FormalGrantLockBusy("account")
+    if not await try_lock_budget_day(session, now.date().isoformat()):
+        raise FormalGrantLockBusy("budget")
     run = await session.get(AgentResearchRunRecord, run_id)
     if run is None or cycle.formal_budget_binding_id is not None:
         raise ValueError(BLOCKED)

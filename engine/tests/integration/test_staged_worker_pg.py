@@ -15,15 +15,7 @@ async def test_staged_worker_preserves_normal_close_replacement_and_next_admissi
 
 
 async def exercise(
-    database_url,
-    monkeypatch,
-    tmp_path,
-    outcome,
-    phase_hook=None,
-    independent=False,
-    controls=None,
-    *,
-    native_responses=True,
+    database_url, monkeypatch, tmp_path, outcome, phase_hook=None, independent=False, controls=None
 ):
     from helpers.staged_worker import require_staged_monitor_account_available
 
@@ -69,7 +61,7 @@ async def exercise(
         tmp_path,
         unknown=outcome,
         independent=independent,
-        native_responses=native_responses,
+        formal_responses=False,
     )
 
 

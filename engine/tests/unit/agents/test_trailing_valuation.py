@@ -286,6 +286,28 @@ def test_valuation_rejects_non_usd_or_unknown_paper_quote_currency(currency):
     assert result["reason"] == "decision_quote_unavailable"
 
 
+def test_independent_valuation_uses_top_level_quote_and_unique_context_reference():
+    security = _security_snapshot()
+    item = security["items"][0]
+    security["purpose"] = "independent_monitor_research_v1"
+    item["source"] = "nexus_independent_monitor_research"
+    security["independent_monitor_context"] = item.pop("agent_paper_context")
+    quote = security["independent_monitor_context"]["decision_quote"]
+    quote.pop("delayed")
+    quote.update(
+        evidence_status="verified", price_basis="unadjusted_bid_ask_midpoint", currency="USD"
+    )
+    facts = _financial_facts()
+    result = codex_sdk.derive_trailing_valuation(security, facts)
+    assert result["price"]["evidence_ref_id"] == item["evidence_ref_id"]
+    assert result["price"]["midpoint"] == "329.575000000000"
+    security["items"].append(dict(item))
+    assert (
+        codex_sdk.derive_trailing_valuation(security, facts)["reason"]
+        == "decision_quote_unavailable"
+    )
+
+
 def test_monitor_valuation_still_requires_explicit_usd_quote():
     security = _security_snapshot()
     item = security["items"][0]
@@ -364,6 +386,92 @@ def test_other_metrics_and_equal_eps_in_another_filing_preserve_selected_compone
         ]
     )
     assert codex_sdk.derive_trailing_valuation(_security_snapshot(), facts) == expected
+
+
+def test_annual_eps_needs_a_unique_verified_latest_full_year_and_quote():
+    facts = _reviewed_facts()
+    annual = dict(
+        facts["items"][0],
+        form="10-K",
+        fiscal_period="FY",
+        value="8.98",
+        period_start="2025-09-28",
+        period_end="2026-09-26",
+        evidence_ref_id="current",
+    )
+    facts["items"].append(annual)
+    result = codex_sdk.derive_trailing_valuation(_security_snapshot(), facts)
+    assert result["ttm_eps"]["formula"] == "annual_fy"
+    assert result["ttm_eps"]["value"] == "8.980000000000"
+    assert len(result["ttm_eps"]["components"]) == 1
+    assert codex_sdk.derive_trailing_valuation({}, facts)["reason"] == "decision_quote_unavailable"
+    for bad in (
+        dict(form="10-Q"),
+        dict(fiscal_period="Q4"),
+        dict(unit="USD"),
+        dict(period_start="2026-06-27"),
+        dict(raw_tag="EarningsPerShareBasic"),
+        dict(amendment_review_status="unverified"),
+        dict(accounting_review_evidence_ref_ids=[]),
+        dict(value="0"),
+    ):
+        facts["items"][-1] = annual | bad
+        assert (
+            codex_sdk.derive_trailing_valuation(_security_snapshot(), facts)["status"]
+            == "unavailable"
+        )
+    facts["items"][-1:] = [annual, dict(annual, evidence_ref_id="other")]
+    assert (
+        codex_sdk.derive_trailing_valuation(_security_snapshot(), facts)["status"] == "unavailable"
+    )
+
+
+def test_cash_comparison_requires_matching_period_source_and_unit():
+    from datetime import date
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from nexus.agents.database_tools import _cash_flow_comparison
+
+    base = dict(
+        filing_id=1,
+        evidence_ref_id=2,
+        revision="a",
+        period_start=date(2026, 1, 26),
+        period_end=date(2026, 10, 25),
+        unit="USD",
+    )
+    cash = SimpleNamespace(
+        **base, canonical_fact="operating_cash_flow", value=Decimal("122675000000")
+    )
+    profit = SimpleNamespace(**base, canonical_fact="net_income", value=Decimal("183297000000"))
+    assert (
+        _cash_flow_comparison((cash, profit))["operating_cash_flow_minus_net_income_usd"]
+        == "-60622000000"
+    )
+    for bad in (
+        dict(filing_id=2),
+        dict(revision="b"),
+        dict(evidence_ref_id=4),
+        dict(unit="EUR"),
+        dict(period_start=date(2026, 7, 27)),
+        dict(period_end=date(2026, 11, 1)),
+    ):
+        assert _cash_flow_comparison((cash, SimpleNamespace(**(vars(profit) | bad)))) is None
+    assert _cash_flow_comparison((cash, profit, profit)) is None
+    # Frozen legacy calls still withhold the comparison on any amendment.
+    from uuid import UUID
+
+    amendment = UUID(int=9)
+    assert _cash_flow_comparison((cash, profit), amendment_ids=(amendment,)) is None
+    result = _cash_flow_comparison((cash, profit), amendment_ids=(amendment,), comparative=True)
+    assert result["amendment_review_status"] == "unverified"
+    assert result["amendment_evidence_ref_ids"] == [str(amendment)]
+    assert "EPS" in result["accounting_limitations"]
+    assert (
+        _cash_flow_comparison((cash, profit, profit), amendment_ids=(amendment,), comparative=True)
+        is None
+    )
 
 
 def test_scoped_review_consumes_only_selected_eps_and_labels_narrow_basis():

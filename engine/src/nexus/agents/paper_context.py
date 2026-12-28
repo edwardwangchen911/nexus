@@ -565,12 +565,17 @@ async def verified_paper_context_scope(
     reuse_daily_sec_parses: bool | None = None,
 ) -> AsyncIterator[None]:
     """Keep proofs in one read-only snapshot. Reusing a scope inherits its batching mode."""
+    from nexus.workbench.snapshot_mode import display_mode
+
     transaction = session.sync_session.get_transaction()
     if (
         transaction is None
         or session.in_nested_transaction()
-        or await session.scalar(text("SHOW transaction_isolation")) != "repeatable read"
-        or await session.scalar(text("SHOW transaction_read_only")) != "on"
+        or display_mode(session) is None
+        and (
+            await session.scalar(text("SHOW transaction_isolation")) != "repeatable read"
+            or await session.scalar(text("SHOW transaction_read_only")) != "on"
+        )
     ):
         yield
         return

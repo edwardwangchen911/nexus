@@ -7,7 +7,6 @@ import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -274,6 +273,12 @@ class NativePortfolioTransport:
                 account_id = self.settings.agent_paper_account_id
                 if account_id is None:
                     raise _ScopeRejected(INVALID_PROOF)
+                from nexus.paper.sdk_crossday import require_dispatch_clear
+
+                try:
+                    await require_dispatch_clear(session, account=account_id)
+                except ValueError as error:
+                    raise _ScopeRejected("FORMAL_SUCCESSOR_HISTORY_BLOCKED") from error
                 try:
                     await require_host_send(session, account_id, native_research=True)
                 except HostSendBlocked as error:
@@ -403,6 +408,17 @@ class NativePortfolioTransport:
 
             publication.add_done_callback(consume_owned_task)
 
+        async def final_check(session: AsyncSession) -> None:
+            from nexus.paper.sdk_crossday import require_dispatch_clear
+
+            account = self.settings.agent_paper_account_id
+            if account is None:
+                raise _ScopeRejected(INVALID_PROOF)
+            await require_dispatch_clear(session, account=account)
+            await require_final_sol_price(
+                session, model_id=model.id, owner_created_at=run.created_at
+            )
+
         observation = await send_response_stage(
             client,
             request,
@@ -416,11 +432,7 @@ class NativePortfolioTransport:
                 None,
                 account_id=self.settings.agent_paper_account_id,
                 native_research=True,
-                price_check=partial(
-                    require_final_sol_price,
-                    model_id=model.id,
-                    owner_created_at=run.created_at,
-                ),
+                price_check=final_check,
             ),
         )
         accepting_terminal = False

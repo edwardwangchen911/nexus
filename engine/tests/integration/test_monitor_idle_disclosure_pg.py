@@ -71,5 +71,6 @@ async def test_only_explicit_result_null_can_reject_without_loading_history(
         assert await check(unknown) == 0
         assert await check(unknown, continuation_repo_root=tmp_path) == 2
         assert await check(unknown, accept_historical_capture_close=True) == 2
+        assert await check(unknown, accept_quiesced_captures=True) == 2
     finally:
         await factory.kw["bind"].dispose()

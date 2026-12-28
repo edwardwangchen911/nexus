@@ -88,7 +88,15 @@ async def test_host_heartbeat_does_not_wait_for_scan_and_shutdown_collects_it(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode", ["disabled", "account_changed", "calendar_changed", "database_changed", "enabled"]
+    "mode",
+    [
+        "disabled",
+        "account_changed",
+        "calendar_changed",
+        "database_changed",
+        "enabled",
+        "unversioned",
+    ],
 )
 async def test_host_scan_reloads_protected_scope_without_external_preparation(
     monkeypatch, tmp_path, mode
@@ -96,12 +104,14 @@ async def test_host_scan_reloads_protected_scope_without_external_preparation(
     calls = []
     settings = EngineSettings(
         database_url="postgresql+asyncpg://localhost/nexus_test_monitor",
+        release_revision=None if mode == "unversioned" else "a" * 40,
         agent_paper_account_id=ACCOUNT,
         agent_paper_cycle_enabled=True,
     )
 
     async def bound(*args, **kwargs):
         return {
+            "NEXUS_RELEASE_REVISION": "b" * 40,
             "DATABASE_URL": settings.database_url + "_other"
             if mode == "database_changed"
             else settings.database_url,
@@ -112,6 +122,7 @@ async def test_host_scan_reloads_protected_scope_without_external_preparation(
         }, str(UUID(int=99) if mode == "calendar_changed" else CALENDAR)
 
     async def scan(current, **kwargs):
+        assert current.release_revision == settings.release_revision
         assert current.agent_paper_account_id == ACCOUNT
         assert kwargs["calendar_authority_id"] == CALENDAR
         calls.append("scan")
@@ -132,7 +143,7 @@ async def test_host_scan_reloads_protected_scope_without_external_preparation(
     else:
         result = await action
         assert result["status"] == ("disabled" if mode == "disabled" else "scanned")
-    assert calls == (["scan"] if mode == "enabled" else [])
+    assert calls == (["scan"] if mode in {"enabled", "unversioned"} else [])
 
 
 @pytest.mark.asyncio
@@ -495,3 +506,45 @@ async def test_real_foreground_keeps_five_minute_checks_during_research(
     assert preparations == scans == stamps  # missing 14:10 stays unobserved
     assert all(stamp in beats for stamp in stamps)
     assert not any(t.get_name() == "nexus-price-monitor" for t in asyncio.all_tasks())
+
+
+@pytest.mark.asyncio
+async def test_research_child_only_forwards_monitor_work(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from nexus.monitoring import host
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the parent owns both monitor coordinators")
+
+    monkeypatch.setattr(host, "PriceMonitorCoordinator", unexpected)
+    monkeypatch.setattr(loop, "sec_only_coordinator", unexpected)
+    remote = SimpleNamespace(shutdown=asyncio.Event(), link=Mock(), pause_confirmed=True)
+    spec = SimpleNamespace(
+        settings=EngineSettings(
+            database_url="postgresql+asyncpg://localhost/nexus_test_monitor",
+            agent_paper_account_id=ACCOUNT,
+            agent_paper_cycle_enabled=True,
+        ),
+        account=ACCOUNT,
+        calendar=CALENDAR,
+        started=AT,
+        activation=SimpleNamespace(
+            root=tmp_path,
+            env_file=None,
+            attempt_id=str(UUID(int=3)),
+            verify_research_runtime=Mock(),
+        ),
+    )
+
+    async def foreground(**kwargs):
+        assert kwargs["supervised"] and kwargs["monitor_confirmed"]()
+        kwargs["kick_monitor"](AT)
+        remote.shutdown.set()
+        kwargs["kick_monitor"](AT + timedelta(minutes=5))
+        return loop.AgentPaperLoopAction.STOP_REQUESTED
+
+    monkeypatch.setattr(loop, "run_foreground_loop", foreground)
+    assert await loop.run_research_child(spec, remote) == loop.AgentPaperLoopAction.STOP_REQUESTED
+    remote.link.send.assert_called_once_with(b"K", int(AT.timestamp() * 1_000_000))

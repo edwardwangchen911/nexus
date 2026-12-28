@@ -1,4 +1,4 @@
-"""One fenced, non-retryable portfolio comparison outside database transactions."""
+"""One fenced, non-retryable portfolio synthesis with separate terminal accounting."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from datetime import datetime
+from functools import partial
 from hashlib import sha256
 from typing import Literal, Protocol
 from uuid import UUID
@@ -13,6 +14,11 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from nexus.agents.astra_sdk_profile import (
+    SDK_ASTRA_MODEL,
+    sdk_astra_model_matches,
+    sdk_model_options,
+)
 from nexus.agents.codex_candidate import (
     isolated_candidate_model_matches,
     require_candidate_consumer_profile,
@@ -100,7 +106,11 @@ class CodexSynthesisTransport:
     """The registered actionable SDK model, with the existing isolated one-turn adapter."""
 
     def __init__(
-        self, *, candidate_stage_capacity: bool = False, formal_stage_capacity: bool = False
+        self,
+        *,
+        candidate_stage_capacity: bool = False,
+        formal_stage_capacity: bool = False,
+        sdk_profile: AgentModelConfigRecord | None = None,
     ) -> None:
         if type(candidate_stage_capacity) is not bool:
             raise ValueError("CODEX_CANDIDATE_ISOLATION_REQUIRED")
@@ -110,8 +120,17 @@ class CodexSynthesisTransport:
             raise ValueError("CODEX_FORMAL_WORKER_ARGUMENT_INVALID")
         self._formal_stage_capacity = formal_stage_capacity
         self._candidate_stage_capacity = candidate_stage_capacity
+        if sdk_profile is not None and (
+            not formal_stage_capacity
+            or not isinstance(sdk_profile.id, UUID)
+            or not sdk_astra_model_matches(sdk_profile)
+        ):
+            raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
+        self._astra_id = sdk_profile.id if sdk_profile is not None else None
 
     def supports(self, model: AgentModelConfigRecord) -> bool:
+        if self._astra_id is not None:
+            return model.id == self._astra_id and sdk_astra_model_matches(model)
         if self._formal_stage_capacity:
             return model.model_id == MODEL_ID and formal_preparation_model_matches(model)
         if self._candidate_stage_capacity:
@@ -143,7 +162,10 @@ class CodexSynthesisTransport:
                 deadline_at=lifecycle.work_at,
                 cleanup_deadline_at=lifecycle.cleanup_at,
                 on_usage=on_usage,
+                **sdk_model_options(SDK_ASTRA_MODEL if self._astra_id is not None else MODEL_ID),
             )
+        if self._astra_id is not None:
+            raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
         return await invoke_codex_portfolio(
             project_portfolio_payload(payload),
             output_model=PortfolioSynthesisIntentV1,
@@ -320,9 +342,12 @@ async def formal_synthesis_job_qualified(
         or expired_recovery
         and run.status == "prepared"
         and model.platform_profile is None
-        or expired_recovery
-        and run.status == "prepared"
-        and model.platform_profile is None
+        or sdk_astra_model_matches(model)
+        and (
+            job.schema_version != BOUNDED_SYNTHESIS_JOB
+            or transport is not None
+            and type(transport) is not CodexSynthesisTransport
+        )
         or transport is not None
         and not transport.supports(model)
         or not formal_preparation_model_matches(model)
@@ -595,6 +620,15 @@ async def _run_synthesis_job_once(
         PortfolioHTTPError,
     )
 
+    astra = (
+        transport
+        if type(transport) is CodexSynthesisTransport and transport._astra_id is not None
+        else None
+    )
+    if astra is not None and not formal_stage_capacity:
+        raise ValueError("CODEX_FORMAL_AUTHORITY_INVALID")
+    fenced = astra is not None or isinstance(transport, NativePortfolioTransport)
+
     async def formal_guard(session: AsyncSession, job: Job) -> bool:
         now = clock()
         if not await formal_synthesis_job_qualified(session, job, now=now, transport=transport):
@@ -614,9 +648,7 @@ async def _run_synthesis_job_once(
         if account is None:
             return False
         try:
-            await require_host_send(
-                session, account, native_research=isinstance(transport, NativePortfolioTransport)
-            )
+            await require_host_send(session, account, native_research=fenced)
         except HostSendBlocked:
             return False
         return True
@@ -625,19 +657,19 @@ async def _run_synthesis_job_once(
         await require_candidate_consumer_profile(
             session, candidate_stage_capacity=candidate_stage_capacity
         )
-        scope_conditions = [] if capacity_profile else [_not_candidate_agent_job()]
-        job_ids = tuple(
-            await session.scalars(
-                select(Job.id).where(
-                    Job.id.in_(job_ids),
-                    Job.job_type == JobType.AGENT_PORTFOLIO_SYNTHESIS.value,
-                    *scope_conditions,
+        if not capacity_profile:
+            # Only legacy recovery needs a separate scope. Exact claims filter by ID and type.
+            job_ids = tuple(
+                await session.scalars(
+                    select(Job.id).where(
+                        Job.id.in_(job_ids),
+                        Job.job_type == JobType.AGENT_PORTFOLIO_SYNTHESIS.value,
+                        _not_candidate_agent_job(),
+                    )
                 )
             )
-        )
-        if not job_ids:
-            return False
-        if not capacity_profile:
+            if not job_ids:
+                return False
             await reclaim_expired_jobs(
                 session, queue=QueueName.GENERAL, now=clock(), job_ids=job_ids
             )
@@ -677,18 +709,15 @@ async def _run_synthesis_job_once(
 
     async def start(session: AsyncSession) -> None:
         nonlocal payload, input_hash, limits, expires_at
+        # checkpoint_job already locked and refreshed this Job in the same session.
+        job = await session.get(Job, claim.job_id)
         if capacity_profile:
-            selected_job = await session.get(
-                Job, claim.job_id, with_for_update=True, populate_existing=True
-            )
             qualifier = (
                 formal_synthesis_job_qualified
                 if formal_stage_capacity
                 else candidate_synthesis_job_qualified
             )
-            if selected_job is None or not await qualifier(
-                session, selected_job, now=clock(), claimed=True
-            ):
+            if job is None or not await qualifier(session, job, now=clock(), claimed=True):
                 raise ValueError("PORTFOLIO_SYNTHESIS_AUTHORITY_INVALID")
         run = await session.get(AgentPortfolioSynthesisRunRecord, run_id, with_for_update=True)
         if run is None:
@@ -702,7 +731,6 @@ async def _run_synthesis_job_once(
         economic = await read_economic_cycle(session, cycle_id=run.cycle_id)
         expires_at = frozen.expires_at
         input_hash = run.input_hash
-        job = await session.get(Job, claim.job_id)
         prompt = await session.get(AgentPromptVersionRecord, run.prompt_version_id)
         model = await session.get(AgentModelConfigRecord, run.model_config_id)
         reserve = await session.scalar(
@@ -772,19 +800,29 @@ async def _run_synthesis_job_once(
         await require_for_account_send(
             session,
             frozen.account_id,
-            fenced_transport=isinstance(transport, NativePortfolioTransport),
+            fenced_transport=fenced,
         )
         await require_native_new_send(session, kind="synthesis", run_id=run.id)
         await require_host_send(
             session,
             frozen.account_id,
-            native_research=isinstance(transport, NativePortfolioTransport),
+            native_research=fenced,
         )
+        if fenced:
+            from nexus.paper.sdk_crossday import require_dispatch_clear
+
+            await require_dispatch_clear(session, account=frozen.account_id)
         run.status = "running"
         await session.flush()
 
+    from nexus.paper.account_transaction_turn import account_transaction_turn
+
     try:
-        async with factory.begin() as session:
+        async with (
+            factory() as session,
+            account_transaction_turn(session.info.get("engine_settings") if astra else None),
+            session.begin(),
+        ):
             lease_expires_at = await checkpoint_job(session, claim=claim, now=clock(), apply=start)
         terminal_claim = replace(claim, expires_at=lease_expires_at)
         if isinstance(transport, NativePortfolioTransport):
@@ -842,11 +880,32 @@ async def _run_synthesis_job_once(
                 raise CodexInvocationError(
                     "CODEX_TIMEOUT", phase="preflight", provider_call_started=False
                 )
-            raw, usage = await transport.invoke(payload, lifecycle=lifecycle, on_usage=retain_usage)
+            if astra is not None:
+                from nexus.agents.astra_sdk_runtime import send_fence
+                from nexus.agents.astra_sdk_synthesis import astra_synthesis_fence
+
+                fence = partial(
+                    astra_synthesis_fence,
+                    factory,
+                    claim=terminal_claim,
+                    transport=astra,
+                    run_id=run_id,
+                    payload=payload,
+                    lifecycle=lifecycle,
+                )
+                with send_fence(fence):
+                    raw, usage = await astra.invoke(
+                        payload, lifecycle=lifecycle, on_usage=retain_usage
+                    )
+            else:
+                raw, usage = await transport.invoke(
+                    payload, lifecycle=lifecycle, on_usage=retain_usage
+                )
         else:
             raw, usage = await transport.invoke(payload)
         if usage.input_tokens > limits[0] or usage.output_tokens > limits[1]:
-            usage = None
+            if astra is None:
+                usage = None
             error_code = "PORTFOLIO_SYNTHESIS_TOKEN_LIMIT_EXCEEDED"
             raise ValueError("PORTFOLIO_SYNTHESIS_TOKEN_LIMIT")
         intent = PortfolioSynthesisIntentV1.model_validate_json(raw)
@@ -910,7 +969,9 @@ async def _run_synthesis_job_once(
         failure_observation = FailureObservation(local="exception")
         intent = None
     if usage is not None and (usage.input_tokens > limits[0] or usage.output_tokens > limits[1]):
-        status, intent, usage = "failed", None, None
+        status, intent = "failed", None
+        if astra is None:
+            usage = None
         error_code = "PORTFOLIO_SYNTHESIS_TOKEN_LIMIT_EXCEEDED"
     if not pre_dispatch and expires_at is not None and clock() >= expires_at:
         status, intent = "failed", None

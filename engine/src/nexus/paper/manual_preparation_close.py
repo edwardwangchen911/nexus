@@ -11,7 +11,7 @@ from typing import Literal, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import ARRAY, Select, String, any_, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.audit.canonical import AuditChainInput, audit_event_hash, canonical_audit_event
@@ -285,6 +285,7 @@ def require_preparation_producers_stopped(
     inspector_repo_root: Path | None = None,
     inspector_revision: str | None = None,
     reviewed_aapl: bool = False,
+    native_synthesis_settings: EngineSettings | None = None,
 ) -> None:
     require_preparation_host_stopped(
         repo_root,
@@ -292,15 +293,16 @@ def require_preparation_producers_stopped(
         inspector_repo_root=inspector_repo_root,
         inspector_revision=inspector_revision,
     )
-    require_preparation_processes_quiescent(reviewed_aapl=reviewed_aapl)
+    require_preparation_processes_quiescent(
+        reviewed_aapl=reviewed_aapl, native_synthesis_settings=native_synthesis_settings
+    )
 
 
 async def _proof(
     session: AsyncSession, row: ManualPaperRequest, *, at: datetime
 ) -> dict[str, object]:
-    from nexus.paper.manual_request import read_manual_request
+    from nexus.paper.manual_request import _manual_view
 
-    view = await read_manual_request(session, row)
     events = tuple(
         await session.scalars(
             select(ManualPaperRequestEvent)
@@ -308,6 +310,7 @@ async def _proof(
             .order_by(ManualPaperRequestEvent.sequence)
         )
     )
+    view = await _manual_view(session, row, events)
     if (
         at.utcoffset() is None
         or view.status != "unknown"
@@ -380,11 +383,40 @@ async def _proof(
     }
 
 
+def queue_preparation_query(account_id: UUID, request_ids: list[UUID]) -> Select[tuple[AuditEvent]]:
+    from nexus.paper import current_preparation_acceptance as current
+    from nexus.paper import preparation_unknown_ack as ack
+
+    # Keep all account acknowledgements, including unrelated and duplicate rows.
+    keys = literal([str(key) for key in request_ids], type_=ARRAY(String))
+    return (
+        select(AuditEvent)
+        .where(
+            (
+                AuditEvent.action.in_((current.ACTION, ACTION))
+                & (AuditEvent.payload["request_id"].astext == any_(keys))
+            )
+            | (
+                (AuditEvent.action == ack.ACTION)
+                & (AuditEvent.payload["account_id"].astext == str(account_id))
+            )
+        )
+        .execution_options(populate_existing=True)
+    )
+
+
 async def preparation_closed(
-    session: AsyncSession, row: ManualPaperRequest, *, now: datetime
+    session: AsyncSession,
+    row: ManualPaperRequest,
+    *,
+    now: datetime,
+    queue_read_only: bool = False,
+    _queue_audits: tuple[AuditEvent, ...] | None = None,
 ) -> bool:
     try:
-        return await _preparation_closed(session, row, now=now)
+        return await _preparation_closed(
+            session, row, now=now, queue_read_only=queue_read_only, queue_audits=_queue_audits
+        )
     except ValueError as error:
         if str(error) != BLOCKED or isinstance(error, PreparationCloseDiagnosticError):
             raise
@@ -394,23 +426,50 @@ async def preparation_closed(
 
 
 async def _preparation_closed(
-    session: AsyncSession, row: ManualPaperRequest, *, now: datetime
+    session: AsyncSession,
+    row: ManualPaperRequest,
+    *,
+    now: datetime,
+    queue_read_only: bool,
+    queue_audits: tuple[AuditEvent, ...] | None,
 ) -> bool:
-    from nexus.paper.current_preparation_acceptance import current_unknown_accepted
+    from nexus.paper import current_preparation_acceptance as current
+    from nexus.paper import preparation_unknown_ack as ack
+    from nexus.paper.research_request import pending_manifest_active
 
-    if await current_unknown_accepted(session, row):
-        return True
-    audits = tuple(
-        await session.scalars(
-            select(AuditEvent).where(
-                AuditEvent.action == ACTION, AuditEvent.payload["request_id"].astext == str(row.id)
+    if queue_read_only and pending_manifest_active(session):
+        if queue_audits is None:
+            rows = tuple(await session.scalars(queue_preparation_query(row.account_id, [row.id])))
+        else:
+            rows = tuple(
+                event
+                for event in queue_audits
+                if event.action == ack.ACTION or event.payload.get("request_id") == str(row.id)
             )
+        if await current._validate_acceptances(
+            session, row, [e for e in rows if e.action == current.ACTION]
+        ):
+            return True
+        audits = tuple(e for e in rows if e.action == ACTION)
+        if not audits:
+            return await ack._validate_request_audits(
+                session,
+                row,
+                tuple(e for e in rows if e.action == ack.ACTION),
+                now=now,
+                queue_read_only=True,
+            )
+    else:
+        if await current.current_unknown_accepted(session, row):
+            return True
+        request = AuditEvent.payload["request_id"].astext == str(row.id)
+        audits = tuple(
+            await session.scalars(select(AuditEvent).where(AuditEvent.action == ACTION, request))
         )
-    )
-    if not audits:
-        from nexus.paper.preparation_unknown_ack import acknowledged_request
-
-        return await acknowledged_request(session, row, now=now)
+        if not audits:
+            return await ack.acknowledged_request(
+                session, row, now=now, queue_read_only=queue_read_only
+            )
     if len(audits) != 1:
         raise ValueError(BLOCKED)
     audit = audits[0]

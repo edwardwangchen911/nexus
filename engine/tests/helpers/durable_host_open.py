@@ -313,7 +313,9 @@ async def verify_open_handoff(
 
     # Install fixture defaults before the host starts. Advancing its clock while
     # background reads are active must not ALTER TABLE or take exclusive locks.
-    await move(opened - timedelta(minutes=1), refresh_defaults=True)
+    # Start in a full closed bucket. With less than one scan left the host
+    # defers reconciliation and no completed scan can advance the test clock.
+    await move(opened - timedelta(minutes=5), refresh_defaults=True)
     async with asyncio.timeout(90):
         first = await loop.run_local_agent_paper_loop(
             settings,

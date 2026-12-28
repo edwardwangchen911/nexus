@@ -3,7 +3,8 @@
 import asyncio
 import json
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
@@ -57,7 +58,8 @@ FEED = "sec_disclosure_index"
 OBSERVATION_WRITE_UNCONFIRMED = "SEC_OBSERVATION_WRITE_UNCONFIRMED"
 TOTAL_TIMEOUT_SECONDS = 90
 # SEC observation refresh runs before the remaining host preparation and scan.
-# Keep the whole 285s coordinator budget inside the 300s source window.
+# The coordinator caps combined preparation/scan work at 285s, preserving
+# the unchanged 300s source window even when reconciliation needs extra time.
 REUSE_MAX_AGE_SECONDS = 15
 
 
@@ -128,9 +130,8 @@ async def _scope(
         batch_id=settings.agent_paper_candidate_batch_id,
         account_id=account_id,
         as_of=now,
+        independent_research=True,
     )
-    if len(candidate.instrument_ids) > 5:
-        raise ValueError("MONITOR_SCOPE_EXCEEDED")
     return now, tuple(sorted(candidate.instrument_ids, key=str))
 
 
@@ -174,6 +175,8 @@ async def _claim(
     candidate_keys: tuple[str, ...] = (),
     restricted_worker: str | None = None,
     expected_probe: "ResearchOnlyState | None" = None,
+    first_restricted_bucket: datetime | None = None,
+    managed_attempt: UUID | None = None,
     wait_for_account: bool = False,
 ) -> dict[str, object] | None:
     if expected_probe is not None and restricted_worker != expected_probe.worker:
@@ -191,11 +194,14 @@ async def _claim(
         require_monitor_probe_idle,
     )
     from nexus.paper.host_probe_state import (
+        DENY_REASON,
         ManualUnknownResearchHold,
+        ResearchOnlyState,
         SaturatedResearchOnlyState,
         SynthesisTimeoutResearchHold,
-        require_host_admitting,
         require_monitor_only_capture,
+        require_observation_host,
+        verify_research_only_binding,
     )
 
     if isinstance(
@@ -203,33 +209,86 @@ async def _claim(
         ManualUnknownResearchHold | SaturatedResearchOnlyState | SynthesisTimeoutResearchHold,
     ) and scheduled <= datetime.fromisoformat(expected_probe.recorded_at):
         raise ValueError("MONITOR_REFRESH_BUCKET_UNAVAILABLE")
+    managed_source: ResearchOnlyState | None = None
     if restricted_worker is None:
-        await require_host_admitting(session, account_id)
+        admitting = await require_observation_host(session, account_id)
+        if managed_attempt is not None:
+            if not isinstance(admitting, ResearchOnlyState) or (
+                admitting.operation_id != str(managed_attempt)
+            ):
+                raise ValueError("MONITOR_SCOPE_INVALID")
+            managed_source = admitting
     else:
+        if managed_attempt is not None:
+            raise ValueError("MONITOR_SCOPE_INVALID")
         await require_monitor_only_capture(
             session, account_id, restricted_worker, expected_probe=expected_probe
         )
+    # A rejected pause retains the activation timestamp, not the time of denial.
+    # The host sets this floor *after* the exact denial has been read back.
+    denied = type(expected_probe) is ResearchOnlyState and expected_probe.reason == DENY_REASON
+    if denied:
+        assert expected_probe is not None
+        if (
+            not restricted_worker
+            or expected_probe.pause_outcome != "rejected"
+            or type(expected_probe.total) is not int
+            or type(expected_probe.consecutive) is not int
+            or not 0 < expected_probe.consecutive <= expected_probe.total
+        ):
+            raise ValueError("MONITOR_SCOPE_INVALID")
+        if (
+            not isinstance(first_restricted_bucket, datetime)
+            or first_restricted_bucket.utcoffset() != timedelta()
+            or _bucket(first_restricted_bucket) != first_restricted_bucket
+            or first_restricted_bucket <= datetime.fromisoformat(expected_probe.recorded_at)
+            or scheduled < first_restricted_bucket
+        ):
+            raise ValueError("MONITOR_REFRESH_BUCKET_UNAVAILABLE")
+    elif first_restricted_bucket is not None:
+        raise ValueError("MONITOR_SCOPE_INVALID")
+    inspect_closures = denied or isinstance(
+        expected_probe, ManualUnknownResearchHold | SynthesisTimeoutResearchHold
+    )
     reviewed_closure = None
     if expected_probe is None:
         await require_held_disclosure_closed(session, account_id)
-    elif isinstance(expected_probe, ManualUnknownResearchHold | SynthesisTimeoutResearchHold):
+    elif inspect_closures:
         if instrument_id not in instruments:
             return None
         # Keep the account → security → audit lock order used by publication.
         await lock_security(session, account_id=account_id, instrument_id=instrument_id)
+        # The historical close reader fences the chain only when its pinned
+        # claim exists. Protect quiescence-only histories through publication too.
+        if (
+            denied
+            and await session.scalar(
+                text("SELECT pg_try_advisory_xact_lock(hashtextextended('nexus:audit-chain',2020))")
+            )
+            is not True
+        ):
+            raise ValueError("HOST_READ_PROBE_STATE_INVALID")
         reviewed_closure = await require_monitor_probe_idle(
             session,
             account_id,
             continuation_repo_root=repo_root,
             accept_historical_capture_close=True,
+            accept_quiesced_captures=denied
+            or isinstance(expected_probe, ManualUnknownResearchHold),
         )
+        if denied:
+            # Full history validation can take time. Re-check liveness without
+            # acquiring any account lock after the audit fence.
+            await verify_research_only_binding(session, expected_probe)
     else:
         reviewed_closure = await require_monitor_probe_idle(
-            session, account_id, continuation_repo_root=repo_root
+            session,
+            account_id,
+            continuation_repo_root=repo_root,
         )
     if instrument_id not in instruments:
         return None
-    if not isinstance(expected_probe, ManualUnknownResearchHold | SynthesisTimeoutResearchHold):
+    if not inspect_closures:
         await lock_security(session, account_id=account_id, instrument_id=instrument_id)
     from nexus.monitoring.durable_sec_host import claim_refresh, registered_rule
 
@@ -246,6 +305,7 @@ async def _claim(
             restricted_scope=(restricted_worker, calendar_id) if restricted_worker else None,
             restricted_probe_total=expected_probe.total if expected_probe is not None else None,
             reviewed_closure=reviewed_closure,
+            managed_source=managed_source,
         )
     if restricted_worker is not None:
         return None
@@ -399,12 +459,45 @@ class _CollectionTiming:
         self.phase_started_ns = monotonic_ns()
 
 
+_ReceiptPhase = Literal["account_turn", "db_clock", "originals", "audit", "commit"]
+
+
+@dataclass
+class _ReceiptTiming:
+    phase: _ReceiptPhase = "account_turn"
+    started_ns: int = field(default_factory=monotonic_ns)
+    completed_ms: dict[_ReceiptPhase, int] = field(default_factory=dict)
+
+    def enter(self, phase: _ReceiptPhase) -> None:
+        now = monotonic_ns()
+        self.completed_ms[self.phase] = (now - self.started_ns) // 1_000_000
+        self.started_ns = now
+        self.phase = phase
+
+    def diagnostic(self) -> dict[str, str | int]:
+        return {
+            "receipt_phase": self.phase,
+            "receipt_phase_elapsed_ms": (monotonic_ns() - self.started_ns) // 1_000_000,
+            **{f"receipt_{phase}_ms": elapsed for phase, elapsed in self.completed_ms.items()},
+        }
+
+
+@asynccontextmanager
+async def _timed_receipt_turn(
+    settings: EngineSettings, timing: _ReceiptTiming
+) -> AsyncIterator[int]:
+    async with account_transaction_turn(settings):
+        timing.enter("db_clock")
+        yield timing.started_ns
+
+
 def _report_refresh_failure(
     scheduled_at: datetime,
     point: _RefreshPoint,
     error: Exception,
     collection: _CollectionTiming | None = None,
     *,
+    receipt_timing: _ReceiptTiming | None = None,
     operation_id: str | None = None,
 ) -> None:
     try:
@@ -420,6 +513,8 @@ def _report_refresh_failure(
         }
         if operation_id is not None:
             payload["operation_id"] = operation_id
+        if point in {"receipt", "failure_receipt"} and receipt_timing is not None:
+            payload.update(receipt_timing.diagnostic())
         if point == "collect" and collection is not None:
             now = monotonic_ns()
             phase_started = collection.phase_started_ns or collection.started_ns
@@ -475,6 +570,8 @@ async def refresh_disclosure_observations(
     only_instrument: UUID | None = None,
     restricted_worker: str | None = None,
     expected_probe: "ResearchOnlyState | None" = None,
+    first_restricted_bucket: datetime | None = None,
+    managed_attempt: UUID | None = None,
 ) -> dict[str, object]:
     """Refresh exact installed issuers once; failures never authorize research or execution."""
     if (
@@ -509,6 +606,8 @@ async def refresh_disclosure_observations(
     items: list[dict[str, object]] = []
     requests: int | None = 0
     in_flight = False
+    receipt_timing: _ReceiptTiming | None = None
+    operation_id: str | None = None
     point: _RefreshPoint = "scope"
     collection: _CollectionTiming | None = None
     try:
@@ -552,6 +651,8 @@ async def refresh_disclosure_observations(
                             candidate_keys=(candidate_hints or {}).get(instrument, ()),
                             restricted_worker=restricted_worker,
                             expected_probe=expected_probe,
+                            first_restricted_bucket=first_restricted_bucket,
+                            managed_attempt=managed_attempt,
                             wait_for_account=True,
                         ),
                     )
@@ -565,6 +666,8 @@ async def refresh_disclosure_observations(
                     items.append(claim)
                     continue
                 archive = Path(str(claim["archive_dir"]))
+                operation_id = str(claim["operation_id"])
+                receipt_timing = None
                 in_flight = True
                 result_ready = False
                 point = "collect"
@@ -596,14 +699,16 @@ async def refresh_disclosure_observations(
                                 listed_history=claim.get("listed_history") is True,
                             )
                     point = "receipt"
+                    receipt_timing = _ReceiptTiming()
                     async with (
-                        account_transaction_turn(settings),
+                        _timed_receipt_turn(settings, receipt_timing),
                         factory() as session,
                         session.begin(),
                     ):
                         now = await session.scalar(select(func.clock_timestamp()))
                         if not isinstance(now, datetime):
                             raise ValueError("MONITOR_CLOCK_UNAVAILABLE")
+                        receipt_timing.enter("originals")
                         from nexus.research.sec_listed_storage import read_listed_capture
 
                         if claim.get("durable_sec") is True:
@@ -650,6 +755,7 @@ async def refresh_disclosure_observations(
                             "snapshot_hash": row.revision,
                             "provider_requests": collected["provider_requests"],
                         }
+                        receipt_timing.enter("audit")
                         receipt = await append_audit_event(
                             session,
                             actor_id="research-monitor",
@@ -659,6 +765,7 @@ async def refresh_disclosure_observations(
                             payload={**claim, **item},
                         )
                         result_ready = True
+                        receipt_timing.enter("commit")
                     if claim.get("durable_sec") is True and restricted_worker is None:
                         item.update(
                             instrument_id=str(instrument),
@@ -673,12 +780,16 @@ async def refresh_disclosure_observations(
                     # acknowledgement even when the driver does not wrap it.
                     if result_ready:
                         raise
-                    operation = claim.get("operation_id")
-                    operation_id = operation if isinstance(operation, str) else None
                     _report_refresh_failure(
-                        scheduled_at, point, error, collection, operation_id=operation_id
+                        scheduled_at,
+                        point,
+                        error,
+                        collection,
+                        receipt_timing=receipt_timing,
+                        operation_id=operation_id,
                     )
                     point = "failure_receipt"
+                    receipt_timing = None
                     # A terminal identity failure cannot have reached the later
                     # listed-history collector. Its own receipt already has the full count.
                     count = (
@@ -693,30 +804,29 @@ async def refresh_disclosure_observations(
                         "reason": "SEC_INDEX_REFRESH_FAILED",
                         "provider_requests": count,
                     }
-                    waiting_at_ns = monotonic_ns()
-                    async with account_transaction_turn(settings):
-                        acquired_at_ns = monotonic_ns()
-                        async with factory() as session, session.begin():
-                            now = await session.scalar(select(func.clock_timestamp()))
-                            if not isinstance(now, datetime):
-                                raise ValueError("MONITOR_CLOCK_UNAVAILABLE")
-                            await append_audit_event(
-                                session,
-                                actor_id="research-monitor",
-                                action=RESULT,
-                                schema_version=SCHEMA,
-                                occurred_at=now,
-                                payload={**claim, **item},
-                            )
-                        committed_at_ns = monotonic_ns()
-                    if operation_id is not None:
-                        _report_failure_receipt_committed(
-                            scheduled_at,
-                            operation_id,
-                            waiting_at_ns,
-                            acquired_at_ns,
-                            committed_at_ns,
+                    receipt_timing = _ReceiptTiming()
+                    waiting_at_ns = receipt_timing.started_ns
+                    async with (
+                        _timed_receipt_turn(settings, receipt_timing) as acquired_at_ns,
+                        factory() as session,
+                        session.begin(),
+                    ):
+                        now = await session.scalar(select(func.clock_timestamp()))
+                        if not isinstance(now, datetime):
+                            raise ValueError("MONITOR_CLOCK_UNAVAILABLE")
+                        receipt_timing.enter("audit")
+                        await append_audit_event(
+                            session,
+                            actor_id="research-monitor",
+                            action=RESULT,
+                            schema_version=SCHEMA,
+                            occurred_at=now,
+                            payload={**claim, **item},
                         )
+                        receipt_timing.enter("commit")
+                    _report_failure_receipt_committed(
+                        scheduled_at, operation_id, waiting_at_ns, acquired_at_ns, monotonic_ns()
+                    )
                 finally:
                     finish_receipt()
                 observed_count = item["provider_requests"]
@@ -774,7 +884,14 @@ async def refresh_disclosure_observations(
                             else "SEC_OBSERVATION_CHECK_UNAVAILABLE"
                         )
     except TimeoutError as error:
-        _report_refresh_failure(scheduled_at, point, error, collection)
+        _report_refresh_failure(
+            scheduled_at,
+            point,
+            error,
+            collection,
+            receipt_timing=receipt_timing,
+            operation_id=operation_id if in_flight else None,
+        )
         return _result(
             "unknown",
             reason=OBSERVATION_WRITE_UNCONFIRMED
@@ -788,7 +905,14 @@ async def refresh_disclosure_observations(
             isinstance(error, ValueError) and str(error) == "MONITOR_REFRESH_BUCKET_UNAVAILABLE"
         )
         if not missed:
-            _report_refresh_failure(scheduled_at, point, error, collection)
+            _report_refresh_failure(
+                scheduled_at,
+                point,
+                error,
+                collection,
+                receipt_timing=receipt_timing,
+                operation_id=operation_id if in_flight else None,
+            )
         return _result(
             "missed_bucket" if missed else "unknown",
             reason="MONITOR_REFRESH_BUCKET_UNAVAILABLE"

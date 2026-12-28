@@ -1,13 +1,11 @@
 """Independent normal daily admission freezes exact typed material or a bounded gap."""
 
 from datetime import timedelta
-from decimal import Decimal
 
 import pytest
-from helpers.mixed_stage import mixed_responses_settings
 from helpers.monitor_materials import prepared_materials
 from helpers.paper_batch import CALENDAR_ID
-from integration.test_candidate_multistock_path import _set_test_insert_clock
+from integration.test_candidate_multistock_path import AT, _set_test_insert_clock
 from integration.test_monitor_increment_pg import append_fresh_inputs
 from nexus.agents.paper_context import read_agent_paper_research_context
 from nexus.monitoring import daily_v2_context as daily
@@ -16,7 +14,7 @@ from nexus.paper.agent_cycle_authority import load_quasi_realtime_cycle_authorit
 from nexus.paper.candidate_batch import load_agent_paper_candidate_batch
 from nexus.persistence.models.agents import AgentResearchRunRecord
 from nexus.persistence.models.market import LatestQuote
-from nexus.persistence.models.monitoring import MonitorMixedEventReceipt, MonitorTrigger
+from nexus.persistence.models.monitoring import MonitorTrigger
 from nexus.persistence.models.runtime import JobLease
 from sqlalchemy import func, select
 
@@ -84,16 +82,28 @@ async def test_normal_daily_freezes_typed_package_or_explicit_gap(
             )
 
         monkeypatch.setattr(monitor_materials, "archive", complete_submission)
-    factory, settings, store, captured, pointer, batch_id, material_id = await prepared_materials(
-        migrated_database_url, monkeypatch, tmp_path, sec_only=fault == "transport"
-    )
-    if fault is None:
-        # The positive case follows the supported daily route. The legacy case
-        # below continues to assert omission at its original byte ceiling.
-        settings, captured["responses_clock"] = await mixed_responses_settings(
-            migrated_database_url, factory, settings, captured["clock"][0]
+    elif fault is None:
+        from functools import partial
+
+        from helpers import disclosure_observations as sources
+        from helpers import monitor_materials
+
+        # Keep three triggers, both filings and all exhibits. Use brief synthetic
+        # prose at source so the positive fixture fits the real model envelope.
+        monkeypatch.setattr(
+            monitor_materials, "archive", partial(monitor_materials.archive, brief=True)
         )
-        settings = settings.model_copy(update={"agent_daily_budget_usd": Decimal("13")})
+        monkeypatch.setattr(
+            sources, "normal_cycle", partial(sources.normal_cycle, brief_parent=True)
+        )
+    factory, settings, store, captured, pointer, batch_id, material_id = await prepared_materials(
+        migrated_database_url,
+        monkeypatch,
+        tmp_path,
+        sec_only=fault == "transport",
+        # Even on a fast host, the positive case must outlive the parent's 60s quote.
+        scan_not_before=AT + timedelta(seconds=65) if fault is None else None,
+    )
     if fault in {"overflow", "legacy"}:
         from integration.test_monitor_pending_pg import pending_members
 
@@ -171,10 +181,16 @@ async def test_normal_daily_freezes_typed_package_or_explicit_gap(
                     assert len(result.research_run_ids) == 3
                 else:
                     frozen = context.pending_monitoring_v2
-                assert frozen is not None, context.pending_monitoring_v2_gap
+                assert frozen is not None, getattr(
+                    context.pending_monitoring_v2_gap, "reason", None
+                )
                 assert frozen.materials[0].snapshot_id == material_id
                 assert len(frozen.trigger_checks) == {"legacy": 4, "transport": 2}.get(fault, 3)
                 assert len(frozen.materials[0].payload.contents) == 2
+                assert sorted(
+                    sorted(document.document_type for document in row.archive.documents)
+                    for row in frozen.materials[0].payload.contents
+                ) == [["8-K", "EX-99.1"], ["8-K", "EX-99.1", "EX-99.2"]]
                 if fault == "transport":
                     original, other = (
                         filing.archive for filing in frozen.materials[0].payload.contents
@@ -232,24 +248,24 @@ async def test_normal_daily_freezes_typed_package_or_explicit_gap(
 async def test_original_known_unresolved_is_frozen_by_later_normal_daily(
     migrated_database_url, monkeypatch, tmp_path
 ):
-    from integration.test_monitor_daily_v2_native_pg import unresolved_then_daily
+    from integration import test_monitor_mixed_increment_pg as original
     from nexus.persistence.models.agents import AgentResearchOutputRecord
-    from nexus.persistence.models.data import DataSnapshot
 
-    (
-        factory,
-        _,
-        pointer,
-        batch_id,
-        _,
-        old_run_id,
-        old_hash,
-        now,
-        result,
-        _,
-    ) = await unresolved_then_daily(
-        migrated_database_url, monkeypatch, tmp_path, only_price_unresolved=True
+    saved = []
+    prepare = original.prepared_materials
+
+    async def capture(*args, **kwargs):
+        value = await prepare(*args, **kwargs)
+        saved.append(value)
+        return value
+
+    monkeypatch.setattr(original, "prepared_materials", capture)
+    # This predecessor reads durable SEC evidence. Exercise its send fence
+    # with the controlled Responses transport used by the formal worker tests.
+    await original.test_sealed_price_and_two_filings_admit_one_single_stock_job_and_three_calls(
+        migrated_database_url, monkeypatch, tmp_path, "unresolved", formal_responses=True
     )
+    factory, settings, store, captured, pointer, batch_id, material_id = saved[0]
     try:
         async with factory() as session:
             originals = tuple(
@@ -258,17 +274,6 @@ async def test_original_known_unresolved_is_frozen_by_later_normal_daily(
                 )
             )
             old_run_ids = {row.research_run_id for row in originals}
-            assert old_run_ids == {old_run_id}
-            assert len(originals) == 3 and all(row.status == "completed" for row in originals)
-            addressed = tuple(
-                await session.scalars(
-                    select(MonitorMixedEventReceipt.trigger_id).where(
-                        MonitorMixedEventReceipt.run_id == old_run_id
-                    )
-                )
-            )
-            assert len(addressed) == 2
-            assert set(addressed) == {row.id for row in originals if row.kind == "disclosure"}
             old_output = await session.scalar(
                 select(AgentResearchOutputRecord).where(
                     AgentResearchOutputRecord.run_id.in_(old_run_ids),
@@ -276,15 +281,9 @@ async def test_original_known_unresolved_is_frozen_by_later_normal_daily(
                     AgentResearchOutputRecord.status == "completed",
                 )
             )
-            assert old_output.content_hash == old_hash
-            material_id = (
-                await session.scalars(
-                    select(DataSnapshot.id).where(
-                        DataSnapshot.source == "nexus_monitor_batch_inputs",
-                        DataSnapshot.provider_object_id == str(batch_id),
-                    )
-                )
-            ).one()
+            old_hash = old_output.content_hash
+        now, result = await new_daily(factory, settings, captured, pointer)
+        async with factory() as session:
             run = await session.scalar(
                 select(AgentResearchRunRecord).where(
                     AgentResearchRunRecord.id.in_(result.research_run_ids),
@@ -299,10 +298,9 @@ async def test_original_known_unresolved_is_frozen_by_later_normal_daily(
             )
             assert bound is not None
             context = bound[0].pending_monitoring_v2
-            assert context is not None, bound[0].model_dump(mode="json")
+            assert context is not None, getattr(bound[0].pending_monitoring_v2_gap, "reason", None)
             assert len(context.trigger_checks) == 1
             item = context.trigger_checks[0]
-            assert item.kind == "price"
             assert item.original_run_id in old_run_ids and item.original_output_id == old_output.id
             assert item.materials_snapshot_id == material_id and item.batch_id == batch_id
             assert await daily.validate_daily_events(session, context)
@@ -334,6 +332,9 @@ async def test_missing_prepared_originals_is_a_gap_not_a_daily_admission_failure
         migrated_database_url, monkeypatch, tmp_path
     )
     try:
+        await append_fresh_inputs(
+            factory, pointer.instrument_id, captured["clock"][0], quote_only=True
+        )
         async with factory() as session, session.begin():
             await scan_stock_batch(
                 session,

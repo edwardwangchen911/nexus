@@ -312,6 +312,7 @@ async def _eligible(
         batch_id=settings.agent_paper_candidate_batch_id,
         account_id=batch.account_id,
         as_of=now,
+        independent_research=True,
     )
     if batch.instrument_id not in candidate.instrument_ids:
         raise ValueError("MONITOR_SCOPE_INVALID")

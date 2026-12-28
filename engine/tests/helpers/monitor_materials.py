@@ -7,6 +7,7 @@ from uuid import UUID
 from integration.test_candidate_multistock_path import AT, _set_test_insert_clock
 from integration.test_monitor_batches_pg import installed
 from integration.test_monitor_filing_content_pg import archive
+from integration.test_monitor_increment_pg import append_fresh_inputs
 from nexus.monitoring.batches import scan_stock_batch
 from nexus.ops.research_monitor import run
 from nexus.persistence.models.data import DataSnapshot
@@ -23,6 +24,7 @@ async def prepared_materials(
     exhibit_text="",
     forward=False,
     monitoring_lifetime_days=None,
+    scan_not_before=None,
 ):
     factory, settings, store, captured, pointer = await installed(
         database_url,
@@ -68,6 +70,15 @@ async def prepared_materials(
             captured["forward_comparison_from"] = origin.available_at
             captured["forward_first_id"] = first_id
             captured["forward_prior_id"] = prior.id
+    if scan_not_before is not None and captured["clock"][0] < scan_not_before:
+        captured["clock"][0] = scan_not_before
+        await _set_test_insert_clock(factory, scan_not_before)
+    if not sec_only:
+        # The parent stages advance with elapsed time. Give the mixed scan its
+        # own quote without rewriting the frozen price or refreshing risk facts.
+        await append_fresh_inputs(
+            factory, pointer.instrument_id, captured["clock"][0], quote_only=True
+        )
     async with factory() as session, session.begin():
         observed = await scan_stock_batch(
             session,

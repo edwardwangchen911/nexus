@@ -3,7 +3,6 @@
 import hashlib
 import json
 from datetime import UTC, datetime
-from typing import cast
 from uuid import UUID
 
 from sqlalchemy import func, select
@@ -14,7 +13,10 @@ from nexus.agents.codex_versions import (
     FULL_INPUT_CAPACITY_CONFIG_VERSION,
     ISOLATED_CAPACITY_CONFIG_VERSIONS,
 )
-from nexus.agents.research_job_identity import research_run_job_input_hash
+from nexus.agents.research_job_identity import (
+    read_prepared_research_job,
+    research_run_job_input_hash,
+)
 from nexus.jobs.models import JobType, QueueName, RetryPolicy
 from nexus.jobs.models import job_input_hash as job_input_hash
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
@@ -154,55 +156,15 @@ async def candidate_job_qualified(
 ) -> bool:
     """Re-read frozen authority under the caller's selected Job lock, before writes."""
     await require_candidate_database(session)
-    if (
-        job.job_type != JobType.AGENT_PAPER_RESEARCH.value
-        or job.queue != QueueName.GENERAL.value
-        or job.schema_version != "agent_research_job_v1"
-        or job.retry_policy != RetryPolicy.AUTOMATIC_SAFE.value
-        or job.max_attempts != 1
-        or type(claimed) is not bool
-        or job.status != ("running" if claimed else "queued")
-        or job.attempt_count != (1 if claimed else 0)
-        or job.manual_retry_count != 0
-        or set(job.payload) != {"run_id"}
-        or type(job.payload.get("run_id")) is not str
-    ):
+    prepared = await read_prepared_research_job(session, job, claimed=claimed)
+    if prepared is None:
         return False
-    try:
-        run_id = UUID(cast(str, job.payload["run_id"]))
-    except (ValueError, TypeError):
-        return False
-    run = await session.scalar(
-        select(AgentResearchRunRecord)
-        .where(
-            AgentResearchRunRecord.id == run_id,
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
+    run, model, checked_at = prepared
+    return (
+        model.pricing_available_at <= checked_at < model.pricing_expires_at
+        and candidate_model_matches(model)
+        and job.input_hash == _candidate_job_hash(run)
     )
-    if run is None or run.status != "prepared" or run.retry_count != 0:
-        return False
-    model = await session.scalar(
-        select(AgentModelConfigRecord)
-        .where(
-            AgentModelConfigRecord.id == run.model_config_id,
-        )
-        .execution_options(populate_existing=True)
-    )
-    checked_at = await session.scalar(select(func.clock_timestamp()))
-    if (
-        model is None
-        or not isinstance(checked_at, datetime)
-        or not model.pricing_available_at <= checked_at < model.pricing_expires_at
-        or not candidate_model_matches(model)
-        or run.model_hash != model.config_hash
-        or run.pricing_version != model.version
-        or job.scope_kind != "instrument"
-        or job.scope_id != str(run.instrument_id)
-        or job.effective_at != run.decision_time
-    ):
-        return False
-    return job.input_hash == _candidate_job_hash(run)
 
 
 def _candidate_job_hash(run: AgentResearchRunRecord) -> str:

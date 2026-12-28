@@ -792,6 +792,9 @@ async def _verify_priced_protected_transfer(session, now, actual, formal, *, nor
     )
 
     async def fixture_observed():
+        # Finish deferred audit checks before adjusting the fixture clock.
+        await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+        await session.execute(text("SET CONSTRAINTS ALL DEFERRED"))
         await session.execute(text("ALTER TABLE audit_events DISABLE TRIGGER USER"))
         await session.execute(text("UPDATE audit_events SET created_at=:at"), {"at": now})
         await session.execute(text("ALTER TABLE audit_events ENABLE TRIGGER USER"))
@@ -1108,6 +1111,9 @@ async def test_protected_synthesis_transfers_hold_with_normal_frozen_input(
                 payload=binding.model_dump(mode="json"),
                 occurred_at=now,
             )
+            # Finish deferred audit checks before adjusting the fixture clock.
+            await session.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+            await session.execute(text("SET CONSTRAINTS ALL DEFERRED"))
             await session.execute(text("ALTER TABLE audit_events DISABLE TRIGGER USER"))
             await session.execute(text("UPDATE audit_events SET created_at=:at"), {"at": now})
             await session.execute(text("ALTER TABLE audit_events ENABLE TRIGGER USER"))

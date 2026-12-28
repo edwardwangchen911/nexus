@@ -159,21 +159,24 @@ def test_current_checkout_rejects_historical_acceptance(report):
         gate.evaluate(report, 1, Path(__file__).resolve().parents[2], NOW)
 
 
-def test_current_checkout_clean_scan_needs_no_risk_extension():
-    report = json.loads(
-        (Path(__file__).parent / "fixtures/npm-audit-clean-20261111.json").read_text()
+@pytest.fixture
+def current_clean_report() -> dict:
+    return json.loads(
+        (Path(__file__).parent / "fixtures/npm-audit-clean-20261219.json").read_text()
     )
-    assert gate.evaluate(report, 0, Path(__file__).resolve().parents[2], gate.EXPIRES_AT) == "clean"
 
 
-def test_clean_scan_with_different_dependency_inventory_is_rejected():
+def test_current_checkout_clean_scan_needs_no_risk_extension(current_clean_report):
+    root = Path(__file__).resolve().parents[2]
+    assert gate.evaluate(current_clean_report, 0, root, gate.EXPIRES_AT) == "clean"
+
+
+@pytest.mark.parametrize("date", ["20261102", "20261111"])
+def test_clean_scan_with_different_dependency_inventory_is_rejected(date, current_clean_report):
     report = json.loads(
-        (Path(__file__).parent / "fixtures/npm-audit-clean-20261102.json").read_text()
+        (Path(__file__).parent / f"fixtures/npm-audit-clean-{date}.json").read_text()
     )
-    current = json.loads(
-        (Path(__file__).parent / "fixtures/npm-audit-clean-20261111.json").read_text()
-    )
-    assert report["metadata"]["dependencies"] != current["metadata"]["dependencies"]
+    assert report["metadata"]["dependencies"] != current_clean_report["metadata"]["dependencies"]
     with pytest.raises(gate.AuditRejected, match="AUDIT_DEPENDENCY_SCAN_INVALID"):
         gate.evaluate(report, 0, Path(__file__).resolve().parents[2], gate.EXPIRES_AT)
 
@@ -253,11 +256,21 @@ def test_identity_check_crossing_expiry_is_rejected(root, report, monkeypatch):
         gate.evaluate(report, 1, root, lambda: current)
 
 
-def test_picomatch_source_remediation_requires_verified_actual_code(root, monkeypatch):
+@pytest.fixture
+def picomatch_report(root, current_clean_report):
+    # Exercise the historical findings against today's inventory without altering the sample.
     (root / "package-lock.json").write_bytes(
         (Path(__file__).parents[2] / "package-lock.json").read_bytes()
     )
     observed = json.loads((Path(__file__).parent / "fixtures/npm-audit-picomatch.json").read_text())
+    observed["metadata"]["dependencies"] = current_clean_report["metadata"]["dependencies"]
+    return observed
+
+
+def test_picomatch_source_remediation_requires_verified_actual_code(
+    root, monkeypatch, picomatch_report
+):
+    observed = picomatch_report
     checked = []
     monkeypatch.setattr(
         gate, "verify_picomatch_patch", lambda value: checked.append(value), raising=False
@@ -267,11 +280,10 @@ def test_picomatch_source_remediation_requires_verified_actual_code(root, monkey
 
 
 @pytest.mark.parametrize("mutation", ["url", "range", "extra", "node", "via", "counts"])
-def test_picomatch_remediation_does_not_hide_other_findings(root, monkeypatch, mutation):
-    (root / "package-lock.json").write_bytes(
-        (Path(__file__).parents[2] / "package-lock.json").read_bytes()
-    )
-    observed = json.loads((Path(__file__).parent / "fixtures/npm-audit-picomatch.json").read_text())
+def test_picomatch_remediation_does_not_hide_other_findings(
+    root, monkeypatch, mutation, picomatch_report
+):
+    observed = picomatch_report
     monkeypatch.setattr(gate, "verify_picomatch_patch", lambda value: None, raising=False)
     if mutation == "url":
         observed["vulnerabilities"]["picomatch"]["via"][0]["url"] += "-other"
@@ -285,15 +297,12 @@ def test_picomatch_remediation_does_not_hide_other_findings(root, monkeypatch, m
         observed["vulnerabilities"]["vite"]["via"].append("new-vulnerability")
     else:
         observed["metadata"]["vulnerabilities"]["high"] += 1
-    with pytest.raises(gate.AuditRejected):
+    with pytest.raises(gate.AuditRejected, match="AUDIT_UNACCEPTED_FINDING"):
         gate.evaluate(observed, 1, root, NOW)
 
 
-def test_picomatch_missing_source_patch_still_rejects(root, monkeypatch):
-    (root / "package-lock.json").write_bytes(
-        (Path(__file__).parents[2] / "package-lock.json").read_bytes()
-    )
-    observed = json.loads((Path(__file__).parent / "fixtures/npm-audit-picomatch.json").read_text())
+def test_picomatch_missing_source_patch_still_rejects(root, monkeypatch, picomatch_report):
+    observed = picomatch_report
 
     def missing(value):
         raise gate.AuditRejected("AUDIT_PICOMATCH_PATCH_INVALID")

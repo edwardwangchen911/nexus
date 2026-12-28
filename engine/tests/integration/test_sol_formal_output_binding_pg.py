@@ -123,6 +123,9 @@ async def test_all_qualified_native_roots_reach_persisted_portfolio(
                     original,
                 )
         config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+        # Commit the compatible rollback first. A forbidden step rolls back
+        # its entire Alembic invocation, including all preceding revisions.
+        await asyncio.to_thread(command.downgrade, config, "0120_sol_formal_output_binding")
         with pytest.raises(DBAPIError, match="SOL_OUTPUT_BINDING_DOWNGRADE_FORBIDDEN"):
             await asyncio.to_thread(command.downgrade, config, "0119_compact_budget_obligations")
         async with factory() as session:

@@ -42,6 +42,12 @@ _CAPACITY_TRACE_VERSIONS = {
 async def read_stage_trace(
     session: AsyncSession, run: AgentResearchRunRecord
 ) -> ResearchStageTrace | None:
+    return (await read_stage_trace_with_outputs(session, run))[0]
+
+
+async def read_stage_trace_with_outputs(
+    session: AsyncSession, run: AgentResearchRunRecord
+) -> tuple[ResearchStageTrace | None, tuple[CommitteeRoleOutput, ...]]:
     from nexus.agents.platform_usage import PLATFORM_PRICE_VERSIONS
 
     comparison_semantics_verified = False
@@ -57,16 +63,18 @@ async def read_stage_trace(
         except ValueError:
             comparison_semantics_verified = False
         if not comparison_semantics_verified:
-            return ResearchStageTrace(evidence_hash=run.evidence_hash, status="invalid", stages=())
+            return ResearchStageTrace(
+                evidence_hash=run.evidence_hash, status="invalid", stages=()
+            ), ()
     elif run.pricing_version not in (STAGED_CONFIG_VERSIONS | _CAPACITY_TRACE_VERSIONS):
         from nexus.agents.platform_native import native_platform_semantics
         from nexus.agents.platform_profile import SOL_BUSINESS_CONTRACT
 
         if not run.pricing_version.startswith(SOL_BUSINESS_CONTRACT + "-"):
-            return None
+            return None, ()
         model = await session.get(AgentModelConfigRecord, run.model_config_id)
         if model is None or model.platform_profile is None:
-            return None
+            return None, ()
         try:
             native_platform_semantics_verified = await native_platform_semantics(
                 session, run, model
@@ -74,7 +82,9 @@ async def read_stage_trace(
         except ValueError:
             native_platform_semantics_verified = False
         if not native_platform_semantics_verified:
-            return ResearchStageTrace(evidence_hash=run.evidence_hash, status="invalid", stages=())
+            return ResearchStageTrace(
+                evidence_hash=run.evidence_hash, status="invalid", stages=()
+            ), ()
     records = tuple(
         await session.scalars(
             select(AgentResearchOutputRecord)
@@ -88,7 +98,7 @@ async def read_stage_trace(
     )
     evidence = await load_frozen_evidence(session, run, allow_fixture_evidence=False)
     prompts = await load_frozen_prompts(session, run)
-    return validate_stage_trace(
+    return validate_stage_trace_with_outputs(
         run,
         records,
         tuple(domain_evidence(item) for item in evidence),

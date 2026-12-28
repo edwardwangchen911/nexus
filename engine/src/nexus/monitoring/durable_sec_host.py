@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select, true, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.audit.service import append_audit_event
@@ -20,7 +20,7 @@ from nexus.monitoring.durable_sec_storage import (
     _lock,
     _publish_discovery_notice,
     _record_discovery_facts,
-    record_discovery,
+    record_discovery_with_counts,
     rule_state,
 )
 from nexus.notifications.bark_sec_permits import read_observation_enable
@@ -104,29 +104,39 @@ async def current_identity(session: AsyncSession, rule: SecMonitorRule, now: dat
 async def latest_capture(
     session: AsyncSession, rule: SecMonitorRule, now: datetime
 ) -> DataSnapshot | None:
+    visible = (
+        DataSnapshot.source == SOURCE,
+        DataSnapshot.created_at <= now,
+        DataSnapshot.available_at <= now,
+        DataSnapshot.observed_at <= now,
+        DataSnapshot.received_at <= now,
+    )
+    rank = (
+        DataSnapshot.observed_at,
+        DataSnapshot.available_at,
+        DataSnapshot.received_at,
+        DataSnapshot.created_at,
+        DataSnapshot.id,
+    )
+    order = tuple(column.desc() for column in rank)
+    prefix = DataSnapshot.provider_object_id.startswith(f"{rule.instrument_id}:")
+
+    # A matching prefix alone already qualifies under the original OR.
+    # Its best visible rank is a lower bound, never a replacement for the
+    # JSON identity check. All five columns are NOT NULL. Use one snapshot
+    # and CASE (not predicate ordering) to avoid detoasting older payloads.
+    floor = select(*rank).where(*visible, prefix).order_by(*order).limit(1).cte()
+    eligible = or_(floor.c.id.is_(None), tuple_(*rank) >= tuple_(*floor.c))
+    matches = or_(
+        prefix, DataSnapshot.payload["index"]["instrument_id"].astext == str(rule.instrument_id)
+    )
     row: DataSnapshot | None = await session.scalar(
         select(DataSnapshot)
-        .where(
-            DataSnapshot.source == SOURCE,
-            or_(
-                DataSnapshot.provider_object_id.startswith(f"{rule.instrument_id}:"),
-                DataSnapshot.payload["index"]["instrument_id"].astext == str(rule.instrument_id),
-            ),
-            DataSnapshot.created_at <= now,
-            DataSnapshot.available_at <= now,
-            DataSnapshot.observed_at <= now,
-            DataSnapshot.received_at <= now,
-        )
-        .order_by(
-            DataSnapshot.observed_at.desc(),
-            DataSnapshot.available_at.desc(),
-            DataSnapshot.received_at.desc(),
-            DataSnapshot.created_at.desc(),
-            DataSnapshot.id.desc(),
-        )
+        .outerjoin(floor, true())
+        .where(*visible, case((eligible, matches), else_=False))
+        .order_by(*order)
         .limit(1)
     )
-
     return row
 
 
@@ -142,6 +152,7 @@ async def claim_refresh(
     restricted_scope: tuple[str, UUID] | None = None,
     restricted_probe_total: int | None = None,
     reviewed_closure: dict[str, object] | None = None,
+    managed_source: "ResearchOnlyState | None" = None,
 ) -> dict[str, object] | None:
     from nexus.ops.monitor_batch_prepare import _archive_root
     from nexus.ops.monitor_disclosure_refresh import (
@@ -234,6 +245,13 @@ async def claim_refresh(
             claim["restricted_probe_total"] = restricted_probe_total
             if reviewed_closure is not None:
                 claim["reviewed_legacy_closure"] = reviewed_closure
+    if managed_source is not None:
+        claim["managed_capture"] = {
+            "activation": managed_source.operation_id,
+            "worker": managed_source.worker,
+            "started_at": managed_source.started,
+            "process_version": managed_source.version,
+        }
     await append_audit_event(
         session,
         actor_id="research-monitor",
@@ -352,17 +370,12 @@ async def record_restricted_discovery(
 
 async def scan_registered(
     session: AsyncSession, rule: SecMonitorRule, now: datetime
-) -> tuple[SecDiscoveryCheck | None, int]:
+) -> tuple[SecDiscoveryCheck | None, int, int]:
+    """Return the check, newly recorded events and newly queued notices."""
     await _lock(session, rule)
     if await rule_state(session, rule) != "active" or now < max(rule.effective_at, rule.created_at):
-        return None, 0
+        return None, 0, 0
     scheduled = now.replace(minute=now.minute // 5 * 5, second=0, microsecond=0)
-    prior = await session.scalar(
-        select(SecDiscoveryCheck.id).where(
-            SecDiscoveryCheck.rule_id == rule.id,
-            SecDiscoveryCheck.scheduled_at == scheduled,
-        )
-    )
     # The current identity and frozen capture can refer to the same originals.
     # Reuse only immutable inputs, while each reader checks its own binding and time.
     with identity_parse_scope(), evidence_read_scope(session), artifact_read_scope(session):
@@ -371,20 +384,13 @@ async def scan_registered(
             capture = await latest_capture(session, rule, now)
         except (ValueError, OSError, ProviderObjectIOUnavailable):
             capture = None
-        checked = await record_discovery(
+        return await record_discovery_with_counts(
             session,
             account_id=rule.account_id,
             rule_id=rule.id,
             capture_id=None if capture is None else capture.id,
             scheduled_at=scheduled,
         )
-    events = checked.observation.get("events")
-    notices = (
-        sum(isinstance(e, dict) and e.get("classification") == "new" for e in events)
-        if prior is None and isinstance(events, list)
-        else 0
-    )
-    return checked, notices
 
 
 class _BridgeGap(Exception):

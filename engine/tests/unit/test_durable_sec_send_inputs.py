@@ -28,11 +28,11 @@ async def test_current_html_metadata_matches_across_versioned_reader_models(
     current = SecMetadataEntry.model_validate(entry.model_dump()) if listed else entry
     scope = dict(
         account_id=UUID(int=3),
+        observation_only=False,
         instrument_id=instrument,
         plan_id=None,
         event_key=f"sec:0000123456:{entry.accession_number}",
         entry=entry.model_dump(mode="json"),
-        observation_only=False,
     )
     index = SimpleNamespace(
         instrument_id=instrument,
@@ -68,9 +68,7 @@ async def test_current_html_metadata_matches_across_versioned_reader_models(
 async def test_observation_only_scope_is_rejected_before_current_originals_are_read():
     rows = SimpleNamespace(mappings=lambda: [{"observation_only": True}])
     session = SimpleNamespace(execute=AsyncMock(return_value=rows), scalar=AsyncMock())
-
     with pytest.raises(ValueError, match="SEC_RESEARCH_PERMISSION_INVALID"):
         await inputs.verify_send_inputs(session, UUID(int=4))
-
-    session.execute.assert_awaited_once()
+    session.execute.assert_awaited_once_with(inputs._SCOPES, {"run": UUID(int=4)})
     session.scalar.assert_not_awaited()

@@ -6,10 +6,8 @@ immutable PostgreSQL authorities already available at the caller supplied time.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -31,9 +29,12 @@ from nexus.market.price_bar_authority import (
 )
 from nexus.paper.errors import PaperExecutionError
 from nexus.paper.execution_canonical import (
+    _digest,
     canonical_cancel_request_hash,
     canonical_cancel_result_hash,
+    canonical_decimal,
     canonical_paper_fact_hash,
+    canonical_time,
 )
 from nexus.paper.fills import (
     EXECUTION_MODEL_V1,
@@ -111,8 +112,10 @@ from nexus.quality.source_policy import paper_execution_price_authorized
 if TYPE_CHECKING:
     from nexus.paper.agent_market import AgentPaperMarketScope
 
-# Compatibility for the existing rank-continuity writer; both names share one canonical function.
+# Keep the existing rank-continuity and checkpoint imports on the canonical functions.
 _fact_hash = canonical_paper_fact_hash
+_decimal = canonical_decimal
+_time = canonical_time
 
 _SOURCE_PRIORITY = {"fosun": 0, "alpaca": 1, "fixture": 2}
 
@@ -192,26 +195,6 @@ def _utc(value: datetime, *, field: str) -> datetime:
     if value.tzinfo is None or value.utcoffset() != UTC.utcoffset(value):
         raise PaperExecutionError("PAPER_EXECUTION_INVALID")
     return value.astimezone(UTC)
-
-
-def _time(value: datetime) -> str:
-    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def _decimal(value: Decimal) -> str:
-    return format(value, ".12f")
-
-
-def _digest(schema: str, payload: Mapping[str, object]) -> str:
-    return hashlib.sha256(
-        json.dumps(
-            {"schema": schema, **payload},
-            ensure_ascii=True,
-            allow_nan=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode()
-    ).hexdigest()
 
 
 def paper_advance_request_hash(

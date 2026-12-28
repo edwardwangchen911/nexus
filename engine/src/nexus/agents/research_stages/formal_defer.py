@@ -1,6 +1,7 @@
 """Wait for a stopped original formal claim without granting another send right."""
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import func, select, text
@@ -13,6 +14,10 @@ from nexus.settings import EngineSettings
 
 class FormalGrantLockBusy(ResearchAccountingBusy):
     """The formal grant did not acquire its account or budget lock."""
+
+    def __init__(self, lock: Literal["account", "budget"]) -> None:
+        super().__init__()
+        self.lock = lock
 
 
 class FormalStageGrantBusy(ResearchAccountingBusy):

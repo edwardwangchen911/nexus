@@ -248,3 +248,15 @@ async def test_unprojected_snapshot_rejects_exact_upper_boundary(source, monkeyp
     monkeypatch.setattr(module, "unique_unprojected_snapshot", AsyncMock(return_value=snapshot))
     with pytest.raises(ValueError, match="SEC_CAPTURE_CLOSE_BLOCKED"):
         await module.require_evidence_bindings(db, claim, evidence, now)
+
+
+@pytest.mark.asyncio
+async def test_discovery_rejects_stale_transaction_snapshot():
+    from unittest.mock import AsyncMock
+
+    from nexus.paper.sec_capture_quiescence import require_discovery_can_finish
+
+    db = SimpleNamespace(scalar=AsyncMock(return_value="repeatable read"))
+    with pytest.raises(ValueError, match="SEC_CAPTURE_CLOSE_BLOCKED"):
+        await require_discovery_can_finish(db, rule_id=uuid4(), scheduled_at=datetime.now(UTC))
+    assert db.scalar.await_count == 1

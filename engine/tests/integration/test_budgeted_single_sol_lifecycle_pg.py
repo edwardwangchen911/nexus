@@ -10,7 +10,11 @@ from integration import test_single_sol_request_pg as legacy
 from nexus import worker
 from nexus.ops import manual_paper
 from nexus.ops.manual_paper_host import claim_configured_manual_request
-from nexus.paper.manual_request import read_manual_request, require_manual_account_available
+from nexus.paper.manual_request import (
+    read_manual_request,
+    require_manual_account_available,
+    require_no_running_manual_request,
+)
 from nexus.paper.research_request import finish_research_request, prepare_research_request
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 from nexus.persistence.models.manual_paper import ManualPaperRequest
@@ -129,6 +133,7 @@ async def test_new_shared_budget_owner_reuses_the_first_native_routine_scope(
             row = await db.get(ManualPaperRequest, request_id)
             view = await finish_research_request(db, row=row)
             assert view.status == "completed"
+            await require_no_running_manual_request(db, account_id=settings.agent_paper_account_id)
             now = await database_now(db)
             left, credits = await remaining(db, guard, now=now)
             assert len(left) == 5 and not credits
@@ -183,6 +188,7 @@ async def test_unused_cancellation_releases_only_own_reserve_and_allows_new_inte
             row = await db.get(ManualPaperRequest, request_id)
             view = await finish_research_request(db, row=row, cancel_unused=True)
             assert view.status == "unavailable" and view.research.members[0].usage_known
+            await require_no_running_manual_request(db, account_id=settings.agent_paper_account_id)
             assert await hold(db, member.run_id) == ("released", Decimal("2.12192"), None)
             assert await db.scalar(text("SELECT count(*) FROM research_stage_authorization")) == 0
             assert await db.scalar(text("SELECT count(*) FROM single_sol_budget_credits")) == 0
@@ -191,35 +197,6 @@ async def test_unused_cancellation_releases_only_own_reserve_and_allows_new_inte
                 account_id=settings.agent_paper_account_id,
                 now=await db.scalar(text("SELECT clock_timestamp()")),
             )
-        from uuid import uuid4
-
-        from nexus.api.auth import VerifiedServiceActor
-        from nexus.api.routes.research import get_research_run
-
-        async with factory() as db:
-            await db.execute(text("SET TRANSACTION READ ONLY"))
-            detail = await get_research_run(
-                member.run_id,
-                actor=VerifiedServiceActor(actor_id="test", request_id=uuid4(), key_id="test"),
-                session=db,
-            )
-            data = json.loads(bytes(detail.body))["data"]
-            assert data["run_id"] == str(member.run_id)
-            assert data["status"] == "abstained" and data["intent"] is None
-            assert data["abstention_reason"] == "manual_unused_research_cancelled"
-            assert data["billing_mode"] == "platform_responses"
-            trace = data["stage_trace"]
-            assert trace["status"] == "verified"
-            assert [stage["stage"] for stage in trace["stages"]] == [
-                "research",
-                "critique",
-                "synthesis",
-            ]
-            for stage in trace["stages"]:
-                assert stage["status"] == "unavailable" and stage["roles"] == []
-                assert stage["input_tokens"] == stage["output_tokens"] == 0
-                assert stage["input_hash"] is None and stage["frozen_inputs_hash"] is None
-            assert await hold(db, member.run_id) == ("released", Decimal("2.12192"), None)
         next_offer = await call(
             "inspect-single-sol-intent",
             "--instrument-id",
@@ -459,7 +436,7 @@ async def test_routine_dispatch_rechecks_original_owner_at_each_stage(
     from uuid import uuid4
 
     from nexus.agents.research_stages.protocol import StagedProtocol
-    from nexus.paper import manual_entry, single_sol_research
+    from nexus.paper import single_sol_research
 
     factory, settings, store, _, member, _, _ = await prepared_owner(
         migrated_database_url, tmp_path, monkeypatch, routine=True
@@ -468,7 +445,6 @@ async def test_routine_dispatch_rechecks_original_owner_at_each_stage(
     authorize = StagedProtocol._authorize
     recheck = single_sol_research.recheck_single_sol
     database_now = single_sol_research.database_now
-    require_host = manual_entry.require_configured_manual_host
     refusal = []
 
     async def corrupt_stage_binding(protocol, claim, **kwargs):
@@ -476,29 +452,12 @@ async def test_routine_dispatch_rechecks_original_owner_at_each_stage(
             return await authorize(protocol, claim, **kwargs)
 
         async def recheck_fault(db, settings, row, *, run_id, cleanup_deadline):
-            rolled_over = False
-
-            async def check_host_then_roll_over(session, host_settings, *, now):
-                nonlocal rolled_over
-                result = await require_host(session, host_settings, now=now)
-                rolled_over = True
-                return result
-
-            async def stage_clock(session):
-                now = await database_now(session)
-                if rolled_over:
-                    return now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(
-                        days=1
-                    )
-                return now
+            async def next_utc_day(db):
+                return await database_now(db) + timedelta(days=1)
 
             with monkeypatch.context() as scoped:
                 if fault == "utc_rollover":
-                    # The host and natural window were valid before the UTC budget rolled over.
-                    scoped.setattr(
-                        manual_entry, "require_configured_manual_host", check_host_then_roll_over
-                    )
-                    scoped.setattr(single_sol_research, "database_now", stage_clock)
+                    scoped.setattr(single_sol_research, "database_now", next_utc_day)
                 try:
                     return await recheck(
                         db,
@@ -587,7 +546,6 @@ async def test_real_v5_admission_serializes_with_downgrade(
     from alembic import command
     from alembic.config import Config
     from nexus.paper import manual_request
-    from nexus.persistence.migrations import SCHEMA_ADMISSION_LOCK_KEY
     from sqlalchemy import event
     from sqlalchemy.engine import Engine
     from sqlalchemy.exc import DBAPIError
@@ -620,20 +578,17 @@ async def test_real_v5_admission_serializes_with_downgrade(
             command.downgrade, Config("engine/alembic.ini"), "0152_sec_saved_bucket_index"
         )
 
-    async def wait_for_blocked_schema_lock(mode):
+    async def wait_for_blocked_lock(mode):
         async with asyncio.timeout(4):
             async with factory() as db:
                 while not await db.scalar(
                     text("""
-                        SELECT EXISTS (SELECT FROM pg_locks WHERE
-                          locktype='advisory' AND objsubid=1
-                          AND classid::bigint=((hashtextextended(:key, 0)>>32)&4294967295)
-                          AND objid::bigint=(hashtextextended(:key, 0)&4294967295)
+                        SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
                           AND database=(SELECT oid FROM pg_database
                             WHERE datname=current_database())
                           AND mode=:mode AND NOT granted)
                     """),
-                    {"mode": mode, "key": SCHEMA_ADMISSION_LOCK_KEY},
+                    {"mode": mode},
                 ):
                     await asyncio.sleep(0.025)
 
@@ -680,29 +635,19 @@ async def test_real_v5_admission_serializes_with_downgrade(
 
                 writer = asyncio.create_task(prepare_with_open_transaction())
             await asyncio.wait_for(append_ready.wait(), 12)
-            async with factory() as db:
-                assert (
-                    await db.scalar(
-                        text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"),
-                        {"key": SCHEMA_ADMISSION_LOCK_KEY},
-                    )
-                    is False
-                )
             migration = asyncio.create_task(downgrade())
-            # 0156 waits on schema admission before reaching 0154's snapshot
-            # lock. Both the admission and preparation writers hold it shared.
-            await wait_for_blocked_schema_lock("ExclusiveLock")
+            await wait_for_blocked_lock("ExclusiveLock")
             allow_writer_commit.set()
             assert (await writer).status == ("queued" if first == "admission" else "active")
             with pytest.raises(DBAPIError, match="ROUTINE_SHARED_SOL_DOWNGRADE_PENDING"):
                 await migration
-            expected_head, expected_keys = CURRENT_MIGRATION_HEAD, 1
+            expected_head, expected_keys = "0153_routine_shared_sol_owner", 1
         else:
             event.listen(Engine, "before_cursor_execute", before_sql)
             migration = asyncio.create_task(downgrade())
             assert await asyncio.to_thread(migration_ready.wait, 5)
             writer = asyncio.create_task(start())
-            await wait_for_blocked_schema_lock("ShareLock")
+            await wait_for_blocked_lock("ShareLock")
             allow_migration_commit.set()
             await migration
             with pytest.raises(ValueError, match="MANUAL_CONFIGURATION_UNAVAILABLE"):

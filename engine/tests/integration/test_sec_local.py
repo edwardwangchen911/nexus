@@ -241,13 +241,26 @@ def sec_responder(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("asset_type", "exchange"), [("common_stock", "XNYS"), ("equity", "XNAS")])
 async def test_sec_only_refresh_archives_real_shape_and_freezes_inputs(
-    migrated_database_url, asset_type, exchange
+    migrated_database_url, asset_type, exchange, monkeypatch
 ):
     from nexus.ops.sec_local import refresh_sec_research
 
     settings = EngineSettings(database_url=migrated_database_url)
+    # Isolate SEC admission from the expiry of the unrelated live price record.
+    from nexus.ops import openai_local
     from nexus.ops.openai_local import prepare_database
 
+    monkeypatch.setattr(
+        openai_local,
+        "_CONFIG",
+        dict(
+            openai_local._CONFIG,
+            model_id="synthetic-sec-test",
+            version="synthetic-sec-test",
+            pricing_available_at="2020-01-01T00:00:00+00:00",
+            pricing_expires_at="2099-01-01T00:00:00+00:00",
+        ),
+    )
     await prepare_database(settings)
     await seed_instrument(settings, asset_type=asset_type, exchange=exchange)
     requests = []
@@ -696,7 +709,8 @@ async def test_8k_does_not_hide_a_newer_or_undated_amendment(
     migrated_database_url, amended_at, blocked
 ):
     from nexus.ops.sec_local import refresh_sec_research
-    from test_sec_amendment_storage import Store
+
+    from .test_sec_amendment_storage import Store
 
     settings = EngineSettings(database_url=migrated_database_url)
     await seed_instrument(settings)

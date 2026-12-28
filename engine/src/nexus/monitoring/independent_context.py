@@ -7,19 +7,34 @@ observations are research inputs and cannot initialize a real-time price latch.
 import hashlib
 import json
 from datetime import datetime
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from nexus.domain.time import require_utc
+from nexus.monitoring.contracts import PriceObservation
 from nexus.monitoring.disclosure_context import DisclosureMonitoringContext
+from nexus.monitoring.evaluation import frozen_quote_midpoint
 from nexus.persistence.models.data import DataSnapshot
 
 PURPOSE: Literal["independent_monitor_research_v1"] = "independent_monitor_research_v1"
 SOURCE = "nexus_independent_monitor_research"
 MODE: Literal["research_and_monitor"] = "research_and_monitor"
 CONTRACT_VERSION = 3
+
+
+def valid_decision_quote(quote: PriceObservation, instrument_id: UUID, at: datetime) -> bool:
+    return (
+        quote.instrument_id == instrument_id
+        and quote.source == "schwab"
+        and quote.feed == "l1"
+        and quote.currency == "USD"
+        and quote.price_basis == "unadjusted_bid_ask_midpoint"
+        and quote.delivery_mode == "real_time"
+        and quote.evidence_status == "verified"
+        and frozen_quote_midpoint(quote, at, max_age_seconds=60) is not None
+    )
 
 
 class IndependentPredecessor(BaseModel):
@@ -43,13 +58,18 @@ class IndependentMonitorContext(BaseModel):
     account_id: UUID
     candidate_batch_id: UUID
     batch_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    candidate_ids: tuple[UUID, ...] = Field(min_length=1, max_length=5)
+    candidate_ids: tuple[UUID, ...] = Field(min_length=1)
     instrument_id: UUID
     decision_time: datetime
     source_snapshot_id: UUID
     source_snapshot_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     predecessors: tuple[IndependentPredecessor, ...] = Field(min_length=2, max_length=2)
     disclosure_monitoring: DisclosureMonitoringContext
+    # Absent on closed sessions and historical manifests. Preserve their exact hashes.
+    decision_quote: PriceObservation | None = Field(default=None, exclude_if=lambda q: q is None)
+    archived_filing: tuple[UUID, Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     execution_locked: Literal[True] = True
     formal_consumption_allowed: Literal[False] = False
 
@@ -66,6 +86,13 @@ class IndependentMonitorContext(BaseModel):
             or {p.kind for p in self.predecessors} != {"price", "disclosure"}
             or self.disclosure_monitoring.instrument_id != self.instrument_id
             or self.disclosure_monitoring.research_as_of != self.decision_time
+            or (self.archived_filing is not None and not self.disclosure_monitoring.ready)
+            or (
+                self.decision_quote is not None
+                and not valid_decision_quote(
+                    self.decision_quote, self.instrument_id, self.decision_time
+                )
+            )
         ):
             raise ValueError("INDEPENDENT_MONITOR_CONTEXT_INVALID")
         return self

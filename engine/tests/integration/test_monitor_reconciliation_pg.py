@@ -332,7 +332,7 @@ async def test_increment_completion_replaces_or_preserves_explicit_coverage(
 async def test_normal_daily_reconcile_adopts_original_sec_plan_independently(
     migrated_database_url, monkeypatch, tmp_path, price_already_installed
 ):
-    from helpers.disclosure_observations import reader_source
+    from helpers.disclosure_observations import reader_source, seed_price_receipt
     from integration.test_candidate_multistock_path import _set_test_insert_clock
     from nexus.api.research_disclosure_monitoring import read_disclosure_monitoring_view
     from nexus.monitoring.batches import disclosure_source_current
@@ -387,11 +387,9 @@ async def test_normal_daily_reconcile_adopts_original_sec_plan_independently(
         assert installed["plan_id"]
     saved_price_receipt = None
     if price_already_installed == "receipt":
-        from nexus.monitoring.reconciliation import _reconcile_run
-
         async with factory() as session, session.begin():
             source = await session.get(AgentResearchRunRecord, pointer.source_run_id)
-            price_receipt = await _reconcile_run(
+            price_receipt = await seed_price_receipt(
                 session, account_id=pointer.account_id, run=source, now=captured["clock"][0]
             )
             saved_price_receipt = price_receipt.id

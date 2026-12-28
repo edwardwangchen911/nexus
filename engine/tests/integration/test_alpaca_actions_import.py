@@ -83,7 +83,8 @@ async def test_normal_cli_import_freezes_actual_archived_bytes_and_replays_evide
     from nexus.ops import alpaca_actions_import as entry
 
     tmp_path.chmod(0o700)
-    settings = EngineSettings(database_url=migrated_database_url)
+    # The default historical API tariff expired in October. No paid model is used here.
+    settings = EngineSettings(database_url=migrated_database_url, agent_runtime_mode="codex_sdk")
     await prepare_database(settings)
     factory = session_factory(settings)
     async with factory() as session, session.begin():
@@ -203,6 +204,7 @@ async def test_normal_cli_import_freezes_actual_archived_bytes_and_replays_evide
         )
         item = next(row for row in view["items"] if row["evidence_ref_id"] == str(evidence_id))
         action = item["corporate_action_observation"]
+        assert view["corporate_action_window"]["status"] == "stale_or_short_window"
         assert action["events"][0]["rate"] == "0.123456789012345678901"
         assert action["events"][0]["currency"] is None
         assert action["source_completeness"] == "unknown"

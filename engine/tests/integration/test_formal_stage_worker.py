@@ -203,3 +203,36 @@ async def test_generic_reclaimer_never_recovers_expired_formal_attempt(migrated_
         job = await session.get(Job, job_id)
         assert job.status == "running" and job.attempt_count == 1
         assert await session.scalar(select(func.count()).select_from(JobLease)) == 1
+
+
+@pytest.mark.asyncio
+async def test_research_dispatch_never_claims_synthesis_or_another_queued_job(
+    migrated_database_url, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from integration.test_portfolio_synthesis_persistence_pg import seed_synthesis
+    from nexus.agents.portfolio_synthesis_persistence import admit_portfolio_synthesis
+    from nexus.ops.agent_paper_once import run_cycle_job_once
+
+    settings = EngineSettings(database_url=migrated_database_url, agent_runtime_mode="codex_sdk")
+    engine, sessions, kwargs = await seed_synthesis(migrated_database_url)
+    try:
+        async with sessions.begin() as session:
+            admitted = await admit_portfolio_synthesis(session, **kwargs)
+            synthesis = await session.scalar(
+                select(Job.id).where(Job.payload["run_id"].as_string() == str(admitted.run.id))
+            )
+            before = await session.scalar(select(func.count()).select_from(JobAttempt))
+        guarded = AsyncMock(side_effect=AssertionError("individual task cannot run synthesis"))
+        monkeypatch.setattr("nexus.worker.run_portfolio_synthesis_worker_once", guarded)
+        for target in (synthesis, new_uuid7()):
+            assert not await run_cycle_job_once(
+                settings, job_id=target, formal_stage_capacity=True, research_only=True
+            )
+        guarded.assert_not_awaited()
+        async with sessions() as session:
+            assert (await session.get(Job, synthesis)).status == "queued"
+            assert await session.scalar(select(func.count()).select_from(JobAttempt)) == before
+    finally:
+        await engine.dispose()

@@ -16,6 +16,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
@@ -26,6 +28,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstanceState, aliased
 
+from nexus.agents.astra_sdk_profile import sdk_astra_model_matches
 from nexus.agents.codex_formal_stage import formal_preparation_model_matches
 from nexus.agents.codex_sdk import MODEL_ID
 from nexus.agents.codex_versions import ACTIONABLE_CONFIG_VERSIONS
@@ -110,6 +113,8 @@ _AAPL_PROCESSES = {
 }
 # Only the two supported native research handoff chains can use these identities.
 _NATIVE_INTAKE_IDENTIFIERS = {
+    "ancestor_codex": "codex",
+    "repl": "node_repl",
     "candidate": "codex",
     "aperitif": "com.openai.codex.helper",
     "desktop": "com.openai.codex",
@@ -135,6 +140,18 @@ def terminal_proof_read_scope(session: AsyncSession) -> Iterator[None]:
         yield
     finally:
         terminal_proof_read_session.reset(token)
+
+
+class _ProcessCheckIssue(StrEnum):
+    TIMEOUT = "timeout"
+    COMMAND_ERROR = "command_error"
+    NONZERO_EXIT = "nonzero_exit"
+    CANDIDATES_CHANGED = "candidates_changed"
+    PROCESS_CHANGED = "process_identity_changed"
+    CWD_CHANGED = "cwd_changed"
+    CWD_METADATA_CHANGED = "cwd_metadata_changed"
+    EXECUTABLE_CHANGED = "executable_changed"
+    RESEARCH_PROCESS = "research_process_present"
 
 
 class ResearchProcessDiagnosticError(ValueError):
@@ -164,19 +181,44 @@ class ResearchProcessDiagnosticError(ValueError):
         chain: str | None = None,
         hop: str | None = None,
         observed: str | None = None,
+        issue: _ProcessCheckIssue | None = None,
+        signature: str | None = None,
     ) -> None:
         super().__init__(_BLOCKED)
+        self.issue, self.signature = issue, signature
         self.code = code
         self.reason = reason
         self.chain, self.hop, self.observed = chain, hop, observed
 
     def safe_diagnostics(self) -> dict[str, str]:
-        if isinstance(self.code, str) and self.code in self.SAFE_CODES:
+        if type(self.code) is str and self.code in ResearchProcessDiagnosticError.SAFE_CODES:
             result = {"diagnostic_stage": "research_processes", "diagnostic_code": self.code}
+            if type(self.issue) is _ProcessCheckIssue:
+                result["diagnostic_issue"] = self.issue.value
+                if self.issue in {
+                    _ProcessCheckIssue.TIMEOUT,
+                    _ProcessCheckIssue.COMMAND_ERROR,
+                    _ProcessCheckIssue.NONZERO_EXIT,
+                }:
+                    command = {
+                        "HOST_SNAPSHOT_UNCONFIRMED": "ps",
+                        "HOST_MAPPING_UNCONFIRMED": "lsof",
+                        "HOST_SIGNATURE_UNCONFIRMED": "codesign",
+                        "CONTAINER_LIST_UNCONFIRMED": "docker_ps",
+                        "CONTAINER_PROCESSES_UNCONFIRMED": "docker_top",
+                    }.get(self.code)
+                    if command is not None:
+                        result["diagnostic_command"] = command
+            if (
+                self.code == "HOST_SIGNATURE_UNCONFIRMED"
+                and type(self.signature) is str
+                and self.signature in {"running_process", "executable_file"}
+            ):
+                result["diagnostic_signature"] = self.signature
             if (
                 self.code == "HOST_IDENTITY_UNCONFIRMED"
-                and isinstance(self.reason, str)
-                and self.reason in self.IDENTITY_REASONS
+                and type(self.reason) is str
+                and self.reason in ResearchProcessDiagnosticError.IDENTITY_REASONS
             ):
                 result["diagnostic_reason"] = self.reason
                 for key, value, allowed in (
@@ -192,7 +234,7 @@ class ResearchProcessDiagnosticError(ValueError):
                         {"codex", "chatgpt", "repl", "node", "aperitif", "other", "missing"},
                     ),
                 ):
-                    if isinstance(value, str) and value in allowed:
+                    if type(value) is str and value in allowed:
                         result["diagnostic_" + key] = value
             return result
         return {}
@@ -226,10 +268,11 @@ def require_aapl_intake_processes_quiescent() -> None:
 
 
 def require_research_intake_processes_quiescent(settings: EngineSettings) -> None:
-    """Verify the current signed desktop objects for native research recovery."""
+    """Verify the current signed desktop objects for managed research recovery."""
     from nexus.agents.platform_native import native_runtime_matches
+    from nexus.ops.astra_subscription import sdk_configured
 
-    if not native_runtime_matches(settings):
+    if not (native_runtime_matches(settings) or sdk_configured(settings)):
         raise ResearchProcessDiagnosticError("HOST_IDENTITY_UNCONFIRMED")
     _require_research_processes_quiescent(formal_recovery=False, native_research_intake=True)
 
@@ -274,6 +317,18 @@ def _aperitif_process_mapping(raw: str, pid: int, executable: str) -> _ProcessMa
     return cwd, executable_identity, directory_identity
 
 
+def _require_stable_mapping(before: _ProcessMapping, after: _ProcessMapping) -> None:
+    if before == after:
+        return
+    if before[1] != after[1]:
+        issue = _ProcessCheckIssue.EXECUTABLE_CHANGED
+    elif before[0] != after[0] or before[2][:2] != after[2][:2]:
+        issue = _ProcessCheckIssue.CWD_CHANGED
+    else:
+        issue = _ProcessCheckIssue.CWD_METADATA_CHANGED
+    raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK", issue=issue)
+
+
 def _verify_aperitif_process(
     output: Callable[[list[str]], str],
     pid: int,
@@ -306,8 +361,7 @@ def _verify_aperitif_process(
     else:
         for signature in signatures:
             output(signature)
-    if _aperitif_process_mapping(output(command), pid, executable) != mapping:
-        raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
+    _require_stable_mapping(mapping, _aperitif_process_mapping(output(command), pid, executable))
     return mapping
 
 
@@ -332,12 +386,22 @@ def _require_research_processes_quiescent(
             if command[1] == "ps"
             else "CONTAINER_PROCESSES_UNCONFIRMED"
         )
+        signature = None
+        if code == "HOST_SIGNATURE_UNCONFIRMED":
+            signature = "running_process" if command[-1].isdecimal() else "executable_file"
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=5, check=False)
-        except (OSError, subprocess.SubprocessError, UnicodeError):
-            raise ResearchProcessDiagnosticError(code) from None
+        except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+            issue = (
+                _ProcessCheckIssue.TIMEOUT
+                if isinstance(error, subprocess.TimeoutExpired | TimeoutError)
+                else _ProcessCheckIssue.COMMAND_ERROR
+            )
+            raise ResearchProcessDiagnosticError(code, issue=issue, signature=signature) from None
         if result.returncode != 0:
-            raise ResearchProcessDiagnosticError(code)
+            raise ResearchProcessDiagnosticError(
+                code, issue=_ProcessCheckIssue.NONZERO_EXIT, signature=signature
+            )
         return result.stdout
 
     def snapshot() -> dict[int, tuple[int, int, str, str]]:
@@ -396,8 +460,8 @@ def _require_research_processes_quiescent(
                     pid,
                     executable,
                     pinned_identity=identity,
-                    release_independent=native_research_intake,
-                    parallel_signatures=native_research_intake,
+                    release_independent=native_research_intake or monitor_replacement,
+                    parallel_signatures=native_research_intake or monitor_replacement,
                 ),
             )
 
@@ -416,11 +480,27 @@ def _require_research_processes_quiescent(
             or (monitor_replacement and _VERSIONED_DESKTOP_APERITIF.fullmatch(aperitif_path))
             or (native_research_intake and _NATIVE_DESKTOP_APERITIF.fullmatch(aperitif_path))
         )
+        # The same signed desktop bridge can be present at research intake.
+        # Resolve all five hops before the two independent per-PID checks.
+        outer_parent = None if ancestor is None else host.get(ancestor[0])
+        nested_helper = (
+            outer_parent[3]
+            if (monitor_replacement or native_research_intake)
+            and aperitif_path == _DESKTOP_REPL
+            and ancestor is not None
+            and ancestor[3] == _DESKTOP_CHILD
+            and outer_parent is not None
+            and _NATIVE_DESKTOP_APERITIF.fullmatch(outer_parent[3])
+            else None
+        )
         chain: tuple[str, ...]
         roles: tuple[str, ...]
         if parent is not None and parent[3] == _DESKTOP_PARENT:
             chain = (_DESKTOP_CHILD, _DESKTOP_PARENT)
             roles = ("candidate", "desktop")
+        elif nested_helper is not None:
+            chain = (_DESKTOP_CHILD, _DESKTOP_REPL, _DESKTOP_CHILD, nested_helper, _DESKTOP_PARENT)
+            roles = ("candidate", "repl", "ancestor_codex", "aperitif", "desktop")
         elif aperitif_chain:
             assert aperitif_path is not None
             chain = (_DESKTOP_CHILD, aperitif_path, _DESKTOP_PARENT)
@@ -481,7 +561,21 @@ def _require_research_processes_quiescent(
             elif pinned_signatures is not None:
                 signed_processes[pid] = (executable, pinned_signatures[executable])
                 verified.add(pid)
-            elif aperitif_chain or monitor_replacement and len(chain) == 2:
+            elif monitor_replacement and (
+                aperitif_chain or nested_helper is not None or len(chain) == 2
+            ):
+                # Verify every distinct PID twice, bracketing the container scan.
+                # No sharing of signatures between the two CLI processes.
+                identifier = (
+                    "node_repl"
+                    if role == "repl"
+                    else "codex"
+                    if role == "ancestor_codex"
+                    else _NATIVE_INTAKE_IDENTIFIERS[role]
+                )
+                signed_processes[pid] = (executable, (identifier, ""))
+                verified.add(pid)
+            elif aperitif_chain:
                 if pid not in aperitif:
                     aperitif[pid] = (
                         executable,
@@ -505,12 +599,22 @@ def _require_research_processes_quiescent(
                     raise ResearchProcessDiagnosticError("HOST_MAPPING_UNCONFIRMED")
                 verified.add(pid)
             pid = row[0]
+
+    def check_snapshot() -> None:
+        after = snapshot()
+        if candidates(after) != desktop:
+            raise ResearchProcessDiagnosticError(
+                "HOST_CHANGED_DURING_CHECK", issue=_ProcessCheckIssue.CANDIDATES_CHANGED
+            )
+        if any(after.get(pid) != host[pid] for pid in verified):
+            raise ResearchProcessDiagnosticError(
+                "HOST_CHANGED_DURING_CHECK", issue=_ProcessCheckIssue.PROCESS_CHANGED
+            )
+
     if signed_processes:
         aperitif = signed_mappings()
     if desktop and not aperitif:
-        after = snapshot()
-        if candidates(after) != desktop or any(after.get(pid) != host[pid] for pid in verified):
-            raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
+        check_snapshot()
     docker = "docker"
     # launchd's default PATH excludes Docker Desktop's installed CLI. Resolve
     # this existing dependency without inheriting a shell environment or
@@ -540,32 +644,31 @@ def _require_research_processes_quiescent(
             raise ResearchProcessDiagnosticError("CONTAINER_PROCESSES_UNCONFIRMED")
         for line in names[1:]:
             parts = line.strip().split(None, 1)
-            if (
-                len(parts) != 2
-                or not parts[0].isdigit()
-                or Path(parts[1]).name == "codex"
-                or "codex_cli_bin" in parts[1]
-            ):
+            if len(parts) != 2 or not parts[0].isdigit():
                 raise ResearchProcessDiagnosticError("CONTAINER_PROCESSES_UNCONFIRMED")
-    if signed_processes and signed_mappings() != aperitif:
-        raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
+            if Path(parts[1]).name == "codex" or "codex_cli_bin" in parts[1]:
+                raise ResearchProcessDiagnosticError(
+                    "CONTAINER_PROCESSES_UNCONFIRMED", issue=_ProcessCheckIssue.RESEARCH_PROCESS
+                )
+    if signed_processes:
+        after_mappings = signed_mappings()
+        if after_mappings != aperitif:
+            for pid, (executable, before) in aperitif.items():
+                if pid in after_mappings and after_mappings[pid][0] == executable:
+                    _require_stable_mapping(before, after_mappings[pid][1])
+            raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
     if aperitif and not signed_processes:
         for pid, (executable, before) in aperitif.items():
-            if (
-                _verify_aperitif_process(
-                    output,
-                    pid,
-                    executable,
-                    release_independent=monitor_replacement,
-                    parallel_signatures=monitor_replacement,
-                )
-                != before
-            ):
-                raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
+            after = _verify_aperitif_process(
+                output,
+                pid,
+                executable,
+                release_independent=monitor_replacement,
+                parallel_signatures=monitor_replacement,
+            )
+            _require_stable_mapping(before, after)
     if aperitif:
-        after = snapshot()
-        if candidates(after) != desktop or any(after.get(pid) != host[pid] for pid in verified):
-            raise ResearchProcessDiagnosticError("HOST_CHANGED_DURING_CHECK")
+        check_snapshot()
 
 
 def _row_hash(row: Base) -> str:
@@ -1210,7 +1313,7 @@ async def _legacy_proof(
             run.pricing_version not in ACTIONABLE_CONFIG_VERSIONS
             and not formal_preparation_model_matches(model)
         )
-        or model.model_id != MODEL_ID
+        or (model.model_id != MODEL_ID and not sdk_astra_model_matches(model))
         or model.input_usd_per_million != 0
         or model.output_usd_per_million != 0
         or run.reserved_cost_usd != 0
@@ -1578,6 +1681,7 @@ async def seal_failed_research(
     with_reviewed_independent_history: bool = False,
     verified_terminal_history: bool = False,
     aapl_monitor_origin: tuple[str, str] | None = None,
+    native_settings: EngineSettings | None = None,
 ) -> HistorySealReceipt:
     if (
         accept_unknown_usage is not True
@@ -1595,8 +1699,19 @@ async def seal_failed_research(
         or len(set(run_ids)) != len(run_ids)
     ):
         raise ValueError("MANUAL_REQUEST_INVALID")
-    require_processes_quiet = require_research_processes_quiescent
-    if aapl_monitor_origin is not None:
+    require_processes_quiet: Callable[[], None] = require_research_processes_quiescent
+    if native_settings is not None:
+        if (
+            not verified_terminal_history
+            or same_day
+            or aapl_monitor_origin is not None
+            or native_settings.agent_paper_account_id != account_id
+        ):
+            raise ValueError(_BLOCKED)
+        require_processes_quiet = partial(
+            require_research_intake_processes_quiescent, native_settings
+        )
+    elif aapl_monitor_origin is not None:
         require_aapl_seal_scope(account_id, cycle_id, run_ids[0])
         if any(re.fullmatch(r"[a-f0-9]{64}", value) is None for value in aapl_monitor_origin):
             raise ValueError(_BLOCKED)
@@ -1800,19 +1915,35 @@ async def _proof(
 
 
 async def prove_recovery_terminal_hold(
-    session: AsyncSession, *, cycle_id: UUID, run_id: UUID, now: datetime, read_only: bool
+    session: AsyncSession,
+    *,
+    cycle_id: UUID,
+    run_id: UUID,
+    now: datetime,
+    read_only: bool,
+    _sdk_monitor_account: UUID | None = None,
 ) -> None:
     """Prove stopped native execution without accepting or settling its usage."""
     from nexus.paper.manual_request import manual_request_for_cycle
 
     if await manual_request_for_cycle(session, cycle_id=cycle_id) is not None:
         raise ValueError(_BLOCKED)
-    await _require_stopped_native_cycle_scope(
-        session, cycle_id=cycle_id, run_id=run_id, read_only=read_only
-    )
     cycle = await session.get(AgentPaperCycleRecord, cycle_id)
     if cycle is None:
         raise ValueError(_BLOCKED)
+    run = await session.get(AgentResearchRunRecord, run_id) if _sdk_monitor_account else None
+    if run is not None and sdk_astra_model_matches(
+        await session.get(AgentModelConfigRecord, run.model_config_id)
+    ):
+        if cycle.account_id != _sdk_monitor_account:
+            raise ValueError(_BLOCKED)
+        await _require_stopped_sdk_monitor_scope(
+            session, cycle=cycle, run=run, now=now, read_only=read_only
+        )
+    else:
+        await _require_stopped_native_cycle_scope(
+            session, cycle_id=cycle_id, run_id=run_id, read_only=read_only
+        )
     proof = await _proof(
         session,
         cycle_id=cycle_id,
@@ -1822,6 +1953,87 @@ async def prove_recovery_terminal_hold(
         read_only=read_only,
     )
     if proof.get("usage") != "unknown" or proof.get("staged_protocol") != "research-stages-v1":
+        raise ValueError(_BLOCKED)
+
+
+async def _require_stopped_sdk_monitor_scope(
+    session: AsyncSession,
+    *,
+    cycle: AgentPaperCycleRecord,
+    run: AgentResearchRunRecord,
+    now: datetime,
+    read_only: bool,
+) -> None:
+    """Observe a stopped scheduled SDK execution. Never a disposition or send permit."""
+    from nexus.ops.astra_subscription import sdk_configured
+    from nexus.paper.synthesis_usage_acceptance import _require_original_scheduled_claim
+    from nexus.settings import EngineSettings
+
+    settings = session.info.get("engine_settings")
+    if (
+        not isinstance(settings, EngineSettings)
+        or not sdk_configured(settings)
+        or settings.agent_paper_account_id != cycle.account_id
+        or settings.agent_paper_candidate_batch_id != cycle.candidate_batch_id
+        or settings.agent_paper_formal_model_config_id != run.model_config_id
+    ):
+        raise ValueError(_BLOCKED)
+    await _require_original_scheduled_claim(session, cycle, until=now)
+    # A NULL Platform binding also exists on older SDK routes. Require the
+    # precise 0162 owner and its original subscription proof, not live credit.
+    statement = """
+        SELECT s.id FROM research_stage_scope s
+        WHERE s.id=:cycle AND s.cycle_id=s.id AND s.stopped
+          AND s.request_id IS NULL AND s.increment_id IS NULL AND s.comparison_id IS NULL
+          AND research_stage_inflight(s.id)=0
+          AND EXISTS (
+              SELECT 1 FROM research_stage_member m
+              JOIN research_stage_route rt USING (run_id, job_id, scope_id)
+              JOIN research_stage_terminal t ON t.run_id=m.run_id
+              JOIN jobs j ON j.id=m.job_id
+              JOIN agent_research_runs r ON r.id=m.run_id
+              JOIN agent_daily_budget_reservations b ON b.run_id=m.run_id
+              JOIN routine_budget_credits c ON c.run_id=r.id AND c.budget_day=b.business_date
+              JOIN routine_budget_scopes g ON g.id=c.scope_id AND g.budget_day=c.budget_day
+              WHERE m.scope_id=s.id AND m.run_id=:run AND rt.kind='formal'
+                AND rt.platform_binding IS NULL AND j.status='failed'
+                AND r.status='failed' AND r.model_config_id=:model AND r.settled_cost_usd IS NULL
+                AND NOT t.known AND t.closed_at<=:now
+                AND EXISTS (SELECT FROM research_stage_authorization a
+                            WHERE a.run_id=r.id AND a.stage=1 AND a.authorized_at<=t.closed_at)
+                AND b.state='reserved' AND b.reserved_usd=0 AND b.settled_usd IS NULL
+                AND g.account_id=:account AND g.batch_id=:batch AND g.model_id=r.model_config_id
+                AND g.maximum=0 AND c.maximum=0 AND c.task='research:'||r.instrument_id::text
+                AND public.routine_budget_owner_valid(g.id,c.task,r.id,c.maximum) IS TRUE
+                AND (SELECT count(*)=1 AND bool_and(
+                           a.actor_id='research-monitor'
+                       AND a.schema_version='sdk_astra_subscription_v1'
+                       AND a.occurred_at=g.created_at AND a.created_at<=:now
+                       AND a.payload->>'proof_sha256' ~ '^[0-9a-f]{64}$'
+                       AND a.payload=jsonb_build_object('scope_id',g.id::text,
+                           'proof_sha256',a.payload->>'proof_sha256'))
+                     FROM audit_events a
+                     WHERE a.action='research.routine_budget.sdk_subscription'
+                       AND a.payload->>'scope_id'=g.id::text)
+          )
+    """
+    try:
+        scope = await session.scalar(
+            text(statement if read_only else statement + " FOR UPDATE NOWAIT"),
+            {
+                "cycle": cycle.id,
+                "run": run.id,
+                "now": now,
+                "model": run.model_config_id,
+                "account": cycle.account_id,
+                "batch": cycle.candidate_batch_id,
+            },
+        )
+    except DBAPIError as error:
+        if getattr(error.orig, "sqlstate", None) == "55P03":
+            raise ValueError(_BLOCKED) from None
+        raise
+    if scope != cycle.id:
         raise ValueError(_BLOCKED)
 
 

@@ -37,7 +37,7 @@ async def invoke_stage(
             monotonic_anchor + (original_expiry - wall_anchor).total_seconds(),
         )
 
-    def checked(raw: Any, usage: Any) -> Any:
+    def checked(raw: Any, usage: Any, *, valid: bool = True) -> Any:
         nonlocal observed
 
         async def write_observation() -> Any:
@@ -45,6 +45,7 @@ async def invoke_stage(
                 ticket,
                 now=clock(),
                 payload=raw.encode(),
+                **({} if valid else {"valid": False}),
                 tokens=(usage.input_tokens, usage.output_tokens),
             )
             if cleanup_deadline is None or asyncio.get_running_loop().time() >= cleanup_deadline:
@@ -238,7 +239,12 @@ async def invoke_stage(
         if failure is not None:
             raise failure
 
-    hooks = codex_sdk.ResearchLifecycle(configure=configure, checked=checked, close=close)
+    hooks = codex_sdk.ResearchLifecycle(
+        configure=configure,
+        checked=checked,
+        close=close,
+        rejected=lambda raw, usage: checked(raw, usage, valid=False),
+    )
     try:
         from nexus.agents.model_io_guard import model_io_scope
 

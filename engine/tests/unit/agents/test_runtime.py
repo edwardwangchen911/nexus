@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from json import dumps
 from typing import cast
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import nexus.worker as worker_module
@@ -133,6 +134,9 @@ async def test_unscoped_agent_run_once_cannot_claim_agent_paper_research(
         observed.append(registry.resolve(JobType.AGENT_PAPER_RESEARCH.value) is not None)
         return False
 
+    # Exercise both registry choices with a legacy Job and no database connection.
+    route = AsyncMock(return_value=None)
+    monkeypatch.setattr("nexus.agents.research_stages.routes.selected_route", route)
     monkeypatch.setattr(worker_module, "run_job_worker_once", inspect_registry)
 
     settings = EngineSettings.for_test()
@@ -140,6 +144,8 @@ async def test_unscoped_agent_run_once_cannot_claim_agent_paper_research(
     await worker_module.run_agent_worker_once(settings, job_ids=(UUID(int=1),))
 
     assert observed == [False, True]
+    route.assert_awaited_once()
+    assert route.await_args.args[1] == UUID(int=1)
 
 
 def test_general_worker_never_registers_provider_handlers_when_stages_are_enabled() -> None:

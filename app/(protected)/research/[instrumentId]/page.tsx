@@ -1,6 +1,6 @@
 "use client";
 
-import { DailySecReviews, DurableSecDiscovery } from "../../../components/durable-sec-discovery";
+import { DailySecReviews, DurableSecDiscovery, states as discoveryStates } from "../../../components/durable-sec-discovery";
 
 import { RefreshCw, ScanSearch } from "lucide-react";
 import { useParams, useSearchParams } from "next/navigation";
@@ -235,9 +235,12 @@ export function ResearchPanel({ state, research, admission, refreshing = false, 
         </div>
       </header>
       {hasData && research ? <nav className="research-coverage" aria-label="本版本监控状态">
-        <strong>本研究版本</strong>
+        <strong>监控状态</strong>
+        {research.durable_disclosure ? <a href="#research-standing-sec">
+          长期 SEC 发现 · {discoveryStates[research.durable_disclosure.state]} ↓
+        </a> : null}
         {([["price", "价格", research.monitoring, research.monitoring_applicability?.price],
-          ["sec", "SEC 公告", research.disclosure_monitoring, research.monitoring_applicability?.disclosure]] as const)
+          ["sec", "本轮 SEC 计划", research.disclosure_monitoring, research.monitoring_applicability?.disclosure]] as const)
           .map(([key, label, view, applicability]) => <a key={key} href={`#research-${key}-evidence`}>
             {label} · {view ? stateLabels[view.state] : applicability === "not_applicable" ? "未启用" : "待核验"} ↓
           </a>)}

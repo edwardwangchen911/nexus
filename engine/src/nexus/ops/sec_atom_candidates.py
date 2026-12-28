@@ -29,7 +29,7 @@ from nexus.ops.monitor_content_local import _contact
 from nexus.ops.monitor_disclosure_refresh import _bucket, _client, _result, _scope
 from nexus.ops.research_identity_local import _Exact200Client
 from nexus.paper.account_transaction_turn import account_transaction_turn
-from nexus.paper.host_probe_state import require_host_admitting
+from nexus.paper.host_probe_state import require_observation_host
 from nexus.persistence.models.data import DataArtifact, DataSnapshot
 from nexus.persistence.models.runtime import AuditEvent
 from nexus.persistence.models.sec_monitor import SecMonitorRule
@@ -42,6 +42,12 @@ from nexus.settings import EngineSettings
 SOURCE = "sec_official_atom_candidates"
 SCHEMA = "sec_atom_candidates_v1"
 REQUEST_TIMEOUT_SECONDS = 10
+# The host shares one ten-second window across issuers. Preserve room for a
+# four-second response and the claim/setup work before it. These floors never
+# move the deadline and cannot guarantee an on-time response or publication.
+_SEND_MIN_MS = 4_000
+_CLAIM_MIN_MS = _SEND_MIN_MS + 1_000
+_SHORT_WINDOW = "SEC_ATOM_WINDOW_INSUFFICIENT"
 CLAIM = "research.monitor.sec_atom_candidates_claimed"
 log = logging.getLogger(__name__)
 
@@ -59,9 +65,30 @@ _HTTP_TRACE_PHASES = {
 }
 
 
-def _failure_code(error: BaseException) -> str:
+class _WindowShortfall(Exception):
+    """The claim is final but the request may no longer start."""
+
+
+def _remaining_ms(window: asyncio.Timeout | None) -> int | None:
+    deadline = window.when() if window is not None else None
+    if deadline is None:
+        return None
+    return max(0, int((deadline - asyncio.get_running_loop().time()) * 1000))
+
+
+def _failure_code(error: BaseException, window: asyncio.Timeout | None = None) -> str:
     if isinstance(error, asyncio.CancelledError):
+        if window is not None and window.expired():
+            return "candidate_window_expired"
         return "cancelled"
+    if isinstance(error, _WindowShortfall):
+        return _SHORT_WINDOW
+    if isinstance(error, TimeoutError):
+        return (
+            "SEC_ATOM_BUCKET_EXPIRED"
+            if error.args == ("SEC_ATOM_BUCKET_EXPIRED",)
+            else "DEADLINE_EXCEEDED"
+        )
     allowed = {
         "SEC_ATOM_SOURCE_INVALID",
         "SEC_ATOM_CUSTODY_INVALID",
@@ -85,18 +112,28 @@ def _failure_code(error: BaseException) -> str:
 class _SendDeadline:
     """Guard again after pool/TLS/original trace callbacks, before real headers."""
 
-    def __init__(self, deadline: float, permit: Callable[[], Awaitable[None]]):
-        self.deadline, self.permit = deadline, permit
+    def __init__(
+        self,
+        deadline: float,
+        permit: Callable[[], Awaitable[None]],
+        window: asyncio.Timeout | None = None,
+    ):
+        self.deadline, self.permit, self.window = deadline, permit, window
         self._proxy_connect = False
+        self.headers_remaining_ms: int | None = None
         self._mark_http_phase("request_check")
 
     def _mark_http_phase(self, phase: str) -> None:
         self.http_phase = phase
         self.http_phase_started_at = monotonic()
 
-    def require_time(self) -> None:
+    def require_time(self) -> int | None:
         if asyncio.get_running_loop().time() >= self.deadline:
             raise TimeoutError("SEC_ATOM_BUCKET_EXPIRED")
+        remaining = _remaining_ms(self.window)
+        if remaining is not None and remaining < _SEND_MIN_MS:
+            raise _WindowShortfall
+        return remaining
 
     async def attach(self, request: httpx.Request) -> None:
         self.require_time()
@@ -121,7 +158,9 @@ class _SendDeadline:
                 self._mark_http_phase("send_check")
                 self.require_time()
                 await self.permit()
-                self.require_time()
+                remaining = self.require_time()
+                if not self._proxy_connect:
+                    self.headers_remaining_ms = remaining
                 self._mark_http_phase(
                     "proxy_request_headers" if self._proxy_connect else "request_headers"
                 )
@@ -152,10 +191,36 @@ async def refresh_candidates(
         or settings.agent_paper_formal_model_config_id is None
     ):
         return _result("disabled")
-    factory = session_factory(settings)
     account_id = settings.agent_paper_account_id
     items = observed_items if observed_items is not None else []
     requests = 0
+
+    def deferred(stage: str, position: int, remaining: int) -> dict[str, object]:
+        log.warning(
+            "sec_atom_candidate_skipped stage=%s code=%s scheduled_at=%s "
+            "position=%d remaining_ms=%d required_ms=%d",
+            stage,
+            _SHORT_WINDOW,
+            scheduled_at,
+            position,
+            remaining,
+            _CLAIM_MIN_MS,
+        )
+        return _result(
+            "partial" if items else "skipped",
+            reason=_SHORT_WINDOW,
+            provider_requests=requests,
+            items=items,
+            negative_conclusion_authorized=False,
+        )
+
+    remaining = _remaining_ms(candidate_window)
+    if remaining is not None and remaining < _CLAIM_MIN_MS:
+        return deferred("before_scope", 1, remaining)
+    factory = session_factory(settings)
+    admission: str | None = "scope"
+    position = 0
+    operation_id: str | None = None
     try:
         async with account_transaction_turn(settings), factory() as session, session.begin():
             if scheduled_at is None:
@@ -166,7 +231,7 @@ async def refresh_candidates(
             _, instruments = await _scope(
                 session, settings, account_id, calendar_authority_id, scheduled_at
             )
-            await require_host_admitting(session, account_id)
+            await require_observation_host(session, account_id)
             rules = tuple(
                 await session.scalars(
                     select(SecMonitorRule).where(
@@ -181,12 +246,16 @@ async def refresh_candidates(
             rules = tuple(sorted(rules, key=lambda rule: (rule.issuer_cik, rule.instrument_id)))
             first = (int(scheduled_at.timestamp()) // 300) % len(rules)
             rules = rules[first:] + rules[:first]
-        for rule in rules:
+        for position, rule in enumerate(rules, start=1):
+            remaining = _remaining_ms(candidate_window)
+            if remaining is not None and remaining < _CLAIM_MIN_MS:
+                return deferred("before_rule", position, remaining)
+            admission, operation_id = "rule", None
             async with account_transaction_turn(settings), factory() as session, session.begin():
                 now, instruments = await _scope(
                     session, settings, account_id, calendar_authority_id, scheduled_at
                 )
-                await require_host_admitting(session, account_id)
+                await require_observation_host(session, account_id)
                 await _lock(session, rule)
                 if (
                     rule.instrument_id not in instruments
@@ -204,6 +273,7 @@ async def refresh_candidates(
                 )
                 if prior is not None:
                     continue
+                admission = "identity"
                 identity_id = await current_identity(session, rule, now)
                 sampled = asyncio.get_running_loop().time()
                 now, instruments = await _scope(
@@ -216,12 +286,16 @@ async def refresh_candidates(
                     continue
                 contact = environment.get("SEC_CONTACT", "")
                 _contact(contact)
+                claim_remaining = _remaining_ms(candidate_window)
+                if claim_remaining is not None and claim_remaining < _CLAIM_MIN_MS:
+                    return deferred("before_claim", position, claim_remaining)
+                admission, operation_id = "claim", str(uuid4())
                 claim: dict[str, object] = {
                     "rule_id": str(rule.id),
                     "identity_snapshot_id": str(identity_id),
                     "scheduled_at": scheduled_at.isoformat(),
                     "claimed_at": now.isoformat(),
-                    "operation_id": str(uuid4()),
+                    "operation_id": operation_id,
                 }
                 await append_audit_event(
                     session,
@@ -233,6 +307,7 @@ async def refresh_candidates(
                 )
             # Never hold a DB transaction during public HTTP. An ambiguous or
             # failed collection occupies this bucket and is not retried.
+            admission = None
             stage = "request_setup"
             started = monotonic()
             fence = None
@@ -240,7 +315,6 @@ async def refresh_candidates(
             try:
                 url = source_url(rule.issuer_cik)
                 parts = urlsplit(url)
-                requests += 1
 
                 async def permit() -> None:
                     async with factory() as read, read.begin():
@@ -250,7 +324,8 @@ async def refresh_candidates(
                         if not isinstance(at, datetime) or _bucket(at) != scheduled_at:
                             raise ValueError("SEC_ATOM_BUCKET_EXPIRED")
 
-                fence = _SendDeadline(send_deadline, permit)
+                fence = _SendDeadline(send_deadline, permit, candidate_window)
+                fence.require_time()
                 async with (
                     asyncio.timeout_at(send_deadline),
                     asyncio.timeout(REQUEST_TIMEOUT_SECONDS),
@@ -268,6 +343,7 @@ async def refresh_candidates(
                         client=client,
                     )
                     stage = "public_http"
+                    requests += 1
                     raw = await transport.get_bytes(
                         ("cgi-bin", "browse-edgar"),
                         tuple(parse_qsl(parts.query)),
@@ -304,7 +380,7 @@ async def refresh_candidates(
                     now, instruments = await _scope(
                         session, settings, account_id, calendar_authority_id, scheduled_at
                     )
-                    await require_host_admitting(session, account_id)
+                    await require_observation_host(session, account_id)
                     publication_phase, publication_started = "rule_lock", monotonic()
                     await _lock(session, rule)
                     publication_phase, publication_started = "rule_identity", monotonic()
@@ -427,13 +503,7 @@ async def refresh_candidates(
                 items.append(completed)
             except BaseException as error:
                 # Fixed vocabulary only: no URL, headers, response text or credentials.
-                code = _failure_code(error)
-                if (
-                    isinstance(error, asyncio.CancelledError)
-                    and candidate_window is not None
-                    and candidate_window.expired()
-                ):
-                    code = "candidate_window_expired"
+                code = _failure_code(error, candidate_window)
                 failed_at = monotonic()
                 http_phase = "not_applicable"
                 http_phase_ms = 0
@@ -445,7 +515,8 @@ async def refresh_candidates(
                 )
                 log.warning(
                     "sec_atom_candidate_unverified stage=%s elapsed_ms=%d code=%s operation_id=%s "
-                    "http_phase=%s http_phase_ms=%d publication_phase=%s publication_phase_ms=%d",
+                    "http_phase=%s http_phase_ms=%d publication_phase=%s publication_phase_ms=%d "
+                    "position=%d claim_remaining_ms=%s headers_remaining_ms=%s remaining_ms=%s",
                     stage,
                     int((failed_at - started) * 1000),
                     code,
@@ -454,6 +525,10 @@ async def refresh_candidates(
                     http_phase_ms,
                     publication_phase,
                     publication_phase_ms,
+                    position,
+                    claim_remaining,
+                    fence.headers_remaining_ms if fence is not None else None,
+                    _remaining_ms(candidate_window),
                 )
                 if not isinstance(error, Exception):
                     raise
@@ -464,12 +539,42 @@ async def refresh_candidates(
                         "negative_conclusion_authorized": False,
                     }
                 )
+                if isinstance(error, _WindowShortfall):
+                    # No SEC headers passed this gate. The durable claim still
+                    # forbids another attempt even after a delayed commit/TLS.
+                    if stage == "public_http":
+                        requests -= 1
+                    return _result(
+                        "unknown",
+                        reason=_SHORT_WINDOW,
+                        provider_requests=requests,
+                        items=items,
+                        negative_conclusion_authorized=False,
+                    )
+        status = "observed"
+        if any(item.get("status") == "unknown" for item in items):
+            status = "partial" if any(item.get("snapshot_id") for item in items) else "unknown"
         return _result(
-            "observed",
+            status,
             provider_requests=requests,
             items=items,
             negative_conclusion_authorized=False,
         )
+    except asyncio.CancelledError as error:
+        if admission is not None:
+            # A cancellation inside the claim/commit is ambiguous. Never call
+            # that a pre-claim skip or assume a new attempt would be safe.
+            log.warning(
+                "sec_atom_candidate_unverified stage=%s code=%s operation_id=%s "
+                "scheduled_at=%s position=%d remaining_ms=%s",
+                admission,
+                _failure_code(error, candidate_window),
+                operation_id,
+                scheduled_at,
+                position,
+                _remaining_ms(candidate_window),
+            )
+        raise
     finally:
         await factory.kw["bind"].dispose()
 

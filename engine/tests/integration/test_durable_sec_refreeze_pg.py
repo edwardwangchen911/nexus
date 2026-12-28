@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 
@@ -303,18 +304,27 @@ async def test_conflicting_x_keeps_y_and_merges_z_append_only(
                 "agent_paper_formal_model_config_id": source_run.model_config_id,
             }
         )
+        # The source event can arrive after the historical plan's session.
+        # Inspect eligibility in an explicit later session, independent of CI time.
+        opening = at.replace(hour=14, minute=30)
+        while opening <= now or opening.weekday() > 4:
+            opening += timedelta(days=1)
+        close = opening + timedelta(hours=6, minutes=30)
+        in_session = AgentPaperLoopSnapshot(
+            now=opening + timedelta(hours=1),
+            calendar_authority_id=CALENDAR_ID,
+            market_open_at=opening,
+            decision_window_start_at=opening,
+            decision_window_end_at=close,
+            next_market_open_at=opening + timedelta(days=1),
+            next_decision_window_start_at=opening + timedelta(days=1),
+        )
+        closed = await inspect_monitor_queue(
+            queue_settings, account_id=pointer.account_id, snapshot=replace(in_session, now=close)
+        )
+        assert closed.monitor_batch_id is None
         queued = await inspect_monitor_queue(
-            queue_settings,
-            account_id=pointer.account_id,
-            snapshot=AgentPaperLoopSnapshot(
-                now=now,
-                calendar_authority_id=CALENDAR_ID,
-                market_open_at=at,
-                decision_window_start_at=at,
-                decision_window_end_at=at + timedelta(hours=7),
-                next_market_open_at=at + timedelta(days=1),
-                next_decision_window_start_at=at + timedelta(days=1),
-            ),
+            queue_settings, account_id=pointer.account_id, snapshot=in_session
         )
         assert queued.monitor_batch_id == replacement_id
         async with factory() as session:

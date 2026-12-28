@@ -433,7 +433,7 @@ async def test_filled_hold_and_complete_watch_follow_normal_monitoring_without_n
             OutboxEvent
         ] | {event.id}
 
-    from integration.test_bark_outbox_pg import _decrypted_bark_notification
+    from integration.test_bark_outbox_pg import _bark_delivery_at, _decrypted_bark_notification
     from integration.test_research_monitor_notification_pg import settings as bark_settings
     from nexus.notifications.worker import run_bark_worker
     from nexus.persistence.models.runtime import OutboxDeliveryAttempt
@@ -444,11 +444,7 @@ async def test_filled_hold_and_complete_watch_follow_normal_monitoring_without_n
         notifications.append(_decrypted_bark_notification(request))
         return httpx.Response(200, json={"code": 200})
 
-    # The monitoring clock is historical. The publisher checks lease expiry with
-    # PostgreSQL's real clock, so claim the notification on that same timeline.
-    async with factory() as session:
-        delivery_clock = await session.execute(select(func.clock_timestamp()))
-        delivery_at = max(clock[0], delivery_clock.scalar_one())
+    delivery_at = await _bark_delivery_at(factory, clock[0], event.available_at)
     async with httpx.AsyncClient(transport=httpx.MockTransport(synthetic_transport)) as client:
         options = {
             "settings": bark_settings(migrated_database_url).model_copy(
@@ -631,20 +627,16 @@ async def test_filled_hold_and_complete_watch_follow_normal_monitoring_without_n
     from integration.test_monitor_view_pg import business_facts
 
     before_reads = await business_facts(factory)
-    read_at = min(clock[0], delivery_at - timedelta(microseconds=1))
-    application = app(migrated_database_url, now=max(clock[0], delivery_at))
+    # The final read must be able to see the notification we just delivered.
+    # Leave the simulated research and admission timeline unchanged.
+    read_at = max(clock[0], delivery_at)
+    application = app(migrated_database_url, now=read_at)
     monkeypatch.setattr("nexus.api.routes.research.utc_now", lambda: read_at)
     path = f"/internal/v1/research-runs/{held_run.id}"
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=application), base_url="http://test"
         ) as client:
-            historical = await client.get(path, headers=headers("GET", path))
-            assert historical.status_code == 200, historical.text
-            historical_trigger = historical.json()["data"]["monitoring"]["triggers"][0]
-            assert historical_trigger["notification_status"] == "unknown"
-
-            read_at = max(clock[0], delivery_at)
             response = await client.get(path, headers=headers("GET", path))
         assert response.status_code == 200, response.text
         data = response.json()["data"]

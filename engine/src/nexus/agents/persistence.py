@@ -428,13 +428,14 @@ async def reserve_daily_budget(
         daily_limit_usd=daily_limit_usd,
         amount=capacity,
     )
-    used = await _shared_daily_budget_used(session, business_date=business_date)
-    if not protected and used + capacity > daily_limit_usd:
-        raise BudgetExhausted(
-            "COMPARISON_ROUND_BUDGET_EXHAUSTED"
-            if required_capacity_usd is not None
-            else "daily research budget exhausted"
-        )
+    if not protected:
+        used = await _shared_daily_budget_used(session, business_date=business_date)
+        if used + capacity > daily_limit_usd:
+            raise BudgetExhausted(
+                "COMPARISON_ROUND_BUDGET_EXHAUSTED"
+                if required_capacity_usd is not None
+                else "daily research budget exhausted"
+            )
     reservation = AgentDailyBudgetReservationRecord(
         business_date=business_date,
         run_id=run_id,
@@ -474,9 +475,10 @@ async def reserve_portfolio_decision_budget(
         daily_limit_usd=daily_limit_usd,
         amount=worst_case_usd,
     )
-    used = await _shared_daily_budget_used(session, business_date=business_date)
-    if not protected and used + worst_case_usd > daily_limit_usd:
-        raise BudgetExhausted("daily research budget exhausted")
+    if not protected:
+        used = await _shared_daily_budget_used(session, business_date=business_date)
+        if used + worst_case_usd > daily_limit_usd:
+            raise BudgetExhausted("daily research budget exhausted")
     reservation = PortfolioDecisionBudgetReservationRecord(
         business_date=business_date,
         run_id=run_id,
@@ -590,9 +592,10 @@ async def require_reserved_daily_budget(
     from nexus.agents.research_dispatch import current_dispatch
 
     dispatch = current_dispatch(run_id)
-    if accounting:
+    # require_new_send takes this same day lock before its first budget read.
+    if accounting and not for_new_send:
         await _lock_budget_day(session, reservation.business_date.isoformat())
-    elif dispatch is None:
+    elif not accounting and dispatch is None:
         # Legacy external work retains its original date protection, but cannot
         # hold the cross-day accounting boundary while awaiting the provider.
         await session.execute(
@@ -1436,11 +1439,17 @@ async def _admit_research_run(
         input_tokens=None,
         output_tokens=None,
     )
+    from nexus.agents.platform_native import uses_frozen_reserve
     from nexus.paper.single_sol_owner import OFF_SESSION_ACTOR
 
     allocation = None
-    if actor_id == OFF_SESSION_ACTOR:
-        if not (formal_stage_capacity and research_only and route == "off-session-single-sol-v1"):
+    if uses_frozen_reserve(actor_id, model):
+        owner_matches = (
+            research_only and route == "off-session-single-sol-v1"
+            if actor_id == OFF_SESSION_ACTOR
+            else independent_monitor and route == "independent-monitor-research-v1"
+        )
+        if not (formal_stage_capacity and owner_matches):
             raise ValueError("PLATFORM_NATIVE_OWNER_REQUIRED")
         from nexus.agents.platform_native import native_reservation_usd, native_run_allocation
 
@@ -1565,16 +1574,24 @@ async def _locked_portfolio_decision_budget(
     return run, reservation
 
 
-async def _shared_daily_budget_used(session: AsyncSession, *, business_date: date) -> Decimal:
-    from nexus.agents.research_usage import research_reserved_occupancy
+async def _shared_daily_budget_used(
+    session: AsyncSession, *, business_date: date, check_accounting: bool = False
+) -> Decimal:
+    from nexus.agents.research_usage import (
+        require_research_accounting_clear,
+        research_reserved_occupancy,
+    )
     from nexus.persistence.models.agents import AgentPortfolioSynthesisBudgetReservationRecord
 
     totals: list[Decimal] = []
-    for reservation in await session.scalars(
-        select(AgentDailyBudgetReservationRecord).where(
-            AgentDailyBudgetReservationRecord.business_date == business_date
-        )
-    ):
+    daily = select(AgentDailyBudgetReservationRecord).where(
+        AgentDailyBudgetReservationRecord.business_date == business_date
+    )
+    if check_accounting:
+        # Under the same accounting and day locks, count each open hold once.
+        totals.append(await require_research_accounting_clear(session, total_day=business_date))
+        daily = daily.where(AgentDailyBudgetReservationRecord.state == "settled")
+    for reservation in await session.scalars(daily):
         if reservation.state == "reserved":
             totals.append(await research_reserved_occupancy(session, reservation))
         elif reservation.state == "settled":

@@ -18,6 +18,20 @@ def test_read_and_database_time_boundaries_and_wrap():
     assert not replace(version, fingerprint=b"b").unchanged(version, now)
 
 
+def test_historical_proof_survives_utc_and_ny_rollover_between_requests_only():
+    # Simulate both clocks advancing over UTC midnight, New York midnight
+    # and the US daylight saving change without any new evidence.
+    before = datetime(2026, 3, 7, 23, 59, tzinfo=UTC)
+    after = datetime(2026, 3, 8, 8, tzinfo=UTC)
+    old = Versions(b"a", before, 5, None, None)
+    fresh = replace(old, clock=after, xid=7)
+    assert fresh.unchanged(old, after)
+    assert not fresh.unchanged(replace(old, next_read=after), after)
+    assert not fresh.unchanged(replace(old, next_clock=after), after)
+    assert not fresh.unchanged(replace(old, fingerprint=b"changed"), after)
+    assert not fresh.unchanged(replace(old, xid=8), after)
+
+
 def test_relation_names_are_not_sql():
     with pytest.raises(ValueError):
         _stamp('jobs" --')

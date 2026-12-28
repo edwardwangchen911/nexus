@@ -21,10 +21,10 @@ from nexus.agents.codex_versions import (
     BOUNDED_STAGE_BUDGET_CONFIG_VERSION,
 )
 from nexus.agents.committee import PromptAsset
-from nexus.agents.database_tools import database_read_only_tools
-from nexus.agents.execution_authority import load_frozen_evidence, load_frozen_prompts
+from nexus.agents.database_tools import database_tools_with_evidence
+from nexus.agents.execution_authority import load_frozen_prompts
 from nexus.agents.models import ResearchRequest
-from nexus.agents.platform_pricing import NATIVE_MODELS, sol_price_record
+from nexus.agents.platform_pricing import ASTRA_MODEL, NATIVE_MODELS, sol_price_record
 from nexus.agents.platform_profile import sol_business_model_matches, sol_business_units_version
 from nexus.agents.platform_usage import platform_reservation_usd
 from nexus.agents.platform_wire import (
@@ -38,7 +38,7 @@ from nexus.ops.platform_credentials import (
     _validate_credential,
     credential_fingerprint,
 )
-from nexus.paper.single_sol_owner import OFF_SESSION_ACTOR, OFF_SESSION_VERSION
+from nexus.paper.single_sol_owner import OFF_SESSION_ACTOR, OFF_SESSION_VERSION, research_identity
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
 from nexus.persistence.models.runtime import Job
 from nexus.settings import AgentRuntimeMode, EngineSettings
@@ -111,6 +111,14 @@ async def native_increment_model_allowed(
     )
 
 
+def uses_frozen_reserve(actor_id: str, model: AgentModelConfigRecord) -> bool:
+    return actor_id == OFF_SESSION_ACTOR or (
+        actor_id == research_identity(3)[0]
+        and model.model_id == ASTRA_MODEL
+        and model.platform_profile is not None
+    )
+
+
 async def freeze_native_route_binding(
     session: AsyncSession,
     *,
@@ -128,7 +136,7 @@ async def freeze_native_route_binding(
         or model.id != run.model_config_id
         or run.model_hash != model.config_hash
         or run.pricing_version != model.version
-        or (frozen_allocation is not None) != (run.actor_id == OFF_SESSION_ACTOR)
+        or (frozen_allocation is not None) != uses_frozen_reserve(run.actor_id, model)
     ):
         raise ValueError("PLATFORM_NATIVE_MODEL_BINDING_INVALID")
     assert model.platform_profile is not None
@@ -206,7 +214,7 @@ async def native_prepared_material(
         raise ValueError("PLATFORM_NATIVE_MODEL_BINDING_INVALID")
     assert model.platform_profile is not None
     prompts = await load_frozen_prompts(session, run)
-    evidence = await load_frozen_evidence(session, run, allow_fixture_evidence=False)
+    tools, evidence = await database_tools_with_evidence(session, run, allow_fixture_evidence=False)
     if prompts is None or not evidence:
         raise ValueError("PLATFORM_NATIVE_INPUT_REQUIRED")
     compiler = StructuredStagedCodexCommittee(
@@ -216,9 +224,7 @@ async def native_prepared_material(
             )
             for role, p in prompts.items()
         },
-        tools=await database_read_only_tools(
-            session, run, allow_fixture_evidence=False, allow_fixture_price_evidence=False
-        ),
+        tools=tools,
         deadline=monotonic() + BOUNDED_RESEARCH_HANDLER_TIMEOUT_SECONDS,
         aggregate_input_tokens=96000,
         max_wire_bytes=100479,
@@ -266,6 +272,57 @@ async def read_native_allocation(
     return binding, allocation
 
 
+async def _material_and_allocation(
+    session: AsyncSession,
+    run: AgentResearchRunRecord,
+    model: AgentModelConfigRecord,
+    allocation: PlatformAllocation,
+    price: object,
+) -> tuple[PlatformAllocation, tuple[Any, Any, Any, Any]]:
+    material = await native_prepared_material(session, run=run, model=model)
+    compiler, request, refs, inputs = material
+    fresh = freeze_native_platform_allocation(
+        compiler,
+        request=request,
+        evidence_refs=refs,
+        inputs=inputs,
+        profile=allocation.profile,
+        price_record=price,
+        units_version=allocation.units_version,
+    )
+    return fresh, material
+
+
+async def prepare_claimed_material(
+    session: AsyncSession, run_id: UUID
+) -> tuple[UUID, UUID, tuple[PlatformAllocation, tuple[Any, Any, Any, Any]]] | None:
+    """Only local inputs. The locked pool still validates the live route and price."""
+    from nexus.agents.tools import ToolInputError
+    from nexus.paper.manual_request import account_history_evidence_scope
+
+    run = await session.get(AgentResearchRunRecord, run_id)
+    if run is None or run.status != "prepared":
+        raise ValueError("PLATFORM_NATIVE_POOL_NOT_READY")
+    model = await session.get(AgentModelConfigRecord, run.model_config_id)
+    if model is None or model.platform_profile is None:
+        raise ValueError("PLATFORM_NATIVE_MODEL_BINDING_INVALID")
+    _, allocation = await read_native_allocation(session, run=run)
+    price = sol_price_record(model.platform_profile["price_record"])
+    with account_history_evidence_scope(session, registration_limit=512):
+        try:
+            result = await _material_and_allocation(session, run, model, allocation, price)
+        except ToolInputError:
+            from nexus.agents.research_dispatch import stop_current_dispatch
+
+            # Stop siblings before the read session closes. The claimed handler
+            # still proves and settles an unsent run under its original locks.
+            stop_current_dispatch()
+            return None
+    if result[0] != allocation:
+        raise ValueError("PLATFORM_NATIVE_INPUT_CHANGED")
+    return run.id, model.id, result
+
+
 async def prepare_native_pool(
     session: AsyncSession,
     settings: EngineSettings,
@@ -281,6 +338,7 @@ async def prepare_native_pool(
     from nexus.agents.research_stages.routes import selected_route
     from nexus.paper.manual_request import account_history_evidence_scope
 
+    prepared = session.info.pop("claimed_native_material", None)
     credential = credential_for_preparation(settings)
     async with asyncio.timeout_at(deadline):
         owner = (
@@ -291,7 +349,14 @@ async def prepare_native_pool(
         # Join the same short-transaction order as authorization and cleanup.
         # Waiting consumes the original allowance; no account lock is held yet.
         locked = await session.scalar(
-            text("SELECT id FROM research_stage_scope WHERE id=:scope AND NOT stopped FOR UPDATE"),
+            text(
+                "SELECT id FROM research_stage_scope WHERE id=:scope AND NOT stopped"
+                " FOR NO KEY UPDATE"
+            )
+            if prepared is not None
+            else text(
+                "SELECT id FROM research_stage_scope WHERE id=:scope AND NOT stopped FOR UPDATE"
+            ),
             {"scope": owner},
         )
         if locked != owner:
@@ -318,26 +383,59 @@ async def prepare_native_pool(
     if root is None:
         raise ValueError("PLATFORM_NATIVE_ROUTE_INVALID")
     parallel = False
+    running_peers: set[UUID] = set()
     request_record = None
     if root["kind"] == "independent":
-        from nexus.agents.research_dispatch import require_dispatch_pool, uses_two_flight
+        from nexus.agents.research_dispatch import require_dispatch_pool, uses_dispatch
         from nexus.paper.research_request import read_research_manifest
         from nexus.persistence.models.manual_paper import ManualPaperRequest
 
         request_record = await session.get(ManualPaperRequest, owner)
         if request_record is None:
             raise ValueError("PLATFORM_NATIVE_POOL_NOT_READY")
-        manifest = await read_research_manifest(session, request_record)
-        if manifest is None:
-            raise ValueError("PLATFORM_NATIVE_POOL_NOT_READY")
-        parallel = uses_two_flight(request_record.research_profile)
-        if parallel:
-            await require_dispatch_pool(session, request_record, manifest, run.id)
+        parallel = uses_dispatch(request_record.research_profile)
+        if not parallel:
+            manifest = await read_research_manifest(session, request_record)
+            if manifest is None:
+                raise ValueError("PLATFORM_NATIVE_POOL_NOT_READY")
+        else:
+            manifest, running_peers = await require_dispatch_pool(session, request_record, run.id)
         expected_ids = {m.run_id for m in manifest.members}
     elif root["kind"] == "formal":
+        from nexus.agents.research_dispatch import (
+            current_dispatch,
+            formal_dispatch_by_count,
+            require_dispatch_members,
+        )
         from nexus.paper.agent_cycle import _events, _fact_uuids
+        from nexus.persistence.models.paper import AgentPaperCycleRecord
 
-        expected_ids = set(_fact_uuids(await _events(session, owner), "research_run_ids"))
+        events = await _events(session, owner)
+        run_ids = _fact_uuids(events, "research_run_ids")
+        expected_ids = set(run_ids)
+        dispatch = current_dispatch(run.id)
+        if dispatch is not None:
+            cycle = await session.get(AgentPaperCycleRecord, owner)
+            frozen = dispatch.manifest
+            if (
+                not dispatch.formal
+                or not dispatch.by_manifest
+                or len(events) < 2
+                or events[1].result_code != "RESEARCH_JOBS_PREPARED"
+                or events[1].fact_ids.get("research_run_ids") != [str(r) for r in run_ids]
+                or dispatch.formal_by_count != formal_dispatch_by_count(events[1].fact_ids)
+                or dispatch.request_id != owner
+                or frozen.manifest_id != owner
+                or cycle is None
+                or not cycle.execution_locked
+                or cycle.candidate_hash != frozen.manifest_hash
+                or cycle.decision_time != frozen.research_as_of
+                or tuple(m.run_id for m in frozen.members) != run_ids
+                or {(m.run_id, m.job_id) for m in frozen.members} != set(members)
+            ):
+                raise ValueError("PLATFORM_NATIVE_POOL_NOT_READY")
+            running_peers = await require_dispatch_members(session, dispatch, run.id)
+            parallel = True
     elif root["kind"] == "increment":
         expected_ids = {run.id}
     else:
@@ -350,11 +448,11 @@ async def prepare_native_pool(
     async with asyncio.timeout_at(deadline):
         # Preclaim and claimed preparation each get fresh evidence. Recheck
         # every member, price, allocation and input hash inside the original deadline.
-        with account_history_evidence_scope(session):
+        with account_history_evidence_scope(session, registration_limit=512):
             for run_id, job_id in members:
                 if monotonic() >= deadline:
                     raise ValueError("CODEX_CAPACITY_PRECLAIM_TIMEOUT")
-                route = await selected_route(session, job_id)
+                route = root if run_id == run.id else await selected_route(session, job_id)
                 member = await session.get(AgentResearchRunRecord, run_id)
                 if route is None or member is None or route.get("platform_binding") is None:
                     raise ValueError("PLATFORM_NATIVE_ROUTE_INVALID")
@@ -381,9 +479,7 @@ async def prepare_native_pool(
                     )
                 )
                 binding, allocation = await read_native_allocation(session, run=member)
-                if member.status == "completed" or (
-                    parallel and member.id != run.id and member.status == "running"
-                ):
+                if member.status == "completed":
                     continue
                 if credential.binding_hash != binding["credential_binding_hash"]:
                     raise ValueError("PLATFORM_HTTP_CREDENTIAL_CHANGED")
@@ -398,18 +494,19 @@ async def prepare_native_pool(
                     now=at,
                     owner_created_at=member.created_at,
                 )
-                compiler, request, refs, inputs = await native_prepared_material(
-                    session, run=member, model=model
-                )
-                fresh = freeze_native_platform_allocation(
-                    compiler,
-                    request=request,
-                    evidence_refs=refs,
-                    inputs=inputs,
-                    profile=allocation.profile,
-                    price_record=price,
-                    units_version=allocation.units_version,
-                )
+                # Running peers have their own checked claims and compile their own inputs.
+                if run_id in running_peers:
+                    continue
+                if run_id == run.id and prepared is not None:
+                    source_id, model_id, result = prepared
+                    if source_id != run_id or model_id != model.id or not parallel:
+                        raise ValueError("PLATFORM_NATIVE_INPUT_CHANGED")
+                    fresh, material = result
+                else:
+                    fresh, material = await _material_and_allocation(
+                        session, member, model, allocation, price
+                    )
+                compiler, request, refs, inputs = material
                 if (
                     fresh != allocation
                     or native_platform_input_hash(
@@ -470,7 +567,10 @@ async def prepare_native_pool(
                 cleanup_deadline=await database_now(session)
                 + timedelta(seconds=INCREMENT_ACTION_HEADROOM_SECONDS),
             )
-        if request_record is not None and request_record.contract_version == 3:
+        # Material is supplied only by the whole-manifest worker after its
+        # final account check and confirmed claim commit. The pool and each
+        # lease above are still read afresh. Other entry points check here.
+        if request_record is not None and request_record.contract_version == 3 and prepared is None:
             from nexus.monitoring.host import INCREMENT_ACTION_HEADROOM_SECONDS
             from nexus.paper.independent_history_scope import recheck
             from nexus.paper.research_request import database_now
@@ -496,14 +596,11 @@ async def native_platform_semantics(
     session: AsyncSession, run: AgentResearchRunRecord, model: AgentModelConfigRecord
 ) -> bool:
     """Select original staged audit/synthesis semantics only for a native Sol owner."""
-    from nexus.agents.research_stages.routes import selected_route
+    from nexus.agents.research_stages.routes import selected_run_route
 
     if not sol_business_model_matches(model):
         return False
-    job_id = await session.scalar(
-        text("SELECT job_id FROM research_stage_route WHERE run_id=:run"), {"run": run.id}
-    )
-    route = None if job_id is None else await selected_route(session, job_id)
+    route = await selected_run_route(session, run.id)
     if (
         run.model_hash != model.config_hash
         or run.pricing_version != model.version

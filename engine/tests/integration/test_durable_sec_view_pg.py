@@ -150,8 +150,8 @@ async def test_durable_sec_api_projection_outlives_anchor_without_research_autho
                 contact="test@example.invalid",
             )
             assert claim is None, "fresh durable source must not recollect"
-            check, notices = await host.scan_registered(session, rule, now)
-            assert notices == 1
+            check, discoveries, notices = await host.scan_registered(session, rule, now)
+            assert discoveries == notices == 1
             assert (check.result, check.coverage) == ("true", "partial")
             assert check.observation["evaluation_version"] == "accepted_cutoff_v1"
             assert check.observation["accepted_complete_through_at"] is None
@@ -200,8 +200,8 @@ async def test_durable_sec_api_projection_outlives_anchor_without_research_autho
                         )
         async with factory() as session, session.begin():
             now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
-            check2, notices = await host.scan_registered(session, rule, now)
-            assert notices == 0
+            check2, discoveries, notices = await host.scan_registered(session, rule, now)
+            assert discoveries == notices == 0
             assert check2.id == check_id
             assert await session.scalar(select(func.count()).select_from(SecDiscoveryEvent)) == 1
             assert await session.scalar(select(func.count()).select_from(SecNotificationClaim)) == 1
@@ -409,7 +409,7 @@ async def test_durable_sec_api_projection_outlives_anchor_without_research_autho
             view = await read_durable_sec_view(session, run, now=now)
             assert view.state == "paused" and view.event_count == 1
             assert view.latest_check.result == "true"
-            assert await host.scan_registered(session, rule, now) == (None, 0)
+            assert await host.scan_registered(session, rule, now) == (None, 0, 0)
             with pytest.raises(ValueError, match="MONITOR_PLAN_UNAVAILABLE"):
                 await scan_stock_batch(
                     session,

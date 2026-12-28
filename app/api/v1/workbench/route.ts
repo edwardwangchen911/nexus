@@ -8,4 +8,4 @@ export const GET = withNexusBff(async (request, actor) => {
   const response = await engineFetch("/internal/v1/workbench", { method: "GET", actor, signal: request.signal });
   response.headers.append("Server-Timing", `bff;dur=${(performance.now() - started).toFixed(1)}`);
   return response;
-});
+}, { diagnoseRead: "nexus_workbench_read_failed" });

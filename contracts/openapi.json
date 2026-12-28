@@ -14363,6 +14363,21 @@
       "ResearchBudgetPreview": {
         "additionalProperties": false,
         "properties": {
+          "billing_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "codex_sdk",
+                  "responses"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Billing Mode"
+          },
           "budget_day": {
             "format": "date",
             "title": "Budget Day",
@@ -14403,7 +14418,6 @@
             "items": {
               "type": "string"
             },
-            "maxItems": 5,
             "minItems": 1,
             "title": "Symbols",
             "type": "array"
@@ -14814,9 +14828,21 @@
                 "$ref": "#/components/schemas/CoverageReason"
               },
               {
+                "enum": [
+                  "sec_not_proposed",
+                  "sec_review_rejected",
+                  "sec_audit_veto",
+                  "sec_missing_baseline_citation",
+                  "sec_not_adopted",
+                  "sec_not_installed"
+                ],
+                "type": "string"
+              },
+              {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Coverage Reason"
           },
           "execution_locked": {
             "const": true,
@@ -17520,9 +17546,19 @@
                 "$ref": "#/components/schemas/CoverageReason"
               },
               {
+                "enum": [
+                  "price_not_proposed",
+                  "price_rejected",
+                  "price_not_adopted",
+                  "price_install_failed"
+                ],
+                "type": "string"
+              },
+              {
                 "type": "null"
               }
-            ]
+            ],
+            "title": "Coverage Reason"
           },
           "execution_locked": {
             "const": true,
@@ -21088,7 +21124,6 @@
             "items": {
               "$ref": "#/components/schemas/WorkbenchCandidateResponse"
             },
-            "maxItems": 5,
             "title": "Candidates",
             "type": "array"
           },
@@ -21725,7 +21760,10 @@
                   "RESEARCH_SETTLEMENT_HOLD",
                   "SYNTHESIS_TIMEOUT_WAITING",
                   "SYNTHESIS_TIMEOUT_SEC_ONLY",
-                  "SYNTHESIS_TIMEOUT_STOPPED"
+                  "SYNTHESIS_TIMEOUT_STOPPED",
+                  "RESEARCH_PROCESS_UNAVAILABLE",
+                  "ASTRA_NO_RELOAD_UNCONFIRMED",
+                  "ASTRA_SUBSCRIPTION_UNCONFIRMED"
                 ],
                 "type": "string"
               },
@@ -21984,6 +22022,138 @@
           "attention"
         ],
         "title": "WorkbenchResponse",
+        "type": "object"
+      },
+      "WorkbenchReviewEnvelope": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/WorkbenchReviewResponse"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/SuccessMetaResponse"
+          }
+        },
+        "required": [
+          "data",
+          "meta"
+        ],
+        "title": "WorkbenchReviewEnvelope",
+        "type": "object"
+      },
+      "WorkbenchReviewResponse": {
+        "additionalProperties": false,
+        "description": "Current activity and a reference to a prior check, never startup authority.",
+        "properties": {
+          "can_start": {
+            "const": false,
+            "title": "Can Start",
+            "type": "boolean"
+          },
+          "execution_locked": {
+            "const": true,
+            "title": "Execution Locked",
+            "type": "boolean"
+          },
+          "historical_originals_rechecked": {
+            "const": false,
+            "title": "Historical Originals Rechecked",
+            "type": "boolean"
+          },
+          "mode": {
+            "enum": [
+              "incremental",
+              "full_required"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "observed_at": {
+            "format": "date-time",
+            "title": "Observed At",
+            "type": "string"
+          },
+          "originals_verified_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Originals Verified At"
+          },
+          "portfolio_id": {
+            "format": "uuid",
+            "title": "Portfolio Id",
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/WorkbenchReviewScope"
+            },
+            "maxItems": 3,
+            "title": "Scopes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "portfolio_id",
+          "mode",
+          "observed_at",
+          "originals_verified_at",
+          "historical_originals_rechecked",
+          "execution_locked",
+          "can_start",
+          "scopes"
+        ],
+        "title": "WorkbenchReviewResponse",
+        "type": "object"
+      },
+      "WorkbenchReviewScope": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "enum": [
+              "research_and_paper",
+              "research_only",
+              "research_and_monitor"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "occupancy": {
+            "enum": [
+              "unresolved",
+              "released",
+              "not_indicated",
+              "unverified"
+            ],
+            "title": "Occupancy",
+            "type": "string"
+          },
+          "selection": {
+            "enum": [
+              "active",
+              "historical_unresolved",
+              "today",
+              "historical",
+              "none",
+              "ambiguous",
+              "unavailable"
+            ],
+            "title": "Selection",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "selection",
+          "occupancy"
+        ],
+        "title": "WorkbenchReviewScope",
         "type": "object"
       },
       "_RunStatus": {
@@ -28279,6 +28449,54 @@
           }
         },
         "summary": "Get Internal Paper Workbench Overview"
+      }
+    },
+    "/internal/v1/workbench/review": {
+      "get": {
+        "operationId": "reviewInternalPaperActivity",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkbenchReviewEnvelope"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NexusErrorEnvelope"
+                }
+              }
+            },
+            "description": "Stable NEXUS error envelope."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NexusErrorEnvelope"
+                }
+              }
+            },
+            "description": "Stable NEXUS error envelope."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NexusErrorEnvelope"
+                }
+              }
+            },
+            "description": "Stable NEXUS error envelope."
+          }
+        },
+        "summary": "Review Internal Paper Activity"
       }
     }
   }

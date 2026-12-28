@@ -11,7 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexus.agents.actionable_research import _all_nested_evidence_bound, _evidence_identity
 from nexus.agents.actionable_research import _hash as canonical_hash
 from nexus.agents.concentration import condition_evaluations_match
-from nexus.agents.execution_authority import load_frozen_evidence, load_frozen_prompts
+from nexus.agents.execution_authority import (
+    _load_frozen_evidence_identity,
+    load_frozen_evidence,
+    load_frozen_prompts,
+)
 from nexus.agents.observation_readback import ObservationReadback, readable_semantics
 from nexus.agents.paper_context import read_agent_paper_research_context
 from nexus.agents.portfolio_context import read_portfolio_context
@@ -42,7 +46,12 @@ from nexus.persistence.models.paper import (
 )
 from nexus.persistence.models.runtime import Job
 from nexus.strategy.intents import ResearchIntent
-from nexus.workbench.history_delta import CandidateBinding, HistoryDelta
+from nexus.workbench.history_delta import (
+    CandidateBinding,
+    HistoryDelta,
+    ManualEvidence,
+    reviewing_history,
+)
 
 
 class WorkbenchLimitationResponse(BaseModel):
@@ -142,6 +151,7 @@ async def _validated_intent(
     reader: ObservationReadback,
     *,
     read_at: datetime,
+    historical: tuple[HistoryDelta, ManualPaperRequest] | None = None,
 ) -> ResearchIntent | None:
     if run.status != "completed" or len(outputs) != 1:
         return None
@@ -189,7 +199,39 @@ async def _validated_intent(
     model = await session.get(AgentModelConfigRecord, run.model_config_id)
     snapshot = await session.get(DataSnapshot, run.data_snapshot_id)
     prompts = await load_frozen_prompts(session, run)
-    evidence = await load_frozen_evidence(session, run, allow_fixture_evidence=False)
+    # A summary never needs to re-expand the entire historical independent
+    # research archive. Even on a hit re-read the *current snapshot* manifest,
+    # raw references, output bindings, model, prompts and portfolio conditions.
+    key = None
+    reuse = False
+    if historical is not None:
+        proof, request = historical
+        if (
+            request.mode == "research_and_monitor"
+            and request.account_id == proof.account
+            and request.id in proof.manual
+            and request.requested_at.date() < read_at.date()
+            and proof.at == read_at
+            and proof.active(session)
+        ):
+            key = ManualEvidence(
+                request.id,
+                request.request_hash,
+                run.id,
+                run.data_snapshot_id,
+                run.instrument_id,
+                run.decision_time,
+                run.evidence_hash,
+                run.prompt_hash,
+                output.id,
+                output.content_hash,
+            )
+            if reviewing_history(session) and key in proof.evidence:
+                if not await proof.within_window(session):
+                    raise ValueError("WORKBENCH_HISTORY_WINDOW_CHANGED")
+                reuse = True
+    loader = _load_frozen_evidence_identity if reuse else load_frozen_evidence
+    evidence = await loader(session, run, allow_fixture_evidence=False)
     if (
         model is None
         or snapshot is None
@@ -239,6 +281,18 @@ async def _validated_intent(
         observation_verified=False,
     ):
         return None
+    if key is not None and historical is not None and not reviewing_history(session):
+        proof = historical[0]
+        sources = {ref.source for ref in evidence}
+        if (
+            "nexus_independent_monitor_research" in sources
+            and not sources.intersection(
+                {"nexus_price_monitor_increment", "nexus_monitor_increment_v2"}
+            )
+            and proof.active(session)
+            and len(proof.evidence) < 5
+        ):
+            proof.evidence.add(key)
     return intent
 
 
@@ -312,6 +366,7 @@ async def _project(
     jobs: tuple[Job, ...],
     reader: ObservationReadback,
     read_at: datetime,
+    historical: tuple[HistoryDelta, ManualPaperRequest] | None = None,
 ) -> WorkbenchCandidateResponse:
     base = WorkbenchCandidateResponse(instrument_id=instrument_id, symbol=symbol)
     if run is None:
@@ -424,7 +479,9 @@ async def _project(
         )
     try:
         with identity_parse_scope(reuse_active=True):
-            intent = await _validated_intent(session, run, outputs, reader, read_at=read_at)
+            intent = await _validated_intent(
+                session, run, outputs, reader, read_at=read_at, historical=historical
+            )
     except (ValueError, TypeError, KeyError):
         intent = None
     if intent is None:
@@ -621,6 +678,7 @@ async def research_candidates(
     view: ManualRequestView,
     *,
     read_at: datetime,
+    history: HistoryDelta | None = None,
 ) -> tuple[WorkbenchCandidateResponse, ...]:
     if (
         request.id != view.request_id
@@ -641,7 +699,7 @@ async def research_candidates(
         if manifest is None and view.research is None:
             return ()
         raise ValueError("WORKBENCH_CANDIDATE_BINDING_INVALID")
-    if len(manifest.members) > 5 or manifest.research_as_of > read_at:
+    if manifest.research_as_of > read_at:
         raise ValueError("WORKBENCH_CANDIDATE_BINDING_INVALID")
     runs = tuple(
         await session.scalars(
@@ -689,6 +747,7 @@ async def research_candidates(
                 run=run,
                 jobs=tuple(job for job in jobs if job.id == member.job_id),
                 reader=reader,
+                historical=(history, request) if history is not None else None,
                 read_at=read_at,
             )
         )

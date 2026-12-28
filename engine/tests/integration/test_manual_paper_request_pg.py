@@ -27,6 +27,51 @@ from unit.ops.test_formal_stage_registration import OPTIONS
 AT = datetime(2026, 10, 9, 14, tzinfo=UTC)
 
 
+@pytest.mark.asyncio
+async def test_idle_signal_tracks_disposition_and_native_claim_revisions(
+    migrated_database_url, monkeypatch
+):
+    from nexus.audit.service import append_audit_event
+    from nexus.ops.manual_paper_host import _wake_signal
+    from nexus.paper import independent_unknown_acceptance as disposition
+    from nexus.persistence.models.runtime import IdempotencyRecord
+    from nexus.persistence.session import session_factory
+
+    account = uuid4()
+    monkeypatch.setattr("nexus.paper.agent_cycle_models.floor_decision_slot", lambda _: AT)
+    settings = EngineSettings(database_url=migrated_database_url)
+    factory = session_factory(settings)
+    try:
+        empty = await _wake_signal(settings, account)
+        async with factory.begin() as session:
+            await append_audit_event(
+                session,
+                actor_id=disposition.ACTOR,
+                action=disposition.ACTION,
+                schema_version=disposition.SCHEMA,
+                payload={"request_id": str(uuid4())},
+                occurred_at=AT,
+            )
+        acknowledged = await _wake_signal(settings, account)
+        async with factory.begin() as session:
+            session.add(
+                IdempotencyRecord(
+                    actor_id=f"local-agent-paper-schwab:{account}",
+                    route="trigger",
+                    idempotency_key="fixture",
+                    request_hash="a" * 64,
+                    schema_version="fixture",
+                    response_payload={},
+                )
+            )
+        claimed = await _wake_signal(settings, account)
+        assert None not in (empty, acknowledged, claimed)
+        assert empty != acknowledged != claimed
+        assert claimed == await _wake_signal(settings, account)
+    finally:
+        await factory.kw["bind"].dispose()
+
+
 @pytest.mark.parametrize("candidate_count", [3, 5])
 @pytest.mark.asyncio
 async def test_manual_request_freezes_identity_replays_and_keeps_history(
@@ -240,6 +285,8 @@ async def test_manual_request_rejects_actual_old_order_reservations(
 
 @pytest.mark.asyncio
 async def test_terminal_cycle_does_not_hide_queued_native_jobs(migrated_database_url, monkeypatch):
+    from helpers.native_execution import use_historical_research_preparation
+
     await prepare_database(
         EngineSettings(database_url=migrated_database_url, agent_runtime_mode="codex_sdk"),
         **OPTIONS,
@@ -262,6 +309,9 @@ async def test_terminal_cycle_does_not_hide_queued_native_jobs(migrated_database
                     AgentModelConfigRecord.version == "codex-sdk-chatgpt-v8-stage-capacity"
                 )
             )
+            # This archived batch predates staged claims. Select that preparation
+            # once at birth, keeping the real Job and lease guards enabled.
+            use_historical_research_preparation(monkeypatch)
             result = await agent_cycle._start_cycle(
                 session,
                 authority=authority,
@@ -348,6 +398,32 @@ async def test_terminal_cycle_does_not_hide_queued_native_jobs(migrated_database
             await manual_request.require_manual_account_available(
                 session, account_id=authority.account_id, now=AT
             )
+
+            async def page_rows():
+                from nexus.agents.research_stages.catalog import stage_catalog_scope
+
+                with stage_catalog_scope(session):
+                    runs = await manual_request._load_terminal_cycle_runs(
+                        session,
+                        [cycle.id],
+                        {
+                            cycle.id: [
+                                {
+                                    "research_run_ids": [
+                                        str(item) for item in result.research_run_ids
+                                    ]
+                                }
+                            ]
+                        },
+                        AT,
+                        refresh=True,
+                    )
+                    return runs
+
+            page = await page_rows()
+            before = manual_request._page_inputs(page)
+            assert before == manual_request._page_inputs(await page_rows())
+            await manual_request._fresh_job_membership(session, cycle.id, page[cycle.id], AT)
             lease = JobLease(
                 job_id=jobs[0].id,
                 worker_id="isolated-manual-test",
@@ -359,6 +435,9 @@ async def test_terminal_cycle_does_not_hide_queued_native_jobs(migrated_database
             )
             session.add(lease)
             await session.flush()
+            with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
+                await manual_request._fresh_job_membership(session, cycle.id, page[cycle.id], AT)
+            assert before != manual_request._page_inputs(await page_rows())
             with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
                 await manual_request.require_manual_account_available(
                     session, account_id=authority.account_id, now=AT

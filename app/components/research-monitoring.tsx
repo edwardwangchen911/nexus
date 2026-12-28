@@ -19,7 +19,15 @@ const checkReasons = {
   price_missing: "缺少可用价格，无法判断本次条件。",
 } as const;
 
+const priceGapReasons = {
+  price_not_proposed: "本轮市场分析没有提出价格复核条件。",
+  price_rejected: "市场分析提出了价格复核条件，但未通过审核。",
+  price_not_adopted: "价格条件已通过双审，综合研究未采纳。",
+  price_install_failed: "本轮已采纳价格复核条件，但监控计划安装失败。",
+} as const;
+
 export const coverageReasons = {
+  ...priceGapReasons,
   audit_rejected: "研究审查未通过，监控覆盖尚未建立。",
   source_invalid: "监控所需来源未通过核验，覆盖暂不可用。",
   no_condition: "研究未提供可安装的价格复核条件。",
@@ -64,8 +72,12 @@ export function ResearchMonitoring({ monitoring, instrumentId, windows, marketRe
 }): React.ReactElement {
   const check = monitoring.latest_check;
   const condition = monitoring.condition;
-  const priceGap = monitoring.state === "not_installed" && !monitoring.plan_id && !condition
-    && (monitoring.coverage_reason === "no_condition" || monitoring.coverage_reason === "audit_rejected");
+  const reason = monitoring.coverage_reason;
+  const legacyGap = reason === "no_condition" || reason === "audit_rejected";
+  const priceGap = !monitoring.plan_id && !condition && (
+    (legacyGap && monitoring.state === "not_installed") ||
+    (reason && reason in priceGapReasons && (monitoring.state === "not_installed" || monitoring.state === "withdrawn"))
+  );
   const recent = [...monitoring.triggers].sort((a, b) => Date.parse(b.checked_at) - Date.parse(a.checked_at)).slice(0, 5);
   return (
     <section className="decision-card" aria-label="价格监控记录">
@@ -75,7 +87,7 @@ export function ResearchMonitoring({ monitoring, instrumentId, windows, marketRe
       </header>
       <p>读取时点：<time className="numeric-data" dateTime={monitoring.observed_at}>{formatDisplayTime(monitoring.observed_at)}</time>。冻结研究内容保持原样。</p>
       <p role="note">计划状态不代表监控进程当前在线。价格条件用于触发研究复核，不是交易指令；交易保持锁定。</p>
-      {monitoring.coverage_reason ? <p role="note">{coverageReasons[monitoring.coverage_reason]}</p> : null}
+      {reason ? <p role="note">{coverageReasons[reason]}</p> : null}
       {condition ? (
         <section className="decision-card__section" aria-label="价格复核条件">
           <h3>价格复核条件</h3>
@@ -86,7 +98,7 @@ export function ResearchMonitoring({ monitoring, instrumentId, windows, marketRe
       ) : priceGap && marketReview ? (
         <section className="decision-card__section" aria-label="本轮价格监控缺口">
           <h3>本轮未建立五分钟价格检查</h3>
-          {marketReview.auditVote ? <p>研究整体审计投票为「{voteLabels[marketReview.auditVote]}」。仅凭这张票无法判断价格提案的专项审查结果。</p> : null}
+          {legacyGap && marketReview.auditVote ? <p>研究整体审计投票为「{voteLabels[marketReview.auditVote]}」。仅凭这张票无法判断价格提案的专项审查结果。</p> : null}
           <Button size="sm" variant="outline" onClick={marketReview.open}>查看本轮市场状态分析</Button>
         </section>
       ) : <p>当前未读到已安装的价格复核条件。</p>}

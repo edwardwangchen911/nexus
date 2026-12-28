@@ -62,7 +62,7 @@ describe("SEC monitoring closed BFF contract", () => {
     expect(await response.text()).not.toContain("must-not-escape");
   });
 
-  it.each(["events_unresolved", "review_unverified", "replacement_rejected"])("preserves %s through the real sanitizer", async (coverage_reason) => {
+  it.each(["events_unresolved", "review_unverified", "replacement_rejected", "sec_not_proposed", "sec_review_rejected", "sec_audit_veto", "sec_missing_baseline_citation", "sec_not_adopted", "sec_not_installed"])("preserves %s through the real sanitizer", async (coverage_reason) => {
     const monitoring = disclosureMonitoring({ coverage_reason, state: "withdrawn", condition: null });
     const response = await sanitize(monitoring);
     expect(response.status).toBe(200);

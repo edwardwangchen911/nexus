@@ -191,6 +191,7 @@ async def publish_manual_unknown_hold(
                 account_id,
                 continuation_repo_root=repo_root,
                 accept_historical_capture_close=True,
+                accept_quiesced_captures=True,
             )
             await _require_bark_publication_fence(session)
             recorded = await _verified_host(

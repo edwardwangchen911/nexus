@@ -5,9 +5,11 @@ import asyncio
 import json
 import logging
 import os
+import re
 import stat
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from nexus.ops.agent_paper_once import _validate_local_database
 from nexus.ops.fosun_local import load_local_environment
@@ -83,7 +85,10 @@ async def capacity(db: AsyncConnection) -> dict[str, int | bool]:
     rows = await db.execute(text(history._versions_query(tables)), {"at": now, "clock": now})
     count = sum(row.total for row in rows)
     return dict(
-        result, layout_supported=True, rows_seen=count, over_limit=count > history._MAX_ROWS
+        result,
+        layout_supported=True,
+        rows_seen=count,
+        over_limit=count > history._MAX_ROWS,
     )
 
 
@@ -108,8 +113,29 @@ def local_scan_log(missing: set[str]) -> dict[str, object]:
     """Match only exact scheduled UTC slots. Log silence cannot prove downtime."""
     if not missing:
         return {"status": "not_applicable", "signals": []}
+    status, lines = _local_lines()
+    signals: set[tuple[str, str]] = set()
+    for line in lines:
+        if len(line) > 4096 or not line.startswith(b"{"):
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict) or event.get("event") != "research.monitor.scan_failed":
+            continue
+        at, code = event.get("scheduled_at"), event.get("error_code")
+        if isinstance(at, str) and at in missing and code in _SCAN_CODES:
+            signals.add((at, code))
+    return {
+        "status": status,
+        "signals": [{"scheduled_utc": at, "error_code": code} for at, code in sorted(signals)],
+    }
+
+
+def _local_lines() -> tuple[str, list[bytes]]:
     directory = Path.home() / "Library/Logs/nexus-agent-paper"
-    unavailable: dict[str, object] = {"status": "unavailable", "signals": []}
+    unavailable: tuple[str, list[bytes]] = ("unavailable", [])
     try:
         info = directory.lstat()
         if (
@@ -118,7 +144,10 @@ def local_scan_log(missing: set[str]) -> dict[str, object]:
             or stat.S_IMODE(info.st_mode) != 0o700
         ):
             return unavailable
-        fd = os.open(directory / "service.stderr.log", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(
+            directory / "service.stderr.log",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        )
         try:
             info = os.fstat(fd)
             if (
@@ -137,27 +166,151 @@ def local_scan_log(missing: set[str]) -> dict[str, object]:
     # Ignore a possible partial first line and any still-being-written final line.
     if offset:
         data = data.partition(b"\n")[2]
-    signals: set[tuple[str, str]] = set()
-    for line in data.split(b"\n")[:-1]:
-        if len(line) > 4096 or not line.startswith(b"{"):
-            continue
-        try:
-            event = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if not isinstance(event, dict) or event.get("event") != "research.monitor.scan_failed":
-            continue
-        at, code = event.get("scheduled_at"), event.get("error_code")
-        if isinstance(at, str) and at in missing and code in _SCAN_CODES:
-            signals.add((at, code))
-    return {
-        "status": "tail_only" if offset else "read",
-        "signals": [{"scheduled_utc": at, "error_code": code} for at, code in sorted(signals)],
+    return ("tail_only" if offset else "read"), data.split(b"\n")[:-1]
+
+
+# ATOM is supplemental. A paired audit receipt is not proof of SEC coverage.
+_ATOM_EVENTS = """
+WITH scoped AS (
+ SELECT event_seq, created_at, action, payload, payload->>'operation_id' AS op
+ FROM audit_events
+ WHERE actor_id='research-monitor' AND schema_version='sec_atom_candidates_v1'
+ AND action IN ('research.monitor.sec_atom_candidates_claimed',
+                'research.monitor.sec_atom_candidates_received')
+), claims AS (
+ SELECT *, count(*) OVER (PARTITION BY op) AS copies
+ FROM scoped WHERE action='research.monitor.sec_atom_candidates_claimed'
+)
+SELECT c.payload->>'scheduled_at' AS slot, c.op, c.created_at,
+       c.copies=1 AND count(r.event_seq)=1
+       AND bool_and(r.event_seq>c.event_seq AND r.payload @> c.payload
+          AND r.payload->'negative_conclusion_authorized'='false'::jsonb) AS paired
+FROM claims c LEFT JOIN scoped r ON r.op=c.op
+ AND r.action='research.monitor.sec_atom_candidates_received'
+WHERE c.payload->>'scheduled_at'=ANY($1::text[])
+GROUP BY c.event_seq,c.op,c.created_at,c.copies,c.payload
+ORDER BY slot,c.event_seq
+"""
+_PHASES = frozenset(
+    {
+        "tcp_connect",
+        "tls_handshake",
+        "proxy_negotiation",
+        "send_check",
+        "request_headers",
+        "response_headers",
+        "response_body",
+        "waiting_for_transport",
+        "publication",
+        "parse",
+        "proxy_response_headers",
+        "proxy_response_body",
+        "proxy_request_headers",
     }
+)
+
+
+def atom_summary(
+    slots: list[str], rows: list[dict[str, Any]], *, scan_log: bool
+) -> dict[str, object]:
+    """Expose fixed diagnostics only. Phase hints never change receipt status."""
+    received = sum(row["paired"] is True for row in rows)
+    result: dict[str, object] = {
+        "verified_elapsed_slots": len(slots),
+        "slots_with_claims": len({row["slot"] for row in rows}),
+        "claims": len(rows),
+        "paired_audit_receipts": received,
+        "unconfirmed": len(rows) - received,
+    }
+    if not scan_log or not slots:
+        return result
+    status, lines = _local_lines()
+    hints: dict[bytes, list[tuple[str, str, int | None]]] = {}
+    skipped = 0
+    allowed = {datetime.fromisoformat(slot).isoformat(" ").encode() for slot in slots}
+    for line in lines:
+        if len(line) > 4096 or b"sec_atom_candidate_" not in line:
+            continue
+        if b"sec_atom_candidate_skipped " in line:
+            match = re.search(rb"\bscheduled_at=(.{25}) position=", line)
+            if match and match[1] in allowed and b"code=SEC_ATOM_WINDOW_INSUFFICIENT " in line:
+                skipped += 1
+            continue
+        if b"sec_atom_candidate_unverified " not in line:
+            continue
+        fields = dict(re.findall(rb"\b(\w+)=([\w-]{1,64})(?=\s|$)", line))
+        op = fields.get(b"operation_id", b"")
+        if not re.fullmatch(rb"[a-f0-9-]{36}", op):
+            continue
+        phase = fields.get(b"http_phase", b"").decode("ascii")
+        stage = fields.get(b"stage", b"")
+        if stage in (b"publication", b"parse"):
+            phase = stage.decode("ascii")
+        code = fields.get(b"code", b"").decode("ascii")
+        ms = fields.get(b"http_phase_ms", b"")
+        hints.setdefault(op, []).append(
+            (
+                phase if phase in _PHASES else "other",
+                code
+                if code
+                in {
+                    "candidate_window_expired",
+                    "DEADLINE_EXCEEDED",
+                    "SEC_ATOM_WINDOW_INSUFFICIENT",
+                }
+                else "other",
+                int(ms) if ms.isdigit() and len(ms) <= 6 and stage == b"public_http" else None,
+            )
+        )
+    details = []
+    first = {}
+    for row in rows:
+        start = first.setdefault(row["slot"], row["created_at"])
+        if row["paired"] is True:
+            continue
+        signals = hints.get(str(row["op"]).encode(), [])
+        phase, code, ms = signals[0] if len(signals) == 1 else ("unconfirmed", "unconfirmed", None)
+        details.append(
+            dict(
+                scheduled_utc=row["slot"],
+                claim_offset_ms=round((row["created_at"] - start).total_seconds() * 1000),
+                phase=phase,
+                code=code,
+                http_phase_ms=ms,
+            )
+        )
+    result.update(
+        log_status=status,
+        short_window_skip_signals=None if status == "unavailable" else skipped,
+        unconfirmed_details=details,
+    )
+    return result
+
+
+async def atom_read(
+    db: AsyncConnection, day: date, elapsed: bool, scan_log: bool
+) -> dict[str, object]:
+    # Use the primary report's exchange calendar, including short sessions.
+    prefix, marker, _ = coverage_query().partition(",\nrules AS MATERIALIZED (")
+    if not marker:
+        raise ValueError("COVERAGE_FORMAT")
+    times = await db.exec_driver_sql(
+        prefix + " SELECT t FROM slots WHERE window_ok ORDER BY t",
+        (day.isoformat(), elapsed),
+    )
+    slots = [item.isoformat() for item in times.scalars()]
+    events = await db.exec_driver_sql(_ATOM_EVENTS, (slots,))
+    return atom_summary(slots, [dict(r) for r in events.mappings()], scan_log=scan_log)
 
 
 async def read(
-    url: str, day: date, *, elapsed: bool, history_capacity: bool, scan_log: bool = False
+    url: str,
+    day: date,
+    *,
+    elapsed: bool,
+    history_capacity: bool,
+    scan_log: bool = False,
+    atom: bool = False,
 ) -> dict[str, object]:
     _validate_local_database(url)
     engine = create_async_engine(url, connect_args={"timeout": 5}, hide_parameters=True)
@@ -182,6 +335,8 @@ async def read(
                 "checks": summary,
                 "discoveries_by_first_seen_day": dict(events.mappings().one()),
             }
+            if atom:
+                result["supplemental_atom"] = await atom_read(db, day, elapsed, scan_log)
             if history_capacity:
                 result["history_capacity"] = await capacity(db)
             await db.rollback()
@@ -210,6 +365,11 @@ def main() -> int:
         action="store_true",
         help="Correlate local agent-paper scan codes by missing slot only (last 2 MiB)",
     )
+    parser.add_argument(
+        "--atom",
+        action="store_true",
+        help="Count supplemental ATOM audit pairs and optional bounded log hints",
+    )
     parser.add_argument("--repo-root", type=Path, default=ROOT)
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
@@ -222,6 +382,7 @@ def main() -> int:
                 elapsed=args.elapsed,
                 history_capacity=args.history_capacity,
                 scan_log=args.scan_log,
+                atom=args.atom,
             )
         )
     except Exception:

@@ -199,3 +199,34 @@ def test_normal_preparation_rejects_unsupported_schema_without_writing_an_artifa
             purpose=PLATFORM_THIRD_PURPOSE,
         )
     assert not output.exists()
+
+
+def test_astra_sdk_hash_and_strict_sec_array_agree_with_wire_without_rewriting_terra():
+    from nexus.agents.astra_sdk_profile import SDK_ASTRA_MODEL
+    from nexus.agents.codex_sdk import codex_request_hash, codex_request_schema_hash
+    from nexus.agents.codex_staged import _DisclosureResearchBatch
+
+    legacy = codex_output_schema(_DisclosureResearchBatch)
+    actual = codex_output_schema(_DisclosureResearchBatch, sdk_model=SDK_ASTRA_MODEL)
+    assert "prefixItems" in json.dumps(legacy)
+    assert "prefixItems" not in json.dumps(actual)
+    assert actual == encoded_schema(_DisclosureResearchBatch)
+    assert codex_request_hash({}, _DisclosureResearchBatch, sdk_model=SDK_ASTRA_MODEL) == (
+        codex_request_schema_hash({}, actual)
+    )
+    assert codex_request_hash({}, _DisclosureResearchBatch) == codex_request_schema_hash({}, legacy)
+    assert codex_request_schema_hash({}, actual) != codex_request_schema_hash({}, legacy)
+
+
+def test_astra_sdk_rejects_unknown_tuples_and_preserves_compatible_schemas():
+    from nexus.agents.astra_sdk_profile import SDK_ASTRA_MODEL
+    from nexus.agents.codex_staged import _ResearchBatch
+    from nexus.agents.portfolio_synthesis_contracts import PortfolioSynthesisIntentV1
+
+    class UnexpectedPair(BaseModel):
+        value: tuple[int, str]
+
+    with pytest.raises(ValueError, match="^PLATFORM_OUTPUT_SCHEMA_UNSUPPORTED$"):
+        codex_output_schema(UnexpectedPair, sdk_model=SDK_ASTRA_MODEL)
+    for output in (_ResearchBatch, PortfolioSynthesisIntentV1):
+        assert codex_output_schema(output, sdk_model=SDK_ASTRA_MODEL) == codex_output_schema(output)

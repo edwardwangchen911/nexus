@@ -12,7 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.persistence.models.agents import AgentModelConfigRecord
-from nexus.settings import EngineSettings
+from nexus.settings import AgentRuntimeMode, EngineSettings
 
 
 async def budget_model_compatible(
@@ -58,6 +58,7 @@ async def inspect_service_budget_scope(
         .one_or_none()
     )
     if guard is None:
+        from nexus.paper.native_budget import ASTRA_LIMIT
         from nexus.paper.routine_budget import _policies
         from nexus.paper.routine_budget import remaining as routine_remaining
         from nexus.paper.routine_budget import scope as routine_scope
@@ -70,6 +71,21 @@ async def inspect_service_budget_scope(
                 or routine["daily_limit"] != settings.agent_daily_budget_usd
             ):
                 raise ValueError("ROUTINE_BUDGET_SCOPE_INVALID")
+            if routine["maximum"] == 0:
+                from nexus.agents.astra_sdk_profile import sdk_astra_selected
+
+                model = await session.get(AgentModelConfigRecord, routine["model_id"])
+                if (
+                    model is None
+                    or not sdk_astra_selected(settings, model)
+                    or settings.openai_api_key is not None
+                ):
+                    raise ValueError("ROUTINE_BUDGET_MODEL_CHANGED")
+            elif (
+                routine["daily_limit"] == ASTRA_LIMIT
+                and settings.agent_runtime_mode is AgentRuntimeMode.CODEX_SDK
+            ):
+                raise ValueError("ROUTINE_BUDGET_MODEL_CHANGED")
             left, _ = await routine_remaining(session, routine, now=now)
             return {"status": "routine", "remaining_obligations": len(left)}
         if await _policies(session):

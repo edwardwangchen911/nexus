@@ -160,6 +160,31 @@ async def load_quasi_realtime_cycle_authority(
     )
 
 
+async def last_completed_session(
+    session: AsyncSession, *, as_of: datetime, calendar: ServiceCalendarAuthority | None = None
+) -> date | None:
+    """Newest closed session of the visible calendar, including early closes."""
+    if calendar is None:
+        try:
+            calendar = await select_agent_paper_service_calendar_authority(session, now=as_of)
+        except ValueError as error:
+            if str(error) != "AGENT_PAPER_CALENDAR_UNAVAILABLE":
+                raise
+            return None
+    day = await session.scalar(
+        select(ExchangeCalendarSessionRecord.session)
+        .where(
+            ExchangeCalendarSessionRecord.calendar_authority_id == calendar.calendar_authority_id,
+            ExchangeCalendarSessionRecord.session < calendar.session,
+            ExchangeCalendarSessionRecord.market_close_at <= as_of,
+            ExchangeCalendarSessionRecord.created_at <= as_of,
+        )
+        .order_by(ExchangeCalendarSessionRecord.session.desc())
+        .limit(1)
+    )
+    return day if isinstance(day, date) else None
+
+
 async def select_agent_paper_service_calendar_authority(
     session: AsyncSession,
     *,
@@ -418,6 +443,43 @@ async def load_recorded_schwab_cycle_authority(
     )
 
 
+async def select_prior_daily_authority(
+    session: AsyncSession, *, instrument_id: UUID, prior_session: date, as_of: datetime
+) -> PriceBarSetAuthority | None:
+    """Select the exact one-session authority required by the frozen manifest."""
+    selected: PriceBarSetAuthority | None = await session.scalar(
+        select(PriceBarSetAuthority)
+        .join(
+            PriceSeriesManifest,
+            PriceSeriesManifest.id == PriceBarSetAuthority.price_series_manifest_id,
+        )
+        .join(
+            PriceBarRecord,
+            PriceBarRecord.price_series_manifest_id == PriceSeriesManifest.id,
+        )
+        .where(
+            PriceBarSetAuthority.source_policy_id == PAPER_DECISION_SOURCE_POLICY_ID,
+            PriceBarSetAuthority.first_session == prior_session,
+            PriceBarSetAuthority.last_session == prior_session,
+            PriceBarSetAuthority.available_at <= as_of,
+            PriceBarSetAuthority.created_at <= as_of,
+            PriceBarRecord.instrument_id == instrument_id,
+            PriceBarRecord.session == prior_session,
+            PriceBarRecord.available_at <= as_of,
+            PriceBarRecord.created_at <= as_of,
+            PriceSeriesManifest.created_at <= as_of,
+            PriceSeriesManifest.source == "alpaca",
+            PriceSeriesManifest.feed == "sip",
+            PriceSeriesManifest.delivery_mode == "delayed",
+            PriceSeriesManifest.adjustment == "all",
+            PriceSeriesManifest.interval == "1Day",
+        )
+        .order_by(PriceBarSetAuthority.available_at.desc(), PriceBarSetAuthority.id)
+        .limit(1)
+    )
+    return selected
+
+
 async def prepare_candidates(
     session: AsyncSession,
     *,
@@ -512,33 +574,11 @@ async def _prepare_candidate(
         or prior_session is None
     ):
         return ()
-    prior_daily = await session.scalar(
-        select(PriceBarSetAuthority)
-        .join(
-            PriceSeriesManifest,
-            PriceSeriesManifest.id == PriceBarSetAuthority.price_series_manifest_id,
-        )
-        .join(
-            PriceBarRecord,
-            PriceBarRecord.price_series_manifest_id == PriceSeriesManifest.id,
-        )
-        .where(
-            PriceBarSetAuthority.source_policy_id == PAPER_DECISION_SOURCE_POLICY_ID,
-            PriceBarSetAuthority.available_at <= authority.decision_time,
-            PriceBarSetAuthority.created_at <= authority.decision_time,
-            PriceBarRecord.instrument_id == alias.instrument_id,
-            PriceBarRecord.session == prior_session,
-            PriceBarRecord.available_at <= authority.decision_time,
-            PriceBarRecord.created_at <= authority.decision_time,
-            PriceSeriesManifest.created_at <= authority.decision_time,
-            PriceSeriesManifest.source == "alpaca",
-            PriceSeriesManifest.feed == "sip",
-            PriceSeriesManifest.delivery_mode == "delayed",
-            PriceSeriesManifest.adjustment == "all",
-            PriceSeriesManifest.interval == "1Day",
-        )
-        .order_by(PriceBarSetAuthority.available_at.desc(), PriceBarSetAuthority.id)
-        .limit(1)
+    prior_daily = await select_prior_daily_authority(
+        session,
+        instrument_id=alias.instrument_id,
+        prior_session=prior_session,
+        as_of=authority.decision_time,
     )
     has_sector = await session.scalar(
         select(func.count())

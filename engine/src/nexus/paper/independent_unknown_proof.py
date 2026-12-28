@@ -67,19 +67,13 @@ _FACT_ROWS = text(
 
 
 async def independent_unknown_proof(
-    session: AsyncSession,
-    *,
-    row: ManualPaperRequest,
-    now: datetime,
-    zero_stage: bool = False,
-    shared_receipt: bool = False,
+    session: AsyncSession, *, row: ManualPaperRequest, now: datetime, zero_stage: bool = False
 ) -> dict[str, object]:
     """Validate native financial closure and bind all current facts, including absence."""
     probe_independent_proof_step("request_binding")
     view = await read_manual_request(session, row)
     if (
-        shared_receipt != (row.contract_version == 5)
-        or (row.contract_version, row.mode)
+        (row.contract_version, row.mode)
         not in {(3, "research_and_monitor"), (4, "research_only"), (5, "research_only")}
         or view.cycle_id is not None
         or view.status != "unknown"
@@ -104,7 +98,7 @@ async def independent_unknown_proof(
     # This is only a financial/cleanup proof, not an admission exemption.
     probe_independent_proof_step("terminal_proof")
     disposition: dict[str, object] = {}
-    if shared_receipt:
+    if row.contract_version == 5:
         from nexus.paper.manual_request import _require_stopped_manual_monitor_execution
 
         if zero_stage:

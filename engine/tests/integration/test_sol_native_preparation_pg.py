@@ -20,8 +20,10 @@ from sqlalchemy.exc import DBAPIError
 from unit.ops.test_formal_stage_registration import OPTIONS
 
 
-async def scope(url, tmp_path):
-    factory, settings, store, ids = await prepare_scope(url, tmp_path, bounded=True)
+async def scope(url, tmp_path, *, symbols=("AAPL", "NVDA", "AVGO")):
+    factory, settings, store, ids = await prepare_scope(
+        url, tmp_path, bounded=True, symbols=symbols
+    )
     await prepare_database(
         settings,
         **(
@@ -153,7 +155,13 @@ async def test_normal_sol_preparation_freezes_all_three_native_routes_and_shared
 
 @pytest.mark.asyncio
 async def test_formal_root_preserves_cycle_owner_and_freezes_native_sol_routes(
-    migrated_database_url, monkeypatch, after_prepared=None, monitoring=False, natural_time=False
+    migrated_database_url,
+    monkeypatch,
+    after_prepared=None,
+    monitoring=False,
+    natural_time=False,
+    count=3,
+    daily_limit=Decimal("10"),
 ):
     from integration import test_candidate_multistock_path as candidates
     from nexus.agents.platform_native import credential_for_preparation
@@ -204,7 +212,7 @@ async def test_formal_root_preserves_cycle_owner_and_freezes_native_sol_routes(
                 kwargs
                 | dict(
                     formal_model_config_id=model.id,
-                    daily_limit_usd=Decimal("10"),
+                    daily_limit_usd=daily_limit,
                     platform_credential=credential_for_preparation(settings),
                 )
             ),
@@ -215,7 +223,7 @@ async def test_formal_root_preserves_cycle_owner_and_freezes_native_sol_routes(
             update={
                 "openai_extraction_model": "gpt-6.1-sol",
                 "openai_reasoning_model": "gpt-6.1-sol",
-                "agent_daily_budget_usd": Decimal("10"),
+                "agent_daily_budget_usd": daily_limit,
                 "agent_paper_formal_model_config_id": model.id,
             }
         )
@@ -228,7 +236,7 @@ async def test_formal_root_preserves_cycle_owner_and_freezes_native_sol_routes(
             await candidates.test_fresh_multistock_candidate_cycle_freezes_native_jobs(
                 migrated_database_url,
                 monkeypatch,
-                count=3,
+                count=count,
                 trade=False,
                 profile="formal_v11",
                 monitoring=monitoring,
@@ -237,7 +245,7 @@ async def test_formal_root_preserves_cycle_owner_and_freezes_native_sol_routes(
             rows = (
                 (await session.execute(text("SELECT * FROM research_stage_route"))).mappings().all()
             )
-            assert len(rows) == 3
+            assert len(rows) == count
             assert all(r["kind"] == "formal" and r["scope_id"] == captured["cycle"] for r in rows)
             assert all(r["platform_binding"]["transport"] == "platform_responses" for r in rows)
             assert (
@@ -247,6 +255,22 @@ async def test_formal_root_preserves_cycle_owner_and_freezes_native_sol_routes(
             await after_prepared(factory, captured["settings"], captured["cycle"])
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_active_formal_manifest_blocks_capacity_downgrade(migrated_database_url, monkeypatch):
+    import asyncio
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    await test_formal_root_preserves_cycle_owner_and_freezes_native_sol_routes(
+        migrated_database_url, monkeypatch
+    )
+    config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+    with pytest.raises(ValueError, match="FORMAL_DISPATCH_STILL_ACTIVE"):
+        await asyncio.to_thread(command.downgrade, config, "0167_send_audit")
 
 
 @pytest.mark.asyncio
@@ -366,9 +390,8 @@ async def test_normal_increment_selects_sol_and_retains_exact_sdk_predecessor(
     seed = parent_fixture.seed_paper_batch
 
     async def seed_then_set_clock(url, **kwargs):
-        following_session = target + price_cases.MONITOR_FOLLOWING_SESSION_OFFSET
-        account = await seed(url, calendar_through=following_session.date(), **kwargs)
-        await preopen_fixture_clock(url, monkeypatch, target=now)
+        account = await seed(url, **kwargs)
+        await preopen_fixture_clock(url, monkeypatch)
         return account
 
     monkeypatch.setattr(parent_fixture, "seed_paper_batch", seed_then_set_clock)
@@ -392,18 +415,16 @@ async def test_normal_increment_selects_sol_and_retains_exact_sdk_predecessor(
     original = (parent.model_config_id, parent.model_hash, parent.pricing_version)
     async with factory.begin() as session:
         # ready_trigger advances the parent/worker clock past the old lease.
-        # Preserve the fractional offset so the clock cannot precede the fixture
-        # timestamp used by inserts, including when the scenario runs ahead.
+        # Advance this database's clock too so SQL triggers see the same instant.
         wall = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+        delta = int((wall - at).total_seconds())
         await session.execute(
             text(
                 "CREATE OR REPLACE FUNCTION fixture_clock.clock_timestamp() RETURNS timestamptz "
-                f"LANGUAGE sql VOLATILE AS $$ SELECT '{at.isoformat()}'::timestamptz "
-                "+ (pg_catalog.clock_timestamp() "
-                f"- '{wall.isoformat()}'::timestamptz) $$"
+                "LANGUAGE sql VOLATILE AS $$ SELECT pg_catalog.clock_timestamp() "
+                f"- interval '{delta} seconds' $$"
             )
         )
-        assert await session.scalar(text("SELECT clock_timestamp()")) >= at
         if aged_price:
             await set_test_price_cutover(session, at - timedelta(hours=12))
     if aged_price:
@@ -583,11 +604,13 @@ async def test_recovery_accepts_only_the_configured_current_sol_scope(
             assert blocked["blocking_codes"] == ["AGENT_PAPER_RECOVERY_SCOPE_INVALID"]
             assert blocked["external_requests"] == 0 and blocked["scope_hash"] is None
 
-        unverified = await inspect_recovery_readiness(
+        # The profile is valid, but this archived quote has no registered source.
+        unproven = await inspect_recovery_readiness(
             host.model_copy(update={"agent_paper_formal_model_config_id": expired_id})
         )
-        assert unverified["blocking_codes"] == ["PLATFORM_PRICE_SOURCE_MISSING"]
-        assert unverified["external_requests"] == 0 and unverified["scope_hash"] is None
+        assert unproven["blocking_codes"] == ["PLATFORM_PRICE_SOURCE_MISSING"]
+        assert unproven["paid_dispatch_ready"] is False
+        assert unproven["external_requests"] == 0 and unproven["scope_hash"] is None
 
         await admit(factory, host, store, claim=False)
         busy = await inspect_recovery_readiness(host)

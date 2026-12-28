@@ -122,16 +122,18 @@ async def test_normal_legacy_only_key_conflict_blocks_original_notice(
             monkeypatch.setattr(host, "configured_exhibit_store", lambda session: store)
             async with factory.begin() as session:
                 now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
-                check, notices = await host.scan_registered(session, rule, now)
+                check, discoveries, notices = await host.scan_registered(session, rule, now)
                 assert check is not None
                 assert (check.result, check.coverage) == ("unknown", "unknown")
                 assert check.reason == "DURABLE_SEC_SOURCE_STALE"
                 assert check.capture_id == UUID(imported["snapshot_id"])
-                assert not check.observation["events"] and notices == 0
+                assert not check.observation["events"] and discoveries == notices == 0
                 check_id = check.id
             async with factory.begin() as session:
-                repeated, notices = await host.scan_registered(session, rule, now)
-                assert repeated is not None and repeated.id == check_id and notices == 0
+                repeated, discoveries, notices = await host.scan_registered(session, rule, now)
+                assert (
+                    repeated is not None and repeated.id == check_id and discoveries == notices == 0
+                )
                 assert await session.scalar(select(SecDiscoveryEvent.id).limit(1)) is None
                 assert await session.scalar(select(SecDisclosureKeyConflict.id).limit(1)) is None
                 saved = await session.get(OutboxEvent, original.id)

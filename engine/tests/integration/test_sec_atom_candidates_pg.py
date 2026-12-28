@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import shutil
 import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -96,7 +97,10 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
             agent_paper_candidate_batch_id=cycle.candidate_batch_id,
             agent_paper_formal_model_config_id=run.model_config_id,
         )
-        captured["clock"][0] = max(captured["clock"][0], rule.effective_at) + timedelta(seconds=2)
+        # Re-enter the same bucket at +30, +60 and +240 below. Start
+        # early in a fresh bucket even when worker setup ran for a while.
+        anchor = max(captured["clock"][0], rule.effective_at)
+        captured["clock"][0] = atom._bucket(anchor) + timedelta(minutes=5, seconds=2)
         await _set_test_insert_clock(factory, captured["clock"][0])
         async with factory() as s, s.begin():
             await controller.set(s, captured["clock"][0], running=False)
@@ -129,28 +133,41 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
                 raise
 
         monkeypatch.setattr(local_index, "collect_durable_index", diagnose_collect)
+        # The formal setup advances its own clock with elapsed worker time.
+        # A new synthetic delivery of the same bytes must actually be recent
+        # for the no-GET branch, independent of the machine running this test.
+        archive = tmp_path / "baseline"
+        if not cross_bucket and not pause_during_read:
+            archive = shutil.copytree(archive, tmp_path / "recent")
+            for stem in ("directory", "AAPL-submissions"):
+                receipt = archive / f"{stem}-receipt.json"
+                proof = json.loads(receipt.read_bytes())
+                proof["received_at"] = (captured["clock"][0] - timedelta(seconds=2)).isoformat()
+                receipt.write_text(json.dumps(proof))
         await local_index.import_durable_index(
             settings,
             identity_snapshot_id=captured["identity"].snapshot_id,
-            archive_dir=tmp_path / "baseline",
+            archive_dir=archive,
             store=store,
         )
         calls = []
         host_window: asyncio.Timeout | None = None
-        publication_timeout = cross_bucket in {
-            "publication_account_turn",
-            "publication_store_receipt",
-            "publication_commit_ack",
-        }
-        if cross_bucket == "host_window_timeout" or publication_timeout:
-            refresh_candidates = atom.refresh_candidates
+        publication_phase = {
+            "publication_account_turn": "account_turn",
+            "publication_store_receipt": "store_receipt",
+            "publication_commit_ack": "commit_or_close",
+        }.get(cross_bucket)
+        if cross_bucket == "host_window_timeout" or publication_phase:
+            # Reconciliation and the supplemental request own distinct timeouts.
+            refresh = atom.refresh_candidates
 
-            async def capture_candidate_window(*args, **kwargs):
+            async def capture_window(*args, **kwargs):
                 nonlocal host_window
-                host_window = kwargs.get("candidate_window")
-                return await refresh_candidates(*args, **kwargs)
+                if "candidate_window" in kwargs:
+                    host_window = kwargs["candidate_window"]
+                return await refresh(*args, **kwargs)
 
-            monkeypatch.setattr(atom, "refresh_candidates", capture_candidate_window)
+            monkeypatch.setattr(atom, "refresh_candidates", capture_window)
 
         async def expire_host_window():
             assert isinstance(host_window, asyncio.Timeout)
@@ -284,8 +301,8 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
 
         monkeypatch.setattr(atom.log, "warning", capture_warning)
 
-        if cross_bucket == "host_window_timeout" or publication_timeout:
-            captured["clock"][0] += timedelta(seconds=60)
+        if cross_bucket == "host_window_timeout" or publication_phase:
+            captured["clock"][0] += timedelta(seconds=20)
             async with factory() as db, db.begin():
                 await controller.set(db, captured["clock"][0], running=False)
             primary_requests_before = len(source_calls)
@@ -296,9 +313,13 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
                 environment=args._observation_environment,
                 repo_root=tmp_path,
             )
-            assert observed["official_candidates"]["status"] == "unknown"
+            assert observed["official_candidates"]["status"] == "unknown", observed[
+                "official_candidates"
+            ].get("reason")
             assert observed["official_candidates"]["items"] == []
             assert observed["official_candidates"]["negative_conclusion_authorized"] is False
+            assert host_window is not None and host_window.expired()
+            assert observed["official_candidates"]["reason"] == "SEC_ATOM_WINDOW_EXPIRED"
             async with factory() as db:
                 operation_id = await db.scalar(
                     select(AuditEvent.payload["operation_id"].astext).where(
@@ -320,17 +341,13 @@ async def test_normal_candidate_entry_custody_once_and_no_effects(
                         "sec_discovery_events",
                     )
                 ] == counts
+            assert operation_id is not None
             assert len(warnings) == 1
             assert f"operation_id={operation_id} " in warnings[0]
             assert "code=candidate_window_expired " in warnings[0]
-            if publication_timeout:
-                phase = {
-                    "publication_account_turn": "account_turn",
-                    "publication_store_receipt": "store_receipt",
-                    "publication_commit_ack": "commit_or_close",
-                }[cross_bucket]
+            if publication_phase:
                 assert "stage=publication " in warnings[0]
-                assert f"publication_phase={phase} " in warnings[0]
+                assert f"publication_phase={publication_phase} " in warnings[0]
                 archive = (
                     tmp_path / ".secrets/research-monitor-collections" / f"atom-{operation_id}"
                 )

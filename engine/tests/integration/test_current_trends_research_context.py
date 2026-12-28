@@ -173,6 +173,8 @@ async def test_same_run_raw_close_and_split_trends_are_distinct_and_corrupt_raw_
         close = await tools.execute("get_price_features", {**scope, "features": ["close"]})
         assert close["status"] == "ok"
         assert close["items"][0]["source"] == "fosun" and close["items"][0]["adjustment"] == "raw"
+        assert snapshot.payload["instrument_currency"] == close["items"][0]["currency"] == "USD"
+        assert close["items"][0]["currency_source"] == "instruments.currency"
         assert close["items"][0]["features"]["close"] == "100.000000000000"
         split = await tools.execute("get_price_features", {**scope, "features": ["sma_200"]})
         assert split["items"][0]["evidence_ref_id"] == str(trend_id)

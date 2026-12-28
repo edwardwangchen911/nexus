@@ -226,3 +226,104 @@ def test_existing_acquisition_receipt_formats_remain_supported(tmp_path, receipt
     assert validate_designation(data, material=package, opinion=opinion).designation_id == UUID(
         int=20
     )
+
+
+def test_timing_note_is_scoped_to_exact_fact_and_amendment(tmp_path):
+    from nexus.research.accounting_adoption import LIMITATIONS, fact_review_fields
+
+    from engine.tests.unit.research.test_accounting_review_intake import AMENDMENT, FACT
+
+    opinion = submission(build_material(manifest(tmp_path), source_root=tmp_path, now=NOW))
+    note = opinion["findings"][0]["timing_conflict_assessment"]
+    reviews = {UUID(int=100): {"submission": opinion}}
+    fact, amendment, unrelated = UUID(FACT), UUID(AMENDMENT), UUID(int=555)
+    legacy = fact_review_fields(unrelated, (amendment,), reviews)
+    assert legacy["accounting_limitations"] == LIMITATIONS
+    assert "review_timing_assessments" not in legacy
+    current = fact_review_fields(fact, (amendment,), reviews, filing_period=True)
+    assert current["review_timing_assessments"] == [note]
+    assert current["amendment_review_status"] == "as_disclosed_not_replaced"
+    for row, amendments in [(unrelated, (amendment,)), (fact, (unrelated,))]:
+        result = fact_review_fields(row, amendments, reviews, filing_period=True)
+        assert result["amendment_review_status"] == "unverified"
+        assert "review_timing_assessments" not in result
+        assert "conflict" not in result["accounting_limitations"]
+    partial = fact_review_fields(fact, (amendment, unrelated), reviews, filing_period=True)
+    assert partial["amendment_review_status"] == "unverified"
+
+
+def test_designation_never_extends_eps_to_amounts(tmp_path):
+    from nexus.research.accounting_adoption import USD_PURPOSE, validate_designation
+
+    data = manifest(tmp_path)
+    data["facts"][0]["binding"].update(unit="USD", canonical_fact="operating_cash_flow")
+    material = build_material(data, source_root=tmp_path, now=NOW)
+    opinion = validate_submission(
+        submission(material), package=material, source_root=tmp_path, now=NOW
+    )
+    scope = designation(material, opinion)
+    with pytest.raises(ValueError, match="ACCOUNTING_DESIGNATION_SCOPE_INVALID"):
+        validate_designation(scope, material=material, opinion=opinion)
+    scope["purpose"] = USD_PURPOSE
+    assert validate_designation(scope, material=material, opinion=opinion).purpose == USD_PURPOSE
+
+
+def test_cash_flow_requires_each_disclosed_value_and_amendment(tmp_path):
+    from datetime import date
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from nexus.agents.database_tools import _review_cash_flow
+    from nexus.research.accounting_adoption import USD_CONTRACT
+
+    from engine.tests.unit.research.test_accounting_review_intake import AMENDMENT
+
+    opinion = submission(build_material(manifest(tmp_path), source_root=tmp_path, now=NOW))
+    finding = opinion["findings"][0]
+    opinion["findings"] = []
+    rows = []
+    for year in (2026, 2025):
+        for value, tag in enumerate(
+            ("NetIncomeLoss", "NetCashProvidedByUsedInOperatingActivities", "OtherAdjustment"), 1
+        ):
+            row = SimpleNamespace(
+                id=UUID(int=len(rows) + 100),
+                raw_taxonomy="us-gaap",
+                raw_tag=tag,
+                unit="USD",
+                value=Decimal(value),
+                period_start=date(year, 1, 1),
+                period_end=date(year, 12, 31),
+                evidence_ref_id=UUID(int=2),
+            )
+            opinion["findings"].append({**finding, "fact_id": str(row.id)})
+            rows.append(row)
+    reviews = {UUID(int=1): {"contract": USD_CONTRACT, "submission": opinion}}
+
+    def period(year):
+        return dict(
+            period_start=f"{year}-01-01",
+            period_end=f"{year}-12-31",
+            net_income_usd="1",
+            operating_cash_flow_usd="2",
+            adjustments={"OtherAdjustment": {"reported_usd": "3"}},
+        )
+
+    def check(records, amendments=(UUID(AMENDMENT),)):
+        details = dict(
+            **period(2026),
+            prior_year=period(2025),
+            amendment_review_status="unverified",
+            evidence_ref_id=str(UUID(int=2)),
+        )
+        _review_cash_flow(details, tuple(records), amendments, reviews)
+        return details["amendment_review_status"]
+
+    assert check(rows) == "as_disclosed_not_replaced"
+    assert check(rows[:-1]) == "unverified"
+    assert check(rows + [rows[-1]]) == "unverified"
+    assert check(rows, (UUID(AMENDMENT), UUID(int=8))) == "unverified"
+    disagree = deepcopy(opinion)
+    disagree["findings"][-1]["conclusion"] = "unknown"
+    reviews[UUID(int=3)] = {"contract": USD_CONTRACT, "submission": disagree}
+    assert check(rows) == "conflict"

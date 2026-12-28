@@ -16,7 +16,9 @@ from nexus.api.errors import NexusError
 from nexus.api.schemas.workbench import ResearchBudgetPreview, SavedRequestSummary
 from nexus.domain.decimal import decimal_to_string
 from nexus.paper.candidate_batch import validate_agent_paper_candidate_batch
+from nexus.paper.manual_astra import check_manual_astra
 from nexus.paper.native_budget import (
+    ASTRA_MODEL,
     credentialless_read_only,
     native_budget_matches,
     require_compatible_budget_day,
@@ -119,29 +121,32 @@ async def research_preview(
             account_id=account_id,
             batch_id=settings.agent_paper_candidate_batch_id,
             as_of=now,
+            independent_research=settings.research_admission_mode == AgentRuntimeMode.RESPONSES,
         )
         model = await require_formal_stage_model_profile(
             session, model_config_id=settings.agent_paper_formal_model_config_id, now=now
         )
         cap = settings.agent_daily_budget_usd
         unit = model.worst_case_cost_usd
-        if settings.agent_runtime_mode == AgentRuntimeMode.CODEX_SDK:
-            # A validated SDK profile uses subscription quota. It cannot stand in
-            # for native pricing or borrow a native daily allocation.
+        mode = settings.research_admission_mode
+        read_only = await credentialless_read_only(session, settings)
+        await check_manual_astra(session, settings, model, now)
+        if mode is AgentRuntimeMode.CODEX_SDK:
+            # Both Astra routes share a public name. Only a verified SDK
+            # profile on the credential-free API has no USD reservation.
             if (
-                model.platform_profile is not None
-                or model.model_id != SDK_MODEL
+                not read_only
+                or model.id != settings.agent_paper_formal_model_config_id
+                or model.platform_profile is not None
+                or model.model_id not in (SDK_MODEL, ASTRA_MODEL)
                 or unit != 0
-                or settings.openai_reasoning_model is not None
-                or settings.openai_extraction_model is not None
             ):
                 return None
         else:
-            if not native_budget_matches(
-                settings, model, read_only=await credentialless_read_only(session, settings)
-            ):
+            if not native_budget_matches(settings, model, read_only=read_only):
                 return None
-            await require_compatible_budget_day(session, day=now.date(), daily_limit_usd=cap)
+            if model.model_id != ASTRA_MODEL:
+                await require_compatible_budget_day(session, day=now.date(), daily_limit_usd=cap)
         remaining = None
         try:
             used = await _shared_daily_budget_used(session, business_date=now.date())
@@ -151,6 +156,7 @@ async def research_preview(
             # Unknown usage is never zero usage.
             pass
         return ResearchBudgetPreview(
+            billing_mode="codex_sdk" if mode is AgentRuntimeMode.CODEX_SDK else "responses",
             budget_day=now.date(),
             symbols=tuple(m.symbol for m in members),
             model=cast(str, model.model_id),

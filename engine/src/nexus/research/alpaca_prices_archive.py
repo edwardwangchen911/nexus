@@ -4,12 +4,14 @@ import json
 import os
 import re
 import stat
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
 from importlib.metadata import version
 from pathlib import Path
+from threading import Lock
 from typing import Any, Literal, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -119,6 +121,35 @@ class ValidatedPriceArchive:
     received_at: datetime
     manifest_content_hash: str
     originals: tuple[PriceOriginal, ...]
+
+
+# No price/page bodies, archive validity, timestamps, or client data here.
+# Every caller still reads the exact originals and verifies their lengths,
+# hashes, request, symbol, calendar, cursor chain, receipt and availability.
+_page_lock = Lock()
+_page_index: OrderedDict[tuple[str, bytes], tuple[str, str | None]] = OrderedDict()
+
+
+def _page_header(raw: bytes, expected: str) -> tuple[str, str | None]:
+    """Keep just the pure decoder's projection, after checking the page digest."""
+    digest = sha256(raw).digest()
+    if digest.hex() != expected:
+        raise ValueError
+    key = ("alpaca-price-page-v1", digest)
+    with _page_lock:
+        if key in _page_index:
+            _page_index.move_to_end(key)
+            return _page_index[key]
+    payload = load_exact_json(raw)
+    if not isinstance(payload, dict) or not isinstance(payload.get("symbol"), str):
+        raise ValueError
+    result = (payload["symbol"], price_page_cursor(payload))
+    if len(result[0]) <= 32:
+        with _page_lock:
+            _page_index[key] = result
+            if len(_page_index) > 128:
+                _page_index.popitem(last=False)
+    return result
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -309,10 +340,9 @@ def _load(
             | {"schema", "raw_file", "sha256", "byte_length", "received_at", "query"}
             or receipt.get("schema") != "nexus_alpaca_prices_receipt_v1"
             or receipt["raw_file"] != raw_name
-            or receipt["sha256"] != sha256(raw).hexdigest()
+            or receipt["sha256"] != entry["raw_sha256"]
             or type(receipt["byte_length"]) is not int
             or receipt["byte_length"] != len(raw)
-            or entry["raw_sha256"] != sha256(raw).hexdigest()
             or entry["receipt_sha256"] != sha256(receipt_raw).hexdigest()
             or any(receipt[k] != manifest[k] for k in _COMMON_KEYS)
             or receipt["query"]
@@ -323,10 +353,9 @@ def _load(
         if not previous_received <= received <= completed:
             raise ValueError
         previous_received = received
-        payload = load_exact_json(raw)
-        if not isinstance(payload, dict) or payload.get("symbol") != symbol:
+        actual_symbol, cursor = _page_header(raw, receipt["sha256"])
+        if actual_symbol != symbol:
             raise ValueError
-        cursor = price_page_cursor(payload)
         if (number == len(entries)) != (cursor is None) or cursor in seen:
             raise ValueError
         if cursor is not None:

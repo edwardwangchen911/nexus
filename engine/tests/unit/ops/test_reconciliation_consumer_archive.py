@@ -1,5 +1,6 @@
 """One original exit may have distinct, fully validated activation consumers."""
 
+import hashlib
 import importlib.util
 import json
 from copy import deepcopy
@@ -17,9 +18,10 @@ def module():
     return value
 
 
-def publish_original_proof(control, root, attempt_id):
-    path = control._proof_path(root, attempt_id)
-    path.parent.mkdir(parents=True, mode=0o700)
+def _ordinary_exit_digest(control, root, producer):
+    """Archive admission reads the immutable proof before checking consumer history."""
+    path = control._proof_path(root, producer)
+    path.parent.mkdir(parents=True)
     control._publish(
         path,
         {
@@ -28,16 +30,22 @@ def publish_original_proof(control, root, attempt_id):
             "business_disposition": "unchanged",
             "execution_locked": True,
             "replay_authorized": False,
+            "capture": {"producer": {"active_attempt": {"id": producer}}, "exit_code": 1},
+            "observed_readiness": {
+                "status": "ready",
+                "blocking_codes": [],
+                "execution_locked": True,
+                "external_requests": 0,
+            },
         },
     )
-    _, digest = control._read(path)
-    return digest
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def test_distinct_consumers_archive_without_rewriting_old_history(tmp_path, monkeypatch):
     control = module()
     original, first, second = (str(uuid4()) for _ in range(3))
-    digest = publish_original_proof(control, tmp_path, original)
+    digest = _ordinary_exit_digest(control, tmp_path, original)
     pointer = {"attempt_id": original, "consumed_by": first, "evidence_sha256": digest}
     prior = {"id": first, "generation": str(uuid4()), "boot": str(uuid4()), "revision": "a" * 40}
     prior["exit_reconciliation_sha256"] = digest
@@ -90,8 +98,9 @@ def test_repeated_consumer_or_changed_evidence_still_rejected(change):
 
 def test_failed_activation_binding_cannot_archive(monkeypatch, tmp_path):
     control = module()
-    consumer = str(uuid4())
-    pointer = {"attempt_id": str(uuid4()), "consumed_by": consumer, "evidence_sha256": "a" * 64}
+    consumer, producer = str(uuid4()), str(uuid4())
+    digest = _ordinary_exit_digest(control, tmp_path, producer)
+    pointer = {"attempt_id": producer, "consumed_by": consumer, "evidence_sha256": digest}
     state = {"exit_reconciliation": pointer}
 
     def reject(*args):
@@ -193,7 +202,7 @@ def test_normal_reconcile_after_rejected_consumer_reaches_healthy(tmp_path):
 def test_prior_rejection_corruption_never_archives(tmp_path, monkeypatch, fault):
     control = module()
     first, second, producer, generation, boot = (str(uuid4()) for _ in range(5))
-    digest = publish_original_proof(control, tmp_path, producer)
+    digest = _ordinary_exit_digest(control, tmp_path, producer)
     attempt = {
         "id": first,
         "generation": generation,

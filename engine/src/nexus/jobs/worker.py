@@ -138,7 +138,7 @@ async def run_job_worker_once(
         + 15,
     )
     loop = asyncio.get_running_loop()
-    from nexus.agents.research_dispatch import dispatch_failure_boundary, stop_current_dispatch
+    from nexus.agents.research_dispatch import dispatch_failure_boundary
 
     async with (
         factory() as session,
@@ -188,6 +188,31 @@ async def run_job_worker_once(
         )
     if claim is None:
         return False
+    return await execute_claimed_job(
+        factory,
+        registry=registry,
+        clock=clock,
+        claim=claim,
+        claim_started_at=claim_started_at,
+        research_budget_profile=research_budget_profile,
+        research_executor=research_executor,
+    )
+
+
+async def execute_claimed_job(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    registry: JobRegistry,
+    clock: Clock,
+    claim: ClaimedJob,
+    claim_started_at: float,
+    research_budget_profile: str | None,
+    research_executor: Callable[..., Awaitable[object]] | None,
+) -> bool:
+    """Consume a committed claim under its original monotonic deadline."""
+    from nexus.agents.research_dispatch import dispatch_failure_boundary, stop_current_dispatch
+
+    loop = asyncio.get_running_loop()
     if not claim.dependencies_satisfied:
         try:
             async with factory() as session, session.begin():

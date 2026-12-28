@@ -5,10 +5,10 @@ import os
 import subprocess
 from functools import partial
 from pathlib import Path
-from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
+from nexus.agents.platform_pricing import SOL_MODEL
 from nexus.ops import manual_paper
 from nexus.paper import history_seal
 from nexus.paper import manual_preparation_close as close
@@ -51,6 +51,20 @@ _APERITIF = (
         "codex_after_container_check",
         "missing_containers",
         "container_codex",
+        "replacement_nested_valid",
+        "replacement_nested_invalid_version",
+        "replacement_nested_bad_repl",
+        "replacement_nested_bad_live_signature",
+        "replacement_nested_bad_disk_signature",
+        "replacement_nested_bad_repl_signature",
+        "replacement_nested_changed_parent",
+        "replacement_nested_replaced_process",
+        "replacement_nested_changed_inode",
+        "replacement_nested_research_cwd",
+        "replacement_nested_wrong_uid",
+        "replacement_nested_container_codex",
+        "replacement_nested_swapped_parent",
+        "nested_forbidden",
         "replacement_wrong_version",
         "replacement_bad_live_signature",
         "replacement_container_codex",
@@ -62,24 +76,12 @@ _APERITIF = (
         "aapl_changed_inode",
         "aapl_replaced_process",
         "aapl_container_codex",
-        "intake_valid",
-        "intake_parallel_signatures",
-        "intake_direct",
-        "intake_wrong_version",
+        "intake_updated_release",
         "intake_bad_version_component",
         "intake_noncanonical_version",
-        "intake_wrong_installation",
-        "intake_inserted_parent",
-        "intake_wrong_uid",
-        "intake_changed_inode",
-        "intake_bad_live_signature",
-        "intake_bad_disk_signature",
-        "intake_wrong_role_signature",
         "intake_wrong_team_signature",
-        "intake_second_signature_failure",
-        "intake_replaced_process",
+        "intake_wrong_role_signature",
         "intake_updated_during_check",
-        "intake_container_codex",
         "intake_sdk_config",
     ],
 )
@@ -93,7 +95,9 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
     aapl = scenario.startswith("aapl_")
     intake = scenario.startswith("intake_")
     scenario = scenario.removeprefix("replacement_").removeprefix("aapl_").removeprefix("intake_")
-    helper = _APERITIF.replace(".37/", ".89/") if aapl or intake else _APERITIF
+    nested = scenario.startswith("nested_")
+    scenario = scenario.removeprefix("nested_")
+    helper = _APERITIF.replace(".37/", ".89/") if aapl else _APERITIF
     paths = {
         201: _DESKTOP,
         202: helper,
@@ -102,16 +106,24 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
     if scenario == "wrong_installation":
         paths[202] = _APERITIF.replace("/Applications/", "/tmp/Applications/")
     if scenario == "wrong_version":
-        version = "158.0.8127.89" if aapl or intake else "158.0.8127.37"
-        paths[202] = helper.replace(version, "159.0.9000.101" if intake else "158.0.8127.38")
+        paths[202] = helper.replace("158.0.8127.89" if aapl else "158.0.8127.37", "158.0.8127.38")
+    if scenario == "updated_release":
+        paths[202] = helper.replace("158.0.8127.37", "159.0.9000.101")
     if scenario == "bad_version_component":
-        paths[202] = helper.replace("158.0.8127.89", "158.0.invalid.89")
+        paths[202] = helper.replace("158.0.8127.37", "158.0.invalid.37")
     if scenario == "noncanonical_version":
-        paths[202] = helper.replace("158.0.8127.89", "158.00.8127.89")
+        paths[202] = helper.replace("158.0.8127.37", "158.00.8127.37")
     pids = {201: 202, 202: 203, 203: 1}
-    if scenario == "direct":
-        pids[201] = 203
-        del pids[202], paths[202]
+    if nested:
+        paths[204] = history_seal._DESKTOP_REPL
+        paths[205] = _DESKTOP
+        pids.update({205: 204, 204: 201})
+        if scenario == "invalid_version":
+            paths[202] = helper.replace("158.0.", "158.00.")
+        if scenario == "bad_repl":
+            paths[204] = "/tmp/node_repl"
+        if scenario == "swapped_parent":
+            pids[204] = 202
     if scenario == "inserted_parent":
         pids[202] = 204
         pids[204] = 203
@@ -136,6 +148,8 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
             "b5215002d934d1b51fa2dba60375f702e4789f28",
         ),
     }
+    if nested:
+        identifiers[history_seal._DESKTOP_REPL] = ("node_repl", "")
     if aapl:
         identifiers = {
             _DESKTOP: ("codex", "3d11590cfd718a681c3f99ff27e644105407e77c"),
@@ -149,7 +163,6 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
     container_checks = 0
     mapping_reads = {}
     signatures = []
-    signature_pair = Barrier(2, timeout=3)
 
     def execute(command, **kwargs):
         nonlocal snapshots, container_checks
@@ -169,7 +182,7 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
                 )
                 owner = os.getuid() + (scenario == "wrong_uid")
                 if scenario == "updated_during_check" and pid == 202 and snapshots > 1:
-                    path = path.replace("158.0.8127.89", "159.0.9000.101")
+                    path = path.replace("158.0.8127.37", "159.0.9000.101")
                 lines.append(f"{pid} {parent} {owner} {birth} {path}")
             if scenario == "codex_after_container_check" and snapshots == 2:
                 assert container_checks == 1
@@ -209,23 +222,24 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
             identifier, digest = identifiers.get(path, ("com.openai.codex.helper", ""))
             requirement = command[-2]
             assert "anchor apple generic" in requirement
-            team = "2DC432GLL2"
-            if path == _DESKTOP and scenario == "wrong_role_signature":
-                identifier = "com.openai.codex"
-            if path == _DESKTOP and scenario == "wrong_team_signature":
-                team = "ANOTHERTEAM"
-            if f'identifier "{identifier}"' not in requirement or (
-                f'certificate leaf[subject.OU] = "{team}"' not in requirement
-            ):
+            assert f'identifier "{identifier}"' in requirement
+            assert 'certificate leaf[subject.OU] = "2DC432GLL2"' in requirement
+            if path == _DESKTOP and scenario in {"wrong_team_signature", "wrong_role_signature"}:
+                other = (
+                    'identifier "com.openai.codex"'
+                    if scenario == "wrong_role_signature"
+                    else 'certificate leaf[subject.OU] = "ANOTHERTEAM"'
+                )
+                assert other not in requirement
                 return subprocess.CompletedProcess(command, 1, "", "/private/canary")
             if replacement or intake:
                 assert "cdhash" not in requirement
             else:
                 assert f'cdhash H"{digest}"' in requirement
             signatures.append(subject)
+            if scenario == "bad_repl_signature" and path == history_seal._DESKTOP_REPL:
+                return subprocess.CompletedProcess(command, 1, "", "/private/canary")
             if path == helper:
-                if scenario == "parallel_signatures":
-                    signature_pair.wait()
                 if scenario == "signature_timeout":
                     raise subprocess.TimeoutExpired(command, timeout=kwargs["timeout"])
                 if scenario == "second_signature_failure" and signatures.count(subject) == 2:
@@ -257,51 +271,69 @@ def test_aperitif_is_verified_only_by_normal_formal_process_gate(monkeypatch, sc
     if aapl:
         check = history_seal.require_aapl_intake_processes_quiescent
     if intake:
-        settings = EngineSettings(
-            agent_runtime_mode=AgentRuntimeMode.RESPONSES,
+        settings = EngineSettings.model_construct(
+            agent_runtime_mode=AgentRuntimeMode.CODEX_SDK
+            if scenario == "sdk_config"
+            else AgentRuntimeMode.RESPONSES,
             openai_api_key=SecretStr("sk-proj-" + "synthetic-only" * 5),
-            openai_extraction_model="gpt-6.1-sol",
-            openai_reasoning_model="gpt-6.1-sol",
+            openai_extraction_model=SOL_MODEL,
+            openai_reasoning_model=SOL_MODEL,
         )
-        if scenario == "sdk_config":
-            settings.agent_runtime_mode = AgentRuntimeMode.CODEX_SDK
         check = partial(history_seal.require_research_intake_processes_quiescent, settings)
-    if scenario in {"valid", "direct", "parallel_signatures"} or (
-        (replacement or intake) and scenario == "wrong_version"
-    ):
+    if scenario in {"valid", "updated_release"} or replacement and scenario == "wrong_version":
         check()
         assert snapshots == 2 and container_checks == 1
         assert mapping_reads == dict.fromkeys(paths, 4)
         assert set(signatures) == {*map(str, paths), *paths.values()}
-        assert all(signatures.count(subject) == 2 for subject in signatures)
+        for subject in signatures:
+            assert signatures.count(subject) == (4 if nested and subject == _DESKTOP else 2)
     else:
         if scenario == "maintenance":
             check = history_seal.require_research_processes_quiescent
         with pytest.raises(history_seal.ResearchProcessDiagnosticError) as error:
             check()
-        assert "canary" not in json.dumps(error.value.safe_diagnostics())
+        details = error.value.safe_diagnostics()
+        assert "canary" not in json.dumps(details)
+        assert _DESKTOP not in json.dumps(details)
+        issue = {
+            "changed_cwd": "cwd_changed",
+            "codex_after_container_check": "candidates_changed",
+            "changed_parent": "process_identity_changed",
+            "replaced_process": "process_identity_changed",
+            "container_codex": "research_process_present",
+        }.get(scenario)
+        if issue:
+            assert details["diagnostic_issue"] == issue
         if scenario in {"wrong_inode", "wrong_device", "duplicate_mapping", "unconfirmed_cwd"}:
             assert error.value.code == "HOST_MAPPING_UNCONFIRMED"
         if scenario in {
             "bad_live_signature",
             "bad_disk_signature",
-            "wrong_role_signature",
-            "wrong_team_signature",
             "signature_timeout",
             "second_signature_failure",
         }:
             assert error.value.code == "HOST_SIGNATURE_UNCONFIRMED"
+            assert details["diagnostic_command"] == "codesign"
+            assert details["diagnostic_issue"] == (
+                "timeout" if scenario == "signature_timeout" else "nonzero_exit"
+            )
+            assert details["diagnostic_signature"] == (
+                "executable_file" if scenario == "bad_disk_signature" else "running_process"
+            )
         if scenario == "missing_containers":
             assert error.value.code == "CONTAINER_LIST_UNCONFIRMED"
         if scenario == "container_codex":
             assert error.value.code == "CONTAINER_PROCESSES_UNCONFIRMED"
         if scenario in {"codex_after_container_check", "updated_during_check"}:
             assert error.value.code == "HOST_CHANGED_DURING_CHECK"
+        if scenario in {"wrong_team_signature", "wrong_role_signature"}:
+            assert error.value.code == "HOST_SIGNATURE_UNCONFIRMED"
+        if scenario in {"bad_version_component", "noncanonical_version", "sdk_config"}:
+            assert error.value.code == "HOST_IDENTITY_UNCONFIRMED" and not signatures
+        if scenario == "sdk_config":
+            assert snapshots == container_checks == 0
         if scenario == "maintenance":
             assert not signatures
-        if scenario == "sdk_config":
-            assert error.value.code == "HOST_IDENTITY_UNCONFIRMED"
-            assert snapshots == container_checks == 0
 
 
 def test_aperitif_mapping_rejects_relative_paths_and_symlinks(tmp_path):
@@ -584,4 +616,82 @@ def test_identity_context_rejects_untrusted_values(value):
         "diagnostic_stage",
         "diagnostic_code",
         "diagnostic_reason",
+    }
+
+
+@pytest.mark.parametrize(
+    "tool,code",
+    [
+        ("ps", "HOST_SNAPSHOT_UNCONFIRMED"),
+        ("lsof", "HOST_MAPPING_UNCONFIRMED"),
+        ("docker_ps", "CONTAINER_LIST_UNCONFIRMED"),
+        ("docker_top", "CONTAINER_PROCESSES_UNCONFIRMED"),
+    ],
+)
+@pytest.mark.parametrize("issue", ["timeout", "nonzero_exit", "command_error"])
+def test_process_probe_reports_only_fixed_command_and_failure(monkeypatch, tool, code, issue):
+    commands = []
+
+    def execute(command, **kwargs):
+        assert kwargs["timeout"] == 5
+        if command[0] == "/bin/ps":
+            name = "ps"
+            raw = f"1 0 {os.getuid()} {_BIRTH} /usr/bin/python\n"
+            if tool == "lsof":
+                raw += (
+                    f"100 1 {os.getuid()} {_BIRTH} {history_seal._DESKTOP_PARENT}\n"
+                    f"200 100 {os.getuid()} {_BIRTH} {_DESKTOP}\n"
+                )
+        elif command[0] == "/usr/sbin/lsof":
+            name, raw = "lsof", ""
+        else:
+            name, raw = "docker_" + command[1], "abc123\n"
+        commands.append(name)
+        if name == tool:
+            if issue == "timeout":
+                raise subprocess.TimeoutExpired(["private"], 5, output="private", stderr="private")
+            if issue == "command_error":
+                raise OSError("private")
+            return subprocess.CompletedProcess(command, 1, "private", "private")
+        return subprocess.CompletedProcess(command, 0, raw)
+
+    monkeypatch.setattr(history_seal.subprocess, "run", execute)
+    with pytest.raises(history_seal.ResearchProcessDiagnosticError) as error:
+        history_seal.require_research_processes_quiescent()
+    assert commands.count(tool) == 1 and commands[-1] == tool
+    assert error.value.safe_diagnostics() == {
+        "diagnostic_stage": "research_processes",
+        "diagnostic_code": code,
+        "diagnostic_command": tool,
+        "diagnostic_issue": issue,
+    }
+
+
+@pytest.mark.parametrize("issue", ["cwd_metadata_changed", "executable_changed"])
+def test_process_mapping_change_blocks_even_when_paths_and_inode_match(issue):
+    identity = (17, 42, 100, 200, 300)
+    changed = (17, 42, 101, 200, 300)
+    before = ("/private", identity, identity)
+    after = (
+        ("/private", changed, identity)
+        if issue == "executable_changed"
+        else ("/private", identity, changed)
+    )
+    with pytest.raises(history_seal.ResearchProcessDiagnosticError) as error:
+        history_seal._require_stable_mapping(before, after)
+    assert error.value.safe_diagnostics() == {
+        "diagnostic_stage": "research_processes",
+        "diagnostic_code": "HOST_CHANGED_DURING_CHECK",
+        "diagnostic_issue": issue,
+    }
+
+
+@pytest.mark.parametrize("value", ["private", ["running_process"], None])
+def test_untrusted_process_failure_fields_are_omitted(value):
+    error = history_seal.ResearchProcessDiagnosticError(
+        "HOST_SIGNATURE_UNCONFIRMED", issue=value, signature=value
+    )
+    assert error.safe_diagnostics() == {
+        "diagnostic_stage": "research_processes",
+        "diagnostic_code": "HOST_SIGNATURE_UNCONFIRMED",
     }

@@ -83,7 +83,13 @@ class ResearchMonitoringView(MonitoringViewModel):
     valid_until: datetime | None = None
     review_due_at: datetime | None = None
     replacement_run_id: UUID | None = None
-    coverage_reason: CoverageReason | None = None
+    coverage_reason: (
+        CoverageReason
+        | Literal[
+            "price_not_proposed", "price_rejected", "price_not_adopted", "price_install_failed"
+        ]
+        | None
+    ) = None
     latest_check: ResearchMonitorCheck | None = None
     triggers: tuple[ResearchMonitorTrigger, ...] = Field(default=(), max_length=5)
     trigger_count: int = Field(default=0, ge=0)
@@ -126,7 +132,18 @@ class ResearchDisclosureMonitorTrigger(MonitoringViewModel):
 class ResearchDisclosureMonitoringView(MonitoringViewModel):
     observed_at: datetime
     state: MonitoringState
-    coverage_reason: CoverageReason | None = None
+    coverage_reason: (
+        CoverageReason
+        | Literal[
+            "sec_not_proposed",
+            "sec_review_rejected",
+            "sec_audit_veto",
+            "sec_missing_baseline_citation",
+            "sec_not_adopted",
+            "sec_not_installed",
+        ]
+        | None
+    ) = None
     plan_id: UUID | None = None
     condition: DisclosureReviewCondition | None = None
     baseline_as_of: datetime | None = None

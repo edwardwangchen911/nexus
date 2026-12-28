@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack
 from datetime import datetime
 from re import fullmatch
 from typing import Annotated, Literal, cast
@@ -50,10 +52,13 @@ from nexus.api.durable_sec import (
 from nexus.api.errors import ErrorCode, NexusError
 from nexus.api.monitoring_applicability import read_applicability
 from nexus.api.price_check_windows import read_run_price_windows
-from nexus.api.research_disclosure_monitoring import read_disclosure_monitoring_view
+from nexus.api.research_disclosure_monitoring import (
+    explain_disclosure_gap,
+    read_disclosure_monitoring_view,
+)
 from nexus.api.research_inputs import read_research_inputs
-from nexus.api.research_monitoring import read_monitoring_view
-from nexus.api.research_stages import read_stage_trace
+from nexus.api.research_monitoring import explain_price_gap, read_monitoring_view
+from nexus.api.research_stages import read_stage_trace, read_stage_trace_with_outputs
 from nexus.api.saved_sec_bucket import read_saved_sec_bucket
 from nexus.api.schemas.agents import (
     AgentRunStatus,
@@ -73,6 +78,7 @@ from nexus.domain.decimal import decimal_to_string
 from nexus.domain.evidence import EvidenceRef
 from nexus.domain.time import require_utc
 from nexus.market.current_identity import identity_parse_scope
+from nexus.monitoring.source_qualification import verified_qualified_source_scope
 from nexus.persistence.models.agents import (
     AgentModelConfigRecord,
     AgentResearchOutputEvidenceRecord,
@@ -209,7 +215,7 @@ def _research_wire(
     # either service can roll back independently, including the create receipt.
     exclude = (
         None
-        if view_version == "1"
+        if view_version in {"1", "2", "3"}
         else {"data": {"monitoring_applicability", "price_check_windows"}}
     )
     content = payload.model_dump(mode="json", exclude=exclude)
@@ -321,6 +327,15 @@ async def create_research_run(
     )
 
 
+async def _research_read_session(
+    factory: async_sessionmaker[AsyncSession] = Depends(get_session_factory),
+) -> AsyncIterator[AsyncSession]:
+    # HMAC nonce registration remains in the authentication transaction.
+    async with factory() as session, session.begin():
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+        yield session
+
+
 @router.get(
     "/internal/v1/research-runs/{run_id}",
     response_model=ResearchRunEnvelope,
@@ -364,7 +379,7 @@ async def get_research_run(
         str | None, Header(alias="X-Nexus-Bound-Daily-SEC-Review-View")
     ] = None,
     actor: VerifiedServiceActor = Depends(require_service_actor),
-    session: AsyncSession = Depends(transactional_session),
+    session: AsyncSession = Depends(_research_read_session),
 ) -> JSONResponse:
     """Return one persisted run and its latest schema-validated immutable output."""
     run = await session.get(AgentResearchRunRecord, run_id)
@@ -377,7 +392,10 @@ async def get_research_run(
                 session,
                 run,
                 output,
-                window_summary=monitor_view == "1",
+                window_summary=monitor_view in {"1", "2", "3"},
+                price_detail=monitor_view in {"2", "3"},
+                disclosure_detail=monitor_view == "3",
+                reuse_qualified_source_proofs=True,
                 include_sec_notices=sec_notice_view == "1",
                 include_sec_notice_permit=sec_notice_permit_view == "1",
                 include_sec_handset=sec_handset_view == "1",
@@ -501,7 +519,7 @@ async def get_instrument_research(
         str | None, Header(alias="X-Nexus-Bound-Daily-SEC-Review-View")
     ] = None,
     actor: VerifiedServiceActor = Depends(require_service_actor),
-    session: AsyncSession = Depends(transactional_session),
+    session: AsyncSession = Depends(_research_read_session),
 ) -> JSONResponse:
     """Select the immutable run as of the query. Monitoring has its own read time."""
     try:
@@ -537,7 +555,10 @@ async def get_instrument_research(
                 session,
                 run,
                 output,
-                window_summary=monitor_view == "1",
+                window_summary=monitor_view in {"1", "2", "3"},
+                price_detail=monitor_view in {"2", "3"},
+                disclosure_detail=monitor_view == "3",
+                reuse_qualified_source_proofs=True,
                 include_sec_notices=sec_notice_view == "1",
                 include_sec_notice_permit=sec_notice_permit_view == "1",
                 include_sec_handset=sec_handset_view == "1",
@@ -597,6 +618,8 @@ async def _hydrate_response(
     *,
     observation_reader: ObservationReadback | None = None,
     window_summary: bool = False,
+    price_detail: bool = False,
+    disclosure_detail: bool = False,
     include_sec_notices: bool = False,
     include_sec_notice_permit: bool = False,
     include_sec_handset: bool = False,
@@ -607,14 +630,16 @@ async def _hydrate_response(
     include_daily_monitoring_partition: bool = False,
     include_daily_sec_input_gap: bool = False,
     include_daily_sec_reviews: bool = False,
+    reuse_qualified_source_proofs: bool = False,
     include_bound_daily_sec_reviews: bool = False,
 ) -> ResearchRunResponse:
-    with (
-        identity_parse_scope(),
-        identity_source_parse_scope(),
-        evidence_read_scope(session),
-        artifact_read_scope(session),
-    ):
+    async with AsyncExitStack() as read_scopes:
+        read_scopes.enter_context(identity_parse_scope())
+        read_scopes.enter_context(identity_source_parse_scope())
+        read_scopes.enter_context(evidence_read_scope(session))
+        read_scopes.enter_context(artifact_read_scope(session))
+        if reuse_qualified_source_proofs:
+            await read_scopes.enter_async_context(verified_qualified_source_scope(session))
         from nexus.agents.platform_profile import SOL_BUSINESS_CONTRACT
         from nexus.api.research_failure import verify_original_increment_failure
 
@@ -710,6 +735,27 @@ async def _hydrate_response(
             if _declares_monitoring(run)
             else None
         )
+        disclosure_view = (
+            await read_disclosure_monitoring_view(session, run, now=reader.read_at)
+            if _declares_disclosure_monitoring(run)
+            else None
+        )
+        if (
+            (
+                (price_detail and monitoring is not None)
+                or (disclosure_detail and disclosure_view is not None)
+            )
+            and response.status == "completed"
+            and response.intent is not None
+            and not original_failure
+        ):
+            trace, roles = await read_stage_trace_with_outputs(session, run)
+            if price_detail and monitoring is not None:
+                monitoring = explain_price_gap(monitoring, roles, response.intent)
+            if disclosure_detail and disclosure_view is not None:
+                disclosure_view = explain_disclosure_gap(disclosure_view, roles, response.intent)
+        else:
+            trace = None if original_failure else await read_stage_trace(session, run)
         sec_proposal = (
             response.intent.durable_sec_pending_proposal
             if include_daily_sec_reviews and response.intent is not None
@@ -751,10 +797,10 @@ async def _hydrate_response(
                 now=reader.read_at,
             )
         if (
-            bound_sec_proposal is not None
-            and output is not None
-            and daily_context is not None
+            daily_context is not None
             and daily_context.pending_monitoring_v2 is not None
+            and bound_sec_proposal is not None
+            and output is not None
         ):
             bound_sec_reviews = await read_bound_daily_sec_reviews(
                 session,
@@ -801,11 +847,7 @@ async def _hydrate_response(
                     if window_summary and monitoring is not None and monitoring.plan_id is not None
                     else None
                 ),
-                "disclosure_monitoring": (
-                    await read_disclosure_monitoring_view(session, run, now=reader.read_at)
-                    if _declares_disclosure_monitoring(run)
-                    else None
-                ),
+                "disclosure_monitoring": disclosure_view,
                 "durable_disclosure": await read_durable_sec_view(
                     session,
                     run,
@@ -817,7 +859,7 @@ async def _hydrate_response(
                     include_collection=include_sec_collection,
                     include_preparation=include_sec_preparation,
                 ),
-                "stage_trace": None if original_failure else await read_stage_trace(session, run),
+                "stage_trace": trace,
                 "daily_monitoring_gap": (
                     daily_context.pending_monitoring_v2_gap
                     if daily_context is not None and include_daily_monitoring_gap

@@ -93,6 +93,20 @@ def baseline_fields(
     }
 
 
+def disclosure_context_ref(evidence_refs: tuple[EvidenceRef, ...]) -> EvidenceRef | None:
+    contexts = tuple(
+        ref
+        for ref in evidence_refs
+        if ref.source
+        in {
+            "nexus_agent_paper_context",
+            "nexus_monitor_increment_v2",
+            "nexus_independent_monitor_research",
+        }
+    )
+    return contexts[0] if len(contexts) == 1 else None
+
+
 def compile_disclosure_proposal(
     proposal: DisclosureMonitoringProposal,
     reviews: Mapping[str, DisclosureMonitoringReview],
@@ -105,33 +119,24 @@ def compile_disclosure_proposal(
     adoption_hash: str | None,
 ) -> DisclosureMonitoringProposal:
     expected = baseline_fields(context, instrument_id=instrument_id, research_as_of=now)
-    contexts = tuple(
-        ref
-        for ref in evidence_refs
-        if ref.source
-        in {
-            "nexus_agent_paper_context",
-            "nexus_monitor_increment_v2",
-            "nexus_independent_monitor_research",
-        }
-    )
+    context_ref = disclosure_context_ref(evidence_refs)
     now = require_utc(now)
     if (
         set(reviews) != {"bear", "evidence_audit"}
         or audit_vote != "support"
         or adoption_hash != proposal.content_hash
-        or len(contexts) != 1
+        or context_ref is None
         or any(getattr(proposal, key) != value for key, value in expected.items())
         or proposal.baseline_as_of != now
         or not now < proposal.review_due_at <= proposal.valid_until
         or not proposal.rationale.strip()
-        or contexts[0] not in proposal.evidence_refs
+        or context_ref not in proposal.evidence_refs
         or any(ref not in evidence_refs or ref.available_at > now for ref in proposal.evidence_refs)
         or any(
             review.decision != "accepted"
             or review.proposal_hash != proposal.content_hash
             or not review.rationale.strip()
-            or contexts[0] not in review.evidence_refs
+            or context_ref not in review.evidence_refs
             or any(
                 ref not in evidence_refs or ref.available_at > now for ref in review.evidence_refs
             )

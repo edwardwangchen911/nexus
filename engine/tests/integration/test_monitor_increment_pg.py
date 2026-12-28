@@ -550,7 +550,9 @@ async def test_normal_trigger_admission_is_single_stock_idempotent_and_blocks_co
                 await connection.run_sync(original_downgrade)
 
 
-async def append_fresh_inputs(factory, instrument_id, at, *, midpoint=None, decision_session=None):
+async def append_fresh_inputs(
+    factory, instrument_id, at, *, midpoint=None, decision_session=None, quote_only=False
+):
     from nexus.market.intraday_ingestion import canonical_quote_observation
     from nexus.persistence.models.data import DataArtifact
     from nexus.persistence.models.market import LatestQuote
@@ -608,6 +610,8 @@ async def append_fresh_inputs(factory, instrument_id, at, *, midpoint=None, deci
             revision=artifact.sha256,
         )
         session.add(LatestQuote(**values, content_hash=sha256(raw).hexdigest(), created_at=at))
+        if quote_only:
+            return
         risks = tuple(
             await session.scalars(
                 select(RiskQueryAuthorityRecord).where(

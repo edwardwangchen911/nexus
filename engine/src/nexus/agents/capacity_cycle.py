@@ -27,8 +27,13 @@ async def _read_cycle_members(
     session: AsyncSession, ids: tuple[UUID, ...]
 ) -> list[AgentResearchRunRecord] | None:
     from nexus.agents.paper_context import can_batch_cycle_members
+    from nexus.paper.recovery_history_inputs import pinned_inputs_active
 
-    if 2 <= len(ids) <= 5 and len(set(ids)) == len(ids) and can_batch_cycle_members(session):
+    if (
+        2 <= len(ids) <= 5
+        and len(set(ids)) == len(ids)
+        and (can_batch_cycle_members(session) or pinned_inputs_active(session))
+    ):
         # Check completeness in SQL before populating the identity map. The original
         # loop never refreshes objects after a missing member, even untracked JSON.
         member_id = AgentResearchRunRecord.id

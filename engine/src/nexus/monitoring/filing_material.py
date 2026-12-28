@@ -41,6 +41,10 @@ REVIEW_MATERIAL_SCHEMA_REVISIONS = frozenset(
         "0157_astra_profile",
         "0158_astra_budget",
         "0159_pricing_context",
+        "0160_pricing_cached_context",
+        "0161_sdk_astra_output",
+        "0162_sdk_astra_budget",
+        "0168_formal_manifest",
     }
 )
 

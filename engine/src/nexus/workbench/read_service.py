@@ -22,6 +22,8 @@ from nexus.api.schemas.workbench import (
     WorkbenchCompatibilityResponse,
     WorkbenchLoopResponse,
     WorkbenchResponse,
+    WorkbenchReviewResponse,
+    WorkbenchReviewScope,
 )
 from nexus.ops.agent_paper_loop import (
     _classify_agent_paper_service_heartbeat,
@@ -36,6 +38,7 @@ from nexus.persistence.migrations import (
 )
 from nexus.persistence.models.runtime import IdempotencyRecord, WorkerHeartbeat
 from nexus.workbench.activity_read import read_activity
+from nexus.workbench.history_delta import FullCheckRequired, review_read
 from nexus.workbench.readiness import cycle_blocker, runtime_readiness
 from nexus.workbench.saved_requests import read_recent_requests, research_preview
 
@@ -55,26 +58,100 @@ class WorkbenchReadService:
         self._expected_release_revision = expected_release_revision
 
     async def read(self, *, include_activity: bool = True) -> WorkbenchResponse:
-        """Project one snapshot. Overview includes a small event index, never admission checks."""
+        """Project one snapshot. Overview never publishes or invalidates a review."""
+        if not include_activity:
+            return await self._project(include_activity=False)
+        with review_read(
+            self._session, incremental=False, revision=self._expected_release_revision
+        ) as visit:
+            result = await self._project(include_activity=True)
+            if visit is not None:
+                visit.complete = (
+                    result.activity is not None
+                    and result.activity.read_status == "complete"
+                    and result.account is not None
+                    and result.execution_locked
+                )
+            return result
+
+    async def review(self) -> WorkbenchReviewResponse:
+        """Recheck SQL activity with prior historical evidence, never issue a budget or action."""
         paper = PaperReadService(self._session, self._request_time)
-        cycles = await paper.agent_cycles(decision_session=None, limit=20)
+        account, portfolio = await paper.account()
+
+        def unavailable() -> WorkbenchReviewResponse:
+            return WorkbenchReviewResponse(
+                portfolio_id=portfolio.id,
+                mode="full_required",
+                observed_at=self._request_time,
+                originals_verified_at=None,
+                historical_originals_rechecked=False,
+                execution_locked=True,
+                can_start=False,
+                scopes=(),
+            )
+
+        with review_read(self._session, incremental=True) as visit:
+            if visit is None or visit.previous is None or visit.previous.account != account.id:
+                return unavailable()
+            decision_session = await paper._current_xnys_session()
+            if not visit.current():
+                return unavailable()
+            try:
+                activity = await read_activity(
+                    self._session,
+                    read_at=self._request_time,
+                    decision_session=decision_session,
+                )
+            except FullCheckRequired:
+                visit.invalidate()
+                return unavailable()
+            checked = visit.original_time()
+            if checked is None or any(
+                s.selection == "unavailable"
+                or any(c.read_status == "unavailable" for c in s.candidates)
+                for s in activity.scopes
+            ):
+                visit.invalidate()
+                return unavailable()
+            return WorkbenchReviewResponse(
+                portfolio_id=portfolio.id,
+                mode="incremental",
+                observed_at=self._request_time,
+                originals_verified_at=checked,
+                historical_originals_rechecked=False,
+                execution_locked=True,
+                can_start=False,
+                scopes=tuple(
+                    WorkbenchReviewScope(mode=s.mode, selection=s.selection, occupancy=s.occupancy)
+                    for s in activity.scopes
+                ),
+            )
+
+    async def _project(self, *, include_activity: bool) -> WorkbenchResponse:
+        paper = PaperReadService(self._session, self._request_time)
+        account_id, cycles, summary = await paper.workbench_cycles()
         portfolio = await paper.portfolio()
         active_orders = await paper.active_orders(limit=20)
-        latest = cycles.items[0] if cycles.items else None
-        account, _ = await paper.account()
-        loop, compatibility = await self._loop_status(account.id)
+        latest = cycles[0] if cycles else None
+        loop, compatibility = await self._loop_status(account_id)
+        # Materialize every other database input before the final history
+        # guard. No late reads may silently introduce an unstamped dependency.
+        trigger_failure = (
+            await self._trigger_failure(account_id, summary) if latest is None else None
+        )
         return WorkbenchResponse(
             recent_requests=await read_recent_requests(
-                self._session, account.id, self._request_time
+                self._session, account_id, self._request_time
             ),
-            research_preview=await research_preview(self._session, account.id, self._request_time)
+            research_preview=await research_preview(self._session, account_id, self._request_time)
             if include_activity
             and compatibility.database_migration_heads == (CURRENT_MIGRATION_HEAD,)
             else None,
             activity=await read_activity(
                 self._session,
                 read_at=self._request_time,
-                decision_session=cycles.summary.decision_session,
+                decision_session=summary.decision_session,
             )
             if include_activity
             else None,
@@ -83,14 +160,12 @@ class WorkbenchReadService:
             loop=loop,
             compatibility=compatibility,
             readiness=runtime_readiness(
-                cycles.items,
-                cycles.summary,
+                cycles,
+                summary,
                 active_orders,
-                trigger_failure_code=(
-                    await self._trigger_failure(paper, cycles.summary) if latest is None else None
-                ),
+                trigger_failure_code=trigger_failure,
             ),
-            session=cycles.summary,
+            session=summary,
             latest_cycle=latest,
             active_orders=active_orders,
             account=_account_summary(portfolio),
@@ -98,17 +173,16 @@ class WorkbenchReadService:
                 latest=latest,
                 orders=active_orders,
                 loop=loop,
-                session=cycles.summary,
+                session=summary,
             ),
         )
 
     async def _trigger_failure(
-        self, paper: PaperReadService, summary: AgentPaperSessionSummaryResponse
+        self, account_id: UUID, summary: AgentPaperSessionSummaryResponse
     ) -> str | None:
         """Read this displayed session's exact natural claim, never the next slot."""
         if summary.decision_session is None or summary.status == "calendar_unavailable":
             return None
-        account, _ = await paper.account()
         slot = datetime.combine(
             summary.decision_session,
             PORTFOLIO_ALLOCATION_V1.decision_local_time,
@@ -116,7 +190,7 @@ class WorkbenchReadService:
         ).astimezone(UTC)
         claim = await self._session.scalar(
             select(IdempotencyRecord).where(
-                IdempotencyRecord.actor_id == f"local-agent-paper-schwab:{account.id}",
+                IdempotencyRecord.actor_id == f"local-agent-paper-schwab:{account_id}",
                 IdempotencyRecord.route == "agent-paper-schwab-trigger-v2",
                 IdempotencyRecord.idempotency_key == slot.isoformat(),
                 IdempotencyRecord.schema_version == "agent_paper_schwab_trigger_v2",
@@ -144,6 +218,7 @@ class WorkbenchReadService:
         account_id: UUID,
     ) -> tuple[WorkbenchLoopResponse, WorkbenchCompatibilityResponse]:
         from nexus.paper.host_probe_state import (
+            AstraIntakeHold,
             ManualUnknownResearchHold,
             SynthesisTimeoutResearchHold,
             latest_probe_state,
@@ -222,7 +297,14 @@ class WorkbenchReadService:
                     )
             elif classification == "fresh" and state and state.consecutive:
                 classification = "degraded"
-                if isinstance(state, ManualUnknownResearchHold):
+                if isinstance(state, AstraIntakeHold) and (
+                    heartbeat is None
+                    or heartbeat.worker_id != state.worker
+                    or heartbeat.process_version != state.version
+                    or heartbeat.started_at.astimezone(UTC).isoformat() != state.started
+                ):
+                    classification = "unavailable"
+                elif isinstance(state, ManualUnknownResearchHold):
                     from nexus.paper.manual_unknown_hold import require_manual_hold_audit
 
                     await require_manual_hold_audit(self._session, account_id, state)

@@ -13,7 +13,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from nexus.agents.codex_formal_stage import _formal_stage_job_hash
 from nexus.agents.execution import _hash, usage_cost
 from nexus.agents.research_stages.catalog import uses_current_stage_schema
-from nexus.agents.research_stages.proof_rows import execution_rows, member_rows
+from nexus.agents.research_stages.proof_rows import (
+    _STAGE_FACTS,
+    display_evidence,
+    execution_rows,
+    frozen_evidence,
+    member_rows,
+    unstaged_route,
+)
 from nexus.agents.research_stages.protocol import (
     ProtocolRejected,
     _usage_and_accounting,
@@ -36,6 +43,7 @@ from nexus.persistence.models.agents import (
     AgentResearchOutputRecord,
     AgentResearchRunRecord,
 )
+from nexus.persistence.models.monitoring import MonitorIncrement, MonitorTrigger
 from nexus.persistence.models.runtime import Job, JobAttempt, JobLease
 
 _AUTHORIZATIONS = text(
@@ -84,9 +92,21 @@ async def _read_model_attempts(
     current: bool,
 ) -> tuple[Row[tuple[AgentModelConfigRecord, JobAttempt]], ...]:
     from nexus.agents.paper_context import current_daily_sec_parses
+    from nexus.paper.recovery_history_inputs import pinned_inputs_active
+    from nexus.paper.research_request import pending_manifest_active
 
     reader = current_daily_sec_parses(session)
-    if reader is not None:
+    pinned = pinned_inputs_active(session)
+    pending = pending_manifest_active(session)
+
+    def active() -> bool:
+        if pending:
+            return pending_manifest_active(session)
+        if pinned:
+            return pinned_inputs_active(session)
+        return reader is not None and current_daily_sec_parses(session) is reader
+
+    if reader is not None or pinned or pending:
         refresh = (
             select(AgentModelConfigRecord, JobAttempt)
             .join(JobAttempt, JobAttempt.job_id == job.id)
@@ -97,7 +117,7 @@ async def _read_model_attempts(
             guard = _current_route_guard(run, job, scope, kind)
             if guard is not None:
                 pairs = tuple(await session.execute(refresh.where(guard)))
-                if pairs and current_daily_sec_parses(session) is reader:
+                if pairs and active():
                     probe_terminal_proof_step("job_reservation")
                     return pairs
     # An empty join does not distinguish a rejected route from a missing
@@ -109,7 +129,7 @@ async def _read_model_attempts(
     ):
         raise ProtocolRejected("STAGED_TERMINAL_PROOF_INVALID")
     probe_terminal_proof_step("job_reservation")
-    if reader is not None and current_daily_sec_parses(session) is reader:
+    if active():
         return tuple(await session.execute(refresh))
     return ()
 
@@ -122,6 +142,28 @@ async def read_terminal_proof(
     close_empty_unknown: bool = False,
     expected_owner: tuple[UUID, str] | None = None,
     expected_job_id: UUID | None = None,
+) -> TerminalProof | None:
+    return await _read_terminal_proof(
+        session,
+        run_id=run_id,
+        now=now,
+        close_empty_unknown=close_empty_unknown,
+        expected_owner=expected_owner,
+        expected_job_id=expected_job_id,
+    )
+
+
+async def _read_terminal_proof(
+    session: AsyncSession,
+    *,
+    run_id: UUID,
+    now: datetime,
+    close_empty_unknown: bool = False,
+    expected_owner: tuple[UUID, str] | None = None,
+    expected_job_id: UUID | None = None,
+    monitor_execution_account: UUID | None = None,
+    closed_formal_account: UUID | None = None,
+    closed_increment: MonitorIncrement | None = None,
 ) -> TerminalProof | None:
     """Same frozen membership for accounting, closeout, seal inspection and admission.
 
@@ -140,6 +182,10 @@ async def read_terminal_proof(
         not current
         and await session.scalar(text("SELECT to_regclass('research_stage_member')")) is None
     ):
+        return None
+    if current and (routed := unstaged_route(session, run_id)) is not None:
+        if routed:
+            raise ProtocolRejected(invalid)
         return None
     member = member_rows(session, run_id)
     terminal = (
@@ -174,21 +220,107 @@ async def read_terminal_proof(
     job = jobs[0]
     if expected_job_id is not None and job.id != expected_job_id:
         raise ProtocolRejected(invalid)
-    scope, kind = await owner(session, run, job)
+    if closed_increment is not None and (
+        monitor_execution_account is not None
+        or closed_formal_account is not None
+        or close_empty_unknown
+        or expected_owner != (closed_increment.id, "increment")
+        or expected_job_id != closed_increment.job_id
+        or closed_increment.batch_id is None
+    ):
+        raise ProtocolRejected(invalid)
+    if (
+        closed_increment is not None
+        and terminal["known"] is True
+        and run.settled_cost_usd is not None
+        and run.status in {"completed", "failed"}
+    ):
+        from nexus.agents.comparison_routes import comparison_owner
+        from nexus.monitoring.admission import _require_increment_binding_identity
+        from nexus.monitoring.mixed_context import _read_mixed_context
+
+        scope, kind = closed_increment.id, "increment"
+        if (
+            closed_increment.run_id != run_id
+            or closed_increment.job_id != job.id
+            or await comparison_owner(session, run, job) is not None
+            or await _selected_route_for_owner(session, run, job, scope, kind) is None
+        ):
+            raise ProtocolRejected(invalid)
+        bound = await _read_mixed_context(
+            session,
+            snapshot_id=run.data_snapshot_id,
+            instrument_id=run.instrument_id,
+            as_of=run.decision_time,
+            closed=True,
+        )
+        await _require_increment_binding_identity(
+            session,
+            run,
+            member=closed_increment,
+            job=job,
+            trigger=await session.get(MonitorTrigger, closed_increment.trigger_id),
+            bound=bound,
+        )
+    elif closed_formal_account is not None:
+        from nexus.agents.research_stages.closed_formal import _closed_formal_owner
+
+        if (
+            monitor_execution_account is not None
+            or expected_owner is None
+            or expected_owner[1] != "formal"
+            or expected_job_id is None
+            or close_empty_unknown
+        ):
+            raise ProtocolRejected(invalid)
+        scope, kind = await _closed_formal_owner(
+            session,
+            run=run,
+            job=job,
+            account_id=closed_formal_account,
+            cycle_id=expected_owner[0],
+        )
+    elif monitor_execution_account is None:
+        scope, kind = await owner(session, run, job)
+    else:
+        # Only the private SEC-only recovery reader uses this branch. It
+        # validates execution ownership, not historical investment usability.
+        from nexus.agents.research_stages.routes import _selected_route_row, stage_send_account
+
+        route = await _selected_route_row(session, job.id)
+        if (
+            route is None
+            or route["kind"] != "formal"
+            or route["run_id"] != run.id
+            or route["job_id"] != job.id
+            or expected_owner != (route["scope_id"], "formal")
+            or run.actor_id != "local-agent-paper-cycle"
+            or await stage_send_account(session, run.id) != monitor_execution_account
+        ):
+            raise ProtocolRejected(invalid)
+        scope, kind = route["scope_id"], "formal"
     if expected_owner is not None and (scope, kind) != expected_owner:
         raise ProtocolRejected(invalid)
     if scope != terminal["scope_id"]:
         raise ProtocolRejected(invalid)
     from nexus.agents.platform_stage_accounting import read_stage_accounting_model
+    from nexus.paper.recovery_history_inputs import pinned_inputs_active
+    from nexus.paper.research_request import pending_manifest_active
 
-    # Only the model and attempts refresh. Keep budget and lease non-refreshing.
+    # Always reload these pairs after owner verification. An earlier read
+    # (including a previous queue poll) is never a lease or budget proof.
     paired = await _read_model_attempts(
         session,
         run=run,
         job=job,
         scope=scope,
         kind=kind,
-        current=current and reader is not None and current_daily_sec_parses(session) is reader,
+        current=current
+        and (
+            (reader is not None and current_daily_sec_parses(session) is reader)
+            or pinned_inputs_active(session)
+            or pending_manifest_active(session)
+        ),
     )
     # If either side is missing, preserve the original independent reloads.
     model = (
@@ -198,6 +330,24 @@ async def read_terminal_proof(
     # row, or a different verified scope, must go back to the original reads.
     if execution is not None and await execution_rows(session, run_id) is not execution:
         execution = None
+    # For a writer the owner check above can use the object store. Fetch
+    # both live relations AFTER it. Never infer a missing lease from a
+    # missing budget or collapse an ambiguous join into one matching pair.
+    if execution is None and (pinned_inputs_active(session) or pending_manifest_active(session)):
+        row = await session.execute(
+            select(AgentDailyBudgetReservationRecord, JobLease)
+            .join(JobLease, JobLease.job_id == job.id)
+            .where(AgentDailyBudgetReservationRecord.run_id == run.id)
+            .execution_options(populate_existing=True)
+            .limit(2)
+        )
+        matches = row.all()
+        if len(matches) == 1 and (
+            pinned_inputs_active(session) or pending_manifest_active(session)
+        ):
+            from nexus.agents.research_stages.proof_rows import ExecutionRows
+
+            execution = ExecutionRows(job, matches[0][0], matches[0][1])
     budget = (
         execution.budget
         if execution is not None
@@ -304,20 +454,25 @@ async def read_terminal_proof(
         raise ProtocolRejected(invalid)
     probe_terminal_proof_step("stage_evidence")
     member = member_rows(session, run_id)
-    auths = (
-        member.stages
-        if member is not None
-        else (
-            (
-                await session.execute(
-                    _AUTHORIZATIONS,
-                    {"run": run.id},
-                )
-            )
-            .mappings()
-            .all()
-        )
-    )
+    # After owner, budget and lease checks, read one settled run's immutable
+    # facts together. No cross-run pins or earlier execution rows are used.
+    settled_stages = None
+    if member is not None:
+        auths = member.stages
+    elif (
+        current
+        and pinned_inputs_active(session)
+        and terminal["known"] is True
+        and budget.state == "settled"
+        and not orphan
+        and not close_empty_unknown
+    ):
+        facts = await session.execute(_STAGE_FACTS, {"runs": [run.id], "cap": 4})
+        auths = tuple(facts.mappings())
+        if pinned_inputs_active(session):
+            settled_stages = auths
+    else:
+        auths = tuple((await session.execute(_AUTHORIZATIONS, {"run": run.id})).mappings().all())
     if not auths and not (
         close_empty_unknown
         and kind == "independent"
@@ -335,12 +490,31 @@ async def read_terminal_proof(
     if not auths:
         # Absence in the frozen terminal is not absence in current durable facts.
         # The finish caller retains the original scope lock until root commit.
-        for table in ("authorization", "observation", "verification", "cleanup"):
-            if await session.scalar(
-                text(f"SELECT 1 FROM research_stage_{table} WHERE run_id=:run LIMIT 1"),
-                {"run": run.id},
+        from nexus.agents.research_stages.proof_rows import display_owner
+
+        if display_owner(session) is not None:
+            # This read-only snapshot needs proof of absence in all four
+            # independent relations, including orphaned non-authorization rows.
+            if (
+                await session.scalar(
+                    text("""
+                    SELECT EXISTS (SELECT FROM research_stage_authorization WHERE run_id=:run)
+                        OR EXISTS (SELECT FROM research_stage_observation WHERE run_id=:run)
+                        OR EXISTS (SELECT FROM research_stage_verification WHERE run_id=:run)
+                        OR EXISTS (SELECT FROM research_stage_cleanup WHERE run_id=:run)
+                """),
+                    {"run": run.id},
+                )
+                is not False
             ):
                 raise ProtocolRejected(invalid)
+        else:
+            for table in ("authorization", "observation", "verification", "cleanup"):
+                if await session.scalar(
+                    text(f"SELECT 1 FROM research_stage_{table} WHERE run_id=:run LIMIT 1"),
+                    {"run": run.id},
+                ):
+                    raise ProtocolRejected(invalid)
     for auth in auths:
         if (
             (
@@ -367,7 +541,13 @@ async def read_terminal_proof(
             or auth["authorized_at"] > terminal["closed_at"]
         ):
             raise ProtocolRejected(invalid)
-    rows = await stage_evidence(session, run.id, terminal["evidence"])
+    rows = (
+        frozen_evidence(run.id, terminal, settled_stages)
+        if settled_stages is not None
+        else display_evidence(session, run.id, member, terminal)
+    )
+    if rows is None:
+        rows = await stage_evidence(session, run.id, terminal["evidence"])
     if (
         rows != terminal["evidence"]
         or evidence_digest(rows) != terminal["chain_hash"]
@@ -525,18 +705,22 @@ async def read_terminal_proof(
     # pins historical seal readback to the facts available at that seal.
     probe_terminal_proof_step("cleanup")
     member = member_rows(session, run_id)
-    cleanup_rows = (
-        [c for c in member.stages if c["observed_at"] is not None and c["observed_at"] <= now]
-        if member is not None
-        else list(
-            (
-                await session.execute(
-                    _CLEANUP,
-                    {"run": run.id, "now": now},
-                )
-            ).mappings()
+    # Missing cleanup may still arrive after the terminal. Only an existing
+    # immutable row for every stage can replace the final live lookup.
+    if member is not None:
+        cleanup_rows = [
+            c for c in member.stages if c["observed_at"] is not None and c["observed_at"] <= now
+        ]
+    elif (
+        settled_stages is not None
+        and pinned_inputs_active(session)
+        and all(c["observed_at"] is not None for c in settled_stages)
+    ):
+        cleanup_rows = [c for c in settled_stages if c["observed_at"] <= now]
+    else:
+        cleanup_rows = list(
+            (await session.execute(_CLEANUP, {"run": run.id, "now": now})).mappings()
         )
-    )
     if any(c["observed_at"] < c["authorized_at"] for c in cleanup_rows):
         raise ProtocolRejected(invalid)
     cleanup_facts = [

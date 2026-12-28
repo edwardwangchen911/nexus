@@ -118,6 +118,12 @@ class EngineSettings(_SafeSettings):
     agent_monitor_daily_sdk_call_limit: int = Field(
         default=9, ge=3, le=90, validation_alias="NEXUS_MONITOR_DAILY_SDK_CALL_LIMIT"
     )
+    intraday_max_symbols: int = Field(
+        default=10,
+        ge=1,
+        le=30,
+        validation_alias="NEXUS_INTRADAY_MAX_SYMBOLS",
+    )
     agent_paper_cycle_enabled: bool = Field(
         default=False,
         validation_alias="NEXUS_AGENT_PAPER_CYCLE_ENABLED",

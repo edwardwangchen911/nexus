@@ -9,13 +9,24 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import UUID
 
 _PREFIX = "AGENT_PAPER_EXIT_RECONCILIATION_"
-_MONITOR_VERSIONS = frozenset({5, 6, 7, 8, 9})
+# Two existing archives use version 9. Never infer a pending consumer
+# from a sealed successor or upgrade the original receipt in place.
+_MONITOR_V9 = 9
+_IDLE_SUCCESSOR = 10
+# One reviewed incident only. The first digest rules out fallback to v8 even
+# if the intervening revocation disappears. Neither value grants dispatch.
+_IDLE_V6_WITNESS = "098ae3440734f90850f062ca4aac11958c7c2b5528c0d51a0c9c417ca86adc48"
+_IDLE_SUCCESSOR_BINDING = "b072732c502e1acf7fcebc0839b54e530b5d2c52e4cb3f91594fda84de95d7e5"
+_IDLE_SOURCE_REVISION = "4427b13d588d48db8e2c69967564f6c4fbc04563"
+_MONITOR_SCHEMA = "0158_astra_budget"
+_MONITOR_VERSIONS = frozenset({5, 6, 7, 8, _MONITOR_V9, _IDLE_SUCCESSOR})
 _DURABLE_SEC_POLICY = "sec_durable_0125_to_0133_v1"
 _FOUNDATION_POLICY = "sec_foundation_0133_to_0134_v1"
 _ROUTINE_BUDGET_POLICY = "routine_budget_0134_to_0135_v1"
@@ -73,7 +84,14 @@ def _reject(suffix):
 
 
 def _valid_monitor_successor(value):
-    if not isinstance(value, dict) or set(value) != {
+    if not isinstance(value, dict):
+        return False
+    fields = set(value)
+    if "clean_root" in fields:
+        if value["clean_root"] is not True:
+            return False
+        fields.remove("clean_root")
+    if fields != {
         "exit_at",
         "first_activation",
         "root_attempt",
@@ -97,6 +115,21 @@ def _valid_monitor_successor(value):
 
 def _valid_monitor_sealed_exit(value, capture):
     attempt = capture.get("producer", {}).get("active_attempt", {})
+    if isinstance(value, dict) and "sdk_parent" in value:
+        return (
+            set(value) == {"exit_at", "seal", "sdk_parent"}
+            and type(value["exit_at"]) is float
+            and math.isfinite(value["exit_at"])
+            and value["exit_at"] > 0
+            and capture.get("exit_code") == 1
+            and capture["producer"]["schema"] == "0162_sdk_astra_budget"
+            and re.fullmatch(r"[a-f0-9]{64}", str(value["seal"])) is not None
+            and re.fullmatch(r"[a-f0-9]{64}", str(value["sdk_parent"])) is not None
+            and value["sdk_parent"] == attempt.get("exit_reconciliation_sha256")
+            and attempt.get("runtime_mode") == "monitor_only"
+            and "clean_monitor_stop" not in attempt
+            and "clean_monitor_seal" not in attempt
+        )
     return (
         isinstance(value, dict)
         and set(value) == {"exit_at", "seal"}
@@ -110,6 +143,108 @@ def _valid_monitor_sealed_exit(value, capture):
             for key in ("clean_monitor_stop", "clean_monitor_stop_hold")
         )
     )
+
+
+def _idle_v6_hash(digest):
+    return hashlib.sha256(("nexus:idle-source:v10:" + str(digest)).encode()).hexdigest()
+
+
+def _idle_ready(checked, scope):
+    return (
+        checked.get("status") == "monitor_only"
+        and checked.get("paid_dispatch_ready") is False
+        and checked.get("subscription_dispatch_ready") is False
+        and checked.get("migration_head") == "0162_sdk_astra_budget"
+        and checked.get("blocking_codes") == []
+        and checked.get("execution_locked") is True
+        and type(checked.get("external_requests")) is int
+        and checked["external_requests"] == 0
+        and re.fullmatch("[0-9a-f]{64}", str(scope)) is not None
+        and checked.get("scope_hash") == scope
+    )
+
+
+def _valid_idle_exit(value, capture):
+    if not isinstance(value, dict):
+        return False
+    data = value.get("idle_successor")
+    if not isinstance(data, dict) or set(data) != {"binding", "rejected", "exit_hash"}:
+        return False
+    try:
+        return (
+            _valid_monitor_sealed_exit(
+                {k: v for k, v in value.items() if k != "idle_successor"}, capture
+            )
+            and data["binding"] == _IDLE_SUCCESSOR_BINDING
+            and _idle_v6_hash(value.get("sdk_parent")) == _IDLE_V6_WITNESS
+            and str(UUID(data["rejected"])) == data["rejected"]
+            and data["exit_hash"] == capture["producer"]["receipt_sha256"]
+            and re.fullmatch("[0-9a-f]{64}", data["exit_hash"]) is not None
+            and capture["producer"]["active_attempt"]["revision"] == _IDLE_SOURCE_REVISION
+            and capture["reconciliation_revision"] != _IDLE_SOURCE_REVISION
+        )
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def held_source(state):
+    active = state.get("active_attempt") if isinstance(state, dict) else None
+    return (
+        isinstance(active, dict)
+        and active.get("runtime_mode") == "research_only"
+        and state.get("schema") == "0162_sdk_astra_budget"
+    )
+
+
+def _held_stop_digest(root, producer):
+    # launchd's resolved interpreter may run outside the venv.
+    source = Path(__file__).resolve().parents[2] / "engine/src"
+    inserted = "nexus" not in sys.modules
+    if inserted:
+        sys.path.insert(0, str(source))
+    try:
+        from nexus.ops import split_exit_evidence
+
+        if (
+            Path(split_exit_evidence.__file__).resolve()
+            != source / "nexus/ops/split_exit_evidence.py"
+        ):
+            _reject("BINDING_CHANGED")
+        digest = split_exit_evidence.load_held_stop_75(root, producer)
+    except Exception:
+        _reject("BINDING_CHANGED")
+    finally:
+        if inserted:
+            sys.path.remove(str(source))
+    if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+        _reject("BINDING_CHANGED")
+    return digest
+
+
+def _held_stop(capture):
+    if capture.get("exit_code") != 75 and "held_stop_sha256" not in capture:
+        return False
+    if (
+        type(capture.get("exit_code")) is not int
+        or capture["exit_code"] != 75
+        or set(capture) != {"producer", "exit_code", "reconciliation_revision", "held_stop_sha256"}
+        or not held_source(capture.get("producer"))
+        or "pending_attempt" in capture["producer"]
+        or not isinstance(capture["reconciliation_revision"], str)
+        or not re.fullmatch("[a-f0-9]{40}", capture["reconciliation_revision"])
+        or not isinstance(capture.get("held_stop_sha256"), str)
+        or not re.fullmatch("[a-f0-9]{64}", capture["held_stop_sha256"])
+    ):
+        _reject("PROOF_INVALID")
+    return True
+
+
+def _pending_monitor(evidence):
+    return evidence["version"] == _MONITOR_V9 and evidence.get("kind") == "pending_monitor_exit"
+
+
+def _sealed_repeat(evidence):
+    return evidence["version"] == _MONITOR_V9 and "monitor_sealed_exit" in evidence
 
 
 def _valid_sealed_exit_successor(value, capture):
@@ -146,7 +281,8 @@ def _valid_sealed_exit_successor(value, capture):
 
 def _target(evidence):
     if (
-        type(evidence.get("version")) is not int
+        not isinstance(evidence, dict)
+        or type(evidence.get("version")) is not int
         or evidence["version"] not in {1, 2, 3, 4, *_MONITOR_VERSIONS}
         or evidence.get("historical_effects") != "not_determined"
         or evidence.get("business_disposition") != "unchanged"
@@ -154,16 +290,74 @@ def _target(evidence):
         or evidence.get("replay_authorized") is not False
     ):
         _reject("PROOF_INVALID")
+    # All versions inspect the envelope before selecting a schema-specific
+    # verifier. Malformed nested JSON must never escape as an attribute error.
+    capture = evidence.get("capture")
+    observed = evidence.get("observed_readiness")
+    if (
+        not isinstance(capture, dict)
+        or not isinstance(producer := capture.get("producer"), dict)
+        or not isinstance(observed, dict)
+        or "active_attempt" in producer
+        and not isinstance(producer["active_attempt"], dict)
+    ):
+        _reject("PROOF_INVALID")
+    if _held_stop(capture) and (
+        evidence["version"] != 6
+        or not isinstance(observed.get("scope_hash"), str)
+        or not _idle_ready(observed, observed.get("scope_hash"))
+    ):
+        _reject("PROOF_INVALID")
+    source = producer.get("active_attempt", {}).get("exit_reconciliation_sha256")
+    if (evidence["version"] == _IDLE_SUCCESSOR) != (_idle_v6_hash(source) == _IDLE_V6_WITNESS):
+        _reject("PROOF_INVALID")
+    if (
+        evidence["version"] == _MONITOR_V9
+        and observed.get("subscription_dispatch_ready", False) is not False
+    ):
+        _reject("PROOF_INVALID")
+    if _pending_monitor(evidence):
+        _monitor_pending_shape(evidence)
+        return None
+    if evidence.get("kind") == "pending_monitor_exit" or (
+        evidence["version"] != 3 and "pending_attempt" in producer
+    ):
+        _reject("PROOF_INVALID")
     if evidence["version"] in _MONITOR_VERSIONS:
-        capture = evidence.get("capture", {})
-        producer = capture.get("producer", {})
-        observed = evidence.get("observed_readiness", {})
         research_exit = evidence["version"] == 6
-        if evidence["version"] == 8:
+        if evidence["version"] == _IDLE_SUCCESSOR:
+            if (
+                set(evidence)
+                != {
+                    "version",
+                    "capture",
+                    "observed_readiness",
+                    "business_disposition",
+                    "historical_effects",
+                    "execution_locked",
+                    "replay_authorized",
+                    "monitor_only_origin",
+                    "monitor_sealed_exit",
+                }
+                or not _valid_idle_exit(evidence.get("monitor_sealed_exit"), capture)
+                or not _idle_ready(observed, observed.get("scope_hash"))
+            ):
+                _reject("PROOF_INVALID")
+        elif evidence["version"] == 8:
             if not _valid_monitor_sealed_exit(evidence.get("monitor_sealed_exit"), capture):
                 _reject("PROOF_INVALID")
-        elif evidence["version"] == 9:
-            if not _valid_sealed_exit_successor(evidence.get("monitor_sealed_exit"), capture):
+        elif evidence["version"] == _MONITOR_V9:
+            if set(evidence) != {
+                "version",
+                "capture",
+                "observed_readiness",
+                "business_disposition",
+                "historical_effects",
+                "execution_locked",
+                "replay_authorized",
+                "monitor_only_origin",
+                "monitor_sealed_exit",
+            } or not _valid_sealed_exit_successor(evidence.get("monitor_sealed_exit"), capture):
                 _reject("PROOF_INVALID")
         elif "monitor_sealed_exit" in evidence:
             _reject("PROOF_INVALID")
@@ -175,11 +369,11 @@ def _target(evidence):
             or producer.get("active_attempt", {}).get("runtime_mode")
             != ("research_only" if research_exit else "monitor_only")
             or type(capture.get("exit_code")) is not int
-            or capture["exit_code"] in {0, 75}
+            or capture["exit_code"] == 0
             or (
                 research_exit
                 and (
-                    capture["exit_code"] != 1
+                    capture["exit_code"] not in {1, 75}
                     or type(exited_at) is not float
                     or not math.isfinite(exited_at)
                     or exited_at <= 0
@@ -206,9 +400,6 @@ def _target(evidence):
         _reject("PROOF_INVALID")
     if evidence["version"] == 4:
         target = evidence.get("recovery_target")
-        capture = evidence.get("capture", {})
-        producer = capture.get("producer", {})
-        observed = evidence.get("observed_readiness", {})
         fields = {
             "schema",
             "revision",
@@ -263,15 +454,7 @@ def _target(evidence):
         if "recovery_target" in evidence:
             _reject("PROOF_INVALID")
         return None
-    capture = evidence.get("capture", {})
     target = evidence.get("recovery_target")
-    observed = evidence.get("observed_readiness", {})
-    if (
-        not isinstance(capture, dict)
-        or not isinstance(capture.get("producer"), dict)
-        or not isinstance(observed, dict)
-    ):
-        _reject("PROOF_INVALID")
     revision = capture.get("reconciliation_revision")
     pending = evidence["version"] == 3
     if pending and (
@@ -327,8 +510,7 @@ def _bound_proof(root, state):
     return evidence
 
 
-def _check_schema_binding(evidence, state, pointer):
-    target = _target(evidence)
+def _check_schema_binding(evidence, state, pointer, target):
     binding = pointer.get("target_binding")
     if target is None or binding is None:
         if binding is not None or state.get("schema") != evidence["capture"]["producer"]["schema"]:
@@ -373,6 +555,16 @@ def validate_target_readiness(service, root, state, checked):
         or checked.get("scope_hash") != proof["observed_readiness"].get("scope_hash")
     ):
         _reject("BINDING_CHANGED")
+    if proof["version"] == _IDLE_SUCCESSOR:
+        _reject("STATE_INVALID")
+    if _held_stop(proof["capture"]) and not _idle_ready(
+        checked, proof["observed_readiness"]["scope_hash"]
+    ):
+        _reject("BUSINESS_BLOCKED")
+    if _pending_monitor(proof):
+        _require_pending_day(proof["capture"])
+        if service._checkout_revision(root) != proof["capture"]["reconciliation_revision"]:
+            _reject("BINDING_CHANGED")
     if target is not None and service._checkout_revision(root) != target["revision"]:
         _reject("BINDING_CHANGED")
     if target is not None and "config_hash" in target:
@@ -385,7 +577,10 @@ def validate_target_readiness(service, root, state, checked):
 
 
 def bind_enabled_target(root, state):
-    target = _target(_bound_proof(root, state))
+    proof = _bound_proof(root, state)
+    if proof["version"] == _IDLE_SUCCESSOR:
+        _reject("STATE_INVALID")
+    target = _target(proof)
     if target is None:
         return
     pointer = state["exit_reconciliation"]
@@ -446,7 +641,7 @@ def _producer(service, recovery, root, env_file, project, state):
             ):
                 _reject("PROCESS_PRESENT")
             return producer
-        if evidence["version"] == 3:
+        if evidence["version"] == 3 or _pending_monitor(evidence):
             _validate_original(root, state, pointer)
             producer = evidence["capture"]["producer"]
             current = recovery.binding(service, root, env_file, project)
@@ -509,7 +704,7 @@ def _producer(service, recovery, root, env_file, project, state):
     }
 
 
-def capture_exit(service, recovery, root, env_file, project):
+def capture_exit(service, recovery, root, env_file, project, *, research_attempt=None):
     service._private_directory(root)
     state = recovery.read(root)
     if state is None or state.get("desired") not in {"disabled", "maintenance"}:
@@ -520,19 +715,35 @@ def capture_exit(service, recovery, root, env_file, project):
     if state.get("exit_reconciliation") is not None:
         evidence = _bound_proof(root, state)
         target = _target(evidence)
+        if _pending_monitor(evidence):
+            if service._checkout_revision(root) != evidence["capture"]["reconciliation_revision"]:
+                _reject("BINDING_CHANGED")
+            _require_pending_day(evidence["capture"])
         if target is not None:
             _validate_original(root, state, state["exit_reconciliation"])
             if service._checkout_revision(root) != target["revision"]:
                 _reject("BINDING_CHANGED")
             producer["schema"] = evidence["capture"]["producer"]["schema"]
     status, exit_code = service._launchctl_inspection("launchctl", root, env_file, project)
-    if status != "inactive" or type(exit_code) is not int or exit_code in {0, 75}:
+    if status != "inactive" or type(exit_code) is not int or exit_code == 0:
         _reject("STATE_INVALID")
-    return {
+    capture = {
         "producer": producer,
         "exit_code": exit_code,
         "reconciliation_revision": service._checkout_revision(root),
     }
+    if exit_code == 75:
+        if (
+            not research_attempt
+            or not held_source(producer)
+            or producer["active_attempt"]["id"] != research_attempt
+            or state["desired"] != "maintenance"
+            or state["attempts"][-1:] != [producer["active_attempt"]]
+        ):
+            _reject("STATE_INVALID")
+        capture["held_stop_sha256"] = _held_stop_digest(root, producer)
+        _held_stop(capture)
+    return capture
 
 
 def monitor_replacement_exited_at(root, capture, *, research_exit=False):
@@ -541,12 +752,20 @@ def monitor_replacement_exited_at(root, capture, *, research_exit=False):
     path = root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(attempt['id'])}.json"
     first = path.lstat()
     receipt, digest = _read(path)
+    held = _held_stop(capture)
+    if held and (
+        not research_exit
+        or "exit_code" in receipt
+        or "exit_stage" in receipt
+        or _held_stop_digest(root, producer) != capture["held_stop_sha256"]
+    ):
+        _reject("BINDING_CHANGED")
     if (
         attempt.get("runtime_mode") != ("research_only" if research_exit else "monitor_only")
         or (
             research_exit
             and (
-                capture.get("exit_code") != 1
+                (capture.get("exit_code") != 1 and not held)
                 or not re.fullmatch(r"[0-9a-f]{64}", str(attempt.get("clean_monitor_seal")))
             )
         )
@@ -593,7 +812,9 @@ def _check_published_evidence(evidence, capture):
     historical = evidence.get("capture", {})
     target = _target(evidence)
     if (
-        historical.get("producer") != capture["producer"]
+        (evidence.get("version") == _IDLE_SUCCESSOR or _held_stop(capture))
+        and historical != capture
+        or historical.get("producer") != capture["producer"]
         or historical.get("exit_code") != capture["exit_code"]
         or target is not None
         and target["revision"] != capture["reconciliation_revision"]
@@ -704,6 +925,16 @@ def publish_exit(
     monitor_sealed_exit=None,
 ):
     monitor_only = readiness.get("status") == "monitor_only"
+    recapture = {}
+    if _held_stop(capture):
+        if (
+            monitor_research_exit_at is None
+            or source_environment is not None
+            or not isinstance(readiness.get("scope_hash"), str)
+            or not _idle_ready(readiness, readiness.get("scope_hash"))
+        ):
+            _reject("BUSINESS_BLOCKED")
+        recapture["research_attempt"] = capture["producer"]["active_attempt"]["id"]
     if (
         (
             readiness.get("status") != "ready"
@@ -714,6 +945,29 @@ def publish_exit(
         or readiness.get("external_requests") != 0
     ):
         _reject("BUSINESS_BLOCKED")
+    if (
+        "pending_attempt" in capture["producer"]
+        and capture["producer"].get("schema") == _MONITOR_SCHEMA
+    ):
+        if (
+            not monitor_only
+            or price_target is not None
+            or source_environment is not None
+            or monitor_synthesis_successor is not None
+            or monitor_sealed_exit is not None
+        ):
+            _reject("BUSINESS_BLOCKED")
+        return _publish_pending_exit(
+            service,
+            recovery,
+            root,
+            env_file,
+            project,
+            capture=capture,
+            readiness=readiness,
+            check_only=check_only,
+            monitor=(monitor_only_origin, monitor_research_exit_at),
+        )
     if monitor_only and (
         "pending_attempt" in capture["producer"]
         or price_target is not None
@@ -742,24 +996,34 @@ def publish_exit(
         )[0]
     ):
         _reject("BINDING_CHANGED")
+    active = capture["producer"].get("active_attempt", {})
+    # The sole v10 successor (382 -> 383) has already activated. Never
+    # reissue, repair or downgrade that source, even from a pre-activation backup.
+    if _idle_v6_hash(active.get("exit_reconciliation_sha256")) == _IDLE_V6_WITNESS:
+        _reject("STATE_INVALID")
     if monitor_sealed_exit is not None and (
-        not isinstance(monitor_sealed_exit, dict)
-        or monitor_only_origin is None
+        monitor_only_origin is None
         or monitor_research_exit_at is not None
         or monitor_synthesis_successor is not None
+        or not isinstance(monitor_sealed_exit, dict)
         or (
             not _valid_monitor_sealed_exit(monitor_sealed_exit, capture)
             if "parent_digest" not in monitor_sealed_exit
             else not _valid_sealed_exit_successor(monitor_sealed_exit, capture)
             or monitor_sealed_exit
             != sealed_exit_successor(
-                root,
-                recovery.read(root),
-                capture["producer"]["active_attempt"],
-                monitor_sealed_exit["exit_at"],
+                root, recovery.read(root), active, monitor_sealed_exit["exit_at"]
             )
         )
         or monitor_replacement_exited_at(root, capture) != monitor_sealed_exit["exit_at"]
+        or "sdk_parent" in monitor_sealed_exit
+        and (
+            readiness.get("subscription_dispatch_ready") is not False
+            or sdk_monitor_source(root, recovery.read(root), capture["producer"]["active_attempt"])[
+                "clean_monitor_seal"
+            ]
+            != monitor_sealed_exit["seal"]
+        )
     ):
         _reject("BINDING_CHANGED")
     if "pending_attempt" in capture["producer"]:
@@ -795,7 +1059,7 @@ def publish_exit(
                 config_hash=capture["producer"]["config_hash"],
                 scope_hash=readiness.get("scope_hash"),
             )
-    if capture_exit(service, recovery, root, env_file, project) != capture:
+    if capture_exit(service, recovery, root, env_file, project, **recapture) != capture:
         _reject("BINDING_CHANGED")
     attempt_id = capture["producer"]["active_attempt"]["id"]
     target = _proof_path(root, attempt_id)
@@ -829,6 +1093,10 @@ def publish_exit(
         evidence, digest = _read_publication(target, capture, repair=False)
         if (
             _target(evidence) != recovery_target
+            or (
+                recapture
+                and evidence["observed_readiness"]["scope_hash"] != readiness["scope_hash"]
+            )
             or evidence.get("monitor_only_origin") != monitor_only_origin
             or evidence.get("monitor_research_exit_at") != monitor_research_exit_at
             or evidence.get("monitor_synthesis_successor") != monitor_synthesis_successor
@@ -859,7 +1127,7 @@ def publish_exit(
         version = 4 if price_target is not None else 1 if recovery_target is None else 2
         if monitor_only_origin is not None:
             version = (
-                (9 if "parent_digest" in monitor_sealed_exit else 8)
+                (_MONITOR_V9 if "parent_digest" in monitor_sealed_exit else 8)
                 if monitor_sealed_exit is not None
                 else 7
                 if monitor_synthesis_successor is not None
@@ -891,14 +1159,10 @@ def publish_exit(
         _target(evidence)
         _publish(target, evidence)
         _, digest = _read(target)
-    if capture_exit(service, recovery, root, env_file, project) != capture:
+    if capture_exit(service, recovery, root, env_file, project, **recapture) != capture:
         _reject("BINDING_CHANGED")
     state = recovery.read(root)
-    if monitor_sealed_exit is not None and "parent_digest" in monitor_sealed_exit:
-        if monitor_sealed_exit != sealed_exit_successor(
-            root, state, capture["producer"]["active_attempt"], monitor_sealed_exit["exit_at"]
-        ):
-            _reject("BINDING_CHANGED")
+    _validate_sealed_exit_successor(root, state, evidence)
     pointer = _matching_pointer(state, attempt_id, digest)
     state["exit_reconciliation"] = pointer
     recovery.write(root, state)
@@ -935,6 +1199,10 @@ def qualified_exit(
     target = _target(evidence)
     if pointer.get("consumed_by") is not None:
         return False
+    if evidence["version"] == _IDLE_SUCCESSOR:
+        _reject("STATE_INVALID")
+    if _pending_monitor(evidence):
+        _require_pending_day(evidence["capture"])
     _validate_original(root, state, pointer)
     _validate_sealed_exit_successor(root, state, evidence)
     if evidence["version"] in _MONITOR_VERSIONS and (
@@ -966,7 +1234,21 @@ def qualified_exit(
         )
     else:
         valid = status == "inactive" and exit_code == capture.get("exit_code")
-    if not valid or capture.get("exit_code") in {None, 0, 75}:
+    if _held_stop(capture):
+        # 75 remains unconfirmed. Only retirement may inspect an inactive
+        # registration. Activation requires an independently confirmed bootout.
+        if state["attempts"][-1:] != [producer["active_attempt"]]:
+            _reject("STATE_INVALID")
+        if status == "stopped":
+            valid = valid and exit_code is None and pointer.get("retirement_requested") is True
+        elif (
+            not allow_retirement_pending
+            or require_enable
+            or pointer.get("registration_retired") is True
+            or state.get("desired") not in {"maintenance", "disabled"}
+        ):
+            _reject("STATE_INVALID")
+    if not valid or capture.get("exit_code") in {None, 0}:
         _reject("STATE_INVALID")
     return True
 
@@ -1050,9 +1332,14 @@ def _validate_consumption_binding(root, state, attempt):
     if attempt.get("old_instance") != state.get("instance"):
         _reject("BINDING_CHANGED")
     evidence = _validate_original(root, state, pointer)
+    if _held_stop(evidence["capture"]) and (
+        pointer.get("retirement_requested") is not True
+        or pointer.get("registration_retired") is not True
+    ):
+        _reject("BINDING_CHANGED")
     if evidence["version"] in _MONITOR_VERSIONS and attempt.get("runtime_mode") != "monitor_only":
         _reject("BINDING_CHANGED")
-    if evidence["version"] in {6, 7, 8, 9} and (
+    if evidence["version"] in {6, 7, 8, _MONITOR_V9, _IDLE_SUCCESSOR} and (
         attempt.get("revision") != evidence["capture"]["reconciliation_revision"]
     ):
         _reject("BINDING_CHANGED")
@@ -1082,27 +1369,55 @@ def monitor_replacement_origin(root, state, revision, *, attempt=None):
     if capture.get("reconciliation_revision") != revision:
         _reject("BINDING_CHANGED")
     origin = capture["producer"]["active_attempt"], evidence["monitor_only_origin"]
+    if _pending_monitor(evidence):
+        return pending_monitor_origin(root, capture)
     if evidence["version"] == 6:
-        return (*origin, evidence["monitor_research_exit_at"])
+        # _bound_proof plus original/consumption validation above re-read the
+        # exact exit receipt. Carry its digest separately from business seals.
+        return (
+            {**origin[0], "verified_exit_hash": capture["producer"]["receipt_sha256"]},
+            origin[1],
+            evidence["monitor_research_exit_at"],
+        )
     if evidence["version"] == 7:
         successor = evidence["monitor_synthesis_successor"]
         actual, ancestry = synthesis_successor(root, state, origin[0], successor["exit_at"])
         if actual != successor:
             _reject("BINDING_CHANGED")
         return (*origin, successor["exit_at"], ancestry)
-    if evidence["version"] in {8, 9}:
+    if evidence["version"] == _IDLE_SUCCESSOR:
+        return _idle_origin(root, state, evidence)
+    if _sealed_repeat(evidence):
+        _validate_sealed_exit_successor(root, state, evidence)
         sealed_exit = evidence["monitor_sealed_exit"]
-        bound = (*origin, sealed_exit["exit_at"], sealed_exit["seal"], True)
-        if evidence["version"] == 9:
-            _validate_sealed_exit_successor(root, state, evidence)
-            return (*bound, sealed_exit)
-        return bound
+        return (*origin, sealed_exit["exit_at"], sealed_exit["seal"], True, sealed_exit)
+    if evidence["version"] == 8:
+        sealed_exit = evidence["monitor_sealed_exit"]
+        if "sdk_parent" in sealed_exit:
+            source = sdk_monitor_source(root, state, origin[0])
+            if (
+                source["clean_monitor_seal"] != sealed_exit["seal"]
+                or evidence["observed_readiness"].get("subscription_dispatch_ready") is not False
+            ):
+                _reject("BINDING_CHANGED")
+            origin = source, origin[1]
+        return (*origin, sealed_exit["exit_at"], sealed_exit["seal"], True)
     return origin
 
 
 def validate_pending_activation(root, state, attempt):
     """Recheck original evidence and actual code after the child's lifetime lock."""
     target = _validate_consumption_binding(root, state, attempt)
+    if attempt.get("exit_reconciliation_sha256") is not None:
+        proof = _bound_proof(root, state)
+        if _pending_monitor(proof):
+            _require_pending_day(proof["capture"])
+        if (
+            _pending_monitor(proof)
+            or proof["version"] == _IDLE_SUCCESSOR
+            or _held_stop(proof["capture"])
+        ):
+            target = {"revision": proof["capture"]["reconciliation_revision"]}
     if target is not None:
         # The child's environment can still contain the old release revision
         # after a checkout changes. Recheck actual code after its lifetime lock.
@@ -1123,6 +1438,30 @@ def validate_pending_activation(root, state, attempt):
 def validate_activation_scope(root, state, attempt, scope_hash, checked=None):
     """Current execution only; historical receipt/retirement readers stay unchanged."""
     target = _validate_consumption_binding(root, state, attempt)
+    if attempt.get("exit_reconciliation_sha256") is not None:
+        proof = _bound_proof(root, state)
+        if _pending_monitor(proof):
+            _require_pending_day(proof["capture"])
+        if (proof["version"] == _IDLE_SUCCESSOR or _held_stop(proof["capture"])) and (
+            scope_hash != proof["observed_readiness"]["scope_hash"]
+            or checked is not None
+            and not _idle_ready(checked, scope_hash)
+        ):
+            _reject("BINDING_CHANGED")
+        if _pending_monitor(proof) and (
+            scope_hash != proof["observed_readiness"]["scope_hash"]
+            or checked is not None
+            and (
+                checked.get("status") != "monitor_only"
+                or checked.get("paid_dispatch_ready") is not False
+                or checked.get("scope_hash") != scope_hash
+                or checked.get("migration_head") != _MONITOR_SCHEMA
+                or checked.get("blocking_codes") != []
+                or checked.get("execution_locked") is not True
+                or checked.get("external_requests") != 0
+            )
+        ):
+            _reject("BINDING_CHANGED")
     if target is None or target.get("policy") not in _SCOPE_BOUND_POLICIES:
         return
     if scope_hash != target["scope_hash"]:
@@ -1157,13 +1496,15 @@ def _archived_monitor_proof(root, state, attempt, current_boot):
     if observed_digest != digest or pointer.get("evidence_sha256") != digest:
         _reject("BINDING_CHANGED")
     target = _target(evidence)
-    if evidence["version"] not in {6, 7, 8, 9}:
+    if evidence["version"] not in {6, 7, 8, _MONITOR_V9, _IDLE_SUCCESSOR}:
         return None
     capture = evidence["capture"]
     producer = capture["producer"]
     original = producer["active_attempt"]
     original_instance = attempt.get("old_instance")
     seal = original.get("clean_monitor_seal")
+    research_origin = evidence["version"] == 6 or _pending_monitor(evidence)
+    proof_owner = producer["pending_attempt"] if _pending_monitor(evidence) else original
     if (
         state.get("active_attempt") != attempt
         or state.get("boot") != current_boot
@@ -1176,11 +1517,10 @@ def _archived_monitor_proof(root, state, attempt, current_boot):
         or state.get("attempts", []).count(attempt) != 1
         or state.get("attempts", []).count(original) != 1
         or original_instance != producer.get("instance")
-        or original.get("id") != pointer.get("attempt_id")
-        or original.get("runtime_mode")
-        != ("research_only" if evidence["version"] == 6 else "monitor_only")
+        or proof_owner.get("id") != pointer.get("attempt_id")
+        or original.get("runtime_mode") != ("research_only" if research_origin else "monitor_only")
         or attempt.get("revision") != capture.get("reconciliation_revision")
-        or evidence["version"] == 6
+        or research_origin
         and (not isinstance(seal, str) or re.fullmatch(r"[0-9a-f]{64}", seal) is None)
     ):
         _reject("BINDING_CHANGED")
@@ -1199,30 +1539,290 @@ def _archived_monitor_proof(root, state, attempt, current_boot):
         ("0158_astra_budget", "0159_pricing_context"),
     ):
         original_state["schema"] = producer["schema"]
-    _validate_original(root, original_state, pointer)
+    _validate_original_evidence(root, original_state, pointer, evidence, observed_digest, target)
     return evidence, observed_digest
 
 
-def archived_v6_monitor_seal(root, state, attempt, current_boot):
-    """Read the original seal behind a cleanly stopped direct v6 monitor successor."""
+def _idle_chain_hash(root, state):
+    """Bind the reviewed three owners, disposition and the five immutable originals."""
+    rows = state["attempts"][379:382]
+    if len(rows) != 3 or not all(isinstance(row, dict) for row in rows):
+        _reject("BINDING_CHANGED")
+    original, rejected, published = rows
+    keys = [row.get("id") for row in rows]
+    try:
+        if not all(str(UUID(k)) == k for k in keys) or len(set(keys)) != 3:
+            _reject("BINDING_CHANGED")
+    except (ValueError, AttributeError, TypeError):
+        _reject("BINDING_CHANGED")
+    if (
+        [row for row in state["attempts"] if row.get("id") in keys] != rows
+        or any(row.get("revision") != _IDLE_SOURCE_REVISION for row in rows)
+        or any(row.get("boot") != state.get("boot") for row in rows)
+        or any(
+            row.get("runtime_mode") != "monitor_only" or row.get("old_exit") is not None
+            for row in (rejected, published)
+        )
+        or rejected.get("old_instance") != published.get("old_instance")
+    ):
+        _reject("BINDING_CHANGED")
+    history = state.get("exit_reconciliation_history", [])
+    archives = [
+        row
+        for row in history
+        if row.get("attempt_id") == keys[0]
+        or row.get("consumed_by") in keys[1:]
+        or row.get("evidence_sha256") == published.get("exit_reconciliation_sha256")
+    ]
+    decisions = [r for r in state.get("attempt_resolutions", []) if r.get("attempt_id") in keys]
+    if (
+        len(archives) != 2
+        or history.index(archives[0]) + 1 != history.index(archives[1])
+        or archives[0].get("confirmed_instance") is not None
+        or archives[0].get("consumer_attempt") != rejected
+        or archives[1].get("consumer_attempt") != published
+        or archives[1].get("archive_reason") != "SUCCESSOR_ACTIVATED"
+        or any(
+            r.get("registration_retired") is not True or r.get("retirement_requested") is not True
+            for r in archives
+        )
+        or len(decisions) != 1
+        or decisions[0].get("attempt_id") != rejected["id"]
+        or decisions[0].get("at") != archives[0].get("archived_at")
+        or decisions[0].get("exit") != 1
+        or not _prior_rejected_consumers(
+            root, {**state, "exit_reconciliation_history": [archives[0]]}, archives[1]
+        )
+    ):
+        _reject("BINDING_CHANGED")
+    base = root / ".secrets/nexus-agent-paper"
+    files = [
+        _proof_path(root, original["id"]),
+        base / f"split-idle-{keys[0]}.json",
+        *(base / f"recovery-activation-{key}.json" for key in keys),
+    ]
+    snapshots = [path.lstat() for path in files]
+    records = [_read(path) for path in files]
+    if (
+        records[0][1] != published.get("exit_reconciliation_sha256")
+        or records[1][0].get("contract") != "published_held_v2"
+        or records[3][0].get("failed_stage") != "process_after_check"
+        or records[3][0].get("safe_code") != "PROCESS_QUIESCENCE_UNCONFIRMED"
+        or any(
+            record.get("exit_stage") != "host_loop"
+            or record.get("exit_code") != "AGENT_PAPER_LOOP_RESULT_UNKNOWN"
+            or record.get("phase") != "exited"
+            or record.get("reason") != "unclassified"
+            for record in (records[2][0], records[4][0])
+        )
+        or any(
+            _stable_stat(p.lstat()) != _stable_stat(t)
+            or os.path.lexists(p.with_suffix(".write-pending"))
+            for p, t in zip(files, snapshots, strict=True)
+        )
+        or any(
+            os.path.lexists(base / f"research-process-{key}.{ext}")
+            for key in keys[1:]
+            for ext in ("binding", "json")
+        )
+    ):
+        _reject("BINDING_CHANGED")
+    identities = [
+        [digest, [t.st_dev, t.st_ino, t.st_mtime_ns, t.st_ctime_ns, t.st_size]]
+        for (_, digest), t in zip(records, snapshots, strict=True)
+    ]
+    payload = ["nexus:idle-monitor-exit:v10", rows, archives, decisions[0], identities]
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _idle_cursor(state, original, pointer):
+    """An unused proof, its sole pending consumer or its uniquely archived activation."""
+    rows = state["attempts"]
+    if rows[381:382] != [original]:
+        _reject("BINDING_CHANGED")
+    entries = [
+        row
+        for row in state.get("exit_reconciliation_history", [])
+        if row.get("attempt_id") == original["id"]
+    ]
+    used = pointer and pointer.get("consumed_by")
+    if not used:
+        if entries or len(rows) != 382 or state.get("attempt") is not None:
+            _reject("BINDING_CHANGED")
+        return
+    if (
+        len(rows) < 383
+        or rows[382].get("id") != used
+        or rows[382].get("runtime_mode") != "monitor_only"
+        or rows[382].get("exit_reconciliation_sha256") != pointer["evidence_sha256"]
+        or pointer.get("registration_retired") is not True
+        or pointer.get("retirement_requested") is not True
+        or pointer.get("enable_generation") != rows[382].get("generation")
+        or rows[382].get("old_exit") is not None
+        or any(r.get("id") == used for r in rows[:382] + rows[383:])
+        or any(
+            r.get("exit_reconciliation_sha256") == pointer["evidence_sha256"] for r in rows[383:]
+        )
+    ):
+        _reject("BINDING_CHANGED")
+    if entries:
+        if (
+            entries != [pointer]
+            or pointer.get("archive_reason") != "SUCCESSOR_ACTIVATED"
+            or pointer.get("consumer_attempt") != rows[382]
+            or state.get("exit_reconciliation") is not None
+        ):
+            _reject("BINDING_CHANGED")
+    elif (
+        len(rows) != 383
+        or state.get("attempt") != rows[382]
+        or state.get("exit_reconciliation") != pointer
+        or state.get("generation") != pointer["enable_generation"]
+        or state.get("revision") != rows[382].get("revision")
+    ):
+        _reject("BINDING_CHANGED")
+
+
+def _verify_idle_source(root, state, capture, sealed_exit, checked):
+    active = capture["producer"]["active_attempt"]
+    source = sdk_monitor_source(root, state, active)
+    if (
+        state.get("unconfirmed_exit") is not None
+        or state.get("project") != "nexus-fosun-live"
+        or source.get("verified_idle_successor") != sealed_exit["idle_successor"]
+        or source.get("clean_monitor_seal") != sealed_exit["seal"]
+        or not _idle_ready(checked, source["verified_sdk_parent"]["scope"])
+        or monitor_replacement_exited_at(root, capture) != sealed_exit["exit_at"]
+    ):
+        _reject("BINDING_CHANGED")
+    return source
+
+
+def _idle_origin(root, state, proof):
+    sealed = proof["monitor_sealed_exit"]
+    source = _verify_idle_source(root, state, proof["capture"], sealed, proof["observed_readiness"])
+    return source, proof["monitor_only_origin"], sealed["exit_at"], sealed["seal"], True
+
+
+def archived_idle_successor_origin(root, state, attempt, scope_hash):
+    """Read-only recovery of this exact first publication across manager acknowledgement."""
+    archived = _archived_monitor_proof(root, state, attempt, state["boot"])
+    if (
+        archived is None
+        or archived[0]["version"] != _IDLE_SUCCESSOR
+        or state.get("attempt") is not None
+        or state.get("exit_reconciliation") is not None
+        or state["attempts"][-1:] != [attempt]
+        or state.get("revision") != attempt.get("revision")
+        or state.get("generation") != attempt.get("generation")
+        or archived[0]["observed_readiness"]["scope_hash"] != scope_hash
+    ):
+        _reject("BINDING_CHANGED")
+    _verify_monitor_activation_instance(root, attempt, state["instance"], active_only=True)
+    proof = archived[0]
+    previous = {
+        **state,
+        "active_attempt": proof["capture"]["producer"]["active_attempt"],
+        "instance": attempt["old_instance"],
+    }
+    return _idle_origin(root, previous, proof)
+
+
+def sdk_monitor_source(root, state, attempt):
+    """Recheck the v6 proof consumed by this one published, denied SDK monitor."""
+    archived = _archived_monitor_proof(root, state, attempt, state["boot"])
+    if (
+        archived is None
+        or archived[0]["version"] != 6
+        or state["schema"] != "0162_sdk_astra_budget"
+        or state.get("sdk_astra_config_hash") != state["config_hash"]
+        or state.get("research_profile_transition") is not None
+        or any(
+            key in attempt
+            for key in (
+                "clean_monitor_seal",
+                "clean_monitor_stop",
+                "profile_transition",
+                "clean_synthesis_parent",
+                "verified_sdk_parent",
+                "verified_idle_successor",
+            )
+        )
+    ):
+        _reject("BINDING_CHANGED")
+    evidence, digest = archived
+    producer = evidence["capture"]["producer"]
+    original = producer["active_attempt"]
+    admission = evidence["observed_readiness"]
+    idle = _idle_v6_hash(digest) == _IDLE_V6_WITNESS
+    if (
+        producer["schema"] != state["schema"]
+        or admission.get("subscription_dispatch_ready") is not False
+        or not re.fullmatch("[a-f0-9]{64}", str(admission.get("scope_hash")))
+        or original.get("id") == attempt["id"]
+        or original.get("runtime_mode") != "research_only"
+        or not idle
+        and state["attempts"].index(original) + 1 != state["attempts"].index(attempt)
+    ):
+        _reject("BINDING_CHANGED")
+    _verify_monitor_activation_instance(root, attempt, state["instance"])
+    extra = {}
+    if idle:
+        _, exit_hash = _terminal_receipt(root, attempt)
+        binding = _idle_chain_hash(root, state)
+        if (
+            binding != _IDLE_SUCCESSOR_BINDING
+            or state["attempts"][379] != original
+            or state["attempts"][381] != attempt
+        ):
+            _reject("BINDING_CHANGED")
+        extra = {
+            "verified_idle_successor": {
+                "binding": binding,
+                "rejected": state["attempts"][380]["id"],
+                "exit_hash": exit_hash,
+            }
+        }
+    return {
+        **attempt,
+        **extra,
+        "clean_monitor_seal": original["clean_monitor_seal"],
+        "verified_sdk_parent": {
+            "attempt": original,
+            "scope": admission["scope_hash"],
+            "origin": evidence["monitor_only_origin"],
+            "exit_hash": producer["receipt_sha256"],
+            "exited": evidence["monitor_research_exit_at"],
+            "digest": digest,
+        },
+    }
+
+
+def archived_monitor_seal(root, state, attempt, current_boot, *, sealed_only=False):
+    """Select the seal from a single verified clean-stop archive."""
     archived = _archived_monitor_proof(root, state, attempt, current_boot)
-    if archived is None or archived[0]["version"] != 6:
+    if archived is None:
         return None
-    return archived[0]["capture"]["producer"]["active_attempt"]["clean_monitor_seal"]
+    proof, _ = archived
+    if _sealed_repeat(proof):
+        lineage = _sealed_exit_lineage(root, state, attempt, clean_stop=True)
+        if lineage is None:
+            _reject("BINDING_CHANGED")
+        return lineage["seal"]
+    if proof["version"] in (8, _IDLE_SUCCESSOR):
+        _verify_monitor_activation_instance(root, attempt, state.get("instance"), clean_stop=True)
+        return proof["monitor_sealed_exit"]["seal"]
+    if sealed_only or proof["version"] not in (6, _MONITOR_V9):
+        return None
+    if _pending_monitor(proof):
+        _verify_monitor_activation_instance(root, attempt, state.get("instance"), clean_stop=True)
+    return proof["capture"]["producer"]["active_attempt"]["clean_monitor_seal"]
 
 
 def archived_sealed_exit_monitor_seal(root, state, attempt, current_boot):
-    """Carry a consumed seal through a later, independently proven clean stop."""
-    archived = _archived_monitor_proof(root, state, attempt, current_boot)
-    if archived is None or archived[0]["version"] not in {8, 9}:
-        return None
-    if archived[0]["version"] == 8:
-        _verify_monitor_activation_instance(root, attempt, state.get("instance"), clean_stop=True)
-        return archived[0]["monitor_sealed_exit"]["seal"]
-    lineage = _sealed_exit_lineage(root, state, attempt, clean_stop=True)
-    if lineage is None:
-        _reject("BINDING_CHANGED")
-    return lineage["seal"]
+    return archived_monitor_seal(root, state, attempt, current_boot, sealed_only=True)
 
 
 def sealed_exit_successor(root, state, attempt, exit_at):
@@ -1231,7 +1831,7 @@ def sealed_exit_successor(root, state, attempt, exit_at):
 
 
 def _validate_sealed_exit_successor(root, state, evidence):
-    if evidence["version"] != 9:
+    if not _sealed_repeat(evidence):
         return
     expected = evidence["monitor_sealed_exit"]
     source = evidence["capture"]["producer"]["active_attempt"]
@@ -1261,7 +1861,11 @@ def _sealed_exit_lineage(root, state, attempt, *, newest_exit=None, clean_stop=F
             _reject("BINDING_CHANGED")
         seen.add(consumer["id"])
         archived = _archived_monitor_proof(root, cursor, consumer, state["boot"])
-        if archived is None or archived[0]["version"] not in {8, 9}:
+        if archived is None or not (
+            _sealed_repeat(archived[0])
+            or archived[0]["version"] == 8
+            and "sdk_parent" not in archived[0]["monitor_sealed_exit"]
+        ):
             if head is not None:
                 _reject("BINDING_CHANGED")
             return None
@@ -1310,7 +1914,9 @@ def _sealed_exit_lineage(root, state, attempt, *, newest_exit=None, clean_stop=F
         cursor = {**state, "active_attempt": original, "instance": producer["instance"]}
 
 
-def _verify_monitor_activation_instance(root, attempt, instance, *, clean_stop=False):
+def _verify_monitor_activation_instance(
+    root, attempt, instance, *, clean_stop=False, active_only=False
+):
     path = root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(attempt['id'])}.json"
     pending = path.with_suffix(".write-pending")
     if pending.exists() or pending.is_symlink():
@@ -1327,6 +1933,8 @@ def _verify_monitor_activation_instance(root, attempt, instance, *, clean_stop=F
         or pending.is_symlink()
         or receipt.get("version") != 1
         or outcome not in verified_outcomes
+        or active_only
+        and outcome != ("activated", "READY")
         or receipt.get("attempt_id") != attempt["id"]
         or any(receipt.get(key) != attempt.get(key) for key in ("boot", "generation", "revision"))
         or not isinstance(instance, dict)
@@ -1343,7 +1951,13 @@ def synthesis_successor(root, state, attempt, exit_at):
     """Read the predecessor's successful activation and its separately anchored v6 root."""
     if state["active_attempt"] != attempt:
         _reject("BINDING_CHANGED")
-    ancestry = archived_synthesis_ancestry(root, state, attempt)
+    if attempt.get("clean_synthesis_parent") is not None:
+        source = clean_synthesis_lineage(root, state, attempt, abnormal_exit=True)
+        if source is None:
+            _reject("BINDING_CHANGED")
+        ancestry = {**source["ancestry"], "clean_source": source, "clean_root": True}
+    else:
+        ancestry = archived_synthesis_ancestry(root, state, attempt)
     if ancestry is None:
         return None, None
     _verify_monitor_activation_instance(root, attempt, state.get("instance"))
@@ -1352,7 +1966,131 @@ def synthesis_successor(root, state, attempt, exit_at):
         "first_activation": ancestry["first_activation"],
         "root_attempt": ancestry["root_attempt"]["id"],
         "root_digest": ancestry["root_digest"],
+        **({"clean_root": True} if ancestry.get("clean_root") else {}),
     }, ancestry
+
+
+def clean_synthesis_lineage(root, state, attempt, *, abnormal_exit=False):
+    """A clean successor must retain the consumed root and every successful parent."""
+    if type(abnormal_exit) is not bool:
+        _reject("BINDING_CHANGED")
+    current = attempt
+    instance = state.get("instance")
+    links = []
+    seen = set()
+    while current.get("clean_synthesis_parent") is not None:
+        if current["id"] in seen or len(seen) >= 128:
+            _reject("BINDING_CHANGED")
+        seen.add(current["id"])
+        _verify_monitor_activation_instance(
+            root,
+            current,
+            instance,
+            clean_stop=not (abnormal_exit and current["id"] == attempt["id"]),
+        )
+        parent = current["clean_synthesis_parent"]
+        if not isinstance(parent, dict) or set(parent) != {
+            "source_attempt",
+            "source_receipt",
+            "root_digest",
+            "source_exit_ns",
+        }:
+            _reject("BINDING_CHANGED")
+        if type(parent["source_exit_ns"]) is not int or parent["source_exit_ns"] <= 0:
+            _reject("BINDING_CHANGED")
+        matches = [a for a in state["attempts"] if a["id"] == parent["source_attempt"]]
+        if len(matches) != 1:
+            _reject("BINDING_CHANGED")
+        previous = matches[0]
+        history = state["attempts"]
+        start, end = history.index(previous), history.index(current)
+        if start >= end:
+            _reject("BINDING_CHANGED")
+        skipped = []
+        for gap in history[start + 1 : end]:
+            if any(
+                gap.get(key) != current.get(key)
+                for key in (
+                    "clean_monitor_stop",
+                    "clean_monitor_stop_hold",
+                    "clean_monitor_seal",
+                    "old_instance",
+                )
+            ):
+                _reject("BINDING_CHANGED")
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location(
+                "clean_gap_recovery", Path(__file__).with_name("agent-paper-recovery.py")
+            )
+            manager = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(manager)
+            if not manager.monitor_attempt_never_published(
+                root, {**state, "instance": current.get("old_instance")}, gap, state["boot"]
+            ):
+                _reject("BINDING_CHANGED")
+            gap_path = (
+                root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(gap['id'])}.json"
+            )
+            _, gap_hash = _read(gap_path)
+            skipped.append(
+                {
+                    "attempt": gap["id"],
+                    "receipt_hash": gap_hash,
+                    "receipt_ns": gap_path.stat().st_mtime_ns,
+                }
+            )
+        path = (
+            root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(previous['id'])}.json"
+        )
+        _, digest = _read(path)
+        if (
+            digest != parent["source_receipt"]
+            or path.stat().st_mtime_ns != parent["source_exit_ns"]
+            or current.get("runtime_mode") != "monitor_only"
+        ):
+            _reject("BINDING_CHANGED")
+        current_path = (
+            root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(current['id'])}.json"
+        )
+        links.append(
+            {
+                "attempt": current,
+                "parent": parent,
+                "exit_ns": current_path.stat().st_mtime_ns,
+                "skipped": skipped,
+            }
+        )
+        instance = current.get("old_instance")
+        current = previous
+    base_state = {**state, "active_attempt": current, "instance": instance}
+    archived = _archived_monitor_proof(root, base_state, current, state["boot"])
+    if archived is None or archived[0]["version"] not in (6, 7):
+        if links:
+            _reject("BINDING_CHANGED")
+        return None
+    _verify_monitor_activation_instance(root, current, instance, clean_stop=True)
+    ancestry = archived_synthesis_ancestry(root, base_state, current)
+    if archived[0]["version"] == 6:
+        ancestry["root_exit_hash"] = archived[0]["capture"]["producer"]["receipt_sha256"]
+    if any(link["parent"]["root_digest"] != ancestry["root_digest"] for link in links):
+        _reject("BINDING_CHANGED")
+    path = root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(current['id'])}.json"
+    base_exit_ns = path.stat().st_mtime_ns
+    source = root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(attempt['id'])}.json"
+    _, source_hash = _read(source)
+    return {
+        "ancestry": ancestry,
+        "base_attempt": current,
+        "base_exit_ns": base_exit_ns,
+        "links": list(reversed(links)),
+        "next_parent": {
+            "source_attempt": attempt["id"],
+            "source_receipt": source_hash,
+            "source_exit_ns": source.stat().st_mtime_ns,
+            "root_digest": ancestry["root_digest"],
+        },
+    }
 
 
 def archived_synthesis_ancestry(root, state, attempt):
@@ -1361,7 +2099,7 @@ def archived_synthesis_ancestry(root, state, attempt):
     if archived is None:
         return None
     parent, parent_digest = archived
-    if parent["version"] in {8, 9}:
+    if parent["version"] in (8, _MONITOR_V9, _IDLE_SUCCESSOR):
         return None
     if parent["version"] == 6:
         root_proof, root_digest = parent, parent_digest
@@ -1387,7 +2125,12 @@ def archived_synthesis_ancestry(root, state, attempt):
         first_archive = _archived_monitor_proof(root, first_state, first_attempt, state["boot"])
         if first_archive is None:
             _reject("BINDING_CHANGED")
-        _verify_monitor_activation_instance(root, first_attempt, first_state["instance"])
+        _verify_monitor_activation_instance(
+            root,
+            first_attempt,
+            first_state["instance"],
+            clean_stop=link.get("clean_root") is True,
+        )
         root_proof, root_digest = first_archive
         if (
             root_proof["version"] != 6
@@ -1405,13 +2148,27 @@ def archived_synthesis_ancestry(root, state, attempt):
         "parent_digest": parent_digest,
         "parent_origin": parent["monitor_only_origin"],
         "parent_source": parent["capture"]["producer"]["active_attempt"]["id"],
+        **(
+            {"root_exit_hash": root_proof["capture"]["producer"]["receipt_sha256"]}
+            if parent.get("monitor_synthesis_successor", {}).get("clean_root")
+            else {}
+        ),
+        **(
+            {"clean_root": True}
+            if parent.get("monitor_synthesis_successor", {}).get("clean_root")
+            else {}
+        ),
     }
 
 
 def _validate_original(root, state, pointer):
     evidence, digest = _read(_proof_path(root, pointer["attempt_id"]))
-    _check_schema_binding(evidence, state, pointer)
-    if evidence["version"] == 3:
+    return _validate_original_evidence(root, state, pointer, evidence, digest, _target(evidence))
+
+
+def _validate_original_evidence(root, state, pointer, evidence, digest, target):
+    _check_schema_binding(evidence, state, pointer, target)
+    if evidence["version"] == 3 or _pending_monitor(evidence):
         _validate_pending_proof(root, state, pointer, evidence, digest)
         return evidence
     producer = evidence.get("capture", {}).get("producer", {})
@@ -1419,7 +2176,7 @@ def _validate_original(root, state, pointer):
     if evidence["version"] == 4:
         _read_source_environment(root, pointer["attempt_id"], expected_config)
     if evidence["version"] == 4 and pointer.get("target_binding") is not None:
-        expected_config = _target(evidence)["config_hash"]
+        expected_config = target["config_hash"]
     if state.get("config_hash") != expected_config:
         _reject("BINDING_CHANGED")
     if (
@@ -1450,7 +2207,10 @@ def _validate_original(root, state, pointer):
         != evidence["monitor_synthesis_successor"]["exit_at"]
     ):
         _reject("BINDING_CHANGED")
-    if evidence["version"] in {8, 9} and (
+    if evidence["version"] == _IDLE_SUCCESSOR:
+        _idle_cursor(state, producer["active_attempt"], pointer)
+        _idle_origin(root, state, evidence)
+    if (evidence["version"] == 8 or _sealed_repeat(evidence)) and (
         monitor_replacement_exited_at(root, evidence["capture"])
         != evidence["monitor_sealed_exit"]["exit_at"]
     ):
@@ -1488,13 +2248,259 @@ def _terminal_receipt(root, attempt):
     return receipt, digest
 
 
+def _monitor_pending_shape(evidence):
+    """The pending variant is only the first unconfirmed monitor consumer of a v6 exit."""
+    capture = evidence["capture"]
+    producer = capture["producer"]
+    observed = evidence["observed_readiness"]
+    if (
+        set(evidence)
+        != {
+            "version",
+            "kind",
+            "capture",
+            "observed_readiness",
+            "parent_health_observed",
+            "historical_effects",
+            "business_disposition",
+            "execution_locked",
+            "replay_authorized",
+            "monitor_only_origin",
+            "monitor_research_exit_at",
+        }
+        or evidence.get("kind") != "pending_monitor_exit"
+        or not isinstance(producer.get("pending_attempt"), dict)
+        or producer.get("active_attempt", {}).get("runtime_mode") != "research_only"
+        or evidence.get("parent_health_observed") is not False
+        or set(capture) != {"producer", "exit_code", "reconciliation_revision"}
+        or producer.get("schema") != _MONITOR_SCHEMA
+        or producer.get("project") != "nexus-fosun-live"
+        or type(capture.get("exit_code")) is not int
+        or capture["exit_code"] != 1
+        or not re.fullmatch(r"[a-f0-9]{40}", str(capture.get("reconciliation_revision")))
+        or not re.fullmatch(r"[a-f0-9]{64}", str(observed.get("scope_hash")))
+        or observed.get("status") != "monitor_only"
+        or observed.get("paid_dispatch_ready") is not False
+        or observed.get("migration_head") != _MONITOR_SCHEMA
+        or observed.get("blocking_codes") != []
+        or observed.get("execution_locked") is not True
+        or observed.get("external_requests") != 0
+    ):
+        _reject("PROOF_INVALID")
+
+
+def _pending_exit_at(root, producer):
+    attempt = producer["pending_attempt"]
+    path = root / ".secrets/nexus-agent-paper" / f"recovery-activation-{UUID(attempt['id'])}.json"
+    first = path.lstat()
+    receipt, digest = _terminal_receipt(root, attempt)
+    if (
+        receipt != producer["pending_receipt"]
+        or digest != producer["pending_receipt_sha256"]
+        or receipt.get("exit_stage") != "host_loop"
+        or receipt.get("exit_code") != "AGENT_PAPER_LOOP_RESULT_UNKNOWN"
+        or _stable_stat(path.lstat()) != _stable_stat(first)
+    ):
+        _reject("BINDING_CHANGED")
+    return first.st_mtime
+
+
+def _require_pending_day(capture):
+    producer = capture["producer"]
+    started, ended, now = (
+        producer["pending_attempt"]["at"],
+        producer["pending_exit_at"],
+        time.time(),
+    )
+    if not (0 < started <= ended <= now and started // 86400 == now // 86400):
+        _reject("BINDING_CHANGED")
+
+
+def _verified_monitor_parent(root, capture, evidence=None):
+    """Check A and B against the original release. Only Q pins the successor HEAD."""
+    producer = capture["producer"]
+    source, pending = producer["prior_state"], producer["pending_attempt"]
+    active, pointer = source["active_attempt"], source["exit_reconciliation"]
+    parent = _bound_proof(root, source)
+    if (
+        parent["version"] != 6
+        or source["project"] != "nexus-fosun-live"
+        or source["schema"] != _MONITOR_SCHEMA
+        or any(
+            producer[k] != source[k]
+            for k in (
+                "root",
+                "env_file",
+                "project",
+                "schema",
+                "config_hash",
+                "boot",
+                "instance",
+                "active_attempt",
+            )
+        )
+        or source.get("attempt") != pending
+        or active["id"] == pending["id"]
+        or source["attempts"][-2:] != [active, pending]
+        or source["attempts"].count(active) != 1
+        or source["attempts"].count(pending) != 1
+        or set(pending)
+        != {
+            "id",
+            "at",
+            "boot",
+            "exit_reconciliation_sha256",
+            "generation",
+            "old_exit",
+            "old_instance",
+            "revision",
+            "runtime_mode",
+        }
+        or active.get("runtime_mode") != "research_only"
+        or pending.get("runtime_mode") != "monitor_only"
+        or active["boot"] != source["boot"]
+        or pending["boot"] != source["boot"]
+        or not (
+            active["revision"]
+            == source["revision"]
+            == pending["revision"]
+            == parent["capture"]["reconciliation_revision"]
+        )
+        or pointer.get("attempt_id") != active["id"]
+        or pointer.get("consumed_by") != pending["id"]
+        or pointer.get("registration_retired") is not True
+        or pointer.get("retirement_requested") is not True
+        or pending.get("old_exit") is not None
+        or any(
+            item.get("attempt_id") in (active["id"], pending["id"])
+            or item.get("consumed_by") == pending["id"]
+            for item in source.get("exit_reconciliation_history", [])
+        )
+        or any(
+            item.get("attempt_id") == pending["id"]
+            for item in source.get("attempt_resolutions", [])
+        )
+        or type(capture.get("exit_code")) is not int
+        or capture["exit_code"] != 1
+        or not re.fullmatch(r"[a-f0-9]{40}", str(capture.get("reconciliation_revision")))
+    ):
+        _reject("BINDING_CHANGED")
+    _validate_consumption_binding(root, source, pending)
+    original_receipt, original_hash = _terminal_receipt(root, active)
+    if (
+        original_hash != parent["capture"]["producer"]["receipt_sha256"]
+        or original_receipt["pid"] != source["instance"]["pid"]
+        or original_receipt["process_started"] != source["instance"]["started"]
+        or _pending_exit_at(root, producer) != producer["pending_exit_at"]
+        or not (
+            active["at"]
+            <= parent["monitor_research_exit_at"]
+            <= pending["at"]
+            <= producer["pending_exit_at"]
+        )
+        or pending["at"] // 86400 != producer["pending_exit_at"] // 86400
+        or evidence is not None
+        and (
+            evidence["monitor_only_origin"] != parent["monitor_only_origin"]
+            or evidence["monitor_research_exit_at"] != parent["monitor_research_exit_at"]
+            or evidence["observed_readiness"]["scope_hash"]
+            != parent["observed_readiness"].get("scope_hash")
+        )
+    ):
+        _reject("BINDING_CHANGED")
+    return parent
+
+
+def pending_monitor_origin(root, capture):
+    """Pass separately verified A/B facts to the engine without changing either attempt."""
+    parent = _verified_monitor_parent(root, capture)
+    _require_pending_day(capture)
+    producer = capture["producer"]
+    return (
+        {
+            **producer["active_attempt"],
+            "verified_exit_hash": parent["capture"]["producer"]["receipt_sha256"],
+            "verified_pending_monitor": dict(producer["pending_attempt"]),
+            "verified_pending_exit_hash": producer["pending_receipt_sha256"],
+            "verified_pending_exit_at": producer["pending_exit_at"],
+        },
+        parent["monitor_only_origin"],
+        parent["monitor_research_exit_at"],
+    )
+
+
+def _check_monitor_history(state, pointer, source, capture):
+    """Q resolution is append-only. One C may consume it, with no further retries."""
+    attempts, previous = state["attempts"], source["attempts"]
+    history, prior = (
+        state.get("exit_reconciliation_history", []),
+        source.get("exit_reconciliation_history", []),
+    )
+    resolutions, old = state.get("attempt_resolutions", []), source.get("attempt_resolutions", [])
+    pending, consumed_by = source["attempt"], pointer.get("consumed_by")
+    if (
+        attempts[: len(previous)] != previous
+        or history[: len(prior)] != prior
+        or len(history) <= len(prior)
+        or resolutions[: len(old)] != old
+        or len(resolutions) <= len(old)
+        or history[len(prior)].get("consumed_by") != pending["id"]
+        or "confirmed_instance" in history[len(prior)]
+        or resolutions[len(old)].get("attempt_id") != pending["id"]
+        or history[len(prior)].get("archived_at") != resolutions[len(old)].get("observed_at")
+        or not capture["producer"]["pending_exit_at"] <= resolutions[len(old)]["observed_at"]
+        or any(item.get("consumed_by") == pending["id"] for item in history[len(prior) + 1 :])
+    ):
+        _reject("PROOF_INVALID")
+    successors = attempts[len(previous) :]
+    recorded = [item for item in history if item.get("attempt_id") == pending["id"]]
+    if consumed_by is None:
+        if successors or recorded or state.get("attempt") is not None:
+            _reject("PROOF_INVALID")
+        return
+    if not successors:
+        _reject("PROOF_INVALID")
+    successor = successors[0]
+    if (
+        successor["id"] != consumed_by
+        or successor.get("runtime_mode") != "monitor_only"
+        or set(successor) != set(pending)
+        or successor["boot"] != source["boot"]
+        or successor["revision"] != capture["reconciliation_revision"]
+        or successor["generation"] != pointer.get("enable_generation")
+        or successor.get("old_instance") != source["instance"]
+        or successor.get("old_exit") not in (None, capture["exit_code"])
+        or successor.get("exit_reconciliation_sha256") != pointer["evidence_sha256"]
+        or successor["at"] < resolutions[len(old)]["observed_at"]
+        or successor["at"] // 86400 != pending["at"] // 86400
+        or (
+            recorded != [pointer]
+            if recorded
+            else (len(successors) != 1 or state.get("attempt") != successor)
+        )
+    ):
+        _reject("BINDING_CHANGED")
+
+
 def _capture_pending_exit(service, recovery, root, env_file, project, state):
     attempt = state["attempt"]
     current = recovery.binding(service, root, env_file, project)
     if (
         state.get("unconfirmed_exit") is not None
         or not isinstance(state.get("schema"), str)
-        or state["schema"] not in _PENDING_POLICIES
+        or (
+            state["schema"] not in _PENDING_POLICIES
+            and not (
+                state["schema"] == _MONITOR_SCHEMA
+                and project == "nexus-fosun-live"
+                and isinstance(attempt, dict)
+                and attempt.get("runtime_mode") == "monitor_only"
+                and isinstance(state.get("active_attempt"), dict)
+                and state["active_attempt"].get("runtime_mode") == "research_only"
+                and state.get("rejected_start") is None
+                and not state.get("stopped_confirmed")
+            )
+        )
         or state.get("boot") != recovery.boot_id()
         or not isinstance(attempt, dict)
         or state["attempts"].count(attempt) != 1
@@ -1506,6 +2512,8 @@ def _capture_pending_exit(service, recovery, root, env_file, project, state):
         or not isinstance(state.get("exit_reconciliation"), dict)
         or state["exit_reconciliation"].get("consumed_by") != attempt.get("id")
     ):
+        _reject("STATE_INVALID")
+    if state["schema"] == _MONITOR_SCHEMA and _bound_proof(root, state)["version"] != 6:
         _reject("STATE_INVALID")
     # Explicit terminal adjudication validates the OLD execution binding. It
     # cannot be used by parent/child activation in place of the HEAD check.
@@ -1556,11 +2564,15 @@ def _capture_pending_exit(service, recovery, root, env_file, project, state):
         prior_state=source,
         management_generation=state["generation"],
     )
-    return {
+    capture = {
         "producer": producer,
         "exit_code": exit_code,
         "reconciliation_revision": service._checkout_revision(root),
     }
+    if state["schema"] == _MONITOR_SCHEMA:
+        producer["pending_exit_at"] = _pending_exit_at(root, producer)
+        pending_monitor_origin(root, capture)
+    return capture
 
 
 def _validate_pending_proof(root, state, pointer, evidence, digest):
@@ -1588,7 +2600,11 @@ def _validate_pending_proof(root, state, pointer, evidence, digest):
         )
     ):
         _reject("BINDING_CHANGED")
-    _validate_consumption_binding(root, source, attempt)
+    if _pending_monitor(evidence):
+        _verified_monitor_parent(root, evidence["capture"], evidence)
+        _check_monitor_history(state, pointer, source, evidence["capture"])
+    else:
+        _validate_consumption_binding(root, source, attempt)
     receipt, receipt_hash = _terminal_receipt(root, attempt)
     if receipt != producer.get("pending_receipt") or receipt_hash != producer.get(
         "pending_receipt_sha256"
@@ -1621,24 +2637,52 @@ def _validate_pending_proof(root, state, pointer, evidence, digest):
 
 
 def _publish_pending_exit(
-    service, recovery, root, env_file, project, *, capture, readiness, check_only
+    service, recovery, root, env_file, project, *, capture, readiness, check_only, monitor=None
 ):
     source_schema = capture["producer"].get("schema")
     if (
         not isinstance(source_schema, str)
-        or source_schema not in _PENDING_POLICIES
+        or (
+            source_schema not in _PENDING_POLICIES
+            if monitor is None
+            else source_schema != _MONITOR_SCHEMA
+        )
         or readiness.get("migration_head") != source_schema
     ):
         _reject("SCHEMA_MISMATCH")
     if capture_exit(service, recovery, root, env_file, project) != capture:
         _reject("BINDING_CHANGED")
+    version = 3 if monitor is None else _MONITOR_V9
+    if monitor is not None:
+        _, origin, exited_at = pending_monitor_origin(root, capture)
+        if monitor != (origin, exited_at):
+            _reject("BINDING_CHANGED")
+        candidate = {
+            "version": version,
+            "kind": "pending_monitor_exit",
+            "capture": capture,
+            "observed_readiness": readiness,
+            "parent_health_observed": False,
+            "historical_effects": "not_determined",
+            "business_disposition": "unchanged",
+            "execution_locked": True,
+            "replay_authorized": False,
+            "monitor_only_origin": origin,
+            "monitor_research_exit_at": exited_at,
+        }
+        _target(candidate)
+        _verified_monitor_parent(root, capture, candidate)
     attempt = capture["producer"]["pending_attempt"]
     target = _proof_path(root, attempt["id"])
     existing = target.exists() or target.is_symlink()
     if existing:
         evidence, digest = _read_publication(target, capture, repair=False)
-        if evidence.get("version") != 3:
+        if evidence.get("version") != version:
             _reject("PROOF_INVALID")
+        if monitor is not None:
+            if evidence["capture"] != capture:
+                _reject("BINDING_CHANGED")
+            _verified_monitor_parent(root, capture, evidence)
     result = {
         "status": "eligible_at_check",
         "check_only": check_only,
@@ -1650,9 +2694,15 @@ def _publish_pending_exit(
     if check_only:
         return result
     if existing:
-        _read_publication(target, capture, repair=True)
+        if _read_publication(target, capture, repair=True) != (evidence, digest):
+            _reject("PROOF_INVALID")
         _sync(target)
         _sync(target.parent)
+    elif monitor is not None:
+        _publish(target, candidate)
+        evidence, digest = _read(target)
+        if evidence != candidate:
+            _reject("PROOF_INVALID")
     else:
         evidence = {
             "version": 3,
@@ -1676,6 +2726,12 @@ def _publish_pending_exit(
     if capture_exit(service, recovery, root, env_file, project) != capture:
         _reject("BINDING_CHANGED")
     state = recovery.read(root)
+    if monitor is not None:
+        _require_pending_day(capture)
+        if state.get("attempt") is not None and (
+            _capture_pending_exit(service, recovery, root, env_file, project, state) != capture
+        ):
+            _reject("BINDING_CHANGED")
     pointer = {"attempt_id": attempt["id"], "evidence_sha256": digest, "consumed_by": None}
     if state.get("attempt") is None:
         current_pointer = state.get("exit_reconciliation")
@@ -1716,6 +2772,12 @@ def _publish_pending_exit(
         _validate_original(root, state, pointer)
         recovery.write(root, state)
         _sync(recovery.path(root).parent)
+    if monitor is not None:
+        if (
+            recovery.read(root) != state
+            or capture_exit(service, recovery, root, env_file, project) != capture
+        ):
+            _reject("BINDING_CHANGED")
     return {
         **result,
         "status": "already_reconciled" if existing else "reconciled",
@@ -1729,8 +2791,16 @@ def archive_consumed(root, state, attempt, *, reason, observed_at, confirmed_ins
     pointer = state.get("exit_reconciliation")
     if pointer is None or pointer.get("consumed_by") != attempt.get("id"):
         return
+    proof = _bound_proof(root, state)
+    version = proof["version"]
+    if (_pending_monitor(proof) or version == _IDLE_SUCCESSOR) and (
+        reason != "SUCCESSOR_ACTIVATED" or confirmed_instance is None
+    ):
+        _reject("STATE_INVALID")
     validate_pending_activation(root, state, attempt)
-    _validate_sealed_exit_successor(root, state, _bound_proof(root, state))
+    _validate_sealed_exit_successor(root, state, proof)
+    if version == _IDLE_SUCCESSOR:
+        _verify_monitor_activation_instance(root, attempt, confirmed_instance, active_only=True)
     repeated = _prior_rejected_consumers(root, state, pointer)
     _archive_pointer(
         state,

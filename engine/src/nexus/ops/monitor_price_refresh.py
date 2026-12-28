@@ -5,6 +5,7 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import func, select, text
@@ -24,6 +25,9 @@ from nexus.persistence.models.monitoring import MonitorPlan
 from nexus.persistence.models.runtime import AuditEvent
 from nexus.persistence.session import session_factory
 from nexus.settings import EngineSettings
+
+if TYPE_CHECKING:
+    from nexus.ops.schwab_market_stream import SchwabMarketStreamImportResult
 
 PRICE_REFRESH_SECONDS = 90
 _PRICE_CLOSE_SECONDS = 5
@@ -127,9 +131,13 @@ async def _select_scope(
         session, model_config_id=settings.agent_paper_formal_model_config_id, now=now
     )
     batch, identities = await validate_agent_paper_candidate_batch(
-        session, batch_id=settings.agent_paper_candidate_batch_id, account_id=account_id, as_of=now
+        session,
+        batch_id=settings.agent_paper_candidate_batch_id,
+        account_id=account_id,
+        as_of=now,
+        independent_research=True,
     )
-    if not 1 <= len(identities) <= 5:
+    if not identities or len(identities) != len(batch.instrument_ids):
         raise ValueError("MONITOR_SCOPE_EXCEEDED")
     for identity in sorted(identities, key=lambda item: item.instrument_id.int):
         await lock_security(session, account_id=account_id, instrument_id=identity.instrument_id)
@@ -204,6 +212,46 @@ def _configured(settings: EngineSettings, environment: dict[str, str], repo_root
     load_schwab_app_config(repo_root, environment)
 
 
+async def capture_price_batch(
+    session: AsyncSession,
+    publication: AsyncExitStack,
+    settings: EngineSettings,
+    *,
+    environment: dict[str, str],
+    repo_root: Path,
+    bindings: dict[str, UUID],
+    max_instruments: int,
+) -> "SchwabMarketStreamImportResult":
+    from nexus.market.object_store import S3ProviderEvidenceStore
+    from nexus.ops.schwab_market_stream import capture_and_import_schwab_level_one_batch
+    from nexus.providers.market.schwab_oauth import schwab_http_client
+
+    publication_started = False
+
+    async def before_import() -> None:
+        nonlocal publication_started
+        if publication_started:
+            raise ValueError("MONITOR_PRICE_PUBLICATION_ALREADY_STARTED")
+        publication_started = True
+        # Queue only after provider I/O and retain the turn through transaction cleanup.
+        await publication.enter_async_context(account_transaction_turn(settings))
+
+    async with schwab_http_client(timeout=30) as client:
+        imported = await capture_and_import_schwab_level_one_batch(
+            session,
+            S3ProviderEvidenceStore(settings, disable_environment_proxies=True),
+            repo_root=repo_root,
+            client=client,
+            bindings=bindings,
+            max_instruments=max_instruments,
+            process_environment=environment,
+            before_import=before_import,
+        )
+    if set(imported.quote_ids) != set(bindings):
+        raise ValueError("MONITOR_PRICE_CAPTURE_INCOMPLETE")
+    return imported
+
+
 async def _produce(
     settings: EngineSettings,
     scope: PriceScope,
@@ -213,40 +261,21 @@ async def _produce(
     claim: AuditEvent,
     scheduled_at: datetime,
 ) -> dict[str, object]:
-    from nexus.market.object_store import S3ProviderEvidenceStore
-    from nexus.ops.schwab_market_stream import capture_and_import_schwab_level_one_batch
-    from nexus.providers.market.schwab_oauth import schwab_http_client
-
     factory = session_factory(settings)
     try:
         async with AsyncExitStack() as publication:
             # No account/security/audit lock crosses provider I/O. Normal import preserves
             # source bytes, receipt, observed_at/available_at and actual database receipt time.
             async with factory() as session, session.begin():
-                publication_started = False
-
-                async def before_import() -> None:
-                    nonlocal publication_started
-                    if publication_started:
-                        raise ValueError("MONITOR_PRICE_PUBLICATION_ALREADY_STARTED")
-                    publication_started = True
-                    # Producer calls before its first SQL; release only after
-                    # original import/verification/receipt transaction cleanup.
-                    await publication.enter_async_context(account_transaction_turn(settings))
-
-                async with schwab_http_client(timeout=30) as client:
-                    imported = await capture_and_import_schwab_level_one_batch(
-                        session,
-                        S3ProviderEvidenceStore(settings, disable_environment_proxies=True),
-                        repo_root=repo_root,
-                        client=client,
-                        bindings={row.symbol: row.instrument_id for row in scope.needed},
-                        max_instruments=5,
-                        process_environment=environment,
-                        before_import=before_import,
-                    )
-                if set(imported.quote_ids) != {row.symbol for row in scope.needed}:
-                    raise ValueError("MONITOR_PRICE_CAPTURE_INCOMPLETE")
+                imported = await capture_price_batch(
+                    session,
+                    publication,
+                    settings,
+                    environment=environment,
+                    repo_root=repo_root,
+                    bindings={row.symbol: row.instrument_id for row in scope.needed},
+                    max_instruments=settings.intraday_max_symbols,
+                )
                 # Source I/O has finished. Publish its metadata only with an exact
                 # current-scope proof and the durable tick result in this transaction.
                 await _locks(session, scope.account_id)
@@ -389,9 +418,9 @@ async def refresh_price_observations(
         async with asyncio.timeout(PRICE_REFRESH_SECONDS):
             async with account_transaction_turn(settings), factory() as session, session.begin():
                 await _locks(session, account_id)
-                from nexus.paper.host_probe_state import require_host_admitting
+                from nexus.paper.host_probe_state import require_observation_host
 
-                await require_host_admitting(session, account_id)
+                await require_observation_host(session, account_id)
                 now = await _clock(session)
                 if _bucket(now) != scheduled_at:
                     return _result("blocked", "MONITOR_TICK_NOT_CURRENT")

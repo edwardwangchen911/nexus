@@ -4,7 +4,7 @@ from datetime import date
 from typing import Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from nexus.workbench.research_summary import WorkbenchCandidateResponse
 
@@ -42,7 +42,13 @@ class WorkbenchActivityScopeResponse(BaseModel):
     ) = None
     portfolio_reason_code: str | None = Field(default=None, max_length=100)
     href: str | None = None
-    candidates: tuple[WorkbenchCandidateResponse, ...] = Field(default=(), max_length=5)
+    candidates: tuple[WorkbenchCandidateResponse, ...] = ()
+
+    @model_validator(mode="after")
+    def candidate_scope(self) -> "WorkbenchActivityScopeResponse":
+        if self.mode != "research_and_monitor" and len(self.candidates) > 5:
+            raise ValueError("CANDIDATE_BATCH_INVALID")
+        return self
 
 
 class WorkbenchActivityResponse(BaseModel):

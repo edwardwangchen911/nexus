@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 from nexus.workbench import activity_read as read
+from sqlalchemy.exc import MultipleResultsFound, NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
 NOW = datetime(2026, 12, 10, 17, tzinfo=UTC)
@@ -22,6 +23,7 @@ def projection(monkeypatch):
         for n in range(3)
     ]
     state = SimpleNamespace(
+        account=uuid4(),
         rows=rows,
         latest=None,
         scan_limits=[],
@@ -107,7 +109,7 @@ def projection(monkeypatch):
                 work = read._scope(
                     session,
                     state.paper,
-                    uuid4(),
+                    state.account,
                     "research_and_paper",
                     NOW,
                     NOW.date(),
@@ -122,6 +124,103 @@ def projection(monkeypatch):
     monkeypatch.setattr(read, "_require_cycle_jobs_settled", check)
     monkeypatch.setattr(read, "cycle_candidates", AsyncMock(return_value=()))
     return state
+
+
+@pytest.fixture
+def sdk_cycle(projection, monkeypatch):
+    from nexus.paper import sdk_crossday
+
+    p = projection
+    for row in p.rows:
+        row.decision_time -= timedelta(days=1)
+        row.decision_session = row.decision_time.date()
+    p.target = p.rows[0].id
+    p.statuses[p.target] = "unavailable"
+    p.busy.add(p.target)
+    run = SimpleNamespace(id=uuid4(), status="failed", settled_cost_usd=None)
+    p.inputs[p.target] = read._TerminalCycleRuns({run.id}, [run], [], [], [], None)
+
+    async def detail(key):
+        return SimpleNamespace(
+            cycle=SimpleNamespace(
+                cycle_id=key,
+                status=p.statuses[key],
+                result_code="RESEARCH_OUTPUT_NOT_ACTIONABLE" if key == p.target else None,
+                decision=None,
+                execution_locked=True,
+            )
+        )
+
+    p.paper.agent_cycle_detail.side_effect = detail
+    p.proof = AsyncMock(return_value=p.target)
+    monkeypatch.setattr(sdk_crossday, "display_disposed_cycle", p.proof, raising=False)
+    return p
+
+
+@pytest.mark.asyncio
+async def test_sdk_release_is_display_only_and_rechecked_without_history_cache(
+    sdk_cycle, monkeypatch
+):
+    p = sdk_cycle
+    history = AsyncMock(return_value=None)
+    monkeypatch.setattr(read.HistoryRead, "open", history)
+    result = await p.run()
+    assert result.cycle_id == p.target and result.href == f"/decisions/{p.target}"
+    assert (result.selection, result.status, result.occupancy) == (
+        "historical",
+        "unavailable",
+        "released",
+    )
+    assert result.historical and result.portfolio_status == "unavailable"
+    assert result.trigger == "scheduled"
+    assert p.inputs[p.target].research[0].settled_cost_usd is None
+    assert p.proof.await_args.kwargs == {"account": p.account, "read_at": NOW}
+    assert [key for key, _ in p.checked] == [row.id for row in p.rows[1:]]
+    history.assert_not_awaited()
+    p.proof.side_effect = ValueError("LATE_CONFLICT")
+    with pytest.raises(ValueError, match="LATE_CONFLICT"):
+        await p.run()
+    assert p.proof.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_sdk_release_never_hides_another_pending_cycle(sdk_cycle):
+    p = sdk_cycle
+    other = p.rows[1].id
+    p.busy.add(other)
+    result = await p.run()
+    assert result.cycle_id == other
+    assert result.selection == "historical_unresolved" and result.occupancy == "unresolved"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["missing_or_future", "other", "unverified_scope"])
+async def test_no_matching_visible_sdk_release_keeps_the_old_occupancy(sdk_cycle, reason):
+    p = sdk_cycle
+    if reason == "missing_or_future":
+        p.proof.return_value = None
+    elif reason == "other":
+        p.proof.return_value = uuid4()
+    result = await p.run(enabled=reason != "unverified_scope")
+    assert p.proof.await_count == int(reason != "unverified_scope")
+    assert result.cycle_id == p.target and result.status == "unavailable"
+    assert result.selection == "historical_unresolved" and result.occupancy == "unresolved"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "conflict", ["wrong_cycle_state", "live_lease", KeyError, NoResultFound, MultipleResultsFound]
+)
+async def test_unverified_sdk_release_is_not_a_positive_disposition(sdk_cycle, conflict):
+    p = sdk_cycle
+    if conflict == "wrong_cycle_state":
+        p.proof.return_value = p.rows[1].id
+    elif conflict == "live_lease":
+        p.inputs[p.target].live_leases.append(object())
+    else:
+        p.proof.side_effect = conflict()
+    with pytest.raises(ValueError, match="WORKBENCH_ACTIVITY_UNVERIFIED"):
+        await p.run()
 
 
 @pytest.mark.asyncio
@@ -374,50 +473,6 @@ async def test_disposed_overflow_preserves_tie_breaking_and_ambiguity(projection
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("usage,expected", [("7.2", "35.8"), ("43", "0"), (None, None)])
-async def test_request_preview_is_a_snapshot_not_an_admission(monkeypatch, usage, expected):
-    from decimal import Decimal
-
-    from nexus.settings import EngineSettings
-    from nexus.workbench import saved_requests as saved
-
-    account = uuid4()
-    settings = EngineSettings.for_test().model_copy(
-        update={
-            "agent_paper_account_id": account,
-            "agent_paper_formal_model_config_id": uuid4(),
-            "agent_paper_candidate_batch_id": uuid4(),
-            "agent_daily_budget_usd": Decimal("43"),
-            "formal_budget_protection_enabled": False,
-        }
-    )
-    session = SimpleNamespace(info={"engine_settings": settings})
-    model = SimpleNamespace(model_id="example", worst_case_cost_usd=Decimal("8.48768"))
-    members = tuple(SimpleNamespace(symbol=s) for s in ("AAA", "BBB", "CCC"))
-    monkeypatch.setattr(
-        saved, "validate_agent_paper_candidate_batch", AsyncMock(return_value=(None, members))
-    )
-    monkeypatch.setattr(saved, "require_formal_stage_model_profile", AsyncMock(return_value=model))
-    monkeypatch.setattr(saved, "credentialless_read_only", AsyncMock(return_value=True))
-    monkeypatch.setattr(saved, "native_budget_matches", lambda *a, **kw: True)
-    compatible = AsyncMock()
-    monkeypatch.setattr(saved, "require_compatible_budget_day", compatible)
-    ledger = AsyncMock(return_value=Decimal(usage)) if usage else AsyncMock(side_effect=ValueError)
-    monkeypatch.setattr(saved, "_shared_daily_budget_used", ledger)
-    assert await saved.research_preview(session, uuid4(), NOW) is None
-    ledger.assert_not_called()
-    preview = await saved.research_preview(session, account, NOW)
-    assert preview is not None and preview.symbols == ("AAA", "BBB", "CCC")
-    assert preview.research_max_usd == "25.46304"
-    assert preview.with_synthesis_max_usd == "33.95072"
-    assert preview.ledger_remaining_usd == expected
-    ledger.assert_awaited_once_with(session, business_date=NOW.date())
-    compatible.side_effect = ValueError
-    assert await saved.research_preview(session, account, NOW) is None
-    ledger.assert_awaited_once()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["research", "synthesis"])
 async def test_only_released_historical_members_skip_proof_expansion(projection, monkeypatch, kind):
     p = projection
@@ -437,7 +492,13 @@ async def test_only_released_historical_members_skip_proof_expansion(projection,
             None,
         )
     p.busy.add(pending.id)
-    delta = SimpleNamespace(released={today.id, lease.id, released.id}, active=lambda _: True)
+    delta = SimpleNamespace(
+        released={today.id, lease.id, released.id}, active=lambda _: True, partial=False
+    )
+    for group in p.inputs.values():
+        for run in group.research:
+            run.status = "failed"
+            run.actor_id = "fixture"
     monkeypatch.setattr(read.HistoryRead, "open", AsyncMock(return_value=delta))
     result = await p.run()
     assert result.occupancy == "unresolved" and result.cycle_id == pending.id
@@ -484,6 +545,194 @@ async def test_manual_receipt_rechecks_manifest_and_event_horizon_before_reuse(
 
 
 @pytest.mark.asyncio
+async def test_closed_utc_day_reuses_only_positive_proof_before_ny_midnight(
+    projection, monkeypatch
+):
+    import sys
+
+    p = projection
+    scheduled(p, 3, unknown=3, kind="research")
+    released, leased, unsealed = p.rows
+    for row in p.rows:
+        p.statuses[row.id] = "unavailable"
+        (run,) = p.inputs[row.id].research
+        run.status = "failed"
+        run.actor_id = "fixture"
+        p.inputs[row.id] = read._TerminalCycleRuns(
+            {run.id}, (run,), (), (), [object()] if row is leased else [], None
+        )
+    # UTC has crossed the accounting boundary. The local session is still today.
+    monkeypatch.setattr(sys.modules[__name__], "NOW", NOW + timedelta(hours=9))
+    p.busy.update((leased.id, unsealed.id))
+    delta = SimpleNamespace(released=set(), active=lambda _: True, partial=False)
+    monkeypatch.setattr(read.HistoryRead, "open", AsyncMock(return_value=delta))
+    first = await p.run()
+    assert [key for key, _ in p.checked] == [row.id for row in p.rows]
+    assert delta.released == {released.id}
+    p.checked.clear()
+    second = await p.run()
+    assert first == second
+    assert [key for key, _ in p.checked] == [leased.id, unsealed.id]
+    assert delta.released == {released.id}
+    p.checked.clear()
+    # A new lease prevents reuse even with an earlier positive disposition.
+    p.inputs[released.id].live_leases.append(object())
+    p.busy.add(released.id)
+    await p.run()
+    assert [key for key, _ in p.checked] == [row.id for row in p.rows]
+
+
+@pytest.mark.asyncio
+async def test_verified_sdk_release_never_prefetches_unused_seal_or_stage_rows(
+    sdk_cycle, monkeypatch
+):
+    from contextlib import asynccontextmanager
+    from dataclasses import replace
+
+    from nexus.agents.research_stages import proof_rows
+    from nexus.paper import history_seal
+    from nexus.workbench import history_selectors
+
+    p = sdk_cycle
+    p.inputs[p.target] = replace(p.inputs[p.target], stage_jobs=[])
+    others, staged, sources = set(), set(), set()
+    for index, row in enumerate(p.rows[1:]):
+        run = SimpleNamespace(id=uuid4(), status="failed", settled_cost_usd=None)
+        completed = SimpleNamespace(id=uuid4(), status="completed", settled_cost_usd=1)
+        synthesis = [SimpleNamespace(settled_cost_usd=1)]
+        if index == 0:
+            synthesis.append(SimpleNamespace(settled_cost_usd=None))
+            sources.add(completed.id)
+        ids = {run.id, completed.id}
+        p.inputs[row.id] = read._TerminalCycleRuns(ids, [run, completed], synthesis, [], [], [])
+        others.add(run.id)
+        staged.update(ids)
+    observed = []
+
+    @asynccontextmanager
+    async def capture(session, ids, **kwargs):
+        if isinstance(ids, dict):
+            assert kwargs["output_runs"] == (others | sources if ids else others)
+        observed.append(set(ids))
+        yield
+
+    monkeypatch.setattr(history_seal, "history_seal_rows", capture)
+    monkeypatch.setattr(proof_rows, "terminal_proof_rows", capture)
+    monkeypatch.setattr(history_selectors, "history_selectors", capture)
+    monkeypatch.setattr(read.HistoryRead, "open", AsyncMock(return_value=None))
+    monkeypatch.setattr(read, "inputs_supported", lambda _: False)
+    before = await p.run()
+    assert observed == [set(), others, staged]
+    observed.clear()
+    monkeypatch.setattr(read, "inputs_supported", lambda _: True)
+    assert await p.run() == before
+    assert observed == [{row.id for row in p.rows[1:]}, others, staged]
+    assert p.proof.await_count == 2
+    assert len(p.checked) == 4 and all(key != p.target for key, inputs in p.checked)
+    p.inputs[p.target].live_leases.append(object())
+    with pytest.raises(ValueError, match="WORKBENCH_ACTIVITY_UNVERIFIED"):
+        await p.run()
+    assert p.proof.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_missing_history_witness_still_prefetches_manual_inputs_without_reuse(
+    projection, monkeypatch
+):
+    p = projection
+    p.rows.clear()
+    p.statuses.clear()
+    row = SimpleNamespace(id=uuid4(), contract_version=3, requested_at=NOW - timedelta(days=3))
+    p.requests = [row]
+    view = SimpleNamespace(status="unknown", cycle_id=None, research=object(), code="UNKNOWN")
+    prefetch = AsyncMock()
+    receipts = AsyncMock(side_effect=["unknown_acknowledged", "recheck_required"])
+    monkeypatch.setattr(read, "inputs_supported", lambda _: True)
+    monkeypatch.setattr(read.HistoryRead, "open", AsyncMock(return_value=None))
+    monkeypatch.setattr(read, "read_manual_request", AsyncMock(return_value=view))
+    monkeypatch.setattr(read, "prefetch_manual_history", prefetch)
+    monkeypatch.setattr(read, "read_independent_disposition", receipts)
+    monkeypatch.setattr(read, "research_candidates", AsyncMock(return_value=()))
+    assert (await p.run()).occupancy == "released"
+    assert (await p.run()).occupancy == "unresolved"
+    assert receipts.await_count == prefetch.await_count == 2
+    assert all(call.kwargs["released"] == set() for call in prefetch.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_missing_sdk_release_restores_the_ordinary_seal_batch(sdk_cycle):
+    p = sdk_cycle
+    runs = [SimpleNamespace(id=uuid4(), status="failed", settled_cost_usd=None) for _ in range(3)]
+    p.inputs[p.target] = read._TerminalCycleRuns({run.id for run in runs}, runs, [], [], [], None)
+    assert (await p.run()).occupancy == "released"
+    assert not p.seal_batches
+    p.proof.return_value = None
+    assert (await p.run()).occupancy == "unresolved"
+    assert len(p.seal_batches) == 1 and p.proof.await_count == 2
+    assert all(run.settled_cost_usd is None for run in runs)
+
+
+@pytest.mark.asyncio
+async def test_incremental_sdk_binding_still_requires_current_release(sdk_cycle, monkeypatch):
+    p = sdk_cycle
+    witness = SimpleNamespace(active=lambda _: True, released=set(), manual=set(), bindings={1})
+    cls = read.HistoryRead
+    monkeypatch.setattr(read, "HistoryRead", lambda: cls(delta=witness, started=True))
+    monkeypatch.setattr(read, "reviewing_history", lambda _: True)
+    assert (await p.run()).occupancy == "released"
+    assert read.cycle_candidates.await_args.kwargs.get("history") is witness
+    assert not witness.released
+    p.proof.return_value = None
+    assert (await p.run()).occupancy == "unresolved"
+    assert "history" not in read.cycle_candidates.await_args.kwargs
+    assert p.proof.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usage,expected", [("7.2", "35.8"), ("43", "0"), (None, None)])
+async def test_request_preview_is_a_snapshot_not_an_admission(monkeypatch, usage, expected):
+    from decimal import Decimal
+
+    from nexus.settings import EngineSettings
+    from nexus.workbench import saved_requests as saved
+
+    account = uuid4()
+    settings = EngineSettings.for_test().model_copy(
+        update={
+            "agent_paper_account_id": account,
+            "agent_paper_formal_model_config_id": uuid4(),
+            "agent_paper_candidate_batch_id": uuid4(),
+            "agent_daily_budget_usd": Decimal("43"),
+            "formal_budget_protection_enabled": False,
+        }
+    )
+    session = SimpleNamespace(info={"engine_settings": settings})
+    model = SimpleNamespace(model_id="example", worst_case_cost_usd=Decimal("8.48768"))
+    members = tuple(SimpleNamespace(symbol=s) for s in ("AAA", "BBB", "CCC"))
+    monkeypatch.setattr(
+        saved, "validate_agent_paper_candidate_batch", AsyncMock(return_value=(None, members))
+    )
+    monkeypatch.setattr(saved, "require_formal_stage_model_profile", AsyncMock(return_value=model))
+    monkeypatch.setattr(saved, "credentialless_read_only", AsyncMock(return_value=True))
+    monkeypatch.setattr(saved, "native_budget_matches", lambda *a, **kw: True)
+    compatible = AsyncMock()
+    monkeypatch.setattr(saved, "require_compatible_budget_day", compatible)
+    ledger = AsyncMock(return_value=Decimal(usage)) if usage else AsyncMock(side_effect=ValueError)
+    monkeypatch.setattr(saved, "_shared_daily_budget_used", ledger)
+    assert await saved.research_preview(session, uuid4(), NOW) is None
+    ledger.assert_not_called()
+    preview = await saved.research_preview(session, account, NOW)
+    assert preview is not None and preview.symbols == ("AAA", "BBB", "CCC")
+    assert preview.research_max_usd == "25.46304"
+    assert preview.with_synthesis_max_usd == "33.95072"
+    assert preview.ledger_remaining_usd == expected
+    ledger.assert_awaited_once_with(session, business_date=NOW.date())
+    compatible.side_effect = ValueError
+    assert await saved.research_preview(session, account, NOW) is None
+    ledger.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_sdk_preview_requires_verified_subscription_without_native_prices(monkeypatch):
     from decimal import Decimal
 
@@ -500,10 +749,15 @@ async def test_sdk_preview_requires_verified_subscription_without_native_prices(
             "agent_daily_budget_usd": Decimal("3"),
         }
     )
-    session = SimpleNamespace(info={"engine_settings": settings})
+    session = SimpleNamespace(
+        info={"engine_settings": settings}, scalar=AsyncMock(return_value="on")
+    )
     members = tuple(SimpleNamespace(symbol=s) for s in ("AAA", "BBB", "CCC"))
     model = SimpleNamespace(
-        model_id=saved.SDK_MODEL, worst_case_cost_usd=Decimal(0), platform_profile=None
+        id=settings.agent_paper_formal_model_config_id,
+        model_id=saved.SDK_MODEL,
+        worst_case_cost_usd=Decimal(0),
+        platform_profile=None,
     )
     monkeypatch.setattr(
         saved, "validate_agent_paper_candidate_batch", AsyncMock(return_value=(None, members))
@@ -517,7 +771,11 @@ async def test_sdk_preview_requires_verified_subscription_without_native_prices(
     assert preview.research_max_usd == preview.with_synthesis_max_usd == "0"
     assert preview.ledger_remaining_usd is None
     assert preview.model == saved.SDK_MODEL and preview.budget_day == NOW.date()
+    session.scalar.return_value = "off"
+    assert await saved.research_preview(session, account, NOW) is None
+    session.scalar.return_value = "on"
     for key, value in (
+        ("id", uuid4()),
         ("platform_profile", {}),
         ("worst_case_cost_usd", Decimal("0.001")),
         ("model_id", "other"),
@@ -534,40 +792,3 @@ async def test_sdk_preview_requires_verified_subscription_without_native_prices(
     authority.side_effect = ValueError("expired")
     assert await saved.research_preview(session, account, NOW) is None
     ledger.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_closed_utc_day_reuses_only_positive_proof_before_ny_midnight(
-    projection, monkeypatch
-):
-    import sys
-
-    p = projection
-    scheduled(p, 3, unknown=3, kind="research")
-    released, leased, unsealed = p.rows
-    for row in p.rows:
-        p.statuses[row.id] = "unavailable"
-        (run,) = p.inputs[row.id].research
-        run.status = "failed"
-        p.inputs[row.id] = read._TerminalCycleRuns(
-            {run.id}, (run,), (), (), [object()] if row is leased else [], None
-        )
-    # UTC has crossed the accounting boundary. The local session is still today.
-    monkeypatch.setattr(sys.modules[__name__], "NOW", NOW + timedelta(hours=9))
-    p.busy.update((leased.id, unsealed.id))
-    delta = SimpleNamespace(released=set(), active=lambda _: True)
-    monkeypatch.setattr(read.HistoryRead, "open", AsyncMock(return_value=delta))
-    first = await p.run()
-    assert [key for key, _ in p.checked] == [row.id for row in p.rows]
-    assert delta.released == {released.id}
-    p.checked.clear()
-    second = await p.run()
-    assert first == second
-    assert [key for key, _ in p.checked] == [leased.id, unsealed.id]
-    assert delta.released == {released.id}
-    p.checked.clear()
-    # A new lease prevents reuse even with an earlier positive disposition.
-    p.inputs[released.id].live_leases.append(object())
-    p.busy.add(released.id)
-    await p.run()
-    assert [key for key, _ in p.checked] == [row.id for row in p.rows]

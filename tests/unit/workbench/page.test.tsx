@@ -582,6 +582,7 @@ describe("workbench on-demand activity", () => {
   function stage(preview: Response, full: Promise<Response>, receipt?: Response) {
     const summary = vi.fn(async () => Response.json({ data: managementSummary, meta: meta() }));
     const reads = vi.fn(() => full);
+    const reviews = vi.fn(async () => new Response(null, { status: 503 }));
     const first = vi.fn(async () => preview);
     const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method && init.method !== "GET") throw new Error("Unexpected write");
@@ -589,13 +590,14 @@ describe("workbench on-demand activity", () => {
         case "/api/v1/paper/manual-requests": return Promise.resolve(receipt ?? new Response(null, { status: 404 }));
         case "/api/v1/workbench/overview": return first();
         case "/api/v1/workbench": return reads();
+        case "/api/v1/workbench/review": return reviews();
         case "/api/v1/paper/management/portfolio": return summary();
         default: return Promise.resolve(new Response(null, { status: 404 }));
       }
     });
     vi.stubGlobal("fetch", fetchMock);
     const view = render(<WorkspacePage />);
-    return { ...view, first, reads, summary, fetchMock };
+    return { ...view, first, reads, reviews, summary, fetchMock };
   }
 
   const verify = async () => fireEvent.click(await screen.findByRole("button", { name: "核验活动与研究限制" }));
@@ -611,19 +613,240 @@ describe("workbench on-demand activity", () => {
     return Response.json({ ...payload, data: { ...payload.data, activity } });
   }
 
-  it("opens and closes recent request history without an admission or manual request read", async () => {
+  it.each([
+    ["ASTRA_NO_RELOAD_UNCONFIRMED", "本机自动充值关闭证明缺失", "更新不会解封已领取的任务"],
+    ["ASTRA_SUBSCRIPTION_UNCONFIRMED", "暂时无法确认 Astra 订阅", "登录状态和可用额度"],
+  ] as const)("shows %s without replaying research", async (reason, detail, action) => {
     const payload = readyPayload();
-    const rows = [{ request_id: "r1", mode: "research_only", status: "unknown", requested_at: payload.meta.as_of, cycle_id: null }];
+    payload.data.loop.status = "degraded";
+    payload.data.loop.reason_code = reason;
+    const { fetchMock, reads } = stage(Response.json(payload), Promise.resolve(fullRead(idle(), payload)));
+    expect(await screen.findByText("宿主心跳在线，研究暂停")).toBeVisible();
+    const diagnostic = screen.getByRole("region", { name: "运行就绪与阻断" });
+    expect(screen.getByText(content => content.includes(detail))).toBeVisible();
+    expect(diagnostic).toHaveTextContent(action);
+    expect(diagnostic).toHaveTextContent("行情和 SEC 监控仍按原规则运行，实际结果以回执为准");
+    expect(diagnostic).toHaveTextContent("不会自动切换到 API，也不会重放旧任务");
+    expect(diagnostic.textContent?.includes("核验自动充值.command")).toBe(reason === "ASTRA_NO_RELOAD_UNCONFIRMED");
+    expect(screen.getByText("实盘锁定")).toBeVisible();
+    expect(reads).not.toHaveBeenCalled();
+    await verify();
+    expect(await screen.findByText(/Astra 研究暂停。请查看本轮运行说明/)).toBeVisible();
+    expect(entry()).toBeNull();
+    expect(reads).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
+  });
+
+  it.each(["online", "unknown", "offline", "degraded"] as const)("requires a valid Astra paused heartbeat for %s", async status => {
+    const payload = readyPayload();
+    payload.data.loop.status = status;
+    payload.data.loop.reason_code = "ASTRA_NO_RELOAD_UNCONFIRMED";
+    if (status === "degraded") payload.data.loop.last_seen_at = null;
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(payload)));
+    render(<WorkspacePage />);
+    expect(await screen.findByText("工作台加载失败")).toBeVisible();
+    expect(screen.queryByText("宿主心跳在线，研究暂停")).not.toBeInTheDocument();
+  });
+
+  it("blocks new submissions after research process loss while keeping original readback", async () => {
+    const key = "nexus-manual-paper-attempt-v1";
+    const old = JSON.stringify({ key: "original-unknown", mode: "research_only" });
+    sessionStorage.setItem(key, old);
+    try {
+      const payload = readyPayload();
+      payload.meta.as_of = new Date().toISOString();
+      payload.data.research_preview = researchPreview(payload.meta.as_of);
+      payload.data.loop.status = "degraded";
+      payload.data.loop.reason_code = "RESEARCH_PROCESS_UNAVAILABLE";
+      payload.data.recent_requests = [{ request_id: "r1", mode: "research_only", status: "unknown", requested_at: payload.meta.as_of, cycle_id: null }];
+      const { fetchMock, reads, reviews } = stage(Response.json(payload), Promise.resolve(fullRead(idle(), payload)), Response.json({ data: null }));
+      expect(await screen.findByText("宿主心跳在线，研究暂停")).toBeVisible();
+      const diagnostic = screen.getByRole("region", { name: "运行就绪与阻断" });
+      expect(diagnostic).toHaveTextContent("研究进程失联");
+      expect(diagnostic).toHaveTextContent("行情和 SEC 监控按原权限独立核验");
+      expect(diagnostic).toHaveTextContent("在途研究结果尚未确认");
+      expect(diagnostic).not.toHaveTextContent(/自动充值|订阅|重新提交|行情和 SEC 监控仍按原规则运行/);
+      expect(screen.getByText("实盘锁定")).toBeVisible();
+      await screen.findByText(/未读取到持久化回执/);
+      reviews.mockResolvedValueOnce(reviewed({}, payload.meta.as_of));
+      await review();
+      await screen.findByRole("region", { name: "增量复核结果" });
+      expect(screen.getByRole("button", { name: "核对原请求" })).toBeEnabled();
+      expect(reads).not.toHaveBeenCalled();
+      await verify();
+      expect(await screen.findByText(/研究进程失联，已暂停新研究。仍可核对原请求/)).toBeVisible();
+      expect(screen.getByRole("button", { name: "核对原请求" })).toBeEnabled();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      for (const button of screen.queryAllByRole("button", { name: /^(仅研究|研究并持续监控|研究并内部模拟)$/ })) {
+        expect(button).toBeDisabled();
+      }
+      fireEvent.click(screen.getByText("查看历史活动"));
+      expect(screen.getByText("结果待核对")).toBeVisible();
+      expect(reads).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
+      expect(sessionStorage.getItem(key)).toBe(old);
+    } finally {
+      sessionStorage.removeItem(key);
+    }
+  });
+
+  it("revokes a previously verified budget when the research process disconnects", async () => {
+    const payload = readyPayload();
+    payload.meta.as_of = new Date().toISOString();
+    payload.data.research_preview = researchPreview(payload.meta.as_of);
+    const lost = structuredClone(payload);
+    lost.data.loop.status = "degraded";
+    lost.data.loop.reason_code = "RESEARCH_PROCESS_UNAVAILABLE";
+    const { fetchMock } = stage(Response.json(payload), Promise.resolve(fullRead(idle(), lost)));
+    await verify();
+    expect(await screen.findByText(/研究进程失联，已暂停新研究。仍可核对原请求/)).toBeVisible();
+    expect(entry()).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(fetchMock.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
+  });
+
+  it("separates snapshot and request times without reading again on expand or collapse", async () => {
+    const payload = readyPayload();
+    payload.meta.as_of = "2026-08-26T20:00:01Z";
+    const requestedAt = "2026-08-26T13:20:00Z";
+    const rows = [{ request_id: "r1", mode: "research_only", status: "unknown", requested_at: requestedAt, cycle_id: null }];
     const { reads, fetchMock } = stage(Response.json({ ...payload, data: { ...payload.data, recent_requests: rows } }), Promise.resolve(fullRead(idle())));
     const summary = await screen.findByText("查看历史活动");
+    expect(summary).toHaveTextContent("手动请求 · 读取于 2026-08-27 04:00:01 北京时间");
+    expect(summary).not.toHaveTextContent("最近手动请求");
     const count = fetchMock.mock.calls.length;
     fireEvent.click(summary);
+    const requestTime = screen.getByText("2026-08-26 21:20:00 北京时间");
+    expect(requestTime).toBeVisible();
+    expect(requestTime).toHaveAttribute("datetime", requestedAt);
     expect(screen.getByText("结果待核对")).toBeVisible();
     expect(screen.queryByRole("link", { name: "查看原周期" })).toBeNull();
     fireEvent.click(summary);
     expect(fetchMock.mock.calls.length).toBe(count);
     expect(reads).not.toHaveBeenCalled();
     expect(entry()).toBeNull();
+  });
+
+  const review = async () => fireEvent.click(await screen.findByRole("button", { name: "增量复核活动" }));
+  const result = () => screen.queryByRole("region", { name: "增量复核结果" });
+  const reviewed = (changes: object = {}, asOf = meta().as_of) => Response.json({
+    data: {
+      portfolio_id: paperPortfolio.portfolio_id, mode: "incremental", observed_at: asOf,
+      originals_verified_at: "2026-08-25T14:37:23Z", historical_originals_rechecked: false,
+      execution_locked: true, can_start: false, scopes: [
+        { mode: "research_and_paper", selection: "historical", occupancy: "released" },
+        { mode: "research_only", selection: "ambiguous", occupancy: "unverified" },
+        { mode: "research_and_monitor", selection: "historical_unresolved", occupancy: "unresolved" },
+      ], ...changes,
+    }, meta: { ...meta(), as_of: asOf },
+  });
+
+  it("shows unresolved scopes first, separates observation and historical verification, and makes one read", async () => {
+    const pending = Promise.withResolvers<Response>();
+    const { reviews, reads, fetchMock, summary } = stage(Response.json(readyPayload()), Promise.resolve(fullRead(idle())));
+    reviews.mockReturnValueOnce(pending.promise);
+    await screen.findByText("概览已就绪");
+    expect(reviews).not.toHaveBeenCalled();
+    await review();
+    await review();
+    expect(screen.getByRole("button", { name: "核验活动与研究限制" })).toBeDisabled();
+    expect(reviews).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith("/api/v1/workbench/review", expect.objectContaining({ cache: "no-store" }));
+    pending.resolve(reviewed());
+    const panel = await screen.findByRole("region", { name: "增量复核结果" });
+    const rows = within(panel).getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent("历史未决 · 占用未解除");
+    expect(rows[1]).toHaveTextContent("多个对象待核对 · 占用待核验");
+    expect(rows[2]).toHaveTextContent("已解除执行占用");
+    expect(panel).toHaveTextContent("本次观察2026-08-27 04:00:01 北京时间");
+    expect(panel).toHaveTextContent("沿用的历史原件完整核验2026-08-25 22:37:23 北京时间");
+    expect(panel).toHaveTextContent("无法确认当前正文，不能据此启动新研究");
+    expect(reads).not.toHaveBeenCalled();
+    expect(summary).toHaveBeenCalledTimes(1);
+    expect(entry()).toBeNull();
+  });
+
+  it("asks for a separate full check when the historical verification is unavailable", async () => {
+    const { reviews, reads } = stage(Response.json(readyPayload()), Promise.resolve(fullRead(idle())));
+    reviews.mockResolvedValueOnce(reviewed({ mode: "full_required", scopes: [], originals_verified_at: null }));
+    await review();
+    expect(await screen.findByText(/需完整核验。没有可沿用/)).toBeVisible();
+    expect(result()).toHaveTextContent("无可用记录");
+    expect(result()?.querySelector("ul")).toBeNull();
+    expect(reads).not.toHaveBeenCalled();
+    expect(entry()).toBeNull();
+    await verify();
+    expect(result()).toBeNull();
+    expect(await screen.findByRole("region", { name: "本轮运行与研究限制" })).toBeVisible();
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["success", "refusal", "assertion", "expired", "wrong account", "full body"] as const)(
+    "immediately discards full authority and activity when reviewing, including %s", async outcome => {
+      const payload = readyPayload();
+      payload.meta.as_of = new Date().toISOString();
+      payload.data.research_preview = researchPreview(payload.meta.as_of);
+      const { reviews, reads } = stage(Response.json(readyPayload()), Promise.resolve(fullRead(idle(), payload)));
+      await verify();
+      await waitFor(() => expect(screen.getByRole("button", { name: "研究并持续监控" })).toBeEnabled());
+      const pending = Promise.withResolvers<Response>();
+      reviews.mockReturnValueOnce(pending.promise);
+      await review();
+      expect(entry()).toBeNull();
+      expect(screen.queryByRole("region", { name: "本轮运行与研究限制" })).toBeNull();
+      const changes = outcome === "wrong account" ? { portfolio_id: "0198f7a0-1111-7777-8111-111111111122" }
+        : outcome === "assertion" ? { can_start: true } : {
+          scopes: idle().scopes.map(({ mode }) => ({ mode, selection: "historical", occupancy: "released" })),
+        };
+      pending.resolve(outcome === "refusal" ? new Response(null, { status: 503 })
+        : outcome === "full body" ? fullRead(idle(), payload)
+          : reviewed(changes, outcome === "expired" ? "2026-08-25T15:00:00Z" : payload.meta.as_of));
+      if (outcome === "success") {
+        const panel = await screen.findByRole("region", { name: "增量复核结果" });
+        expect(panel).not.toHaveTextContent(/无未决|允许启动/);
+        expect(screen.getByText(/本次仅复核活动/)).toBeVisible();
+      } else expect(await screen.findByText(/增量复核失败/)).toBeVisible();
+      expect(entry()).toBeNull();
+      expect(screen.queryByRole("region", { name: "本轮运行与研究限制" })).toBeNull();
+      expect(reads).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("rejects a successful response older than the last review, even on the full route", async () => {
+    const { reviews } = stage(Response.json(readyPayload()), Promise.resolve(fullRead(idle())));
+    reviews.mockResolvedValueOnce(reviewed({}, "2026-08-26T20:00:01.000001Z"));
+    await review();
+    await screen.findByRole("region", { name: "增量复核结果" });
+    await verify();
+    await screen.findByText(/本轮活动暂时无法核验/);
+    expect(result()).toBeNull();
+    expect(entry()).toBeNull();
+  });
+
+  it("does not restore a late successful review over a failed refresh", async () => {
+    const pending = Promise.withResolvers<Response>();
+    const { reviews, first, fetchMock } = stage(Response.json(readyPayload()), Promise.resolve(fullRead(idle())));
+    reviews.mockReturnValueOnce(pending.promise);
+    await review();
+    const signal = fetchMock.mock.calls.find(([url]) => url === "/api/v1/workbench/review")?.[1]?.signal;
+    first.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    refresh();
+    await screen.findByText("显示上次数据");
+    expect(signal?.aborted).toBe(true);
+    await act(async () => pending.resolve(reviewed()));
+    expect(result()).toBeNull();
+    expect(entry()).toBeNull();
+    expect(screen.getByText("显示上次数据")).toBeVisible();
+  });
+
+  it.each([401, 403, 404])("clears the whole snapshot on lost review access (%s)", async status => {
+    const { reviews, reads } = stage(Response.json(readyPayload()), Promise.resolve(fullRead(idle())));
+    reviews.mockResolvedValueOnce(new Response(null, { status }));
+    await review();
+    await waitFor(() => expect(screen.queryByText("实盘锁定")).toBeNull());
+    expect(result()).toBeNull();
+    expect(entry()).toBeNull();
+    expect(reads).not.toHaveBeenCalled();
   });
 
   it("reads only the overview until an explicit check, shares one pending read and reuses unchanged cards", async () => {
@@ -718,21 +941,54 @@ describe("workbench on-demand activity", () => {
   });
 
   it.each([
-    ["missing", null], ["invalid", { ...researchPreview(meta().as_of), model: "" }],
-    ["expired", researchPreview(meta().as_of)],
-  ])("blocks %s estimates after a successful activity check without discarding the overview", async (_, preview) => {
+    ["unavailable", null, "已核验活动。当前没有可用的手动研究预算预览，手动提交已禁用。定时研究由宿主单独核验。"],
+    ["missing", undefined, "手动研究预算预览字段缺失，手动提交已禁用。"],
+    ["invalid", { ...researchPreview(meta().as_of), model: "" }, "手动研究预算预览格式无效，手动提交已禁用。"],
+    ["expired", researchPreview(meta().as_of), "预算已跨 UTC 账日，尚未提交。请重新核验活动与研究限制。"],
+  ] as const)("blocks %s estimates after a successful activity check without discarding the overview", async (_, preview, message) => {
     const payload = readyPayload();
     payload.data.research_preview = preview;
     const { reads, fetchMock } = stage(Response.json(readyPayload()), Promise.resolve(fullRead(idle(), payload)));
     await verify();
-    expect(await screen.findByText(/费用预览.*重新核验|已跨 UTC 账日.*重新核验/)).toBeVisible();
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(screen.queryByText(/已核验本轮活动。开始研究|选择模式后先查看标的|当前模型不支持/)).toBeNull();
     expect(screen.getByRole("region", { name: "最新决策" })).toHaveTextContent("AAPL");
     expect(screen.getByRole("button", { name: "重新核验活动与研究限制" })).toBeEnabled();
-    for (const name of ["仅研究", "研究并持续监控", "研究并内部模拟"]) {
-      expect(screen.getByRole("button", { name })).toBeDisabled();
-    }
+    expect(entry()).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(reads).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls.some(([url]) => url === "/api/v1/paper/manual-requests")).toBe(false);
+  });
+
+  it("keeps original readback and history available without a manual budget preview", async () => {
+    const key = "nexus-manual-paper-attempt-v1";
+    const old = JSON.stringify({ key: "old-unknown", mode: "research_only" });
+    sessionStorage.setItem(key, old);
+    try {
+      const payload = readyPayload();
+      payload.data.research_preview = null;
+      payload.data.recent_requests = [{ request_id: "r1", mode: "research_only", status: "unknown", requested_at: payload.meta.as_of, cycle_id: null }];
+      const { fetchMock, reads, reviews } = stage(Response.json(payload), Promise.resolve(fullRead(idle(), payload)), Response.json({ data: null }));
+      await screen.findByText(/未读取到持久化回执/);
+      reviews.mockResolvedValueOnce(reviewed({}, payload.meta.as_of));
+      await review();
+      await screen.findByRole("region", { name: "增量复核结果" });
+      expect(screen.getByRole("button", { name: "核对原请求" })).toBeEnabled();
+      expect(reads).not.toHaveBeenCalled();
+      await verify();
+      expect(await screen.findByText(/当前没有可用的手动研究预算预览/)).toBeVisible();
+      expect(screen.getByRole("button", { name: "核对原请求" })).toBeEnabled();
+      expect(screen.queryByText(/选择模式后先查看标的/)).toBeNull();
+      expect(screen.getByText("实盘锁定")).toBeVisible();
+      fireEvent.click(screen.getByText("查看历史活动"));
+      expect(screen.getByText("结果待核对")).toBeVisible();
+      const original = fetchMock.mock.calls.filter(([url]) => url === "/api/v1/paper/manual-requests");
+      expect(original.map(([, init]) => [init?.method, new Headers(init?.headers).get("Idempotency-Key")])).toEqual([["GET", "old-unknown"]]);
+      expect(reads).toHaveBeenCalledTimes(1);
+      expect(sessionStorage.getItem(key)).toBe(old);
+    } finally {
+      sessionStorage.removeItem(key);
+    }
   });
 
   it("revokes a released historical check immediately, even if refreshing fails", async () => {

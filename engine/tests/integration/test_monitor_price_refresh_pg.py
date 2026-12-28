@@ -97,6 +97,7 @@ async def test_tick_claim_native_capture_and_no_replay(
         object_store_prefix="synthetic",
         object_store_access_key_id="synthetic",
         object_store_secret_access_key="synthetic",
+        intraday_max_symbols=7,
         agent_paper_cycle_enabled=True,
         agent_paper_account_id=account,
         agent_paper_formal_model_config_id=model,
@@ -135,7 +136,7 @@ async def test_tick_claim_native_capture_and_no_replay(
     async def capture(session, store, **kwargs):
         state["calls"] += 1
         assert kwargs["bindings"] == {row.symbol: row.instrument_id for row in scope.needed}
-        assert kwargs["max_instruments"] == 5
+        assert kwargs["max_instruments"] == settings.intraday_max_symbols == 7
         assert kwargs["process_environment"] == environment
         assert kwargs["repo_root"] == tmp_path
         assert "checked_at" not in kwargs  # Never stamp the tick time onto source observations.

@@ -20,6 +20,7 @@ class _EpsFact(NamedTuple):
     raw_taxonomy: str
     raw_tag: str
     scoped_review_valid: bool
+    annual_report: bool
 
 
 def _unavailable(reason: str) -> dict[str, object]:
@@ -64,24 +65,33 @@ def _decision_quote(
             "price_monitor_increment_v1",
             "monitor_increment_v2",
         }
-        if item.get("source") != "nexus_agent_paper_context" and not monitor:
+        independent = (
+            item.get("source") == "nexus_independent_monitor_research"
+            and security_snapshot.get("purpose") == "independent_monitor_research_v1"
+        )
+        if item.get("source") != "nexus_agent_paper_context" and not (monitor or independent):
             continue
         evidence_ref_id = item.get("evidence_ref_id")
-        context = item.get("monitor_context" if monitor else "agent_paper_context")
+        context = (
+            security_snapshot.get("independent_monitor_context")
+            if independent
+            else item.get("monitor_context" if monitor else "agent_paper_context")
+        )
         if not isinstance(evidence_ref_id, str) or not isinstance(context, Mapping):
             continue
         quote = context.get("decision_quote")
         if not isinstance(quote, Mapping):
             continue
-        # The USD-only paper cycle omits currency. Monitor quotes carry it explicitly.
+        # Only the USD-only paper cycle omits currency and carries a delayed flag.
+        observation = monitor or independent
         if (
             quote.get("source") != "schwab"
             or quote.get("feed") != "l1"
             or quote.get("delivery_mode") != "real_time"
-            or ((monitor or "currency" in quote) and quote.get("currency") != "USD")
-            or (not monitor and quote.get("delayed") is not False)
+            or ((observation or "currency" in quote) and quote.get("currency") != "USD")
+            or (not observation and quote.get("delayed") is not False)
             or (
-                monitor
+                observation
                 and (
                     quote.get("evidence_status") != "verified"
                     or quote.get("price_basis") != "unadjusted_bid_ask_midpoint"
@@ -140,6 +150,7 @@ def _parse_eps_fact(item: object) -> _EpsFact | None:
         raw_taxonomy=str(item["raw_taxonomy"]),
         raw_tag=str(item["raw_tag"]),
         scoped_review_valid=_scoped_review_valid(item),
+        annual_report=item.get("form") == "10-K" and item.get("fiscal_period") == "FY",
     )
 
 
@@ -160,7 +171,7 @@ def _scoped_review_valid(item: Mapping[str, object]) -> bool:
 
 def _aligned_eps_components(
     financial_facts: Mapping[str, object],
-) -> tuple[_EpsFact, _EpsFact, _EpsFact] | None:
+) -> tuple[_EpsFact] | tuple[_EpsFact, _EpsFact, _EpsFact] | None:
     if financial_facts.get("status") != "ok":
         return None
     items = financial_facts.get("items")
@@ -175,6 +186,26 @@ def _aligned_eps_components(
     annual = tuple(
         fact for fact in facts if 330 <= (fact.period_end - fact.period_start).days <= 380
     )
+    # An explicit latest 10-K can supply the full year by itself. Never substitute
+    # an older reviewed period, or select one of several conflicting filings.
+    latest = [fact for fact in facts if fact.period_end == latest_period_end]
+    if any(fact.annual_report for fact in latest):
+        full = latest[0]
+        if (
+            len(latest) != 1
+            or full not in annual
+            or full.unit != "USD/shares"
+            or full.raw_taxonomy != "us-gaap"
+            or full.raw_tag != "EarningsPerShareDiluted"
+            or any(
+                isinstance(item, Mapping)
+                and item.get("fact") == "diluted_eps"
+                and _parse_eps_fact(item) is None
+                for item in items
+            )
+        ):
+            return None
+        return (full,)
     # Interim reports carry fiscal-year-to-date EPS for one, two, or three
     # quarters. Fiscal boundaries below distinguish YTD from standalone quarters.
     ytd = tuple(fact for fact in facts if 75 <= (fact.period_end - fact.period_start).days <= 300)
@@ -269,8 +300,15 @@ def derive_trailing_valuation(
     # reviewed facts first could silently fall back from an unresolved latest period.
     if scoped_review and not all(fact.scoped_review_valid for fact in components):
         return _unavailable("sec_amendment_accounting_review_unverified")
-    annual, prior_ytd, current_ytd = components
-    ttm_eps = annual.value - prior_ytd.value + current_ytd.value
+    annual = components[0]
+    ttm_eps = annual.value
+    formula = "annual_fy"
+    parts = [_component("annual_fy", annual)]
+    if len(components) == 3:
+        _, prior_ytd, current_ytd = components
+        ttm_eps = annual.value - prior_ytd.value + current_ytd.value
+        formula = "annual_fy_minus_prior_ytd_plus_current_ytd"
+        parts.extend([_component("prior_ytd", prior_ytd), _component("current_ytd", current_ytd)])
     if not ttm_eps.is_finite() or ttm_eps <= 0:
         return _unavailable("positive_ttm_eps_unavailable")
     bid, ask, observed_at, quote_evidence_ref_id = quote
@@ -289,14 +327,10 @@ def derive_trailing_valuation(
             "evidence_ref_id": quote_evidence_ref_id,
         },
         "ttm_eps": {
-            "formula": "annual_fy_minus_prior_ytd_plus_current_ytd",
+            "formula": formula,
             "value": format(ttm_eps.quantize(_TWELVE_PLACES), "f"),
             "unit": annual.unit,
-            "components": [
-                _component("annual_fy", annual),
-                _component("prior_ytd", prior_ytd),
-                _component("current_ytd", current_ytd),
-            ],
+            "components": parts,
         },
         "metrics": {"trailing_pe": format(trailing_pe.quantize(_TWELVE_PLACES), "f")},
     }

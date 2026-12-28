@@ -285,7 +285,7 @@ async def test_persisted_policy_block_survives_restart_and_next_slot(
             async with sessions() as session:
                 state = await loop._inspect_portfolio_batch(
                     session,
-                    account_id=cycle.account_id,
+                    cycle=cycle,
                     now=at,
                     calendar=calendar,
                     performance_due_at=None,
@@ -351,7 +351,7 @@ async def test_persisted_policy_block_survives_restart_and_next_slot(
             async with sessions() as session:
                 state = await loop._inspect_portfolio_batch(
                     session,
-                    account_id=cycle.account_id,
+                    cycle=cycle,
                     now=at,
                     calendar=calendar,
                     performance_due_at=None,
@@ -426,7 +426,7 @@ async def test_approval_resumes_original_cycle_from_completed_synthesis(
         async with sessions.begin() as session:
             snapshot = await loop._inspect_portfolio_batch(
                 session,
-                account_id=cycle.account_id,
+                cycle=cycle,
                 now=at,
                 calendar=calendar,
                 performance_due_at=None,
@@ -773,7 +773,7 @@ async def test_host_inspection_rejects_corrupt_policy_source_bindings(
             with pytest.raises(RuntimeError, match="^AGENT_PAPER_LOOP_RESULT_UNKNOWN$"):
                 await loop._inspect_portfolio_batch(
                     session,
-                    account_id=cycle.account_id,
+                    cycle=cycle,
                     now=args["now"],
                     calendar=calendar,
                     performance_due_at=None,
