@@ -847,6 +847,7 @@ def late_stop(stop_controller, tmp_path):
     service._recovery_module = lambda: recovery
     service._checkout_revision = lambda _: "a" * 40
     recovery.process = lambda _: None
+    service.original_disable = recovery.disable
     recovery.disable = lambda *_: pytest.fail("the original stop already disabled recovery")
     boot = str(uuid4())
     recovery.boot_id = lambda: boot
@@ -907,6 +908,67 @@ def late_stop(stop_controller, tmp_path):
 
     service._launchctl_inspection = inspect
     return service, recovery, root, target, state
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["clean", "signal", "timeout", "nonzero", "unknown", "reused", "changed", "unclassified"],
+)
+@pytest.mark.parametrize("mode", ["monitor_only", "research_only"])
+def test_research_stop_drains_heartbeat_before_revoking_its_generation(late_stop, case, mode):
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    service, recovery, root, target, state = late_stop
+    recovery.disable = service.original_disable
+    active = state["active_attempt"]
+    active["runtime_mode"] = mode
+    state.update(desired="enabled", generation=active["generation"])
+    recovery.write(root, state)
+    service._check_before_research_stop = lambda *_: recovery.read(root)
+    exit_receipt = json.loads(target.read_bytes())
+    target.write_text(json.dumps(dict(exit_receipt, phase="activated", reason="READY")))
+    original_run = service.subprocess.run
+
+    def send(args, **kwargs):
+        result = original_run(args, **kwargs)
+        if args[1] == "kill":
+            assert args[2] == "SIGINT" and recovery.read(root) == state
+            if case == "signal":
+                return SimpleNamespace(returncode=1)
+        return result
+
+    def inspect(*args, **kwargs):
+        assert service.held
+        if not service.actions or case == "timeout":
+            return "running", None
+        if len(service.actions) > 1:
+            return "stopped", None
+        # The pulse entered before SIGINT. Its second activation read must
+        # still see the original enabled generation, even after the signal.
+        assert recovery.read(root) == state
+        if case == "changed":
+            recovery.write(root, dict(state, generation=str(uuid4())))
+        if case == "reused":
+            recovery.process = lambda _: "another process"
+        if case == "unclassified":
+            exit_receipt["reason"] = "unclassified"
+        target.write_text(json.dumps(exit_receipt))
+        return "inactive", {"nonzero": 1, "unknown": 75}.get(case, 0)
+
+    service.subprocess.run = send
+    service._launchctl_inspection = inspect
+    assert service.main([*_stop_args(root), "--for-research"]) == int(case != "clean")
+    saved = recovery.read(root)
+    if case == "changed":
+        assert saved["desired"] == "enabled" and saved["generation"] != state["generation"]
+    else:
+        assert saved["desired"] == "disabled" and saved["generation"] != state["generation"]
+    assert saved["stopped_confirmed"] is (case == "clean")
+    assert bool(recovery.clean_monitor_stop(root, saved)) is (case == "clean")
+    assert service.actions == [("kill", "SIGINT")] + ([("bootout",)] if case == "clean" else [])
+    if case == "timeout":
+        assert service.time.sleep.call_count == 50
 
 
 def test_late_stop_uses_original_exit_without_renewing_or_signalling(late_stop):
@@ -1040,6 +1102,12 @@ def test_late_stop_requires_the_same_clean_exit_twice(late_stop, case):
         "transition",
         "other_binding",
         "non_monitor",
+        "research",
+        "research_changed",
+        "research_hold",
+        "research_sdk",
+        "research_split",
+        "research_notify",
         "changed",
         "owner",
         "activation",
@@ -1086,6 +1154,20 @@ def test_research_switch_checks_processes_before_disabling_recovery(
         intake_hold_attempt_id="a",
         migration_head="test",
     )
+    if scenario.startswith("research"):
+        active["runtime_mode"] = "research_only"
+        heartbeat = dict(
+            dispatch_ready=True,
+            research_only_attempt_id="b" if scenario == "research_changed" else "a",
+            notifications_allowed=scenario == "research_notify",
+            migration_head="test",
+        )
+        if scenario == "research_hold":
+            heartbeat["intake_hold_current"] = True
+        if scenario == "research_sdk":
+            state["sdk_astra_config_hash"] = digest
+        if scenario == "research_split":
+            active["split_recovery_digest"] = digest
     recovery = SimpleNamespace(
         PROCESS_CODES=service._recovery_module().PROCESS_CODES,
         read=lambda root: state,
@@ -1150,7 +1232,7 @@ def test_research_switch_checks_processes_before_disabling_recovery(
     result = service.main([*args, "--for-research"])
     assert "private-sentinel" not in str(service._emit.mock_calls)
     assert not service.held and state["desired"] == "enabled" and state["attempts"] == [active]
-    if scenario == "ok":
+    if scenario in {"ok", "research"}:
         assert result == 0 and recovery.identity.call_count == 2
         service._stop.assert_called_once()
     else:

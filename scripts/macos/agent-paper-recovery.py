@@ -1484,8 +1484,18 @@ def clean_monitor_readiness(state, proof, checked, *, research_only=False, fallb
     )
 
 
-def record_stop(service, root, *, observed_clean_exit):
+def record_stop(service, root, *, observed_clean_exit, research_source=None):
     state = read(root)
+    if research_source is not None:
+        if (
+            not observed_clean_exit
+            or state != research_source
+            or state["desired"] != "enabled"
+            or state.get("attempt") is not None
+            or state["active_attempt"]["runtime_mode"] not in {"monitor_only", "research_only"}
+        ):
+            raise ValueError("AGENT_PAPER_SERVICE_STOP_UNCONFIRMED")
+        state = dict(state, desired="disabled", generation=str(uuid4()))
     if state is None:
         return
     current_boot = boot_id()
@@ -1533,6 +1543,12 @@ def record_stop(service, root, *, observed_clean_exit):
         "generation": state["generation"],
         "exit": 0,
     }
+    if research_source is not None and (
+        current_boot != state["boot"]
+        or clean_monitor_stop(root, state) is None
+        or read(root) != research_source
+    ):
+        raise ValueError("AGENT_PAPER_SERVICE_STOP_UNCONFIRMED")
     write(root, state)
 
 
