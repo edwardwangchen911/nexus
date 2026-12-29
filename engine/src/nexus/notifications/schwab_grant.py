@@ -103,11 +103,11 @@ async def _read(session: AsyncSession, grant_id: UUID) -> tuple[Grant, bool] | N
 
 
 async def read_status(
-    session: AsyncSession, *, grant_id: UUID
+    session: AsyncSession, *, grant_id: UUID, account_id: UUID
 ) -> Literal["not_found", "issued", "revoked"]:
     """Receipt only. A stored grant does not establish live sending eligibility."""
     original = await _read(session, grant_id)
-    if original is None:
+    if original is None or original[0].account_id != account_id:
         return "not_found"
     return "revoked" if original[1] else "issued"
 
@@ -204,11 +204,11 @@ async def issue(
     )
 
 
-async def revoke(session: AsyncSession, *, grant_id: UUID) -> None:
+async def revoke(session: AsyncSession, *, grant_id: UUID, account_id: UUID) -> None:
     """Revocation must remain possible even with the host down or a new hold."""
     await _fence_change(session)
     original = await _read(session, grant_id)
-    if original is None:
+    if original is None or original[0].account_id != account_id:
         raise ValueError(INVALID)
     grant, revoked = original
     if not revoked:

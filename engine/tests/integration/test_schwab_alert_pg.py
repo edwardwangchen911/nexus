@@ -103,7 +103,7 @@ async def test_grant_must_commit_and_cannot_be_rebound_or_revived(context):
             async with factory.begin() as db:
                 await issue(db, **(grant | change))
     async with factory.begin() as db:
-        await revoke(db, grant_id=identity)
+        await revoke(db, grant_id=identity, account_id=grant["account_id"])
     with pytest.raises(ValueError):
         async with factory.begin() as db:
             await issue(db, **grant)
@@ -228,7 +228,7 @@ async def test_queued_fault_loses_permission_before_claim(granted, change):
     assert isinstance(event, UUID)
     async with factory.begin() as db:
         if change == "revoked":
-            await revoke(db, grant_id=grant["grant_id"])
+            await revoke(db, grant_id=grant["grant_id"], account_id=grant["account_id"])
         elif change == "hold":
             await _append_hold(db, grant["account_id"])
         else:
@@ -397,3 +397,104 @@ async def test_recovery_seen_before_delivery_commit_waits_for_confirmation(grant
     assert await _observe(factory, grant, "recovered", observed_at) is None
     assert set(await _events(factory)) == {fault, recovery}
     assert [call.args[0].event_id for call in publish.await_args_list] == [fault, recovery]
+
+
+async def test_standalone_observer_to_encrypted_transport(
+    migrated_database_url, monkeypatch, tmp_path
+):
+    import httpx
+    from nexus.notifications.schwab_grant import read_status
+    from nexus.ops import schwab_alerts as cli
+    from nexus.ops.schwab_alert_probe import Observation
+    from pydantic import SecretStr
+
+    factory, worker, _, scope, _ = await diagnostic_context(
+        migrated_database_url, monkeypatch, tmp_path
+    )
+    grant_id = uuid4()
+    config = tmp_path / "mock.json"
+    requests = []
+    observer = AsyncMock()
+    monkeypatch.setattr(cli, "observe", observer)
+    monkeypatch.setattr(cli, "load_config", lambda *_: worker)
+
+    def accept(request):
+        requests.append(request)
+        return httpx.Response(200, json={"code": 200, "message": "success"})
+
+    async def inspect(kind, at=None):
+        observer.return_value = Observation(kind, at)
+        return await cli.inspect_once(
+            factory,
+            grant_id=grant_id,
+            root=tmp_path,
+            environment={"NEXUS_AGENT_PAPER_ACCOUNT_ID": str(scope.account_id)},
+        )
+
+    try:
+        with pytest.raises(ValueError):
+            await inspect("invalid")
+        observer.assert_not_awaited()
+        async with factory.begin() as db:
+            await issue(
+                db,
+                grant_id=grant_id,
+                account_id=scope.account_id,
+                consumer=worker.identity(),
+                hold_ids=scope.hold_ids,
+            )
+        async with factory.begin() as db:
+            assert await read_status(db, grant_id=grant_id, account_id=uuid4()) == "not_found"
+            with pytest.raises(ValueError):
+                await revoke(db, grant_id=grant_id, account_id=uuid4())
+        async with httpx.AsyncClient(transport=httpx.MockTransport(accept)) as client:
+
+            async def send():
+                return await cli.send_once(
+                    factory, grant_id=grant_id, config=config, worker=worker, client=client
+                )
+
+            assert await inspect("clear") == "clear"
+            assert await send() == "idle"
+            assert await inspect("rejected", await _now(factory)) == "queued"
+            with monkeypatch.context() as drift:
+                drift.setattr(
+                    cli,
+                    "load_config",
+                    lambda *_: worker.model_copy(update={"database_url": SecretStr("changed")}),
+                )
+                with pytest.raises(ValueError):
+                    await send()
+            assert not requests
+            assert await send() == "provider_accepted"
+            assert await send() == "idle"
+            assert await inspect("pending", await _now(factory)) == "no_new_notice"
+            assert await send() == "idle"
+            assert await inspect("recovered", await _now(factory)) == "queued"
+            assert await send() == "provider_accepted"
+            assert await send() == "idle"
+            assert len(requests) == 2
+            assert all(b"ciphertext" in request.content for request in requests)
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.parametrize("new_state", ["pending", "recovered"])
+async def test_reauthorization_after_claim_blocks_stale_send(granted, monkeypatch, new_state):
+    factory, grant, _ = granted
+    publish = AsyncMock()
+    event = await _observe(factory, grant, "rejected", await _now(factory))
+    original = schwab_alert._serialize
+
+    async def interleave(session, grant_id):
+        monkeypatch.setattr(schwab_alert, "_serialize", original)
+        async with factory() as db:
+            assert (await db.get(OutboxEvent, event)).status == "delivering"
+        await _observe(factory, grant, new_state, await _now(factory))
+        await original(session, grant_id)
+
+    monkeypatch.setattr(schwab_alert, "_serialize", interleave)
+    assert await _send(factory, grant, event, publish)
+    publish.assert_not_awaited()
+    async with factory() as db:
+        assert (await schwab_alert.latest(db, grant["grant_id"])).kind == "closed"

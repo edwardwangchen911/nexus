@@ -328,3 +328,19 @@ def test_existing_token_only_after_local_repair(tmp_path: Path, formal: AsyncMoc
     assert _read(tmp_path, formal, incident) == probe.Observation("pending")
     assert repaired(incident) == probe.Observation("recovered", RECEIVED)
     assert repaired(RECEIVED) == probe.Observation("pending")
+
+
+def test_successful_refresh_between_readiness_and_lock_is_not_a_fault(tmp_path, monkeypatch):
+    token = _save(tmp_path, OPEN)
+    config = oauth.load_schwab_app_config(tmp_path, ENV)
+    oauth._write_refresh_attempt(
+        oauth._refresh_attempt_path(tmp_path),
+        oauth._RefreshAttempt("a" * 32, oauth._credential_version(token, config)),
+    )
+
+    def finished(root):
+        _save(root)
+        return False
+
+    monkeypatch.setattr(probe, "_renewing", finished)
+    assert _read(tmp_path, AsyncMock(spec=AsyncSession), None) == probe.Observation("pending")

@@ -64,8 +64,15 @@ def _local(root: Path, environment: Mapping[str, str], now: datetime) -> Observa
                     return Observation("rejected", at)
             return Observation("uncertain")
         if state["remote_authentication"] == "unknown":
-            if state["reason_code"] == oauth.REFRESH_OUTCOME_UNKNOWN and _renewing(root):
-                return Observation("pending")
+            if state["reason_code"] == oauth.REFRESH_OUTCOME_UNKNOWN:
+                if _renewing(root):
+                    return Observation("pending")
+                # The refresh may have completed between the first read and the lock check.
+                again = oauth.inspect_schwab_token_readiness(
+                    root, now=now, process_environment=environment
+                )
+                if again != state or oauth.load_schwab_token(root) != token:
+                    return Observation("pending")
             return Observation("uncertain")
         if state["local_access_token"] == "refresh_required":
             # Ordinary access expiry is handled by the existing collector.

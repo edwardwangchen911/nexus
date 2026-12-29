@@ -322,3 +322,40 @@ psql -X -v session_date=2025-02-07 -f docs/runbooks/sec-day-coverage.sql
 ### 分开核对盘中时段与公告受理
 
 按纽约交易日执行 `.venv/bin/python -B scripts/monitor_coverage.py YYYY-MM-DD --elapsed --scan-log --atom`。只统计已结束时段。分别核对五分钟检查、公告原件与受理回执、限定通知投递和后续研究。缺少对应日志或存在多条冲突线索时保留未确认状态。不得由检查次数推断来源完整，也不得用发送服务回执代替设备实收。
+
+## 嘉信授权故障与恢复提醒
+
+这条路径默认关闭。启用前按项目规则完成通知权限评审，取得该用途的发送授权，核对原设备和现有禁发记录。原 SEC 许可、诊断许可均不能用于嘉信，旧消费者注册表不变。没有额外行情、续期、模型和交易调用。
+
+### 故障处理
+
+本机观察器每 30 秒检查一次，覆盖盘前。常规短期令牌到期交给行情入口，不推送。只有原版本续期被拒才提示重新授权。凭据不可读及结果未知有不同文案。正常刷新在途时等待。检查不能预测远端是否会拒绝下一次续期，宿主不可用、观察器停止或发送受阻时也无法保证手机收到提示。
+
+- 看到续期拒绝，在受管 Mac 上按原嘉信授权流程操作。结果未知时先核对原记录，勿重复刷新。不要在聊天中粘贴回调、凭据或配置。
+- 新凭据只会撤下未发出的旧提示。已经收到服务确认的故障，等待当前正式批次整批、同源、已验证的嘉信双边实时报价。可用最近五分钟内的正式决策或当前五分钟监控的全量采集。只修复文件读取故障时也可以用原有效凭据及故障后的新报价。缺少行情时继续等待。
+- 同一故障只尝试提醒一次，首次提醒已确认发布才可尝试一次恢复。新许可不补发此前的拒绝记录。待发超过五分钟即停止，结果不明不重发。服务确认只表示 Bark 接受，手机显示和研究结果均须单独核实。
+
+### 操作与回滚
+
+操作员和消费者使用上一节的受保护文件格式。消费者目录仅放现有固定目标的 `worker.json`，账户与设备摘要须同操作员文件一致。文件应为本用户所有、权限 `0600`。新用途以独立 UUID 绑定原账户、接收端、消费者及全部现有禁发记录。明确登记每个覆盖项，不能自动扩展。
+
+用受管版本的项目 Python 运行。以下名称仅代表本次已核对的本地参数。先查状态，找不到原操作且已获准时才签发。签发、读取、撤销各自独立提交，结果不明按原编号只读核实。
+
+```sh
+.venv/bin/python -B -m nexus.ops.schwab_alerts status --config "$OPERATOR" --grant-id "$GRANT"
+.venv/bin/python -B -m nexus.ops.schwab_alerts issue --config "$OPERATOR" --grant-id "$GRANT" --cover-hold "$HOLD"
+.venv/bin/python -B -m nexus.ops.schwab_alerts watch --repo-root "$PWD" --grant-id "$GRANT" --once
+```
+
+持续观察使用同一 `watch` 命令去掉 `--once`，由本机独立进程运行。它只读本机嘉信状态和行情，在本地数据库追加审计和通知。启动配置变化后暂停，核实后再启动。观察器无需 Bark 配置。不要向发送容器挂载券商文件、仓库或操作员配置。
+
+仅在已有 Bark Server 的同一 Compose 项目叠加 `infra/compose.schwab-alerts.yaml`。使用既有消费者目录和 UID、GID，显式指定已验证本地镜像的 `NEXUS_SCHWAB_ALERT_IMAGE` 与原 `NEXUS_SCHWAB_ALERT_GRANT_ID`。只启动 `schwab-alerts` 服务，使用 `--no-deps`。独立发送器每 5 秒按原事件 ID 检查，领取和发送前均核对权限、配置、禁发记录及健康的研究宿主。配置变化、暂停、宿主失联和权限冲突均停止发送。容器无自动重启。宿主、容器或 Mac 重启后先复核状态及配置，再单独恢复这两个进程。
+
+核对 `status` 的许可、最新事件、投递状态和次数。许可显示 `issued` 仅证明登记成功。若出现 `operation_unconfirmed` 或 `check_unavailable`，先查原编号和进程状态，不创建新编号绕过。撤销与停用按以下顺序执行。
+
+```sh
+.venv/bin/python -B -m nexus.ops.schwab_alerts revoke --config "$OPERATOR" --grant-id "$GRANT"
+.venv/bin/python -B -m nexus.ops.schwab_alerts status --config "$OPERATOR" --grant-id "$GRANT"
+```
+
+只有读回 `revoked` 才能确认撤销。若发送正在进行，待原操作结算再核对。停止本机观察器和专用容器即可回退，无需迁移。保留审计与原队列，不改通用开关、SEC 消费者、调度、额度或执行锁。

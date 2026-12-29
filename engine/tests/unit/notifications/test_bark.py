@@ -549,3 +549,64 @@ async def test_pretransport_failure_records_phase_without_http(phase: str) -> No
         "reason": "PAYLOAD_INVALID" if phase == "payload" else "ENCRYPTION_INVALID",
     }
     assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["invalid", "uncertain", "rejected", "recovered"])
+async def test_isolated_schwab_encrypted_content_and_registry(kind: str) -> None:
+    from datetime import UTC, datetime
+
+    from nexus.notifications.schwab_alert import EVENT, Notice
+
+    requests: list[dict[str, object]] = []
+
+    async def endpoint(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"code": 200, "message": "success"})
+
+    incident_id = _ORDER_ID if kind == "recovered" else _EVENT_ID
+    notice = Notice.model_validate(
+        dict(
+            event_id=_EVENT_ID,
+            grant_id=UUID(int=42),
+            incident_id=incident_id,
+            kind=kind,
+            observed_at=datetime.now(UTC),
+            evidence_at=datetime.now(UTC),
+        )
+    )
+    message = replace(
+        _message(*EVENT), aggregate_id=incident_id, payload=notice.model_dump(mode="json")
+    )
+    assert EVENT not in BARK_EVENT_SCHEMAS
+    async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as client:
+        publisher = BarkPublisher(
+            client=client,
+            server_url="http://127.0.0.1:8080",
+            device_key="fixture-device",
+            encryption_key=_KEY,
+            read_only_url="http://nexus.local/paper",
+            iv_factory=lambda: _IV,
+        )
+        await publisher.publish(message)
+        assert not requests
+        with pytest.raises(BarkPublishError):
+            await publisher.publish_schwab_alert(_message())
+        with pytest.raises(BarkPublishError):
+            await publisher.publish_schwab_alert(
+                replace(message, payload={**message.payload, "detail": _SENSITIVE_VALUES[0]})
+            )
+        with pytest.raises(BarkPublishError):
+            await publisher.publish_schwab_alert(replace(message, aggregate_id=UUID(int=6)))
+        await publisher.publish_schwab_alert(message)
+
+    assert len(requests) == 1
+    request = requests[0]
+    assert set(request) == {"device_key", "ciphertext", "iv"}
+    inner = _decrypt(str(request["ciphertext"]), str(request["iv"]))
+    assert set(inner) == {"title", "body", "group", "id", "message_id"}
+    assert inner == notice.render()
+    assert inner["id"] == f"schwab:{incident_id}"
+    assert inner["message_id"] == str(_EVENT_ID)
+    assert str(notice.grant_id) not in json.dumps(inner)
+    assert "嘉信" in str(inner["title"])

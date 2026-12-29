@@ -56,7 +56,10 @@ async def _issued(scope):
 async def test_grant_requires_separate_commit_and_exact_consumer(scope):
     key = scope["grant_id"]
     session = _empty()
-    assert await grants.read_status(session, grant_id=key) == "not_found"
+    assert (
+        await grants.read_status(session, grant_id=key, account_id=scope["account_id"])
+        == "not_found"
+    )
     with pytest.raises(ValueError, match=grants.INACTIVE):
         await grants.require_live(session, grant_id=key)
     session = await _issued(scope)
@@ -64,7 +67,9 @@ async def test_grant_requires_separate_commit_and_exact_consumer(scope):
     with pytest.raises(ValueError, match=grants.INVALID):
         await grants.require_live(session, grant_id=key)
     session.scalar.return_value = "72"
-    assert await grants.read_status(session, grant_id=key) == "issued"
+    assert (
+        await grants.read_status(session, grant_id=key, account_id=scope["account_id"]) == "issued"
+    )
     grant = await grants.require_live(session, grant_id=key)
     assert grant.account_id == scope["account_id"]
     assert await grants.require_live(session, grant_id=key, consumer=scope["consumer"]) == grant
@@ -80,12 +85,14 @@ async def test_revocation_survives_host_outage_and_cannot_be_reissued(scope):
     await grants.issue(session, **scope)
     grants.append_audit_event.assert_awaited_once()
     grants.latest_probe_state.return_value = None
-    await grants.revoke(session, grant_id=key)
+    await grants.revoke(session, grant_id=key, account_id=scope["account_id"])
     session.scalars.return_value.append(AuditEvent(**grants.append_audit_event.await_args.kwargs))
-    await grants.revoke(session, grant_id=key)
+    await grants.revoke(session, grant_id=key, account_id=scope["account_id"])
     grants._fence_change.assert_awaited_with(session)
     assert grants.append_audit_event.await_count == 2
-    assert await grants.read_status(session, grant_id=key) == "revoked"
+    assert (
+        await grants.read_status(session, grant_id=key, account_id=scope["account_id"]) == "revoked"
+    )
     with pytest.raises(ValueError, match=grants.INACTIVE):
         await grants.require_live(session, grant_id=key)
     with pytest.raises(ValueError, match=grants.INVALID):
