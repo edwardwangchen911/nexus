@@ -466,7 +466,44 @@ async def test_stopped_scheduled_zero_authorizations_need_verified_history_to_re
                             db, account_id=cycle.account_id, now=now
                         )
                 else:
-                    await require_manual_account_available(db, account_id=cycle.account_id, now=now)
+                    from unittest.mock import AsyncMock
+
+                    from nexus.agents.research_stages import proof
+
+                    with monkeypatch.context() as scoped:
+                        sealed = AsyncMock(wraps=history_seal.legacy_research_sealed)
+                        empty = AsyncMock(wraps=proof._read_empty_formal_hold)
+                        scoped.setattr(history_seal, "legacy_research_sealed", sealed)
+                        scoped.setattr(proof, "_read_empty_formal_hold", empty)
+                        await require_manual_account_available(
+                            db, account_id=cycle.account_id, now=now
+                        )
+                        for member in runs:
+                            assert (
+                                sum(c.kwargs["run_id"] == member for c in sealed.await_args_list)
+                                == 1
+                            )
+                        for member in runs[1:]:
+                            assert (
+                                sum(c.kwargs["run_id"] == member for c in empty.await_args_list)
+                                == 2
+                            )
+                        # A previous seal check never substitutes for a new owner proof.
+                        original = proof.owner
+                        rejected = []
+
+                        async def wrong_owner(session, run, job):
+                            if run.id == runs[1]:
+                                rejected.append(run.id)
+                                return cycle.id, "comparison"
+                            return await original(session, run, job)
+
+                        scoped.setattr(proof, "owner", wrong_owner)
+                        with pytest.raises(ValueError, match=blocked):
+                            await require_manual_account_available(
+                                db, account_id=cycle.account_id, now=now
+                            )
+                        assert rejected == [runs[1]]
         assert calls == ["research"]
 
     monkeypatch.setattr(candidates, "start_schwab_agent_paper_cycle", scheduled)

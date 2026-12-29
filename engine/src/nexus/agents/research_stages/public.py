@@ -473,7 +473,10 @@ async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
     execution_account = kwargs.pop("_closed_execution_account", None)
     holds = kwargs.get("terminal_holds")
     start = len(holds) if holds is not None else 0
-    run_ids = await manual_request._legacy_require_cycle_jobs_settled(session, **kwargs)
+    sealed: set[UUID] = set()
+    run_ids = await manual_request._legacy_require_cycle_jobs_settled(
+        session, _sealed_runs=sealed, **kwargs
+    )
     monitor_holds = (
         holds[start:]
         if execution_account is not None
@@ -515,15 +518,19 @@ async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
             if closed_without_route:
                 raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
             if run_id not in monitor_holds:
-                # The seal binds the original job and the empty stage chain, including
-                # callers without a monitor account (e.g. the read-only workbench).
-                if not await history_seal.legacy_research_sealed(
-                    session,
-                    cycle_id=kwargs["cycle_id"],
-                    run_id=run_id,
-                    now=kwargs["now"],
-                    read_only=kwargs.get("read_only", False),
-                ):
+                # Writers still hold the scope, run, job and reservation locks
+                # from this invocation's double observation. Readers may not.
+                if kwargs.get("read_only", False):
+                    verified = await history_seal.legacy_research_sealed(
+                        session,
+                        cycle_id=kwargs["cycle_id"],
+                        run_id=run_id,
+                        now=kwargs["now"],
+                        read_only=True,
+                    )
+                else:
+                    verified = run_id in sealed
+                if not verified:
                     raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
                 continue
             try:

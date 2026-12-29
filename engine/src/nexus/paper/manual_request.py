@@ -1672,6 +1672,7 @@ async def _legacy_require_cycle_jobs_settled(
     _terminal_runs: _TerminalCycleRuns | None = None,
     _required_disposition: _RequiredDisposition | None = None,
     _sdk_monitor_account: UUID | None = None,
+    _sealed_runs: set[UUID] | None = None,
 ) -> set[UUID]:
     """A terminal cycle cannot hide a queued job, lease, or unknown model usage."""
     if _terminal_runs is not None:
@@ -1774,6 +1775,8 @@ async def _legacy_require_cycle_jobs_settled(
                 terminal_holds.append(candidate_run.id)
                 continue
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+        if _sealed_runs is not None:
+            _sealed_runs.add(candidate_run.id)
     if not runs:
         return run_ids
     if _terminal_runs is not None:

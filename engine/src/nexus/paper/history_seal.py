@@ -1297,10 +1297,20 @@ async def _legacy_proof(
         or reservation.reserved_usd != run.reserved_cost_usd
     ):
         raise ValueError(_BLOCKED)
-    from nexus.agents.platform_native import native_platform_semantics
+    from nexus.agents.platform_native import native_platform_semantics, read_native_allocation
+    from nexus.agents.platform_profile import sol_business_model_matches
 
     try:
-        platform = await native_platform_semantics(session, run, model)
+        if _empty_monitor_account is None or read_only:
+            platform = await native_platform_semantics(session, run, model)
+        else:
+            # _read_empty_formal_hold below binds this exact job, route and full
+            # owner on each observation. Check the original allocation here
+            # without reconstructing that same owner twice per observation.
+            if not sol_business_model_matches(model):
+                raise ValueError(_BLOCKED)
+            await read_native_allocation(session, run=run)
+            platform = True
     except ValueError:
         raise ValueError(_BLOCKED) from None
     if platform:
@@ -1339,6 +1349,8 @@ async def _legacy_proof(
         Job.job_type == "agent.paper.research",
         Job.payload["run_id"].as_string() == str(run_id),
     )
+    if _empty_monitor_account is not None and not read_only:
+        jobs_query = jobs_query.execution_options(populate_existing=True)
     batch = _prefetched(session, run_id, read_only)
     jobs = (
         (batch.job,)
