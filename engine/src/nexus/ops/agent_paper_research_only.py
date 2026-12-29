@@ -122,11 +122,9 @@ async def start_research_only(
                     seen_at=seen_at,
                 )
                 stage, began = "research_handoff_database_proof", monotonic_ns()
-                history = (
-                    RecoveryHistoryReadback(session)
-                    if sdk or source.source_schema == CURRENT_MIGRATION_HEAD
-                    else None
-                )
+                # Publication alone decides whether history is eligible for reuse.
+                # Empty readbacks carry no evidence and issue no queries.
+                history = RecoveryHistoryReadback(session)
                 published = await publish_research_only_start(
                     session,
                     account_id=account_id,
@@ -147,10 +145,9 @@ async def start_research_only(
                     assert verify_synthesis_ancestry is not None
                     stage, began = "research_handoff_source_recheck", monotonic_ns()
                     await asyncio.to_thread(verify_synthesis_ancestry)
-                if history is not None:
-                    stage, began = "research_handoff_history_recheck", monotonic_ns()
-                    with session.no_autoflush:
-                        await history.verify(session, account_id=account_id)
+                stage, began = "research_handoff_history_recheck", monotonic_ns()
+                with session.no_autoflush:
+                    await history.verify(session, account_id=account_id)
                 # Keep the shared accounting lock out of process and history probes.
                 stage, began = "research_handoff_budget_recheck", monotonic_ns()
                 if pair is None:
