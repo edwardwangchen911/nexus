@@ -497,6 +497,8 @@ async def run_monitor_only(
                         expected_hold=expected,
                         verify_held_activation=verify_activation,
                     )
+                if shutdown.is_set():
+                    break
                 phase, phase_started = "monitor_schedule", monotonic_ns()
                 monitor.kick(clock())
                 phase, phase_started = "wait", monotonic_ns()

@@ -369,12 +369,11 @@ async def test_normal_increment_selects_sol_and_retains_exact_sdk_predecessor(
     before_slot=False,
     aged_price=False,
 ):
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
+
     from helpers.paper_batch import CALENDAR_ID
-    from helpers.single_sol_clock import (
-        preopen_fixture_clock,
-        preopen_target,
-        set_test_price_cutover,
-    )
+    from helpers.single_sol_clock import preopen_fixture_clock, set_test_price_cutover
     from integration import test_candidate_multistock_path as candidates
     from integration import test_monitor_increment_pg as price_cases
     from integration import test_portfolio_same_day_research_pg as parent_fixture
@@ -384,31 +383,27 @@ async def test_normal_increment_selects_sol_and_retains_exact_sdk_predecessor(
     from nexus.ops.research_monitor import run as monitor_entry
     from nexus.persistence.models.agents import AgentResearchRunRecord
     from nexus.persistence.models.monitoring import MonitorIncrement
-    from nexus.persistence.session import session_factory
-    from nexus.settings import EngineSettings
 
     seed = parent_fixture.seed_paper_batch
+    # Always exercise the year boundary with one shared synthetic morning.
+    morning = datetime(2026, 12, 29, 8, tzinfo=ZoneInfo("America/New_York"))
+    now = morning.astimezone(UTC)
+    target = morning.replace(hour=9, minute=40) if before_slot else morning.replace(hour=10)
 
-    async def seed_then_set_clock(url, **kwargs):
-        account = await seed(url, **kwargs)
-        await preopen_fixture_clock(url, monkeypatch)
+    async def seed_then_set_clock(url, *, execution_session, **kwargs):
+        # The next session inserted by ready_trigger can cross a month or year boundary.
+        account = await seed(
+            url,
+            execution_session=execution_session,
+            calendar_through=execution_session + price_cases.MONITOR_FOLLOWING_SESSION_OFFSET,
+            **kwargs,
+        )
+        await preopen_fixture_clock(url, monkeypatch, target=now)
         return account
 
     monkeypatch.setattr(parent_fixture, "seed_paper_batch", seed_then_set_clock)
-    factory = session_factory(EngineSettings(database_url=migrated_database_url))
-    async with factory() as session:
-        now = preopen_target(await session.scalar(text("SELECT pg_catalog.clock_timestamp()")))
-    target = now.replace(hour=15, minute=0, second=0, microsecond=0)
-    if before_slot:
-        from zoneinfo import ZoneInfo
-
-        target = target.astimezone(ZoneInfo("America/New_York")).replace(hour=9, minute=40)
-        target = target.astimezone(now.tzinfo)
-    while target <= now or target.weekday() >= 5:
-        target += timedelta(days=1)
-    monkeypatch.setattr(candidates, "AT", target)
-    monkeypatch.setattr(price_cases, "AT", target)
-    await factory.kw["bind"].dispose()
+    monkeypatch.setattr(candidates, "AT", target.astimezone(UTC))
+    monkeypatch.setattr(price_cases, "AT", target.astimezone(UTC))
     factory, settings, trigger, parent, at = await price_cases.ready_trigger(
         migrated_database_url, monkeypatch
     )

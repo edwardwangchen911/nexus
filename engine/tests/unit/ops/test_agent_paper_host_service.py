@@ -847,6 +847,7 @@ def late_stop(stop_controller, tmp_path):
     service._recovery_module = lambda: recovery
     service._checkout_revision = lambda _: "a" * 40
     recovery.process = lambda _: None
+    service.original_disable = recovery.disable
     recovery.disable = lambda *_: pytest.fail("the original stop already disabled recovery")
     boot = str(uuid4())
     recovery.boot_id = lambda: boot
@@ -907,6 +908,82 @@ def late_stop(stop_controller, tmp_path):
 
     service._launchctl_inspection = inspect
     return service, recovery, root, target, state
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "clean",
+        "pre_signal",
+        "signal",
+        "timeout",
+        "nonzero",
+        "unknown",
+        "reused",
+        "changed",
+        "unclassified",
+    ],
+)
+@pytest.mark.parametrize("mode", ["monitor_only", "research_only"])
+def test_research_stop_drains_heartbeat_before_revoking_its_generation(late_stop, case, mode):
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    service, recovery, root, target, state = late_stop
+    recovery.disable = service.original_disable
+    active = state["active_attempt"]
+    active["runtime_mode"] = mode
+    state.update(desired="enabled", generation=active["generation"])
+    recovery.write(root, state)
+    service._check_before_research_stop = lambda *_: recovery.read(root)
+    exit_receipt = json.loads(target.read_bytes())
+    target.write_text(json.dumps(dict(exit_receipt, phase="activated", reason="READY")))
+    original_run = service.subprocess.run
+
+    def send(args, **kwargs):
+        result = original_run(args, **kwargs)
+        if args[1] == "kill":
+            assert args[2] == "SIGINT" and recovery.read(root) == state
+            if case == "signal":
+                return SimpleNamespace(returncode=1)
+        return result
+
+    def inspect(*args, **kwargs):
+        assert service.held
+        if case == "pre_signal":
+            raise RuntimeError("AGENT_PAPER_SERVICE_OWNER_MISMATCH")
+        if not service.actions or case == "timeout":
+            return "running", None
+        if len(service.actions) > 1:
+            return "stopped", None
+        # The pulse entered before SIGINT. Its second activation read must
+        # still see the original enabled generation, even after the signal.
+        assert recovery.read(root) == state
+        if case == "changed":
+            recovery.write(root, dict(state, generation=str(uuid4())))
+        if case == "reused":
+            recovery.process = lambda _: "another process"
+        if case == "unclassified":
+            exit_receipt["reason"] = "unclassified"
+        target.write_text(json.dumps(exit_receipt))
+        return "inactive", {"nonzero": 1, "unknown": 75}.get(case, 0)
+
+    service.subprocess.run = send
+    service._launchctl_inspection = inspect
+    assert service.main([*_stop_args(root), "--for-research"]) == int(case != "clean")
+    saved = recovery.read(root)
+    if case == "pre_signal":
+        assert saved == state and not service.actions
+        return
+    if case == "changed":
+        assert saved["desired"] == "enabled" and saved["generation"] != state["generation"]
+    else:
+        assert saved["desired"] == "disabled" and saved["generation"] != state["generation"]
+    assert saved["stopped_confirmed"] is (case == "clean")
+    assert bool(recovery.clean_monitor_stop(root, saved)) is (case == "clean")
+    assert service.actions == [("kill", "SIGINT")] + ([("bootout",)] if case == "clean" else [])
+    if case == "timeout":
+        assert service.time.sleep.call_count == 50
 
 
 def test_late_stop_uses_original_exit_without_renewing_or_signalling(late_stop):
@@ -1040,11 +1117,18 @@ def test_late_stop_requires_the_same_clean_exit_twice(late_stop, case):
         "transition",
         "other_binding",
         "non_monitor",
+        "research",
+        "research_changed",
+        "research_hold",
+        "research_sdk",
+        "research_split",
+        "research_notify",
         "changed",
         "owner",
         "activation",
         "unmanaged",
         "cooldown",
+        "rolling_hour",
         "ok",
     ],
 )
@@ -1078,6 +1162,8 @@ def test_research_switch_checks_processes_before_disabling_recovery(
         next_start_at=200 if scenario == "cooldown" else 0,
         attempt={} if scenario == "pending" else None,
     )
+    if scenario == "rolling_hour":
+        state["attempts"][:0] = [dict(active, id="b", at=0), dict(active, id="c", at=0.5)]
     receipt = dict(pid=100, process_started="first", phase="activated", reason="READY")
     heartbeat = dict(
         dispatch_ready=False,
@@ -1086,8 +1172,23 @@ def test_research_switch_checks_processes_before_disabling_recovery(
         intake_hold_attempt_id="a",
         migration_head="test",
     )
+    if scenario.startswith("research"):
+        active["runtime_mode"] = "research_only"
+        heartbeat = dict(
+            dispatch_ready=True,
+            research_only_attempt_id="b" if scenario == "research_changed" else "a",
+            notifications_allowed=scenario == "research_notify",
+            migration_head="test",
+        )
+        if scenario == "research_hold":
+            heartbeat["intake_hold_current"] = True
+        if scenario == "research_sdk":
+            state["sdk_astra_config_hash"] = digest
+        if scenario == "research_split":
+            active["split_recovery_digest"] = digest
     recovery = SimpleNamespace(
         PROCESS_CODES=service._recovery_module().PROCESS_CODES,
+        next_allowed_start=service._recovery_module().next_allowed_start,
         read=lambda root: state,
         bound=Mock(),
         boot_id=lambda: "b",
@@ -1149,8 +1250,9 @@ def test_research_switch_checks_processes_before_disabling_recovery(
         args[-1] = "another-project"
     result = service.main([*args, "--for-research"])
     assert "private-sentinel" not in str(service._emit.mock_calls)
-    assert not service.held and state["desired"] == "enabled" and state["attempts"] == [active]
-    if scenario == "ok":
+    assert not service.held and state["desired"] == "enabled" and state["attempts"][-1] == active
+    assert len(state["attempts"]) == (3 if scenario == "rolling_hour" else 1)
+    if scenario in {"ok", "research"}:
         assert result == 0 and recovery.identity.call_count == 2
         service._stop.assert_called_once()
     else:
@@ -1204,6 +1306,8 @@ def test_research_switch_timeout_does_not_enter_stop(stop_controller, tmp_path, 
         "research",
         "monitor",
         "monitor_pending",
+        "research_pending",
+        "supervisor_checking",
         "supervisor",
         "slow_heartbeat",
         "failed",
@@ -1231,6 +1335,7 @@ def test_start_waits_for_the_same_activation_without_relaunch(stop_controller, t
     svc._has_recovery = lambda _: True
     svc.subprocess = subprocess
     monitor = case in {"monitor", "monitor_pending"}
+    pending = case in {"monitor_pending", "research_pending", "supervisor_checking"}
     attempt = dict(
         id="new",
         generation="gen",
@@ -1255,6 +1360,10 @@ def test_start_waits_for_the_same_activation_without_relaunch(stop_controller, t
         nonlocal now
         assert not svc.held
         now += 5
+        if case == "supervisor_checking" and 60 <= now < 65:
+            with svc._service_control_lock():
+                assert manager.recover(svc, tmp_path, tmp_path, "test", report=False) == 0
+            assert state["reason"] == "START_RESULT_UNKNOWN"
         if now == 10:
             if case == "replaced":
                 state["attempt"] = dict(attempt, id="other")
@@ -1264,7 +1373,7 @@ def test_start_waits_for_the_same_activation_without_relaunch(stop_controller, t
                 state.update(attempt=None, active_attempt=attempt, instance=owner)
 
     def receipt(*args):
-        if case == "monitor_pending" and now < 75.6:
+        if pending and now < (75.6 if monitor else 90):
             return {"phase": "checking"}
         if now == 0:
             return None
@@ -1283,7 +1392,7 @@ def test_start_waits_for_the_same_activation_without_relaunch(stop_controller, t
     def health(*args, deadline=None):
         nonlocal checks, now
         assert svc.held and 10 <= now
-        if case == "monitor_pending":
+        if pending:
             assert deadline is None
         else:
             assert now < deadline
@@ -1326,9 +1435,9 @@ def test_start_waits_for_the_same_activation_without_relaunch(stop_controller, t
     args = ["start", *_stop_args(tmp_path)[1:]]
     if not monitor:
         args.append("--resume-research-only")
-    if case == "monitor_pending":
-        # The original preflight cost 36.6s. The child needed another 39s
-        # for READY. The supervisor observes it after the bounded command returns.
+    if pending:
+        # The original monitor preflight cost 36.6s and READY took another 39s.
+        # Exercise the same late observation with the existing research deadline.
         def admitted(*args, **kwargs):
             nonlocal now
             now = 36.6
@@ -1336,19 +1445,19 @@ def test_start_waits_for_the_same_activation_without_relaunch(stop_controller, t
 
         manager.enable.side_effect = admitted
         assert svc.main(args) == 1
-        assert 55 <= now < 60 and not checks
+        assert now == (56.6 if monitor else 81.6) and not checks
         assert svc._emit.call_args.args[0] == {
             "error_code": "AGENT_PAPER_RECOVERY_START_UNCONFIRMED",
-            "reason": "START_PENDING",
+            "reason": "START_RESULT_UNKNOWN" if case == "supervisor_checking" else "START_PENDING",
             "attempt_id": attempt["id"],
         }
         assert state["attempt"] == attempt and not state.get("active_attempt")
-        now = 75.6
+        now = 75.6 if monitor else 90
         with svc._service_control_lock():
             assert manager.recover(svc, tmp_path, tmp_path, "test", report=False) == 0
         assert state["active_attempt"] == attempt and not state["attempt"]
         assert manager.enable.call_count == 1 and state["attempts"] == [attempt]
-        assert state["reason"] == "DEGRADED_INTAKE_BLOCKED"
+        assert state["reason"] == ("DEGRADED_INTAKE_BLOCKED" if monitor else "HEALTHY")
         return
     ok = case in {"research", "monitor", "supervisor", "slow_heartbeat", "delayed_commit"}
     assert svc.main(args) == int(not ok)
