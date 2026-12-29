@@ -1203,6 +1203,7 @@ def test_research_switch_timeout_does_not_enter_stop(stop_controller, tmp_path, 
     [
         "research",
         "monitor",
+        "monitor_pending",
         "supervisor",
         "slow_heartbeat",
         "failed",
@@ -1229,7 +1230,7 @@ def test_start_waits_for_the_same_activation_without_relaunch(stop_controller, t
     svc._recovery_module = lambda: manager
     svc._has_recovery = lambda _: True
     svc.subprocess = subprocess
-    monitor = case == "monitor"
+    monitor = case in {"monitor", "monitor_pending"}
     attempt = dict(
         id="new",
         generation="gen",
@@ -1263,6 +1264,8 @@ def test_start_waits_for_the_same_activation_without_relaunch(stop_controller, t
                 state.update(attempt=None, active_attempt=attempt, instance=owner)
 
     def receipt(*args):
+        if case == "monitor_pending" and now < 75.6:
+            return {"phase": "checking"}
         if now == 0:
             return None
         if now < (45 if case == "delayed_commit" else 10) or case == "timeout":
@@ -1277,9 +1280,13 @@ def test_start_waits_for_the_same_activation_without_relaunch(stop_controller, t
             process_started="new",
         )
 
-    def health(*args, deadline):
+    def health(*args, deadline=None):
         nonlocal checks, now
-        assert svc.held and 10 <= now < deadline
+        assert svc.held and 10 <= now
+        if case == "monitor_pending":
+            assert deadline is None
+        else:
+            assert now < deadline
         if case == "late_health":
             now = deadline
         checks += 1
@@ -1319,6 +1326,30 @@ def test_start_waits_for_the_same_activation_without_relaunch(stop_controller, t
     args = ["start", *_stop_args(tmp_path)[1:]]
     if not monitor:
         args.append("--resume-research-only")
+    if case == "monitor_pending":
+        # The original preflight cost 36.6s. The child needed another 39s
+        # for READY. The supervisor observes it after the bounded command returns.
+        def admitted(*args, **kwargs):
+            nonlocal now
+            now = 36.6
+            state["reason"] = "START_PENDING"
+
+        manager.enable.side_effect = admitted
+        assert svc.main(args) == 1
+        assert 55 <= now < 60 and not checks
+        assert svc._emit.call_args.args[0] == {
+            "error_code": "AGENT_PAPER_RECOVERY_START_UNCONFIRMED",
+            "reason": "START_PENDING",
+            "attempt_id": attempt["id"],
+        }
+        assert state["attempt"] == attempt and not state.get("active_attempt")
+        now = 75.6
+        with svc._service_control_lock():
+            assert manager.recover(svc, tmp_path, tmp_path, "test", report=False) == 0
+        assert state["active_attempt"] == attempt and not state["attempt"]
+        assert manager.enable.call_count == 1 and state["attempts"] == [attempt]
+        assert state["reason"] == "DEGRADED_INTAKE_BLOCKED"
+        return
     ok = case in {"research", "monitor", "supervisor", "slow_heartbeat", "delayed_commit"}
     assert svc.main(args) == int(not ok)
     assert manager.enable.call_count == 1 and state["attempts"] == [attempt]

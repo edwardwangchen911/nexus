@@ -571,3 +571,80 @@ def test_profile_switch_requires_the_same_transition_on_recheck(direct, confirme
         "target": target,
         "stop": case.stop,
     }
+
+
+@pytest.mark.parametrize("change", [None, "receipt", "registry", "exit"])
+def test_stopped_reconciled_monitor_admits_once_under_the_manager_lock(direct, change):
+    case = direct
+    case.state.update(stopped_confirmed=False, exit_reconciliation={"evidence_sha256": "f" * 64})
+    case.state.pop("stop_proof")
+    initial = len(case.state["attempts"])
+    check = case.api["engine_check"]
+    exits = []
+
+    def inspect(*args):
+        result = check(*args)
+        for key in ("clean_monitor_stop", "clean_monitor_stop_hold", "clean_monitor_seal"):
+            result.pop(key)
+        result["monitor_only_origin"] = "b" * 64
+        return result
+
+    def exit_proof(*args, require_enable=False):
+        exits.append(require_enable)
+        if require_enable:
+            assert case.state["desired"] == "disabled"
+            assert (
+                case.state["exit_reconciliation"]["enable_generation"] == case.state["generation"]
+            )
+            return change != "exit"
+        return True
+
+    def install(*args):
+        if change == "registry":
+            case.state.update(generation=str(UUID(int=11)))
+        if change == "receipt":
+            case.status = ("inactive", 1)
+
+    case.api.update(engine_check=inspect, install=install)
+    case.helper.qualified_exit = exit_proof
+    case.helper.validate_target_readiness = lambda *args: None
+    case.helper.bind_enabled_target = lambda *args: None
+
+    def enable():
+        return case.api["enable"](
+            case.service, _ROOT, _ROOT / "synthetic.env", _PROJECT, report=False
+        )
+
+    if change:
+        with pytest.raises(ValueError, match="BINDING_CHANGED|EXIT_UNCONFIRMED"):
+            enable()
+        assert not case.state["attempt"] and not case.commands
+        assert case.state["desired"] == "disabled"
+    else:
+        assert enable() == 0
+        assert exits == [False, True, True]
+        assert case.commands == [("bootstrap", "monitor_only"), ("kickstart", "monitor_only")]
+        assert len(case.state["attempts"]) == initial + 1
+        assert case.state["exit_reconciliation"]["consumed_by"] == case.state["attempt"]["id"]
+    assert case.checks == ["--service-recovery-check"]
+
+
+@pytest.mark.parametrize("changed_seal", [False, True])
+def test_paid_research_rechecks_consumed_monitor_seal_without_second_preflight(
+    direct, changed_seal
+):
+    case = direct
+    case.state["active_attempt"].update(
+        runtime_mode="monitor_only", exit_reconciliation_sha256="a" * 64
+    )
+    case.state["active_attempt"].pop("clean_monitor_seal")
+    case.stop = case.api["clean_monitor_stop"](_ROOT, case.state)[0]
+    case.helper.archived_monitor_seal = lambda *_: ("f" if changed_seal else "e") * 64
+    if changed_seal:
+        with pytest.raises(ValueError, match="BINDING_CHANGED"):
+            case.enable()
+        assert not case.commands and case.state["desired"] == "disabled"
+    else:
+        assert case.enable() == 0
+        assert case.commands == [("bootstrap", "research_only"), ("kickstart", "research_only")]
+    assert case.checks == ["--service-research-only-check"]

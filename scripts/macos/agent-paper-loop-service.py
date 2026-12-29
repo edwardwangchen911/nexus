@@ -390,6 +390,28 @@ def _confirm_start(root: Path, env_file: Path, project: str, attempt: dict, dead
                     if str(error) != "AGENT_PAPER_SERVICE_CONTROL_BUSY":
                         raise
             time.sleep(0.5)
+        else:
+            # Ordinary starts share the stack's fixed deadline. Leave a slow,
+            # still-checking child to the existing supervisor under its original ID.
+            if attempt.get("runtime_mode") == "monitor_only":
+                state = recovery.read(root)
+                if (
+                    state
+                    and state.get("desired") == "enabled"
+                    and state.get("generation") == attempt["generation"]
+                    and state.get("attempt") == attempt
+                    and state.get("reason") == "START_PENDING"
+                    and (recovery.activation_receipt(root, state, attempt) or {}).get("phase")
+                    in {"checking", "activated"}
+                ):
+                    _emit(
+                        {
+                            "error_code": "AGENT_PAPER_RECOVERY_START_UNCONFIRMED",
+                            "reason": "START_PENDING",
+                            "attempt_id": attempt["id"],
+                        }
+                    )
+                    return 1
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         pass
     _emit({"error_code": "AGENT_PAPER_RECOVERY_START_UNCONFIRMED"})
