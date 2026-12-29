@@ -49,7 +49,10 @@ async def test_recovery_snapshot_is_bound_to_source_before_business_reads(
     from nexus.monitoring import source_qualification
 
     commands, scopes = [], []
-    batch = research and source_kind in {"other", "stopped"} and not (hold or clean or ancestry)
+    batch = snapshot and (
+        (research and source_kind in {"other", "stopped"} and not hold)
+        or (not research and source_kind == "sealed_exit")
+    )
 
     class Session:
         async def __aenter__(self):

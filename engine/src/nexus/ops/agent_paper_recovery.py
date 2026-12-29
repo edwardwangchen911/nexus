@@ -33,6 +33,7 @@ from nexus.paper.host_probe_state import (
     MonitorCleanSynthesis,
     MonitorReplacement,
     MonitorSynthesisAncestry,
+    _sealed_exit_snapshot,
     bind_monitor_synthesis_origin,
     inspect_clean_monitor_synthesis,
     inspect_monitor_synthesis_successor,
@@ -887,25 +888,6 @@ def _recovery_model_identity_matches(
     return model.platform_profile is None
 
 
-def _sealed_exit_snapshot(replacement: MonitorReplacement | None, *, research_only: bool) -> bool:
-    """An already published, sealed monitor exit can share one read snapshot."""
-    return (
-        not research_only
-        and replacement is not None
-        and replacement.sealed_monitor_exit
-        and not replacement.source_is_research
-        and replacement.source_schema == CURRENT_MIGRATION_HEAD
-        and replacement.exited_at is not None
-        and replacement.sealed_history is not None
-        and replacement.clean_stop is None
-        and replacement.source_exit_hash is None
-        and replacement.synthesis_hold is None
-        and replacement.synthesis_ancestry is None
-        and replacement.clean_synthesis is None
-        and replacement.unpublished_monitor is None
-    )
-
-
 def _database_rejection(error: BaseException, fallback: str) -> str:
     if isinstance(error, DBAPIError):
         # SQLSTATE does not identify who cancelled a query.
@@ -1071,6 +1053,7 @@ async def inspect_recovery_readiness(
                 batch_handoff = (
                     sdk_exit
                     or clean_research
+                    or sealed_exit
                     or (
                         stopped_research
                         and sealed_monitor is not None
