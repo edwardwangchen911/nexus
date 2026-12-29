@@ -297,3 +297,103 @@ async def test_unknown_delivery_cannot_replay_or_report_recovery(
             )
         )
         assert list(attempts) == ["delivering" if lost_completion else "failed"]
+
+
+@pytest.mark.parametrize("new_authorization", [False, True])
+async def test_only_dated_pending_authorization_retires_queued_rejection(
+    granted, new_authorization
+):
+    factory, grant, _ = granted
+    publish = AsyncMock()
+    rejected_at = await _now(factory)
+    old = await _observe(factory, grant, "rejected", rejected_at)
+    assert isinstance(old, UUID)
+    evidence = await _now(factory) if new_authorization else None
+    assert await _observe(factory, grant, "pending", evidence) is None
+    assert await _events(factory) == [old]
+    if new_authorization:
+        assert not await _send(factory, grant, old, publish)
+        assert await _observe(factory, grant, "rejected", rejected_at) is None
+        publish.assert_not_awaited()
+    else:
+        assert await _send(factory, grant, old, publish)
+        publish.assert_awaited_once()
+        assert publish.await_args.args[0].event_id == old
+
+
+async def test_dated_pending_after_published_rejection_still_needs_quote_proof(granted):
+    factory, grant, _ = granted
+    publish = AsyncMock()
+    fault = await _observe(factory, grant, "rejected", await _now(factory))
+    assert await _send(factory, grant, fault, publish)
+    assert await _observe(factory, grant, "pending", await _now(factory)) is None
+    assert await _events(factory) == [fault]
+    recovery = await _observe(factory, grant, "recovered", await _now(factory))
+    assert isinstance(recovery, UUID) and recovery != fault
+    assert await _send(factory, grant, recovery, publish)
+    assert [call.args[0].payload["kind"] for call in publish.await_args_list] == [
+        "rejected",
+        "recovered",
+    ]
+    assert publish.await_args.args[0].aggregate_id == fault
+
+
+@pytest.mark.parametrize("first_kind", ["invalid", "uncertain"])
+async def test_new_rejection_supersedes_unsent_ambiguous_notice(granted, first_kind):
+    factory, grant, _ = granted
+    publish = AsyncMock()
+    old = await _observe(factory, grant, first_kind)
+    assert isinstance(old, UUID)
+    rejected_at = await _now(factory)
+    new = await _observe(factory, grant, "rejected", rejected_at)
+    assert isinstance(new, UUID) and new != old
+    assert not await _send(factory, grant, old, publish)
+    assert await _send(factory, grant, new, publish)
+    assert not await _send(factory, grant, old, publish)
+    assert await _observe(factory, grant, "rejected", rejected_at) is None
+    publish.assert_awaited_once()
+    message = publish.await_args.args[0]
+    assert (message.event_id, message.payload["kind"]) == (new, "rejected")
+
+
+async def test_recovery_seen_before_delivery_commit_waits_for_confirmation(granted, monkeypatch):
+    factory, grant, _ = granted
+    publish = AsyncMock()
+    fault = await _observe(factory, grant, "rejected", await _now(factory))
+    original = schwab_alert.dispatch_outbox_once
+    observed_at = None
+
+    async def between_send_and_commit(message):
+        nonlocal observed_at
+        assert message.event_id == fault
+        async with factory() as db:
+            row = await db.get(OutboxEvent, fault)
+            assert row.status == "delivering" and row.published_at is None
+        observed_at = await _now(factory)
+        assert await _observe(factory, grant, "recovered", observed_at) is None
+        assert await _events(factory) == [fault]
+        async with factory() as db:
+            current = await schwab_alert.latest(db, grant["grant_id"])
+            assert current.event_id == fault and current.kind == "rejected"
+
+    async def interleave(*args, **kwargs):
+        return await original(*args, after_publish=between_send_and_commit, **kwargs)
+
+    with monkeypatch.context() as hook:
+        hook.setattr(schwab_alert, "dispatch_outbox_once", interleave)
+        assert await _send(factory, grant, fault, publish)
+    assert observed_at is not None
+    async with factory() as db:
+        row = await db.get(OutboxEvent, fault)
+        assert row.status == "published" and row.published_at is not None
+        published_at = row.published_at
+    if observed_at <= published_at:
+        assert await _observe(factory, grant, "recovered", observed_at) is None
+        observed_at = await _now(factory)
+    recovery = await _observe(factory, grant, "recovered", observed_at)
+    assert isinstance(recovery, UUID) and recovery != fault
+    assert await _send(factory, grant, recovery, publish)
+    assert not await _send(factory, grant, recovery, publish)
+    assert await _observe(factory, grant, "recovered", observed_at) is None
+    assert set(await _events(factory)) == {fault, recovery}
+    assert [call.args[0].event_id for call in publish.await_args_list] == [fault, recovery]
