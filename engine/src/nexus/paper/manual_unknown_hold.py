@@ -1,6 +1,8 @@
 """Keep a verified stopped native research failure supervised without granting dispatch."""
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID
@@ -26,7 +28,9 @@ from nexus.paper.host_probe_state import (
 )
 from nexus.paper.independent_unknown_proof import FACT_FILTERS, load_independent_request
 from nexus.paper.manual_request import (
+    ResearchManifestView,
     _require_stopped_manual_monitor_execution,
+    account_history_evidence_scope,
     read_manual_request,
 )
 from nexus.paper.synthesis_usage_acceptance import _require_canonical_audit_event
@@ -39,6 +43,8 @@ ACTION = "paper.host.manual_unknown_hold"
 
 _FORMAL_FACTS = {
     "agent_paper_cycles": "id=:request",
+    "agent_portfolio_synthesis_runs": "cycle_id=:request",
+    "research_monitor_increments": "run_id=ANY(:runs) OR job_id=ANY(:jobs)",
     "agent_paper_cycle_events": "cycle_id=:request",
     "idempotency_records": (
         "route='agent-paper-schwab-trigger-v2' "
@@ -113,10 +119,7 @@ async def closed_manual_proof(
     else:
         from nexus.ops.agent_paper_loop import _read_portfolio_security_job
         from nexus.paper.agent_cycle import CycleStatus, _events, canonical_cycle_event_hash
-        from nexus.paper.manual_request import (
-            _locked_admission_inputs,
-            account_history_evidence_scope,
-        )
+        from nexus.paper.manual_request import _locked_admission_inputs
 
         if (
             cycle.account_id != account_id
@@ -186,6 +189,16 @@ async def closed_manual_proof(
                 raise ValueError(INVALID)
         filters = {**FACT_FILTERS, **_FORMAL_FACTS}
 
+    return await _fact_digest(session, account_id, request_id, manifest, filters)
+
+
+async def _fact_digest(
+    session: AsyncSession,
+    account_id: UUID,
+    request_id: UUID,
+    manifest: ResearchManifestView,
+    filters: dict[str, str],
+) -> str:
     params = {
         "request": request_id,
         "runs": [m.run_id for m in manifest.members],
@@ -248,23 +261,39 @@ async def require_manual_hold_audit(
             raise ValueError(INVALID)
 
 
+@asynccontextmanager
+async def _proof_snapshot(session: AsyncSession) -> AsyncIterator[None]:
+    from nexus.agents.paper_context import verified_paper_context_scope
+    from nexus.market.current_identity import identity_parse_scope
+    from nexus.monitoring.filing_content import filing_text_parse_scope
+    from nexus.workbench.snapshot_rows import snapshot_rows
+
+    await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+    with (
+        identity_parse_scope(reuse_active=True, reuse_cover_parses=True),
+        filing_text_parse_scope(),
+        account_history_evidence_scope(session, registration_limit=512),
+    ):
+        async with (
+            verified_paper_context_scope(
+                session,
+                reuse_native_semantics=True,
+                batch_cycle_members=True,
+                reuse_daily_sec_parses=True,
+            ),
+            snapshot_rows(session),
+        ):
+            yield
+
+
 async def _confirm(
     factory: async_sessionmaker[AsyncSession], account_id: UUID, expected: ManualUnknownResearchHold
 ) -> ManualUnknownResearchHold:
-    async with factory.begin() as session:
-        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+    async with factory.begin() as session, _proof_snapshot(session):
         if await latest_probe_state(session, account_id) != expected:
             raise ValueError(INVALID)
         await verify_research_only_binding(session, expected)
-        from nexus.agents.paper_context import verified_paper_context_scope
-
-        async with verified_paper_context_scope(
-            session,
-            reuse_native_semantics=True,
-            batch_cycle_members=True,
-            reuse_daily_sec_parses=True,
-        ):
-            await require_manual_hold_audit(session, account_id, expected, recheck=True)
+        await require_manual_hold_audit(session, account_id, expected, recheck=True)
     return expected
 
 
@@ -279,7 +308,20 @@ async def publish_manual_unknown_hold(
 ) -> ManualUnknownResearchHold:
     from nexus.ops.monitor_probe_idle import require_monitor_probe_idle
     from nexus.paper.current_preparation_acceptance import require_no_live_research_runs
+    from nexus.paper.research_request import database_now
 
+    # Historical evidence can expand earlier monitor batches. Do that work in
+    # a snapshot, then bind the exact execution facts under the write fences.
+    # No capture is permitted until _confirm repeats the full proof after commit.
+    original = None
+    async with factory() as reader, _proof_snapshot(reader):
+        if await reader.get(AgentPaperCycleRecord, request_id) is not None:
+            original = await closed_manual_proof(
+                reader,
+                account_id=account_id,
+                request_id=request_id,
+                now=await database_now(reader),
+            )
     expected = None
     try:
         async with asyncio.timeout(5), factory.begin() as session:
@@ -295,10 +337,10 @@ async def publish_manual_unknown_hold(
                 raise ValueError(INVALID)
             await verify_research_only_binding(session, old)
             # Fence late inserts as well as updates; never wait while holding these facts.
-            tables = list(FACT_FILTERS)
-            if await session.get(AgentPaperCycleRecord, request_id) is not None:
-                tables.extend((*_FORMAL_FACTS, "agent_portfolio_synthesis_runs"))
-            await session.execute(text("LOCK TABLE " + ", ".join(tables) + " IN SHARE MODE NOWAIT"))
+            filters = FACT_FILTERS if original is None else {**FACT_FILTERS, **_FORMAL_FACTS}
+            await session.execute(
+                text("LOCK TABLE " + ", ".join(filters) + " IN SHARE MODE NOWAIT")
+            )
             if await session.scalar(
                 text(
                     "SELECT EXISTS(SELECT FROM manual_paper_requests r "
@@ -328,9 +370,27 @@ async def publish_manual_unknown_hold(
                 if not await job_lease_consumed(session, job=job, lease=lease, now=now):
                     raise ValueError(INVALID)
             await require_no_live_research_runs(session, now=now)
-            proof = await closed_manual_proof(
-                session, account_id=account_id, request_id=request_id, now=now
-            )
+            if original is None:
+                proof = await closed_manual_proof(
+                    session, account_id=account_id, request_id=request_id, now=now
+                )
+            else:
+                from nexus.ops.agent_paper_loop import _read_portfolio_security_job
+
+                cycle = await session.get(AgentPaperCycleRecord, request_id)
+                if (
+                    cycle is None
+                    or cycle.account_id != account_id
+                    or await session.scalar(
+                        text("SELECT research_stage_inflight(:cycle)"), {"cycle": request_id}
+                    )
+                    != 0
+                ):
+                    raise ValueError(INVALID)
+                _, manifest, _ = await _read_portfolio_security_job(session, cycle)
+                proof = await _fact_digest(session, account_id, request_id, manifest, filters)
+                if proof != original:
+                    raise ValueError(INVALID)
             await require_monitor_probe_idle(
                 session,
                 account_id,
