@@ -629,22 +629,33 @@ def test_stopped_reconciled_monitor_admits_once_under_the_manager_lock(direct, c
     assert case.checks == ["--service-recovery-check"]
 
 
+@pytest.mark.parametrize("source", ["archived", "sealed"])
 @pytest.mark.parametrize("changed_seal", [False, True])
 def test_paid_research_rechecks_consumed_monitor_seal_without_second_preflight(
-    direct, changed_seal
+    direct, changed_seal, source
 ):
     case = direct
-    case.state["active_attempt"].update(
-        runtime_mode="monitor_only", exit_reconciliation_sha256="a" * 64
-    )
-    case.state["active_attempt"].pop("clean_monitor_seal")
+    active = case.state["active_attempt"]
+    active["runtime_mode"] = "monitor_only"
+    seal = ("f" if changed_seal else "e") * 64
+    if source == "archived":
+        active.pop("clean_monitor_seal")
+        active["exit_reconciliation_sha256"] = "a" * 64
+        case.helper.archived_monitor_seal = lambda *_: seal
+    else:
+        active.update(
+            clean_monitor_seal=seal,
+            clean_monitor_stop="8" * 64,
+            clean_monitor_stop_hold="9" * 64,
+        )
     case.stop = case.api["clean_monitor_stop"](_ROOT, case.state)[0]
-    case.helper.archived_monitor_seal = lambda *_: ("f" if changed_seal else "e") * 64
     if changed_seal:
         with pytest.raises(ValueError, match="BINDING_CHANGED"):
             case.enable()
         assert not case.commands and case.state["desired"] == "disabled"
     else:
         assert case.enable() == 0
+        assert case.state["attempt"]["clean_monitor_stop_hold"] == "d" * 64
         assert case.commands == [("bootstrap", "research_only"), ("kickstart", "research_only")]
+    assert all(s["desired"] == "disabled" or s["attempt"] for s in case.writes)
     assert case.checks == ["--service-research-only-check"]

@@ -932,6 +932,11 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
             and (status, last_exit) == ("stopped", None)
             and previous["boot"] == current_boot
         )
+        sealed_monitor = (
+            active.get("runtime_mode") == "monitor_only"
+            and active.get("exit_reconciliation_sha256") is None
+            and active.get("clean_monitor_seal") is not None
+        )
         direct_research = research_only and (
             (
                 active.get("runtime_mode") == "research_only"
@@ -941,6 +946,7 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
                 active.get("runtime_mode") == "monitor_only"
                 and active.get("exit_reconciliation_sha256") is not None
             )
+            or sealed_monitor
         )
         direct = (
             (direct_monitor or direct_research)
@@ -987,6 +993,10 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
             raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
         direct = (
             direct
+            and (
+                not sealed_monitor
+                or active["revision"] == previous["revision"] == target_binding["revision"]
+            )
             and previous["config_hash"] == target_binding["config_hash"]
             and previous["schema"] == checked["migration_head"]
             and checked.get("paid_dispatch_ready") is research_only
@@ -2215,9 +2225,13 @@ def _recover(
     elif research_only or enabling is not None:
         bound(service, root, env_file, project, state)
     if enabling is not None and research_only and active.get("runtime_mode") == "monitor_only":
-        if service._reconciliation_module().archived_monitor_seal(
-            root, state, active, current_boot
-        ) != check.get("clean_monitor_seal"):
+        # The seal belongs to the source. The hold is specific to this exit.
+        seal = active.get("clean_monitor_seal")
+        if active.get("exit_reconciliation_sha256") is not None:
+            seal = service._reconciliation_module().archived_monitor_seal(
+                root, state, active, current_boot
+            )
+        if seal != check.get("clean_monitor_seal"):
             raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
     if reconciled:
         if read(root) != state:
