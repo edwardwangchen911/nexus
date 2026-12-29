@@ -81,9 +81,10 @@ async def test_sec_only_missed_bucket_reports_once_without_authorizing_pause(cap
         ),
         ("configuration", ValueError("private configuration detail"), "VALIDATION_REJECTED"),
         ("heartbeat", ValueError("MANUAL_HOST_NOT_READY"), "MANUAL_HOST_NOT_READY"),
+        ("shutdown", None, None),
     ],
 )
-async def test_pulse_reports_failed_phase_without_advancing(
+async def test_interrupted_pulse_does_not_schedule_more_work(
     phase, error, code, monkeypatch, tmp_path, capsys
 ):
     account_id = uuid4()
@@ -143,20 +144,33 @@ async def test_pulse_reports_failed_phase_without_advancing(
     monkeypatch.setattr(gate, "verify_monitor_only_binding", AsyncMock())
     monkeypatch.setattr(agent_paper_loop, "upsert_worker_heartbeat", AsyncMock())
 
+    shutdown = asyncio.Event()
+    run = monitor.run_monitor_only(
+        settings,
+        account_id=account_id,
+        calendar_authority_id=uuid4(),
+        repo_root=tmp_path,
+        env_file=tmp_path / ".env.local",
+        operation_id=operation,
+        verify_activation=activation,
+        started_at=started_at,
+        clock=lambda: started_at,
+        shutdown=shutdown,
+        wait_sleep=AsyncMock(),
+    )
+    if phase == "shutdown":
+
+        async def interrupt(*args, **kwargs):
+            shutdown.set()
+            kwargs["verify_held_activation"]()
+
+        heartbeat.side_effect = interrupt
+        assert await run == agent_paper_loop.AgentPaperLoopAction.STOP_REQUESTED
+        coordinator.kick.assert_not_called()
+        coordinator.close.assert_awaited_once()
+        return
     with pytest.raises(type(error)) as caught:
-        await monitor.run_monitor_only(
-            settings,
-            account_id=account_id,
-            calendar_authority_id=uuid4(),
-            repo_root=tmp_path,
-            env_file=tmp_path / ".env.local",
-            operation_id=operation,
-            verify_activation=activation,
-            started_at=started_at,
-            clock=lambda: started_at,
-            shutdown=asyncio.Event(),
-            wait_sleep=AsyncMock(),
-        )
+        await run
 
     assert caught.value is error
     output = capsys.readouterr().err

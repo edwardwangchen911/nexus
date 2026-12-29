@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -932,6 +933,11 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
             and (status, last_exit) == ("stopped", None)
             and previous["boot"] == current_boot
         )
+        sealed_monitor = (
+            active.get("runtime_mode") == "monitor_only"
+            and active.get("exit_reconciliation_sha256") is None
+            and active.get("clean_monitor_seal") is not None
+        )
         direct_research = research_only and (
             (
                 active.get("runtime_mode") == "research_only"
@@ -941,6 +947,7 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
                 active.get("runtime_mode") == "monitor_only"
                 and active.get("exit_reconciliation_sha256") is not None
             )
+            or sealed_monitor
         )
         direct = (
             (direct_monitor or direct_research)
@@ -987,6 +994,10 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
             raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
         direct = (
             direct
+            and (
+                not sealed_monitor
+                or active["revision"] == previous["revision"] == target_binding["revision"]
+            )
             and previous["config_hash"] == target_binding["config_hash"]
             and previous["schema"] == checked["migration_head"]
             and checked.get("paid_dispatch_ready") is research_only
@@ -1484,8 +1495,18 @@ def clean_monitor_readiness(state, proof, checked, *, research_only=False, fallb
     )
 
 
-def record_stop(service, root, *, observed_clean_exit):
+def record_stop(service, root, *, observed_clean_exit, research_source=None):
     state = read(root)
+    if research_source is not None:
+        if (
+            not observed_clean_exit
+            or state != research_source
+            or state["desired"] != "enabled"
+            or state.get("attempt") is not None
+            or state["active_attempt"]["runtime_mode"] not in {"monitor_only", "research_only"}
+        ):
+            raise ValueError("AGENT_PAPER_SERVICE_STOP_UNCONFIRMED")
+        state = dict(state, desired="disabled", generation=str(uuid4()))
     if state is None:
         return
     current_boot = boot_id()
@@ -1533,17 +1554,27 @@ def record_stop(service, root, *, observed_clean_exit):
         "generation": state["generation"],
         "exit": 0,
     }
+    if research_source is not None and (
+        current_boot != state["boot"]
+        or clean_monitor_stop(root, state) is None
+        or read(root) != research_source
+    ):
+        raise ValueError("AGENT_PAPER_SERVICE_STOP_UNCONFIRMED")
     write(root, state)
+
+
+def next_allowed_start(state):
+    """The third newest registration must leave the rolling hour, even after a healthy run."""
+    latest = heapq.nlargest(3, (item["at"] for item in state["attempts"]))
+    return max(state.get("next_start_at", 0), latest[-1] + 3600 if len(latest) == 3 else 0)
 
 
 def summary(root):
     state = read(root)
     if state is None:
         return {"desired": "disabled", "reason": "NOT_CONFIGURED"}
-    result = {
-        key: state.get(key)
-        for key in ("desired", "reason", "checked_at", "next_start_at", "attempt")
-    }
+    result = {key: state.get(key) for key in ("desired", "reason", "checked_at", "attempt")}
+    result["next_start_at"] = next_allowed_start(state)
     diagnostic = state.get("last_start_diagnostic")
     if isinstance(diagnostic, dict):
         check = diagnostic.get("check")
@@ -2137,8 +2168,7 @@ def _recover(
         )
         if not stopped and not qualified_exit and (status != "inactive" or last_exit != 0):
             return finish("EXIT_UNCLASSIFIED")
-    recent = [item for item in state["attempts"] if item["at"] > now - 3600]
-    if len(recent) >= 3 or now < state.get("next_start_at", 0):
+    if now < next_allowed_start(state):
         return finish("RATE_LIMITED")
     clean_stop = stopped_monitor_proof(root, state, status, last_exit) or unpublished
     if research_only and (clean_stop is None or state.get("boot") != current_boot):
@@ -2199,9 +2229,13 @@ def _recover(
     elif research_only or enabling is not None:
         bound(service, root, env_file, project, state)
     if enabling is not None and research_only and active.get("runtime_mode") == "monitor_only":
-        if service._reconciliation_module().archived_monitor_seal(
-            root, state, active, current_boot
-        ) != check.get("clean_monitor_seal"):
+        # The seal belongs to the source. The hold is specific to this exit.
+        seal = active.get("clean_monitor_seal")
+        if active.get("exit_reconciliation_sha256") is not None:
+            seal = service._reconciliation_module().archived_monitor_seal(
+                root, state, active, current_boot
+            )
+        if seal != check.get("clean_monitor_seal"):
             raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
     if reconciled:
         if read(root) != state:

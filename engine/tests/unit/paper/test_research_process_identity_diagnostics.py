@@ -668,9 +668,10 @@ def test_process_probe_reports_only_fixed_command_and_failure(monkeypatch, tool,
 
 
 @pytest.mark.parametrize("issue", ["cwd_metadata_changed", "executable_changed"])
-def test_process_mapping_change_blocks_even_when_paths_and_inode_match(issue):
+@pytest.mark.parametrize("field", [2, 3, 4], ids=["ctime", "mtime", "size"])
+def test_process_mapping_change_blocks_even_when_paths_and_inode_match(issue, field):
     identity = (17, 42, 100, 200, 300)
-    changed = (17, 42, 101, 200, 300)
+    changed = (*identity[:field], identity[field] + 1, *identity[field + 1 :])
     before = ("/private", identity, identity)
     after = (
         ("/private", changed, identity)
