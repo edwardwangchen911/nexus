@@ -159,7 +159,7 @@ async def test_mixed_manifest_checks_known_member_native_proof(
 async def test_manual_hold_rejects_other_contracts_before_reading_proof(monkeypatch, version, mode):
     from nexus.paper import manual_unknown_hold as hold
 
-    session = SimpleNamespace(scalar=AsyncMock(return_value="on"))
+    session = SimpleNamespace(scalar=AsyncMock(return_value="on"), get=AsyncMock(return_value=None))
     request = SimpleNamespace(contract_version=version, mode=mode)
     monkeypatch.setattr(hold, "load_independent_request", AsyncMock(return_value=request))
     read_request = AsyncMock()
@@ -171,4 +171,5 @@ async def test_manual_hold_rejects_other_contracts_before_reading_proof(monkeypa
             request_id=UUID(int=2),
             now=datetime(2026, 12, 11, tzinfo=UTC),
         )
+    session.get.assert_awaited_once_with(hold.AgentPaperCycleRecord, UUID(int=2))
     read_request.assert_not_awaited()

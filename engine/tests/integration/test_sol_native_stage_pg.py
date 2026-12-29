@@ -2223,7 +2223,11 @@ async def test_normal_sol_formal_research_reconciles_monitor_plans_once(
                 await asyncio.wait_for(first_wave.wait(), timeout=10)
 
         requests, clients = install_sol_http(
-            monkeypatch, None, model_response=reviewed_response, on_request=overlap
+            monkeypatch,
+            None,
+            model_response=reviewed_response,
+            on_request=overlap,
+            before_headers=send_mock_headers,
         )
         for index, (run_id, job_id) in enumerate(routes):
             manifest = None

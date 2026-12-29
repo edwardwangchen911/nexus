@@ -209,3 +209,51 @@ async def test_native_headers_reject_invalidated_v5_acceptance(monkeypatch, sess
         await request.extensions["trace"]("http2.send_request_headers.started", {})
     assert history.await_count == 2
     await fence.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["complete", "failed", "cancel"])
+async def test_formal_turn_queues_before_db_and_releases_at_send_headers(monkeypatch, session, end):
+    import asyncio
+
+    from nexus.paper.account_transaction_turn import account_transaction_turn
+
+    cfg = SimpleNamespace(
+        database_url="postgresql://localhost/check", agent_paper_account_id=UUID(int=7)
+    )
+    monkeypatch.setattr(permission, "require_new_send", AsyncMock(return_value=True))
+    request = SimpleNamespace(extensions={})
+    fence = permission.SecRequestFence(lambda: session, UUID(int=1), turn_settings=cfg)
+    ready, finish = asyncio.Event(), asyncio.Event()
+
+    async def sender():
+        await fence.acquire(request)
+        try:
+            ready.set()
+            await finish.wait()
+            await request.extensions["trace"](f"http11.send_request_headers.{end}", {})
+            session.close.assert_awaited_once()
+        finally:
+            await fence.release()
+
+    async def other():
+        async with account_transaction_turn(cfg):
+            session.close.assert_awaited_once()
+
+    async with asyncio.timeout(3):
+        async with account_transaction_turn(cfg):
+            task = asyncio.create_task(sender())
+            await asyncio.sleep(0)
+            session.begin.assert_not_awaited()
+        await ready.wait()
+        peer = asyncio.create_task(other())
+        await asyncio.sleep(0)
+        assert not peer.done()
+        if end == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            finish.set()
+            await task
+        await peer

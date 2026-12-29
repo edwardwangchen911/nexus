@@ -2,6 +2,7 @@
 
 from asyncio import get_running_loop
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from typing import Any
 from uuid import UUID
 
@@ -10,6 +11,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.monitoring.durable_sec_send_inputs import verify_send_inputs
+from nexus.settings import EngineSettings
 
 
 async def durable_batch(session: AsyncSession, run_id: UUID) -> UUID | None:
@@ -77,12 +79,15 @@ class SecRequestFence:
         price_check: Callable[[AsyncSession], Awaitable[None]] | None = None,
         native_research: bool = False,
         dispatch_guard: Callable[[], None] | None = None,
+        turn_settings: EngineSettings | None = None,
     ):
         self.factory, self.run_id = factory, run_id
         self.account_id = account_id
         self.price_check = price_check
         self.native_research = native_research
         self.dispatch_guard = dispatch_guard
+        self._turn_settings = turn_settings
+        self._turn = AsyncExitStack()
         self._independent_scope: UUID | None = None
         self.session: AsyncSession | None = None
         self.work_deadline: float | None = None
@@ -130,11 +135,18 @@ class SecRequestFence:
 
     async def acquire(self, request: Any) -> None:
         from nexus.agents.research_stages.routes import stage_send_account
+        from nexus.paper.account_transaction_turn import account_transaction_turn
         from nexus.paper.host_probe_state import check_host_send_state, require_host_send
 
-        session = self.factory()
-        self.session = session
         try:
+            # Formal and incremental native calls pin the same old jobs as
+            # authorization. Queue before taking any DB resources, through
+            # request headers only. The response does not own the turn.
+            if self._turn_settings is not None:
+                await self._turn.enter_async_context(account_transaction_turn(self._turn_settings))
+                self._require_deadline()
+            session = self.factory()
+            self.session = session
             await session.begin()
             active = await self._validate(session)
             account = (
@@ -218,8 +230,11 @@ class SecRequestFence:
 
     async def release(self) -> None:
         session, self.session = self.session, None
-        if session is not None:
-            try:
-                await session.rollback()
-            finally:
-                await session.close()
+        try:
+            if session is not None:
+                try:
+                    await session.rollback()
+                finally:
+                    await session.close()
+        finally:
+            await self._turn.aclose()

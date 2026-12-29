@@ -98,6 +98,9 @@ async def test_manual_hold_commit_facts_control_continuation(
         class WriteFault:
             first = True
 
+            def __call__(self):
+                return factory()
+
             @asynccontextmanager
             async def begin(self):
                 first, self.first = self.first, False

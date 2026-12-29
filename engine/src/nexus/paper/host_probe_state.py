@@ -320,6 +320,27 @@ class MonitorReplacement(NamedTuple):
         )
 
 
+def _sealed_exit_snapshot(replacement: MonitorReplacement | None, *, research_only: bool) -> bool:
+    """An already published, sealed monitor exit can share one read snapshot."""
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+
+    return (
+        not research_only
+        and replacement is not None
+        and replacement.sealed_monitor_exit
+        and not replacement.source_is_research
+        and replacement.source_schema == CURRENT_MIGRATION_HEAD
+        and replacement.exited_at is not None
+        and replacement.sealed_history is not None
+        and replacement.clean_stop is None
+        and replacement.source_exit_hash is None
+        and replacement.synthesis_hold is None
+        and replacement.synthesis_ancestry is None
+        and replacement.clean_synthesis is None
+        and replacement.unpublished_monitor is None
+    )
+
+
 def _actor(account_id: UUID) -> str:
     return f"host-read-probe:{account_id}"
 
@@ -1674,7 +1695,11 @@ async def publish_monitor_only_start(
         identity_parse_scope(reuse_active=True, reuse_cover_parses=True),
         account_history_evidence_scope(session, registration_limit=512)
         if replacement is not None
-        and (replacement.clean_research_return or replacement.allows_proven_natural_monitor_holds)
+        and (
+            replacement.clean_research_return
+            or replacement.allows_proven_natural_monitor_holds
+            or _sealed_exit_snapshot(replacement, research_only=False)
+        )
         else account_history_evidence_scope(session),
         filing_text_parse_scope(),
     ):
@@ -1826,7 +1851,9 @@ async def _publish_monitor_only_start(
                     if not idle_split and not successor:
                         monitor_options["_sdk_exit"] = sdk_loss
                     monitor_options["_batch_research_history"] = True
-                if replacement.clean_research_return:
+                if replacement.clean_research_return or _sealed_exit_snapshot(
+                    replacement, research_only=False
+                ):
                     monitor_options["_batch_research_history"] = True
             if synthesis is not None:
                 monitor_options["_monitor_synthesis_run"] = synthesis.run_id
@@ -2371,26 +2398,36 @@ async def _publish_research_only_start(
         isinstance(settings, EngineSettings)
         and settings.agent_runtime_mode is AgentRuntimeMode.CODEX_SDK
     )
-    batch_sdk = (
-        sdk
+    from nexus.agents.platform_native import native_runtime_matches
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+
+    batch_history = (
+        (
+            sdk
+            or (
+                isinstance(settings, EngineSettings)
+                and native_runtime_matches(settings)
+                and source.source_schema == CURRENT_MIGRATION_HEAD
+            )
+        )
         and source.synthesis_hold is None
         and source.clean_synthesis is None
         and source.synthesis_ancestry is None
     )
     history_options: _MonitorHistoryOptions = {}
-    if batch_sdk:
+    if batch_history:
         history_options["_batch_research_history"] = True
         if recovery_history is not None:
             history_options["_recovery_history"] = recovery_history
     with (
         terminal_proof_read_scope(session),
         identity_parse_scope(reuse_active=True, reuse_cover_parses=True)
-        if batch_sdk
+        if batch_history
         else nullcontext(),
         account_history_evidence_scope(session, registration_limit=512)
-        if batch_sdk
+        if batch_history
         else account_history_evidence_scope(session),
-        filing_text_parse_scope() if batch_sdk else nullcontext(),
+        filing_text_parse_scope() if batch_history else nullcontext(),
     ):
         seal = await read_aapl_monitor_seal(
             session, account_id=account_id, now=now, read_only=False

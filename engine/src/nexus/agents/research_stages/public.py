@@ -248,10 +248,20 @@ async def _history_proof(session: Any, **kwargs: Any) -> Any:
     if not (
         kwargs.get("read_only", False) and history_seal.terminal_proof_read_session.get() is session
     ):
-        proof = await read_terminal_proof(session, run_id=kwargs["run_id"], now=kwargs["now"])
+        if kwargs.get("_empty_monitor_account") is not None:
+            # Repeat the same owner, scope and absence checks on writable closeout.
+            if (native, proof) != await history_seal._legacy_proof(session, **kwargs):
+                raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+        else:
+            proof = await read_terminal_proof(session, run_id=kwargs["run_id"], now=kwargs["now"])
     if proof is None:
         return native
-    if proof.known or not proof.cleanup_confirmed:
+    empty = kwargs.get("_empty_monitor_account") is not None
+    if (
+        proof.known
+        or (empty and not proof.empty_authorizations)
+        or (not empty and not proof.cleanup_confirmed)
+    ):
         raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
     return {
         **native,
@@ -463,7 +473,10 @@ async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
     execution_account = kwargs.pop("_closed_execution_account", None)
     holds = kwargs.get("terminal_holds")
     start = len(holds) if holds is not None else 0
-    run_ids = await manual_request._legacy_require_cycle_jobs_settled(session, **kwargs)
+    sealed: set[UUID] = set()
+    run_ids = await manual_request._legacy_require_cycle_jobs_settled(
+        session, _sealed_runs=sealed, **kwargs
+    )
     monitor_holds = (
         holds[start:]
         if execution_account is not None
@@ -497,13 +510,29 @@ async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
         if len(matched) != 1:
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
         job, closed_without_route = matched[0]
-        if run_id in monitor_holds and await history_seal._empty_stopped_terminal(
+        if job.status == JobStatus.FAILED and await history_seal._empty_stopped_terminal(
             session, cycle_id=kwargs["cycle_id"], run_id=run_id
         ):
             from nexus.agents.research_stages.proof import _read_empty_formal_hold
 
             if closed_without_route:
                 raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+            if run_id not in monitor_holds:
+                # Writers still hold the scope, run, job and reservation locks
+                # from this invocation's double observation. Readers may not.
+                if kwargs.get("read_only", False):
+                    verified = await history_seal.legacy_research_sealed(
+                        session,
+                        cycle_id=kwargs["cycle_id"],
+                        run_id=run_id,
+                        now=kwargs["now"],
+                        read_only=True,
+                    )
+                else:
+                    verified = run_id in sealed
+                if not verified:
+                    raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+                continue
             try:
                 await _read_empty_formal_hold(
                     session,

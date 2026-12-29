@@ -19,7 +19,7 @@ from nexus.settings import EngineSettings
         (True, True, False, True, True, "other"),
         (True, True, False, False, False, "other"),
         (True, True, True, True, False, "other"),
-        (True, False, False, False, False, "other"),
+        (True, False, False, False, True, "other"),
         (True, False, True, False, False, "other"),
         (False, True, True, False, False, "other"),
         (False, False, False, False, False, "other"),
@@ -35,16 +35,24 @@ from nexus.settings import EngineSettings
         (False, True, False, False, False, "stopped"),
         (False, False, True, False, False, "stopped"),
         (False, False, False, True, False, "stopped"),
-        (True, False, False, False, False, "stopped"),
+        (True, False, False, False, True, "stopped"),
+        (True, False, False, False, False, "missing_seal"),
+        (True, False, False, False, False, "missing_exit"),
+        (True, False, False, False, False, "other_exit"),
+        (True, False, False, False, False, "previous_schema"),
     ],
 )
-async def test_only_sealed_stop_or_exact_disposition_precheck_uses_snapshot_before_business_reads(
+async def test_recovery_snapshot_is_bound_to_source_before_business_reads(
     monkeypatch, research, hold, clean, ancestry, snapshot, source_kind
 ):
     from nexus.agents import paper_context
     from nexus.monitoring import source_qualification
 
     commands, scopes = [], []
+    batch = snapshot and (
+        (research and source_kind in {"other", "stopped"} and not hold)
+        or (not research and source_kind == "sealed_exit")
+    )
 
     class Session:
         async def __aenter__(self):
@@ -70,8 +78,11 @@ async def test_only_sealed_stop_or_exact_disposition_precheck_uses_snapshot_befo
             return Session()
 
     @asynccontextmanager
-    async def paper_scope(session, *, reuse_native_semantics, reuse_daily_sec_parses):
-        assert reuse_daily_sec_parses is (source_kind in {"stopped", "sealed_exit"})
+    async def paper_scope(
+        session, *, reuse_native_semantics, reuse_daily_sec_parses, batch_cycle_members=False
+    ):
+        assert batch_cycle_members is batch
+        assert reuse_daily_sec_parses is (batch or source_kind in {"stopped", "sealed_exit"})
         assert reuse_native_semantics is True
         scopes.append("paper")
         try:
@@ -89,7 +100,12 @@ async def test_only_sealed_stop_or_exact_disposition_precheck_uses_snapshot_befo
 
     monkeypatch.setattr(recovery, "native_runtime_matches", lambda _: True)
     monkeypatch.setattr(recovery, "session_factory", lambda _: Factory())
-    monkeypatch.setattr(recovery, "account_history_evidence_scope", lambda _: nullcontext())
+
+    def evidence_scope(session, *, registration_limit=None):
+        assert registration_limit == (512 if batch else None)
+        return nullcontext()
+
+    monkeypatch.setattr(recovery, "account_history_evidence_scope", evidence_scope)
     monkeypatch.setattr(paper_context, "verified_paper_context_scope", paper_scope)
     monkeypatch.setattr(source_qualification, "verified_qualified_source_scope", qualified_scope)
     settings = EngineSettings(
@@ -113,7 +129,9 @@ async def test_only_sealed_stop_or_exact_disposition_precheck_uses_snapshot_befo
         sealed_history=None if source_kind == "missing_seal" else "f" * 64,
         source_exit_hash="e" * 64 if source_kind == "other_exit" else None,
         sealed_monitor_exit=source_kind == "sealed_exit",
-        source_schema=recovery.CURRENT_MIGRATION_HEAD,
+        source_schema="previous"
+        if source_kind == "previous_schema"
+        else recovery.CURRENT_MIGRATION_HEAD,
         unpublished_monitor=None,
         synthesis_hold=object() if hold else None,
         clean_synthesis=object() if clean else None,

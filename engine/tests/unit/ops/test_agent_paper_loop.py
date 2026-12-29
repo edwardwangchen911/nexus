@@ -7055,13 +7055,23 @@ def test_pending_work_failure_has_safe_inspection_site(capsys, failure):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["closed", "proof_rejected", "preparing", "monitor_busy"])
+@pytest.mark.parametrize(
+    "case", ["closed", "proof_rejected", "preparing", "monitor_busy", "formal", "formal_rejected"]
+)
 async def test_closed_manual_unknown_keeps_only_restricted_monitoring(case):
     request = UUID(int=55)
     now = NOW
     pulses, ordinary, restricted, holds, dispatched = [], [], [], [], []
 
     async def inspect():
+        if case.startswith("formal"):
+            return snapshot(
+                now=now,
+                cycle_id=request,
+                cycle_status="researching",
+                research_job_status="failed",
+                research_job_id=UUID(int=56),
+            )
         return snapshot(
             now=now,
             manual_research_only=True,
@@ -7071,11 +7081,14 @@ async def test_closed_manual_unknown_keeps_only_restricted_monitoring(case):
 
     async def execute(*args):
         dispatched.append(args)
+        if case.startswith("formal"):
+            assert args[0] == A.RESUME
+            return A.HOLD_MANUAL_UNKNOWN
         raise AssertionError("Unknown request must never be dispatched")
 
     async def hold(identity):
         holds.append(identity)
-        if case == "proof_rejected":
+        if case in ("proof_rejected", "formal_rejected"):
             raise ValueError("HOST_READ_PROBE_STATE_INVALID")
 
     async def heartbeat(seen_at):
@@ -7097,14 +7110,14 @@ async def test_closed_manual_unknown_keeps_only_restricted_monitoring(case):
         monitor_busy=lambda: case == "monitor_busy",
         shutdown_requested=lambda: len(restricted) == 3,
     )
-    assert not dispatched and ordinary == [NOW]
-    if case == "closed":
+    assert len(dispatched) == int(case.startswith("formal")) and ordinary == [NOW]
+    if case in ("closed", "formal"):
         assert result == A.STOP_REQUESTED and holds == [request]
         assert len(pulses) >= 5 and len(restricted) == 3
         assert pulses == sorted(pulses)
     else:
         assert result == A.STOP_RESULT_UNKNOWN and not restricted
-        assert holds == ([request] if case == "proof_rejected" else [])
+        assert holds == ([request] if case in ("proof_rejected", "formal_rejected") else [])
 
 
 def test_unrelated_monitor_unknown_keeps_priority_over_manual_hold():

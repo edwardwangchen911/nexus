@@ -924,10 +924,26 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
             "--service-research-only-check" if research_only else "--service-recovery-check"
         )
         active = previous.get("active_attempt") or {}
+        # One manager inspection under the same lock. The child still checks
+        # current business facts under its own lifetime lock before publication.
+        direct_monitor = (
+            not research_only
+            and reconciled
+            and (status, last_exit) == ("stopped", None)
+            and previous["boot"] == current_boot
+        )
+        direct_research = research_only and (
+            (
+                active.get("runtime_mode") == "research_only"
+                and active.get("exit_reconciliation_sha256") is None
+            )
+            or (
+                active.get("runtime_mode") == "monitor_only"
+                and active.get("exit_reconciliation_sha256") is not None
+            )
+        )
         direct = (
-            research_only
-            and active.get("runtime_mode") == "research_only"
-            and active.get("exit_reconciliation_sha256") is None
+            (direct_monitor or direct_research)
             and active.get("split_recovery_digest") is None
             and previous.get("sdk_astra_config_hash") != previous.get("config_hash")
             and previous.get("research_profile_transition") is None
@@ -972,7 +988,9 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
         direct = (
             direct
             and previous["config_hash"] == target_binding["config_hash"]
-            and checked.get("paid_dispatch_ready") is True
+            and previous["schema"] == checked["migration_head"]
+            and checked.get("paid_dispatch_ready") is research_only
+            and checked.get("status") == ("research_only" if research_only else "monitor_only")
             and checked.get("profile_transition") is None
             and checked.get("clean_synthesis_parent") is None
         )
@@ -1000,7 +1018,7 @@ def enable(service, root, env_file, project, *, report=True, research_only=False
                 env_file,
                 project,
                 report=report,
-                research_only=True,
+                research_only=research_only,
                 split_resume=None,
                 handoff=(previous, checked),
             )
@@ -1778,9 +1796,12 @@ def _recover(
     ):
         raise ValueError("AGENT_PAPER_RECOVERY_START_UNCONFIRMED")
     if enabling is not None and (
-        not research_only
+        state != enabling
         or split_resume is not None
-        or state != enabling
+        or (
+            not research_only
+            and (not state.get("exit_reconciliation") or check.get("status") != "monitor_only")
+        )
         or state["desired"] != "disabled"
         or state.get("attempt") is not None
     ):
@@ -2093,6 +2114,10 @@ def _recover(
             require_enable=True,
         )
     )
+    if enabling is not None and not research_only:
+        if not reconciled:
+            raise ValueError("AGENT_PAPER_RECOVERY_EXIT_UNCONFIRMED")
+        service._reconciliation_module().validate_target_readiness(service, root, state, check)
     qualified_exit = qualified_exit or reconciled or unpublished is not None
     if (
         pending is not None
@@ -2171,8 +2196,13 @@ def _recover(
             or _pair_target(service, root, env_file, project, state) != split_resume
         ):
             raise ValueError(_PAIR_BLOCK)
-    elif research_only:
+    elif research_only or enabling is not None:
         bound(service, root, env_file, project, state)
+    if enabling is not None and research_only and active.get("runtime_mode") == "monitor_only":
+        if service._reconciliation_module().archived_monitor_seal(
+            root, state, active, current_boot
+        ) != check.get("clean_monitor_seal"):
+            raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")
     if reconciled:
         if read(root) != state:
             raise ValueError("AGENT_PAPER_RECOVERY_BINDING_CHANGED")

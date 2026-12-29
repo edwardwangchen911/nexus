@@ -1448,6 +1448,19 @@ async def _formal_member_completed(
     now = await database_now(session)
     if job is None or job.status not in {"skipped", "failed", "dead_letter", "succeeded"}:
         raise RuntimeError("AGENT_PAPER_LOOP_RESULT_UNKNOWN")
+    if job.status == "failed":
+        run = await session.get(AgentResearchRunRecord, run_id)
+        if run is not None and run.settled_cost_usd is None:
+            from nexus.paper.manual_request import account_history_evidence_scope
+            from nexus.paper.manual_unknown_hold import stopped_formal_failure
+            from nexus.persistence.models.paper import AgentPaperCycleRecord
+
+            cycle = await session.get(AgentPaperCycleRecord, cycle_id)
+            if cycle is None:
+                raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+            with account_history_evidence_scope(session):
+                await stopped_formal_failure(session, cycle, run_id, job_id, now)
+            return False
     if job.status != "succeeded":
         if not await _selected_member_settled(
             session,

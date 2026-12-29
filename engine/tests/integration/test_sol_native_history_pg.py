@@ -206,7 +206,7 @@ async def test_native_formal_unknown_public_acceptance_preserves_paid_hold(
 
 
 @pytest.mark.asyncio
-async def test_stopped_scheduled_zero_authorizations_only_allow_monitor_holds(
+async def test_stopped_scheduled_zero_authorizations_need_verified_history_to_resume(
     migrated_database_url, monkeypatch
 ):
     import asyncio
@@ -267,9 +267,8 @@ async def test_stopped_scheduled_zero_authorizations_only_allow_monitor_holds(
         )
         with monkeypatch.context() as patch:
             patch.setattr(StagedProtocol, "authorize", first_only)
-            with pytest.raises(ExceptionGroup, match="RESEARCH_DISPATCH_FAILED") as failure:
-                await dispatch_research_members(settings, state)
-        assert [str(error) for error in failure.value.exceptions] == [blocked] * 3
+            await dispatch_research_members(settings, state)
+        assert state.stopped and not state.active
         assert calls == ["research"] and all(client.is_closed for client in clients)
 
         async with factory.begin() as db:
@@ -282,9 +281,34 @@ async def test_stopped_scheduled_zero_authorizations_only_allow_monitor_holds(
                 formal_stage_capacity=True,
                 daily_limit_usd=settings.agent_daily_budget_usd,
             )
-            assert result.status in {"failed", "unavailable"}
+            assert result.status == "unavailable"
+            assert result.result_code == "RESEARCH_OUTPUT_NOT_ACTIONABLE"
 
         async with factory() as db:
+            from pathlib import Path
+            from unittest.mock import AsyncMock
+
+            from nexus.ops import agent_paper_loop as loop
+
+            _, stopped, _ = await _read_portfolio_security_job(db, cycle)
+            assert all(m.status == "failed" and not m.usage_known for m in stopped.members)
+            with monkeypatch.context() as patch:
+                patch.setattr(loop, "resume_once", AsyncMock(return_value=result))
+                patch.setattr(
+                    loop, "resolve_formal_host_cycle_profile", AsyncMock(return_value=True)
+                )
+                assert (
+                    await loop.execute_agent_paper_loop_action(
+                        settings.model_copy(update={"formal_budget_protection_enabled": False}),
+                        account_id=cycle.account_id,
+                        repo_root=Path.cwd(),
+                        action=loop.AgentPaperLoopAction.RESUME,
+                        snapshot=loop.AgentPaperLoopSnapshot(
+                            now=now, cycle_id=cycle.id, research_manifest=stopped
+                        ),
+                    )
+                    == loop.AgentPaperLoopAction.HOLD_MANUAL_UNKNOWN
+                )
             failed = await db.scalars(
                 text("""
                 SELECT m.run_id FROM research_stage_member m
@@ -301,6 +325,19 @@ async def test_stopped_scheduled_zero_authorizations_only_allow_monitor_holds(
             )
             assert set(failed) == set(runs)
             evidence = [await stage_evidence(db, run) for run in runs]
+            from nexus.paper.manual_unknown_hold import closed_manual_proof
+            from nexus.paper.target_service import lock_portfolio_account
+
+            await lock_portfolio_account(db, cycle.account_id)
+            digest = await closed_manual_proof(
+                db,
+                account_id=cycle.account_id,
+                request_id=cycle.id,
+                now=await db.scalar(select(func.clock_timestamp())),
+            )
+            assert len(digest) == 64
+            with pytest.raises(ValueError):
+                await closed_manual_proof(db, account_id=runs[0], request_id=cycle.id, now=now)
             assert [len(rows) for rows in evidence] == [1, 0, 0]
             assert evidence[0][0]["confirmed"] is True
             before = [await accounting_facts(db, run) for run in runs]
@@ -385,6 +422,89 @@ async def test_stopped_scheduled_zero_authorizations_only_allow_monitor_holds(
                     accept_unknown_usage=True,
                 )
             assert [await accounting_facts(db, run) for run in runs] == before
+
+        # Move only the disposable fixture clock beyond the original leases.
+        async with factory.begin() as db:
+            await db.execute(text("CREATE SCHEMA fixture_clock"))
+            wall = await db.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+            delta = int((wall - checked).total_seconds()) - 5
+            await db.execute(
+                text(
+                    "CREATE OR REPLACE FUNCTION fixture_clock.clock_timestamp() RETURNS "
+                    "timestamptz "
+                    "LANGUAGE sql VOLATILE AS $$ SELECT pg_catalog.clock_timestamp() "
+                    f"- interval '{delta} seconds' $$"
+                )
+            )
+        for index, run in enumerate(reversed(runs)):
+            async with factory.begin() as db:
+                await db.execute(text("SET LOCAL search_path TO fixture_clock,public,pg_catalog"))
+                now = checked
+                args = dict(
+                    account_id=cycle.account_id,
+                    cycle_id=cycle_id,
+                    run_ids=(run,),
+                    now=now,
+                    same_day=cycle.decision_time.date() == now.date(),
+                    verified_terminal_history=True,
+                )
+                with pytest.raises(ValueError, match="MANUAL_REQUEST_INVALID"):
+                    await history_seal.seal_failed_research(db, accept_unknown_usage=False, **args)
+                receipt = await history_seal.seal_failed_research(
+                    db, accept_unknown_usage=True, **args
+                )
+                assert not receipt.replayed and receipt.sealed_research == 1
+            async with factory() as db:
+                existing = await history_seal.read_verified_terminal_seal(
+                    db, account_id=cycle.account_id, cycle_id=cycle_id, run_id=run, now=now
+                )
+                assert existing and existing.replayed
+                assert [await accounting_facts(db, r) for r in runs] == before
+                if index < 2:
+                    with pytest.raises(ValueError, match=blocked):
+                        await require_manual_account_available(
+                            db, account_id=cycle.account_id, now=now
+                        )
+                else:
+                    from unittest.mock import AsyncMock
+
+                    from nexus.agents.research_stages import proof
+
+                    with monkeypatch.context() as scoped:
+                        sealed = AsyncMock(wraps=history_seal.legacy_research_sealed)
+                        empty = AsyncMock(wraps=proof._read_empty_formal_hold)
+                        scoped.setattr(history_seal, "legacy_research_sealed", sealed)
+                        scoped.setattr(proof, "_read_empty_formal_hold", empty)
+                        await require_manual_account_available(
+                            db, account_id=cycle.account_id, now=now
+                        )
+                        for member in runs:
+                            assert (
+                                sum(c.kwargs["run_id"] == member for c in sealed.await_args_list)
+                                == 1
+                            )
+                        for member in runs[1:]:
+                            assert (
+                                sum(c.kwargs["run_id"] == member for c in empty.await_args_list)
+                                == 2
+                            )
+                        # A previous seal check never substitutes for a new owner proof.
+                        original = proof.owner
+                        rejected = []
+
+                        async def wrong_owner(session, run, job):
+                            if run.id == runs[1]:
+                                rejected.append(run.id)
+                                return cycle.id, "comparison"
+                            return await original(session, run, job)
+
+                        scoped.setattr(proof, "owner", wrong_owner)
+                        with pytest.raises(ValueError, match=blocked):
+                            await require_manual_account_available(
+                                db, account_id=cycle.account_id, now=now
+                            )
+                        assert rejected == [runs[1]]
+        assert calls == ["research"]
 
     monkeypatch.setattr(candidates, "start_schwab_agent_paper_cycle", scheduled)
     await prepare_formal(

@@ -346,7 +346,10 @@ async def test_cycle_reuses_only_absence_for_already_terminal_jobs(monkeypatch, 
     from nexus.agents.research_stages import public
 
     run_ids = [uuid4(), uuid4()]
-    jobs = [SimpleNamespace(id=uuid4(), payload={"run_id": str(run_id)}) for run_id in run_ids]
+    jobs = [
+        SimpleNamespace(id=uuid4(), status="succeeded", payload={"run_id": str(run_id)})
+        for run_id in run_ids
+    ]
     now = datetime(2026, 11, 16, tzinfo=UTC)
     cycle_id = uuid4()
     session = SimpleNamespace(
@@ -362,7 +365,7 @@ async def test_cycle_reuses_only_absence_for_already_terminal_jobs(monkeypatch, 
 
     await public._cycle_settled(session, cycle_id=cycle_id, now=now)
 
-    original.assert_awaited_once_with(session, cycle_id=cycle_id, now=now)
+    original.assert_awaited_once_with(session, cycle_id=cycle_id, now=now, _sealed_runs=set())
     checked_jobs = {call.kwargs["member"].job_id for call in selected.await_args_list}
     assert checked_jobs == ({jobs[1].id} if current_schema else {job.id for job in jobs})
     assert all(call.kwargs["owner_id"] == cycle_id for call in selected.await_args_list)
@@ -380,7 +383,7 @@ async def test_prefetched_cycle_still_requires_exact_job_and_selected_closeout(
     from nexus.agents.research_stages import public
 
     cycle_id, run_id = uuid4(), uuid4()
-    job = SimpleNamespace(id=uuid4(), payload={"run_id": str(run_id)})
+    job = SimpleNamespace(id=uuid4(), status="succeeded", payload={"run_id": str(run_id)})
     stage_jobs = [(job, False)]
     if duplicate:
         stage_jobs.append((SimpleNamespace(payload=job.payload, job_type="unrelated"), True))
@@ -619,7 +622,10 @@ async def test_account_history_selects_closed_proof_without_changing_other_membe
 
     cycle_id, account_id = uuid4(), uuid4()
     run_ids = [uuid4(), uuid4()]
-    jobs = [SimpleNamespace(id=uuid4(), payload={"run_id": str(run)}) for run in run_ids]
+    jobs = [
+        SimpleNamespace(id=uuid4(), status="succeeded", payload={"run_id": str(run)})
+        for run in run_ids
+    ]
     now = datetime(2026, 12, 11, tzinfo=UTC)
     session = SimpleNamespace(execute=AsyncMock(return_value=[(job, False) for job in jobs]))
     legacy = AsyncMock(return_value=run_ids)
@@ -647,7 +653,7 @@ async def test_account_history_selects_closed_proof_without_changing_other_membe
         assert [call.kwargs["member"].run_id for call in full.await_args_list] == (
             run_ids if mode == "default" else run_ids[1:]
         )
-    legacy.assert_awaited_once_with(session, cycle_id=cycle_id, now=now)
+    legacy.assert_awaited_once_with(session, cycle_id=cycle_id, now=now, _sealed_runs=set())
     if mode == "default":
         classify.assert_not_awaited()
         closed.assert_not_awaited()
@@ -776,3 +782,34 @@ async def test_history_route_read_reuses_catalog_but_rechecks_native_binding():
     assert session.execute.await_count == 2
     for call in session.execute.await_args_list:
         assert "nexus_sol_native_route_valid" in str(call.args[0])
+
+
+@pytest.mark.asyncio
+async def test_empty_formal_member_needs_this_checks_own_seal(monkeypatch):
+    from nexus.agents.research_stages import public
+
+    cycle_id, run_id = uuid4(), uuid4()
+    job = SimpleNamespace(id=uuid4(), status="failed", payload={"run_id": str(run_id)})
+    session = SimpleNamespace(execute=AsyncMock(return_value=[(job, False)]))
+    receipts = [run_id, uuid4(), run_id]
+
+    async def jobs(db, *, _sealed_runs, **kwargs):
+        assert db is session and not _sealed_runs
+        _sealed_runs.add(receipts.pop(0))
+        return {run_id}
+
+    monkeypatch.setattr(public.manual_request, "_legacy_require_cycle_jobs_settled", jobs)
+    monkeypatch.setattr(public, "uses_current_stage_schema", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        public.history_seal, "_empty_stopped_terminal", AsyncMock(return_value=True)
+    )
+    args = dict(cycle_id=cycle_id, now=datetime(2026, 11, 16, tzinfo=UTC))
+    reread = AsyncMock(return_value=False)
+    monkeypatch.setattr(public.history_seal, "legacy_research_sealed", reread)
+    await public._cycle_settled(session, **args)
+    with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
+        await public._cycle_settled(session, **args)
+    reread.assert_not_awaited()
+    with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
+        await public._cycle_settled(session, read_only=True, **args)
+    reread.assert_awaited_once_with(session, run_id=run_id, read_only=True, **args)

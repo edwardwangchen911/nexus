@@ -80,6 +80,7 @@ def stage_failure_code(error: Exception, *, phase: str) -> str:
             "PLATFORM_NATIVE_EXECUTION_REQUIRED",
             "SINGLE_SOL_GRANT_BLOCKED",
             "SINGLE_SOL_SUCCESSOR_HISTORY_BLOCKED",
+            "SUCCESSOR_BUDGET_LOCK_BUSY",
             "STOPPED_OR_DEADLINE",
             "FORMAL_SUCCESSOR_HISTORY_BLOCKED",
             "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN",
@@ -606,12 +607,12 @@ async def execute_staged_claim(
                         await check_claim(session)
                     if route["kind"] in {"formal", "increment"}:
                         from nexus.agents.research_stages.routes import stage_send_account
-                        from nexus.paper.sdk_crossday import require_dispatch_clear
+                        from nexus.agents.sdk_dispatch_history import recheck_sdk_dispatch
 
                         account = await stage_send_account(session, run.id)
                         if account is None:
                             raise ProtocolRejected("STAGED_BINDING_MISSING")
-                        await require_dispatch_clear(session, account=account)
+                        await recheck_sdk_dispatch(session, account=account)
                     await require_final_sol_price(
                         session, model_id=run.model_config_id, owner_created_at=run.created_at
                     )
@@ -649,6 +650,9 @@ async def execute_staged_claim(
                     platform_wire=platform_wire,
                     platform_pre_send=native_pre_send,
                     platform_price_check=native_transport_check,
+                    turn_settings=native_settings
+                    if route["kind"] in {"formal", "increment"}
+                    else None,
                 )
             elif platform_wire is not None:
                 from nexus.agents.platform_funding import require_platform_funding

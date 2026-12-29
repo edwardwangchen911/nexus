@@ -11,7 +11,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
@@ -1297,10 +1297,20 @@ async def _legacy_proof(
         or reservation.reserved_usd != run.reserved_cost_usd
     ):
         raise ValueError(_BLOCKED)
-    from nexus.agents.platform_native import native_platform_semantics
+    from nexus.agents.platform_native import native_platform_semantics, read_native_allocation
+    from nexus.agents.platform_profile import sol_business_model_matches
 
     try:
-        platform = await native_platform_semantics(session, run, model)
+        if _empty_monitor_account is None or read_only:
+            platform = await native_platform_semantics(session, run, model)
+        else:
+            # _read_empty_formal_hold below binds this exact job, route and full
+            # owner on each observation. Check the original allocation here
+            # without reconstructing that same owner twice per observation.
+            if not sol_business_model_matches(model):
+                raise ValueError(_BLOCKED)
+            await read_native_allocation(session, run=run)
+            platform = True
     except ValueError:
         raise ValueError(_BLOCKED) from None
     if platform:
@@ -1339,6 +1349,8 @@ async def _legacy_proof(
         Job.job_type == "agent.paper.research",
         Job.payload["run_id"].as_string() == str(run_id),
     )
+    if _empty_monitor_account is not None and not read_only:
+        jobs_query = jobs_query.execution_options(populate_existing=True)
     batch = _prefetched(session, run_id, read_only)
     jobs = (
         (batch.job,)
@@ -1535,12 +1547,16 @@ async def legacy_research_sealed(
         or row.occurred_at > now
     ):
         raise ValueError(_BLOCKED)
+    from nexus.agents.research_stages.protocol import evidence_digest
+
     same_day = row.schema_version in {_SAME_DAY_SCHEMA, _EXPIRED_SCHEMA}
+    empty = row.payload.get("stage_chain_hash") == evidence_digest([])
     proof = await _proof(
         session,
         cycle_id=cycle_id,
         run_id=run_id,
-        now=row.occurred_at if same_day else now,
+        now=row.occurred_at if same_day or empty else now,
+        verified_terminal=empty,
         same_day=same_day,
         expired_attempt=row.schema_version == _EXPIRED_SCHEMA,
         read_only=read_only,
@@ -1775,7 +1791,17 @@ async def seal_failed_research(
             universe_definition_parse_scope(),
         ):
             holds = await inspect_recovery_terminal_holds(
-                session, account_id=account_id, now=now, read_only=False
+                session,
+                account_id=account_id,
+                now=now,
+                read_only=False,
+                _verified_terminal_cycle=cycle_id,
+                _batch_research_history=True,
+            )
+        # Only the exact stopped native cycle may have unsealed siblings.
+        for sibling in holds:
+            await _require_stopped_native_cycle_scope(
+                session, cycle_id=cycle_id, run_id=sibling, read_only=False
             )
         if run_ids[0] not in holds:
             raise ValueError(_BLOCKED)
@@ -1843,6 +1869,7 @@ async def seal_failed_research(
             now=now,
             same_day=same_day,
             expired_attempt=expired_attempt,
+            verified_terminal=verified_terminal_history,
         )
         if reviewed is not None and job_input_hash(proof) != _REVIEWED_SEAL_PROOF:
             raise ValueError(_BLOCKED)
@@ -1912,23 +1939,47 @@ async def _proof(
     same_day: bool = False,
     expired_attempt: bool = False,
     read_only: bool = False,
+    verified_terminal: bool = False,
 ) -> dict[str, object]:
     from typing import cast
 
     from nexus.agents.research_stages.public import _history_proof
 
-    return cast(
-        dict[str, object],
-        await _history_proof(
-            session,
-            cycle_id=cycle_id,
-            run_id=run_id,
-            now=now,
-            same_day=same_day,
-            expired_attempt=expired_attempt,
-            read_only=read_only,
-        ),
-    )
+    empty_account = None
+    if verified_terminal and await _empty_stopped_terminal(
+        session, cycle_id=cycle_id, run_id=run_id
+    ):
+        from nexus.paper.manual_request import manual_request_for_cycle
+        from nexus.paper.synthesis_usage_acceptance import _require_original_scheduled_claim
+
+        cycle = await session.get(AgentPaperCycleRecord, cycle_id)
+        if (
+            cycle is None
+            or expired_attempt
+            or await manual_request_for_cycle(session, cycle_id=cycle_id) is not None
+        ):
+            raise ValueError(_BLOCKED)
+        await _require_stopped_native_cycle_scope(
+            session, cycle_id=cycle_id, run_id=run_id, read_only=read_only
+        )
+        await _require_original_scheduled_claim(session, cycle, until=now)
+        empty_account = cycle.account_id
+    from nexus.paper.manual_request import account_history_evidence_scope
+
+    with account_history_evidence_scope(session) if empty_account is not None else nullcontext():
+        return cast(
+            dict[str, object],
+            await _history_proof(
+                session,
+                cycle_id=cycle_id,
+                run_id=run_id,
+                now=now,
+                same_day=same_day,
+                expired_attempt=expired_attempt,
+                read_only=read_only,
+                _empty_monitor_account=empty_account,
+            ),
+        )
 
 
 async def _empty_stopped_terminal(session: AsyncSession, *, cycle_id: UUID, run_id: UUID) -> bool:
