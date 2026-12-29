@@ -391,23 +391,22 @@ def _confirm_start(root: Path, env_file: Path, project: str, attempt: dict, dead
                         raise
             time.sleep(0.5)
         else:
-            # Ordinary starts share the stack's fixed deadline. Leave a slow,
-            # still-checking child to the existing supervisor under its original ID.
-            if attempt.get("runtime_mode") == "monitor_only":
+            # Leave a slow child to the existing supervisor under its original ID.
+            if attempt.get("runtime_mode") in {"monitor_only", "research_only"}:
                 state = recovery.read(root)
                 if (
                     state
                     and state.get("desired") == "enabled"
                     and state.get("generation") == attempt["generation"]
                     and state.get("attempt") == attempt
-                    and state.get("reason") == "START_PENDING"
+                    and state.get("reason") in {"START_PENDING", "START_RESULT_UNKNOWN"}
                     and (recovery.activation_receipt(root, state, attempt) or {}).get("phase")
                     in {"checking", "activated"}
                 ):
                     _emit(
                         {
                             "error_code": "AGENT_PAPER_RECOVERY_START_UNCONFIRMED",
-                            "reason": "START_PENDING",
+                            "reason": state["reason"],
                             "attempt_id": attempt["id"],
                         }
                     )
@@ -787,8 +786,7 @@ def _research_stop_source(root: Path, env_file: Path, project: str) -> tuple:
                 "research_profile_transition",
             )
         )
-        or now < max(state["checked_at"], state.get("next_start_at", 0))
-        or sum(item["at"] > now - 3600 for item in state["attempts"]) >= 3
+        or now < max(state["checked_at"], recovery.next_allowed_start(state))
     ):
         raise ValueError(blocked)
     heartbeat = recovery.healthy(service, root, env_file)
@@ -935,35 +933,56 @@ def _stop(
             _emit({"error_code": "AGENT_PAPER_SERVICE_STOP_UNCONFIRMED"})
             return 1
     if state == "running":
-        interrupted = subprocess.run(
-            [launchctl, "kill", "SIGINT", domain_label],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if interrupted.returncode != 0:
-            _emit({"error_code": "AGENT_PAPER_SERVICE_STOP_FAILED"})
-            return 1
-        for _ in range(50):
-            # Inspect after every wait, including the last 200 ms of the same budget.
-            time.sleep(0.2)
-            try:
-                state, last_exit_code = _launchctl_inspection(
-                    launchctl, root, env_file, project, allow_legacy=True
-                )
-            except RuntimeError as error:
-                code = (
-                    str(error)
-                    if str(error) == "AGENT_PAPER_SERVICE_OWNER_MISMATCH"
-                    else ("AGENT_PAPER_SERVICE_STOP_UNCONFIRMED")
-                )
-                _emit({"error_code": code})
+        # Retire only after the stop has been requested. If inspection failed
+        # before this point the existing host still needs its generation.
+        try:
+            interrupted = subprocess.run(
+                [launchctl, "kill", "SIGINT", domain_label],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if interrupted.returncode != 0:
+                _emit({"error_code": "AGENT_PAPER_SERVICE_STOP_FAILED"})
                 return 1
-            if state != "running" and not (state == "inactive" and last_exit_code is None):
-                break
-        if state == "running" or last_exit_code == 75:
-            _emit({"error_code": "AGENT_PAPER_SERVICE_STOP_UNCONFIRMED"})
-            return 1
+            for _ in range(50):
+                # Inspect after every wait, including the last 200 ms of the same budget.
+                time.sleep(0.2)
+                try:
+                    state, last_exit_code = _launchctl_inspection(
+                        launchctl, root, env_file, project, allow_legacy=True
+                    )
+                except RuntimeError as error:
+                    code = (
+                        str(error)
+                        if str(error) == "AGENT_PAPER_SERVICE_OWNER_MISMATCH"
+                        else ("AGENT_PAPER_SERVICE_STOP_UNCONFIRMED")
+                    )
+                    _emit({"error_code": code})
+                    return 1
+                if state != "running" and not (state == "inactive" and last_exit_code is None):
+                    break
+            if (
+                state == "running"
+                or last_exit_code == 75
+                or (research_source is not None and (state, last_exit_code) != ("inactive", 0))
+            ):
+                _emit({"error_code": "AGENT_PAPER_SERVICE_STOP_UNCONFIRMED"})
+                return 1
+            if research_source is not None:
+                recovery = _recovery_module()
+                recovery.bound(sys.modules[__name__], root, env_file, project, research_source)
+                recovery.record_stop(
+                    sys.modules[__name__],
+                    root,
+                    observed_clean_exit=True,
+                    research_source=research_source,
+                )
+        finally:
+            if research_source is not None:
+                recovery = _recovery_module()
+                if recovery.read(root) == research_source:
+                    recovery.disable(root)
     reconciled = False
     if research_source is None and not finishing and not acknowledge and _has_recovery(root):
         recovery = _recovery_module()
@@ -985,17 +1004,11 @@ def _stop(
         return 1
     if finish_attempt_id is not None:
         _finish_requested_stop(root, env_file, project, launchctl, finish_attempt_id)
-    elif (
-        not acknowledge and not reconciled and (research_source is not None or _has_recovery(root))
-    ):
-        recovery = _recovery_module()
-        if research_source is not None:
-            recovery.bound(sys.modules[__name__], root, env_file, project, research_source)
-        recovery.record_stop(
+    elif research_source is None and not acknowledge and not reconciled and _has_recovery(root):
+        _recovery_module().record_stop(
             sys.modules[__name__],
             root,
             observed_clean_exit=state == "inactive" and last_exit_code == 0,
-            research_source=research_source,
         )
     if state != "stopped":
         removed = subprocess.run(
@@ -1302,15 +1315,7 @@ def main(argv: list[str] | None = None) -> int:
                 source = _check_before_research_stop(root, env_file, args.project_name)
                 if source is None:
                     return 1
-                # The control lock excludes the supervisor. Finish any in-flight
-                # heartbeat under its original generation before retiring it.
-                recovery = _recovery_module()
-                try:
-                    return _stop(root, env_file, args.project_name, research_source=source)
-                finally:
-                    # On failure disarm only the original owner, without a clean proof.
-                    if recovery.read(root) == source:
-                        recovery.disable(root)
+                return _stop(root, env_file, args.project_name, research_source=source)
             return _stop(
                 root,
                 env_file,

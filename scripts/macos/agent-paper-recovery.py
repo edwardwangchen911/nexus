@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -1562,14 +1563,18 @@ def record_stop(service, root, *, observed_clean_exit, research_source=None):
     write(root, state)
 
 
+def next_allowed_start(state):
+    """The third newest registration must leave the rolling hour, even after a healthy run."""
+    latest = heapq.nlargest(3, (item["at"] for item in state["attempts"]))
+    return max(state.get("next_start_at", 0), latest[-1] + 3600 if len(latest) == 3 else 0)
+
+
 def summary(root):
     state = read(root)
     if state is None:
         return {"desired": "disabled", "reason": "NOT_CONFIGURED"}
-    result = {
-        key: state.get(key)
-        for key in ("desired", "reason", "checked_at", "next_start_at", "attempt")
-    }
+    result = {key: state.get(key) for key in ("desired", "reason", "checked_at", "attempt")}
+    result["next_start_at"] = next_allowed_start(state)
     diagnostic = state.get("last_start_diagnostic")
     if isinstance(diagnostic, dict):
         check = diagnostic.get("check")
@@ -2163,8 +2168,7 @@ def _recover(
         )
         if not stopped and not qualified_exit and (status != "inactive" or last_exit != 0):
             return finish("EXIT_UNCLASSIFIED")
-    recent = [item for item in state["attempts"] if item["at"] > now - 3600]
-    if len(recent) >= 3 or now < state.get("next_start_at", 0):
+    if now < next_allowed_start(state):
         return finish("RATE_LIMITED")
     clean_stop = stopped_monitor_proof(root, state, status, last_exit) or unpublished
     if research_only and (clean_stop is None or state.get("boot") != current_boot):

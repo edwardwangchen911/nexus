@@ -472,6 +472,22 @@ def direct(handoff):
     return case
 
 
+@pytest.mark.parametrize("cooldown,earliest", [(60, 3610), (4000, 4000)])
+def test_status_and_registration_share_the_later_start_limit(direct, cooldown, earliest):
+    case = direct
+    history = case.state["attempts"]
+    history[:0] = [dict(history[0], at=15, id=str(UUID(int=8)))]
+    case.state["next_start_at"] = cooldown
+    case.now = earliest - 0.001
+    assert case.api["summary"](_ROOT)["next_start_at"] == earliest
+    assert case.enable() == 0 and case.state["reason"] == "RATE_LIMITED"
+    assert not case.commands and case.state["next_start_at"] == cooldown
+    assert not case.state["attempt"] and case.state["desired"] == "disabled"
+    case.now = earliest
+    assert case.enable() == 0 and case.state["attempt"]["at"] == earliest
+    assert case.commands == [("bootstrap", "research_only"), ("kickstart", "research_only")]
+
+
 @pytest.mark.parametrize("fault", ["refusal", "backoff", "quota", "changed", None])
 def test_direct_research_arms_supervision_only_with_attempt(direct, fault):
     case = direct
