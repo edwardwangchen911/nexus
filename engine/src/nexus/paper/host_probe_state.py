@@ -2371,26 +2371,36 @@ async def _publish_research_only_start(
         isinstance(settings, EngineSettings)
         and settings.agent_runtime_mode is AgentRuntimeMode.CODEX_SDK
     )
-    batch_sdk = (
-        sdk
+    from nexus.agents.platform_native import native_runtime_matches
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+
+    batch_history = (
+        (
+            sdk
+            or (
+                isinstance(settings, EngineSettings)
+                and native_runtime_matches(settings)
+                and source.source_schema == CURRENT_MIGRATION_HEAD
+            )
+        )
         and source.synthesis_hold is None
         and source.clean_synthesis is None
         and source.synthesis_ancestry is None
     )
     history_options: _MonitorHistoryOptions = {}
-    if batch_sdk:
+    if batch_history:
         history_options["_batch_research_history"] = True
         if recovery_history is not None:
             history_options["_recovery_history"] = recovery_history
     with (
         terminal_proof_read_scope(session),
         identity_parse_scope(reuse_active=True, reuse_cover_parses=True)
-        if batch_sdk
+        if batch_history
         else nullcontext(),
         account_history_evidence_scope(session, registration_limit=512)
-        if batch_sdk
+        if batch_history
         else account_history_evidence_scope(session),
-        filing_text_parse_scope() if batch_sdk else nullcontext(),
+        filing_text_parse_scope() if batch_history else nullcontext(),
     ):
         seal = await read_aapl_monitor_seal(
             session, account_id=account_id, now=now, read_only=False

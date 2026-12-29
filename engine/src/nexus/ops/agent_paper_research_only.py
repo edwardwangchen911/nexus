@@ -122,7 +122,11 @@ async def start_research_only(
                     seen_at=seen_at,
                 )
                 stage, began = "research_handoff_database_proof", monotonic_ns()
-                history = RecoveryHistoryReadback(session) if sdk else None
+                history = (
+                    RecoveryHistoryReadback(session)
+                    if sdk or source.source_schema == CURRENT_MIGRATION_HEAD
+                    else None
+                )
                 published = await publish_research_only_start(
                     session,
                     account_id=account_id,

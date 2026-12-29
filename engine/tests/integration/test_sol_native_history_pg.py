@@ -267,9 +267,8 @@ async def test_stopped_scheduled_zero_authorizations_need_verified_history_to_re
         )
         with monkeypatch.context() as patch:
             patch.setattr(StagedProtocol, "authorize", first_only)
-            with pytest.raises(ExceptionGroup, match="RESEARCH_DISPATCH_FAILED") as failure:
-                await dispatch_research_members(settings, state)
-        assert [str(error) for error in failure.value.exceptions] == [blocked] * 3
+            await dispatch_research_members(settings, state)
+        assert state.stopped and not state.active
         assert calls == ["research"] and all(client.is_closed for client in clients)
 
         async with factory.begin() as db:
@@ -282,9 +281,34 @@ async def test_stopped_scheduled_zero_authorizations_need_verified_history_to_re
                 formal_stage_capacity=True,
                 daily_limit_usd=settings.agent_daily_budget_usd,
             )
-            assert result.status in {"failed", "unavailable"}
+            assert result.status == "unavailable"
+            assert result.result_code == "RESEARCH_OUTPUT_NOT_ACTIONABLE"
 
         async with factory() as db:
+            from pathlib import Path
+            from unittest.mock import AsyncMock
+
+            from nexus.ops import agent_paper_loop as loop
+
+            _, stopped, _ = await _read_portfolio_security_job(db, cycle)
+            assert all(m.status == "failed" and not m.usage_known for m in stopped.members)
+            with monkeypatch.context() as patch:
+                patch.setattr(loop, "resume_once", AsyncMock(return_value=result))
+                patch.setattr(
+                    loop, "resolve_formal_host_cycle_profile", AsyncMock(return_value=True)
+                )
+                assert (
+                    await loop.execute_agent_paper_loop_action(
+                        settings.model_copy(update={"formal_budget_protection_enabled": False}),
+                        account_id=cycle.account_id,
+                        repo_root=Path.cwd(),
+                        action=loop.AgentPaperLoopAction.RESUME,
+                        snapshot=loop.AgentPaperLoopSnapshot(
+                            now=now, cycle_id=cycle.id, research_manifest=stopped
+                        ),
+                    )
+                    == loop.AgentPaperLoopAction.HOLD_MANUAL_UNKNOWN
+                )
             failed = await db.scalars(
                 text("""
                 SELECT m.run_id FROM research_stage_member m
@@ -301,6 +325,19 @@ async def test_stopped_scheduled_zero_authorizations_need_verified_history_to_re
             )
             assert set(failed) == set(runs)
             evidence = [await stage_evidence(db, run) for run in runs]
+            from nexus.paper.manual_unknown_hold import closed_manual_proof
+            from nexus.paper.target_service import lock_portfolio_account
+
+            await lock_portfolio_account(db, cycle.account_id)
+            digest = await closed_manual_proof(
+                db,
+                account_id=cycle.account_id,
+                request_id=cycle.id,
+                now=await db.scalar(select(func.clock_timestamp())),
+            )
+            assert len(digest) == 64
+            with pytest.raises(ValueError):
+                await closed_manual_proof(db, account_id=runs[0], request_id=cycle.id, now=now)
             assert [len(rows) for rows in evidence] == [1, 0, 0]
             assert evidence[0][0]["confirmed"] is True
             before = [await accounting_facts(db, run) for run in runs]

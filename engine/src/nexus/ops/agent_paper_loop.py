@@ -2851,6 +2851,25 @@ async def run_foreground_loop(
         await (wait_sleep or sleep)(delay)
         return not shutdown_requested()
 
+    async def hold_closed_research(identity: UUID | None) -> AgentPaperLoopAction:
+        nonlocal restricted_hold_confirmed, paused
+        if record_manual_unknown_hold is None or identity is None:
+            return stop_unknown("planner")
+        try:
+            if monitor_busy() or not monitor_confirmed():
+                raise ValueError("HOST_READ_PROBE_STATE_INVALID")
+            seen_at = await persist_heartbeat()
+            async with asyncio.timeout(interval_seconds):
+                await record_manual_unknown_hold(identity)
+        except Exception as error:
+            return stop_unknown("inspect", error=error)
+        restricted_hold_confirmed = paused = True
+        stopped = await wait_before_reinspection(
+            snapshot_now=seen_at, wait_until=seen_at, elapsed_by_monotonic=False
+        )
+        assert stopped is not None
+        return stopped
+
     async def wait_before_reinspection(
         *,
         snapshot_now: datetime,
@@ -3124,22 +3143,7 @@ async def run_foreground_loop(
         if rechecking and action == AgentPaperLoopAction.HOLD_MANUAL_UNKNOWN:
             return stop_unknown("planner")
         if action == AgentPaperLoopAction.HOLD_MANUAL_UNKNOWN:
-            if record_manual_unknown_hold is None or snapshot.manual_pending_request_id is None:
-                return stop_unknown("planner")
-            try:
-                if monitor_busy() or not monitor_confirmed():
-                    raise ValueError("HOST_READ_PROBE_STATE_INVALID")
-                seen_at = await persist_heartbeat()
-                async with asyncio.timeout(interval_seconds):
-                    await record_manual_unknown_hold(snapshot.manual_pending_request_id)
-            except Exception as error:
-                return stop_unknown("inspect", error=error)
-            restricted_hold_confirmed = paused = True
-            stopped = await wait_before_reinspection(
-                snapshot_now=seen_at, wait_until=seen_at, elapsed_by_monotonic=False
-            )
-            assert stopped is not None
-            return stopped
+            return await hold_closed_research(snapshot.manual_pending_request_id)
         if action in {
             AgentPaperLoopAction.STOP_RESULT_UNKNOWN,
             AgentPaperLoopAction.STOP_CYCLE_UNAVAILABLE,
@@ -3362,6 +3366,11 @@ async def run_foreground_loop(
             raise action_error
         if heartbeat_error is not None:
             return stop_unknown("heartbeat", error=heartbeat_error)
+        if (
+            action == AgentPaperLoopAction.RESUME
+            and stop == AgentPaperLoopAction.HOLD_MANUAL_UNKNOWN
+        ):
+            return await hold_closed_research(snapshot.cycle_id)
         if action == AgentPaperLoopAction.PREPARE_INPUTS and stop is None:
             prepared_market_open_at = _preparation_at(snapshot)
         try:
@@ -5412,6 +5421,17 @@ async def execute_agent_paper_loop_action(
         manifest = snapshot.research_manifest
         if (
             formal_stage_capacity
+            and manifest is not None
+            and resumed is not None
+            and resumed.status == "unavailable"
+            and resumed.result_code == "RESEARCH_OUTPUT_NOT_ACTIONABLE"
+            and resumed.cycle_id == snapshot.cycle_id == manifest.manifest_id
+            and any(m.status == "failed" and not m.usage_known for m in manifest.members)
+        ):
+            # A hint only. Publication rechecks every member under the account lock.
+            return AgentPaperLoopAction.HOLD_MANUAL_UNKNOWN
+        if (
+            formal_stage_capacity
             and snapshot.synthesis_admission_pending
             and manifest is not None
             and resumed is not None
@@ -6035,7 +6055,7 @@ async def _read_portfolio_security_job(
                 job_id=by_id[run.id].id,
                 status=by_id[run.id].status,
                 quality=None,
-                usage_known=False,
+                usage_known=run.settled_cost_usd is not None,
             )
             for run in runs
         ],
