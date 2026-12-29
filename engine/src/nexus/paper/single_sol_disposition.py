@@ -119,7 +119,7 @@ async def require_current_capacity(
         raise ValueError(BLOCKED)
     for protected in sorted({day, current_day}):
         if not await try_lock_budget_day(session, protected.isoformat()):
-            raise ValueError(BLOCKED)
+            raise ValueError("SUCCESSOR_BUDGET_LOCK_BUSY")
     guard = (
         await session.execute(
             text("""

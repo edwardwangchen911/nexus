@@ -45,6 +45,7 @@ if TYPE_CHECKING:
 
     from nexus.agents.platform_wire import PlatformStageWire
     from nexus.ops.platform_credentials import PlatformCredential
+    from nexus.settings import EngineSettings
 
 
 def http_stage_wire(
@@ -122,6 +123,7 @@ async def invoke_http_stage(
     platform_wire: PlatformStageWire | None = None,
     platform_pre_send: Callable[[], Awaitable[PlatformCredential]] | None = None,
     platform_price_check: Callable[[AsyncSession], Awaitable[None]] | None = None,
+    turn_settings: EngineSettings | None = None,
 ) -> tuple[str, UsageSnapshot]:
     """Consume one fresh native ticket; no retries, refreshed grants or deadlines.
 
@@ -327,6 +329,7 @@ async def invoke_http_stage(
                     protocol.factory,
                     ticket.run_id,
                     price_check=platform_price_check,
+                    turn_settings=turn_settings,
                     native_research=platform_requested,
                     dispatch_guard=dispatch_guard,
                 )

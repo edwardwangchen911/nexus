@@ -435,6 +435,8 @@ class StagedProtocol:
                         now=self._now(now),
                     )
                 except ValueError as error:
+                    if str(error) == "SUCCESSOR_BUDGET_LOCK_BUSY":
+                        raise ProtocolRejected("SUCCESSOR_BUDGET_LOCK_BUSY") from error
                     raise ProtocolRejected("SINGLE_SOL_SUCCESSOR_HISTORY_BLOCKED") from error
             now = self._now(now)
             cutoff = (
