@@ -346,7 +346,10 @@ async def test_cycle_reuses_only_absence_for_already_terminal_jobs(monkeypatch, 
     from nexus.agents.research_stages import public
 
     run_ids = [uuid4(), uuid4()]
-    jobs = [SimpleNamespace(id=uuid4(), payload={"run_id": str(run_id)}) for run_id in run_ids]
+    jobs = [
+        SimpleNamespace(id=uuid4(), status="succeeded", payload={"run_id": str(run_id)})
+        for run_id in run_ids
+    ]
     now = datetime(2026, 11, 16, tzinfo=UTC)
     cycle_id = uuid4()
     session = SimpleNamespace(
@@ -380,7 +383,7 @@ async def test_prefetched_cycle_still_requires_exact_job_and_selected_closeout(
     from nexus.agents.research_stages import public
 
     cycle_id, run_id = uuid4(), uuid4()
-    job = SimpleNamespace(id=uuid4(), payload={"run_id": str(run_id)})
+    job = SimpleNamespace(id=uuid4(), status="succeeded", payload={"run_id": str(run_id)})
     stage_jobs = [(job, False)]
     if duplicate:
         stage_jobs.append((SimpleNamespace(payload=job.payload, job_type="unrelated"), True))
@@ -619,7 +622,10 @@ async def test_account_history_selects_closed_proof_without_changing_other_membe
 
     cycle_id, account_id = uuid4(), uuid4()
     run_ids = [uuid4(), uuid4()]
-    jobs = [SimpleNamespace(id=uuid4(), payload={"run_id": str(run)}) for run in run_ids]
+    jobs = [
+        SimpleNamespace(id=uuid4(), status="succeeded", payload={"run_id": str(run)})
+        for run in run_ids
+    ]
     now = datetime(2026, 12, 11, tzinfo=UTC)
     session = SimpleNamespace(execute=AsyncMock(return_value=[(job, False) for job in jobs]))
     legacy = AsyncMock(return_value=run_ids)

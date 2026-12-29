@@ -504,6 +504,7 @@ def account_history_evidence_scope(
 async def _require_account_state(
     session: AsyncSession,
     *,
+    _verified_terminal_cycle: UUID | None = None,
     _recovery_history: "RecoveryHistoryReadback | None" = None,
     _sdk_exit: "MonitorReplacement | None" = None,
     account_id: UUID,
@@ -546,6 +547,7 @@ async def _require_account_state(
             allow_scheduled_completion=allow_scheduled_completion,
             read_only=read_only,
             _terminal_holds=terminal_holds,
+            _verified_terminal_cycle=_verified_terminal_cycle,
             _monitor_synthesis_run=_monitor_synthesis_run,
             _sdk_exit=_sdk_exit,
             _recovery_history=_recovery_history,
@@ -1054,6 +1056,7 @@ async def _fresh_job_membership(
 async def require_settled_account_cycle_history(
     session: AsyncSession,
     *,
+    _verified_terminal_cycle: UUID | None = None,
     _recovery_history: "RecoveryHistoryReadback | None" = None,
     _sdk_exit: "MonitorReplacement | None" = None,
     account_id: UUID,
@@ -1252,7 +1255,16 @@ async def require_settled_account_cycle_history(
                     _terminal_event_facts=terminal_facts.get(cycle_id),
                     _terminal_runs=group_at_use,
                     _required_disposition=required,
-                    _sdk_monitor_account=account_id if _sdk_monitor_account == account_id else None,
+                    _sdk_monitor_account=account_id
+                    if (
+                        _sdk_monitor_account == account_id
+                        or (
+                            cycle_id == _verified_terminal_cycle
+                            and _terminal_holds is not None
+                            and not read_only
+                        )
+                    )
+                    else None,
                     _closed_execution_account=account_id,
                 )
         if deferred and not pinned_inputs_active(session):
@@ -1291,6 +1303,7 @@ async def require_settled_account_cycle_history(
 async def inspect_recovery_terminal_holds(
     session: AsyncSession,
     *,
+    _verified_terminal_cycle: UUID | None = None,
     _recovery_history: "RecoveryHistoryReadback | None" = None,
     _sdk_exit: "MonitorReplacement | None" = None,
     account_id: UUID,
@@ -1356,6 +1369,7 @@ async def inspect_recovery_terminal_holds(
                 allow_scheduled_completion=True,
                 read_only=read_only,
                 terminal_holds=holds,
+                _verified_terminal_cycle=_verified_terminal_cycle,
                 _monitor_stopped_manual_execution=_monitor_stopped_manual_execution,
                 _sdk_exit=_sdk_exit,
                 _recovery_history=_recovery_history if pin_inputs else None,

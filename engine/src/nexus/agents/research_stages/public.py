@@ -248,10 +248,20 @@ async def _history_proof(session: Any, **kwargs: Any) -> Any:
     if not (
         kwargs.get("read_only", False) and history_seal.terminal_proof_read_session.get() is session
     ):
-        proof = await read_terminal_proof(session, run_id=kwargs["run_id"], now=kwargs["now"])
+        if kwargs.get("_empty_monitor_account") is not None:
+            # Repeat the same owner, scope and absence checks on writable closeout.
+            if (native, proof) != await history_seal._legacy_proof(session, **kwargs):
+                raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+        else:
+            proof = await read_terminal_proof(session, run_id=kwargs["run_id"], now=kwargs["now"])
     if proof is None:
         return native
-    if proof.known or not proof.cleanup_confirmed:
+    empty = kwargs.get("_empty_monitor_account") is not None
+    if (
+        proof.known
+        or (empty and not proof.empty_authorizations)
+        or (not empty and not proof.cleanup_confirmed)
+    ):
         raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
     return {
         **native,
@@ -497,13 +507,25 @@ async def _cycle_settled(session: Any, **kwargs: Any) -> Any:
         if len(matched) != 1:
             raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
         job, closed_without_route = matched[0]
-        if run_id in monitor_holds and await history_seal._empty_stopped_terminal(
+        if job.status == JobStatus.FAILED and await history_seal._empty_stopped_terminal(
             session, cycle_id=kwargs["cycle_id"], run_id=run_id
         ):
             from nexus.agents.research_stages.proof import _read_empty_formal_hold
 
             if closed_without_route:
                 raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+            if run_id not in monitor_holds:
+                # The seal binds the original job and the empty stage chain, including
+                # callers without a monitor account (e.g. the read-only workbench).
+                if not await history_seal.legacy_research_sealed(
+                    session,
+                    cycle_id=kwargs["cycle_id"],
+                    run_id=run_id,
+                    now=kwargs["now"],
+                    read_only=kwargs.get("read_only", False),
+                ):
+                    raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+                continue
             try:
                 await _read_empty_formal_hold(
                     session,

@@ -206,7 +206,7 @@ async def test_native_formal_unknown_public_acceptance_preserves_paid_hold(
 
 
 @pytest.mark.asyncio
-async def test_stopped_scheduled_zero_authorizations_only_allow_monitor_holds(
+async def test_stopped_scheduled_zero_authorizations_need_verified_history_to_resume(
     migrated_database_url, monkeypatch
 ):
     import asyncio
@@ -385,6 +385,52 @@ async def test_stopped_scheduled_zero_authorizations_only_allow_monitor_holds(
                     accept_unknown_usage=True,
                 )
             assert [await accounting_facts(db, run) for run in runs] == before
+
+        # Move only the disposable fixture clock beyond the original leases.
+        async with factory.begin() as db:
+            await db.execute(text("CREATE SCHEMA fixture_clock"))
+            wall = await db.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+            delta = int((wall - checked).total_seconds()) - 5
+            await db.execute(
+                text(
+                    "CREATE OR REPLACE FUNCTION fixture_clock.clock_timestamp() RETURNS "
+                    "timestamptz "
+                    "LANGUAGE sql VOLATILE AS $$ SELECT pg_catalog.clock_timestamp() "
+                    f"- interval '{delta} seconds' $$"
+                )
+            )
+        for index, run in enumerate(reversed(runs)):
+            async with factory.begin() as db:
+                await db.execute(text("SET LOCAL search_path TO fixture_clock,public,pg_catalog"))
+                now = checked
+                args = dict(
+                    account_id=cycle.account_id,
+                    cycle_id=cycle_id,
+                    run_ids=(run,),
+                    now=now,
+                    same_day=cycle.decision_time.date() == now.date(),
+                    verified_terminal_history=True,
+                )
+                with pytest.raises(ValueError, match="MANUAL_REQUEST_INVALID"):
+                    await history_seal.seal_failed_research(db, accept_unknown_usage=False, **args)
+                receipt = await history_seal.seal_failed_research(
+                    db, accept_unknown_usage=True, **args
+                )
+                assert not receipt.replayed and receipt.sealed_research == 1
+            async with factory() as db:
+                existing = await history_seal.read_verified_terminal_seal(
+                    db, account_id=cycle.account_id, cycle_id=cycle_id, run_id=run, now=now
+                )
+                assert existing and existing.replayed
+                assert [await accounting_facts(db, r) for r in runs] == before
+                if index < 2:
+                    with pytest.raises(ValueError, match=blocked):
+                        await require_manual_account_available(
+                            db, account_id=cycle.account_id, now=now
+                        )
+                else:
+                    await require_manual_account_available(db, account_id=cycle.account_id, now=now)
+        assert calls == ["research"]
 
     monkeypatch.setattr(candidates, "start_schwab_agent_paper_cycle", scheduled)
     await prepare_formal(
