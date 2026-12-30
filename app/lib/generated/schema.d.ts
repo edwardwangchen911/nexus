@@ -4243,6 +4243,32 @@ export interface components {
              */
             user_decision_required: true;
         };
+        /**
+         * LongbridgeCard
+         * @description Persisted research observations only. Never substitute them for a pricing source.
+         */
+        LongbridgeCard: {
+            /** Change */
+            change: string | null;
+            /**
+             * Cutoff
+             * Format: date-time
+             */
+            cutoff: string;
+            /** Received At */
+            received_at: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "observed" | "previous_close" | "expired" | "unknown";
+            /** Summary */
+            summary: string | null;
+            /** Symbol */
+            symbol: string;
+            /** Volume Revisions */
+            volume_revisions: number | null;
+        };
         /** ManualPaperLookupEnvelope */
         ManualPaperLookupEnvelope: {
             data: components["schemas"]["ManualRequestView"] | null;
@@ -9497,6 +9523,8 @@ export interface components {
              */
             execution_locked: true;
             latest_cycle: components["schemas"]["AgentPaperCycleResponse"] | null;
+            /** Longbridge Observations */
+            longbridge_observations?: components["schemas"]["LongbridgeCard"][] | null;
             loop: components["schemas"]["WorkbenchLoopResponse"];
             /**
              * Mode

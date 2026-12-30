@@ -7151,6 +7151,89 @@ export const runtimeContractSchemas = {
     "title": "LiveEvaluationResponse",
     "type": "object"
   },
+  "LongbridgeCard": {
+    "additionalProperties": false,
+    "description": "Persisted research observations only. Never substitute them for a pricing source.",
+    "properties": {
+      "change": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Change"
+      },
+      "cutoff": {
+        "format": "date-time",
+        "title": "Cutoff",
+        "type": "string"
+      },
+      "received_at": {
+        "anyOf": [
+          {
+            "format": "date-time",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Received At"
+      },
+      "status": {
+        "enum": [
+          "observed",
+          "previous_close",
+          "expired",
+          "unknown"
+        ],
+        "title": "Status",
+        "type": "string"
+      },
+      "summary": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Summary"
+      },
+      "symbol": {
+        "minLength": 1,
+        "title": "Symbol",
+        "type": "string"
+      },
+      "volume_revisions": {
+        "anyOf": [
+          {
+            "minimum": 0,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Volume Revisions"
+      }
+    },
+    "required": [
+      "symbol",
+      "cutoff",
+      "received_at",
+      "status",
+      "summary",
+      "change",
+      "volume_revisions"
+    ],
+    "title": "LongbridgeCard",
+    "type": "object"
+  },
   "ManualRequestView": {
     "additionalProperties": false,
     "properties": {
@@ -20326,6 +20409,20 @@ export const runtimeContractSchemas = {
             "type": "null"
           }
         ]
+      },
+      "longbridge_observations": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/components/schemas/LongbridgeCard"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "title": "Longbridge Observations"
       },
       "loop": {
         "$ref": "#/components/schemas/WorkbenchLoopResponse"

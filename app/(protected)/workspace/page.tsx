@@ -9,6 +9,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityReviewSummary, reviewMessage } from "../../components/workbench/activity-review";
 import { type ActivityReview, atLeastAsRecent, validReview } from "../../lib/workbench-review";
 import { ActivitySummary, validActivity } from "../../components/workbench/activity-summary";
+import { LongbridgeObservations } from "../../components/workbench/longbridge-observations";
 import { ManualPaperStart } from "../../components/workbench/manual-paper-start";
 import { previewRestriction, RecentRequests } from "../../components/workbench/research-preview";
 import { CurrentCash } from "../../components/workbench/current-cash";
@@ -271,6 +272,7 @@ export function WorkbenchPanel({
         canStart={!!payload && checked && !restriction} onInvalidate={onInvalidate} onForbidden={onForbidden} />}
 
       {payload ? <>
+        <LongbridgeObservations rows={payload.data.longbridge_observations} asOf={payload.meta.as_of} readFailed={readState === "stale"} />
         <OrderSummary orders={payload.data.active_orders} latestCycle={payload.data.latest_cycle} />
         {(!activityCheck || checked) && <ActivitySummary activity={payload.data.activity} />}
         <CurrentCash readVersion={cardVersion ?? payload} />

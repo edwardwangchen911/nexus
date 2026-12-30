@@ -1085,3 +1085,59 @@ describe("workbench on-demand activity", () => {
     expect(signal?.aborted).toBe(true);
   });
 });
+
+describe("Longbridge research observations", () => {
+  const card = {
+    symbol: "ONE", cutoff: "2026-08-26T20:00:00Z", received_at: "2026-08-26T20:00:01Z",
+    status: "observed" as const, summary: "纽约时间 16:00，最近一分钟收于100美元。",
+    change: "五分钟上涨1.00%。", volume_revisions: 2,
+  };
+
+  it("reads the existing overview, labels the previous close and hides prices after a failed refresh", async () => {
+    const payload = readyPayload();
+    payload.data.longbridge_observations = [
+      card, { ...card, symbol: "TWO", status: "previous_close", change: null, volume_revisions: null,
+        cutoff: "2026-08-25T20:00:00Z", received_at: "2026-08-25T20:00:05Z" },
+    ];
+    const { workbenchRead } = stubWorkbenchAndSummary();
+    workbenchRead.mockResolvedValueOnce(Response.json(payload)).mockResolvedValueOnce(new Response(null, { status: 503 }));
+    render(<WorkspacePage />);
+    const panel = await screen.findByRole("region", { name: "长桥日内观察" });
+    expect(panel).toHaveTextContent("正式定价与模拟成交仍使用嘉信");
+    const [one, two] = within(panel).getAllByRole("listitem");
+    expect(one).toHaveTextContent("已观测");
+    expect(one).toHaveTextContent("五分钟上涨1.00%");
+    expect(one).toHaveTextContent("2 根分钟线的成交量被修订");
+    expect(two).toHaveTextContent("上一交易日收盘");
+    expect(two).toHaveTextContent("2026-08-26 04:00:00 北京时间");
+    expect(two).toHaveTextContent("未计算五分钟变化");
+    expect(within(panel).queryByRole("button")).not.toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("longbridge"))).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
+    await waitFor(() => expect(panel).toHaveTextContent("已隐藏上次行情"));
+    expect(panel).not.toHaveTextContent("100美元");
+  });
+
+  it("redacts unavailable or future observations and keeps older workbench responses usable", async () => {
+    const payload = readyPayload();
+    const view = () => <WorkbenchPanel state="ready" payload={payload} refreshing={false} onRefresh={vi.fn()} />;
+    const { rerender } = render(view());
+    expect(screen.queryByRole("region", { name: "长桥日内观察" })).toBeNull();
+    payload.data.longbridge_observations = [
+      { ...card, status: "expired" },
+      { ...card, status: "unknown", symbol: "TWO", received_at: null },
+    ];
+    rerender(view());
+    const panel = screen.getByRole("region", { name: "长桥日内观察" });
+    expect(panel).toHaveTextContent("已过期");
+    expect(panel).toHaveTextContent("未知");
+    expect(panel).not.toHaveTextContent("100美元");
+    expect(panel).not.toHaveTextContent("五分钟上涨");
+    expect(panel).not.toHaveTextContent("成交量被修订");
+    payload.data.longbridge_observations = [{ ...card, received_at: "2026-08-26T20:00:01.000001Z" }];
+    rerender(view());
+    expect(panel).toHaveTextContent("暂无可核验的长桥观察记录");
+    expect(screen.getByRole("region", { name: "最新决策" })).toBeVisible();
+    await screen.findByText("内部模拟目标与计划摘要暂不可用");
+  });
+});

@@ -37,6 +37,7 @@ from nexus.persistence.migrations import (
     CURRENT_MIGRATION_HEAD,
 )
 from nexus.persistence.models.runtime import IdempotencyRecord, WorkerHeartbeat
+from nexus.research.longbridge_observation import workbench_observations
 from nexus.workbench.activity_read import read_activity
 from nexus.workbench.history_delta import FullCheckRequired, review_read
 from nexus.workbench.readiness import cycle_blocker, runtime_readiness
@@ -141,6 +142,9 @@ class WorkbenchReadService:
             await self._trigger_failure(account_id, summary) if latest is None else None
         )
         return WorkbenchResponse(
+            longbridge_observations=await workbench_observations(
+                self._session, account_id, self._request_time
+            ),
             recent_requests=await read_recent_requests(
                 self._session, account_id, self._request_time
             ),
