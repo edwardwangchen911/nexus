@@ -260,3 +260,134 @@ async def test_discovery_rejects_stale_transaction_snapshot():
     with pytest.raises(ValueError, match="SEC_CAPTURE_CLOSE_BLOCKED"):
         await require_discovery_can_finish(db, rule_id=uuid4(), scheduled_at=datetime.now(UTC))
     assert db.scalar.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "wrong_stop",
+        "other_owner",
+        "no_owner",
+        "absent",
+        "unmatched",
+        "mixed",
+        "late_claim",
+        "paused",
+        "changed_time",
+    ],
+)
+async def test_clean_stop_binds_both_projected_captures_to_original_worker(monkeypatch, fault):
+    from unittest.mock import AsyncMock
+
+    from nexus.paper import host_probe_state as host
+    from nexus.paper import sec_capture_close as close
+    from nexus.paper import sec_capture_quiescence as quiet
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
+
+    started = datetime(2026, 12, 29, 7, tzinfo=UTC)
+    exited = started + timedelta(hours=14, microseconds=123456)
+    attempt = uuid4()
+    state = host.ResearchOnlyState(
+        worker=f"agent-paper-loop-{attempt}",
+        started=started.isoformat(),
+        version="test",
+        consecutive=0,
+        total=0,
+        stage="research_only_startup",
+        stage_ms=0,
+        elapsed_ms=0,
+        reason="RESEARCH_ONLY_ACTIVE",
+        operation_id=str(attempt),
+        recorded_at=started.isoformat(),
+        clean_stop="a" * 64,
+        source_hold="b" * 64,
+        sealed_history="c" * 64,
+        notifications_allowed=False,
+        pause_outcome="rejected" if fault == "paused" else None,
+    )
+    heartbeat = SimpleNamespace(
+        started_at=started,
+        seen_at=exited - timedelta(seconds=1),
+        process_version=state.version,
+        migration_head=CURRENT_MIGRATION_HEAD,
+    )
+    db = SimpleNamespace(
+        scalar=AsyncMock(
+            side_effect=[CURRENT_MIGRATION_HEAD, heartbeat, exited + timedelta(minutes=5), False]
+        )
+    )
+    pairs = []
+    for n in (1, 2):
+        evidence = {
+            "exit_hash": "f" * 64,
+            "exit_at": exited.isoformat(),
+            "source_seal": state.sealed_history,
+            "source_attempt": str(attempt),
+            "check_id": str(uuid4()),
+            "producer": {
+                "activation": str(attempt),
+                "worker": state.worker,
+                "started_at": state.started,
+                "process_version": state.version,
+            },
+        }
+        pairs.append(
+            (
+                SimpleNamespace(
+                    event_hash=str(n) * 64, occurred_at=started + timedelta(minutes=5 * n)
+                ),
+                SimpleNamespace(
+                    event_hash=str(2 + n) * 64,
+                    occurred_at=exited + timedelta(seconds=n),
+                    payload={"evidence": evidence},
+                ),
+            )
+        )
+    if fault == "wrong_stop":
+        evidence["exit_hash"] = "e" * 64
+    if fault == "other_owner":
+        evidence["producer"]["worker"] = "different"
+    if fault == "no_owner":
+        evidence["producer"] = "unattributed"
+    if fault == "absent":
+        evidence.pop("check_id")
+        evidence["projection"] = "absent"
+    if fault == "changed_time":
+        evidence["exit_at"] = (exited + timedelta(microseconds=1)).isoformat()
+    if fault == "unmatched":
+        pairs.pop()
+    monkeypatch.setattr(close, "exact_claim", AsyncMock(return_value=None))
+    monkeypatch.setattr(quiet, "quiescences_for_origin", AsyncMock(return_value=pairs))
+    monkeypatch.setattr(
+        quiet,
+        "require_no_capture_after_owner_exits",
+        AsyncMock(side_effect=ValueError(quiet.BLOCKED) if fault == "late_claim" else None),
+    )
+    pending = AsyncMock(return_value=fault == "unmatched")
+    monkeypatch.setattr(close, "has_pending_capture", pending)
+    origin = host._monitor_only_origin_hash(
+        db,
+        account_id=uuid4(),
+        state=state,
+        operation_id=attempt,
+        worker=state.worker,
+        version=state.version,
+        exited_at=exited,
+        source_is_research=True,
+        source_seal=state.sealed_history,
+        clean_stop_hash="f" * 64,
+        source_exit_hash="f" * 64 if fault == "mixed" else None,
+    )
+    if fault == "none":
+        assert len(await origin) == 64
+    else:
+        with pytest.raises(
+            ValueError, match="HOST_READ_PROBE_STATE_INVALID|SEC_CAPTURE_CLOSE_BLOCKED"
+        ):
+            await origin
+    if fault in {"none", "unmatched"}:
+        assert pending.await_args.kwargs["quiesced"] == tuple(a.event_hash for a, _ in pairs)
+    else:
+        pending.assert_not_awaited()
