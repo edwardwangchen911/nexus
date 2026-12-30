@@ -309,6 +309,7 @@ async def accept_fixture_notices(database_url, day, event_ids, *, event_at):
         "missing_index",
         "late_content",
         "late_refresh",
+        "expired_unavailable",
         "legacy_batch_gap",
     ),
 )
@@ -334,7 +335,7 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
     missing_index = resolution == "missing_index"
     late_content = resolution == "late_content"
     legacy_batch_gap = resolution == "legacy_batch_gap"
-    late_refresh = resolution == "late_refresh"
+    late_refresh = resolution in {"late_refresh", "expired_unavailable"}
     if adopted_graphic or collected or legacy_batch_gap or late_refresh:
         resolution = "addressed"
     from helpers import disclosure_observations as reader
@@ -1148,6 +1149,17 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                         contact="fixture@example.invalid",
                     )
                     assert claim and claim.get("durable_sec") is True
+                if resolution == "expired_unavailable":
+                    async with factory.begin() as db:
+                        await append_audit_event(
+                            db,
+                            actor_id="research-monitor",
+                            action=RESULT,
+                            schema_version=SCHEMA,
+                            occurred_at=controller.now(),
+                            payload={**claim, "status": "unavailable", "provider_requests": 0},
+                        )
+                    return await normal_wait(reader, index, remaining=remaining)
                 received = index.checked_at + timedelta(seconds=6.168)
                 available = index.checked_at + timedelta(seconds=7.276)
                 async with factory.begin() as db:
@@ -1193,6 +1205,40 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 return await normal_wait(reader, index, remaining=remaining)
 
             monkeypatch.setattr(formal_sec_refresh, "wait_for_refresh", publish_after_probe)
+        if resolution == "expired_unavailable":
+            from types import SimpleNamespace
+
+            from nexus.notifications.fault_probe import read
+
+            job = next(j for j in jobs if j.payload["run_id"] == str(target.id))
+            await synchronized_worker(settings, job_ids=(job.id,), formal_stage_capacity=True)
+            assert len(waits) == 1 and not calls
+            async with factory() as db:
+                assert not await db.scalar(
+                    text("SELECT 1 FROM research_stage_authorization WHERE run_id=:run"),
+                    {"run": target.id},
+                )
+                failed = await db.scalar(
+                    text(
+                        "SELECT created_at FROM audit_events "
+                        "WHERE action='research.stage_failure' AND payload->>'run_id'=:run "
+                        "AND payload->>'failure_code'='SEC_RESEARCH_PERMISSION_INVALID'"
+                    ),
+                    {"run": str(target.id)},
+                )
+                assert failed
+                permit = SimpleNamespace(
+                    issued_at=failed - timedelta(minutes=1),
+                    account_id=pointer.account_id,
+                    batch_id=candidate_scope.batch_id,
+                )
+                assert await read(db, permit, failed + timedelta(seconds=1), "research") == (
+                    "sec",
+                    cycle.cycle_id,
+                )
+                permit.issued_at = failed + timedelta(microseconds=1)
+                assert await read(db, permit, failed + timedelta(seconds=1), "research") is None
+            return
         try:
             for job in jobs:
                 assert await synchronized_worker(
