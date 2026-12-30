@@ -1,6 +1,7 @@
 """Only fixed local refusal codes enter the durable stage failure audit."""
 
 import pytest
+from nexus.agents.codex_sdk import CodexInvocationError
 from nexus.agents.research_stages.executor import stage_failure_code
 from nexus.agents.research_stages.protocol import ProtocolRejected
 
@@ -43,3 +44,24 @@ def test_existing_compile_code_keeps_its_meaning():
         stage_failure_code(ValueError("PLATFORM_INPUT_TOO_LARGE"), phase="compile")
         == "PLATFORM_INPUT_TOO_LARGE"
     )
+
+
+def test_input_guard_stop_is_a_fixed_local_code():
+    error = CodexInvocationError("CODEX_RESEARCH_STOPPED", provider_call_started=False)
+    assert stage_failure_code(error, phase="input_preparation") == "CODEX_RESEARCH_STOPPED"
+
+
+@pytest.mark.parametrize(
+    "reason,started,phase",
+    [
+        ("CODEX_RESEARCH_STOPPED", True, "input_preparation"),
+        ("CODEX_RESEARCH_STOPPED", None, "input_preparation"),
+        ("CODEX_RESEARCH_STOPPED", False, "transport"),
+        ("CODEX_RESEARCH_STOPPED secret-canary", False, "input_preparation"),
+        ("CODEX_TIMEOUT", False, "input_preparation"),
+    ],
+)
+def test_only_explicit_uncalled_input_guard_is_a_dispatch_stop(reason, started, phase):
+    error = CodexInvocationError(reason, provider_call_started=started)
+    assert stage_failure_code(error, phase=phase) == "RESEARCH_FAILURE_UNCLASSIFIED"
+    assert stage_failure_code(ValueError(reason), phase=phase) == "RESEARCH_FAILURE_UNCLASSIFIED"

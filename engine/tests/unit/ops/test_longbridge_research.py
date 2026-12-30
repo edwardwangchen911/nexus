@@ -1,6 +1,7 @@
 """No HTTP, Keychain, live database or system clock changes."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -8,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 from nexus.ops import longbridge_research as lb
+from nexus.paper.account_transaction_turn import account_transaction_turn, owns_account_turn
 from nexus.research.longbridge_observation import project
 
 START = datetime(2026, 12, 30, 14, 30, tzinfo=UTC)
@@ -128,9 +130,7 @@ async def test_stale_or_wrong_activation_is_rejected(monkeypatch):
     from nexus.paper import host_probe_state as states
 
     activation = uuid4()
-    lock = AsyncMock()
     read = AsyncMock(return_value=None)
-    monkeypatch.setattr("nexus.ops.monitor_price_refresh._locks", lock)
     monkeypatch.setattr(states, "require_host_admitting", read)
     with pytest.raises(ValueError):
         await lb._authorize(None, uuid4(), activation)
@@ -139,4 +139,150 @@ async def test_stale_or_wrong_activation_is_rejected(monkeypatch):
         await lb._authorize(None, uuid4(), activation)
     read.return_value.operation_id = str(activation)
     await lb._authorize(None, uuid4(), activation)
-    assert lock.await_count == read.await_count == 3
+    assert read.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_schema_mismatch_prevents_account_admission(monkeypatch):
+    acquire = AsyncMock()
+    monkeypatch.setattr("nexus.paper.target_service.try_lock_portfolio_account", acquire)
+    tx = SimpleNamespace(execute=AsyncMock(), scalar=AsyncMock(return_value="stale"))
+    with pytest.raises(ValueError, match="LONGBRIDGE_SCHEMA_UNAVAILABLE"):
+        await lb._try_account(tx, uuid4())
+    acquire.assert_not_awaited()
+
+
+@pytest.fixture
+def stage(monkeypatch):
+    account, batch, calendar, activation = (uuid4() for _ in range(4))
+    settings = SimpleNamespace(
+        agent_paper_account_id=account,
+        database_url="postgresql+asyncpg://localhost/isolated",
+    )
+    cutoff = START + lb.INTERVAL
+    slot = lb.Window(START, cutoff, cutoff + lb.GRACE, cutoff + lb.INTERVAL, False, False)
+    state = SimpleNamespace(
+        entered=[],
+        committed=[],
+        open=False,
+        active=True,
+        now=cutoff + timedelta(seconds=8),
+        timeout=None,
+        pause=None,
+        fail_commit=None,
+        late_commit=False,
+        busy=None,
+        fetches=0,
+        settings=settings,
+        cutoff=cutoff,
+    )
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return state.now
+
+    @asynccontextmanager
+    async def begin():
+        assert owns_account_turn(settings, asyncio.current_task())
+        assert not state.open
+        state.open = True
+        phase = ("window", "claim", "save", "publish")[len(state.committed)]
+        state.entered.append(phase)
+
+        async def flush():
+            if state.timeout == phase:
+                state.now = cutoff + timedelta(seconds=56 if phase == "claim" else 91)
+            if state.pause == phase:
+                state.active = False
+
+        try:
+            yield SimpleNamespace(phase=phase, add=Mock(), flush=flush)
+            if state.fail_commit == phase:
+                raise RuntimeError("private-error")
+            if state.busy != phase:
+                state.committed.append(phase)
+            if state.late_commit and phase == "claim":
+                state.now = cutoff + timedelta(seconds=56)
+        finally:
+            state.open = False
+
+    async def lock(session, target):
+        assert target == account
+        return session.phase != state.busy
+
+    async def wait(seconds):
+        assert not state.open and not owns_account_turn(settings, asyncio.current_task())
+        state.now += timedelta(seconds=100)
+
+    async def feed(bindings, span):
+        assert not state.open and not owns_account_turn(settings, asyncio.current_task())
+        state.fetches += 1
+        return {}
+
+    factory = SimpleNamespace(begin=begin, kw={"bind": SimpleNamespace(dispose=AsyncMock())})
+    monkeypatch.setattr(lb, "datetime", Clock)
+    monkeypatch.setattr(lb, "session_factory", lambda _: factory)
+    monkeypatch.setattr(lb, "_limits", AsyncMock())
+    monkeypatch.setattr(lb, "_clock", AsyncMock(side_effect=lambda _: state.now))
+    monkeypatch.setattr(lb, "window", AsyncMock(return_value=slot))
+    monkeypatch.setattr(lb, "_try_account", lock)
+    monkeypatch.setattr(lb, "_authorize", AsyncMock())
+    monkeypatch.setattr(
+        lb, "validate_agent_paper_candidate_batch", AsyncMock(return_value=(None, []))
+    )
+    monkeypatch.setattr(lb, "claim", AsyncMock(return_value=uuid4()))
+    monkeypatch.setattr(lb, "asyncio", SimpleNamespace(sleep=wait, timeout=asyncio.timeout))
+    state.run = lambda: lb.run_due(
+        settings, account, batch, calendar, activation, lambda: state.active, feed
+    )
+    return state
+
+
+@pytest.mark.asyncio
+async def test_local_turn_precedes_sql_and_is_released_before_feed(stage):
+    async with account_transaction_turn(stage.settings):
+        task = asyncio.create_task(stage.run())
+        await asyncio.sleep(0)
+        assert not stage.entered
+    await asyncio.wait_for(task, timeout=2)
+    assert stage.committed == stage.entered == ["window", "claim", "save", "publish"]
+    assert stage.fetches == 1
+
+
+@pytest.mark.asyncio
+async def test_committed_claim_cannot_start_collection_after_cutoff(stage):
+    stage.late_commit = True
+    with pytest.raises(lb._FailedPhase, match="^claim$"):
+        await stage.run()
+    assert stage.committed == ["window", "claim"]
+    assert stage.fetches == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["claim", "save", "publish"])
+@pytest.mark.parametrize("fault", ["pause", "timeout", "fail_commit", "busy"])
+async def test_original_deadlines_stops_and_uncertain_commits_never_replay(stage, phase, fault):
+    setattr(stage, fault, phase)
+    if fault == "pause":
+        await stage.run()
+    else:
+        with pytest.raises(lb._FailedPhase, match=f"^{phase}$"):
+            await stage.run()
+    assert stage.fetches == (0 if phase == "claim" else 1)
+    assert not stage.open
+    assert stage.entered.count(phase) == (2 if fault == "busy" else 1)
+    assert phase not in stage.committed
+    assert stage.entered[-1] == phase
+
+
+@pytest.mark.asyncio
+async def test_clock_reports_only_the_failed_phase(monkeypatch, caplog):
+    async def failed(*args):
+        raise lb._FailedPhase("save") from RuntimeError("private-error")
+
+    monkeypatch.setattr(lb, "run_due", failed)
+    worker = lb.ResearchClock(None, uuid4(), uuid4(), uuid4(), asyncio.Event())
+    await worker._run(uuid4())
+    assert caplog.messages == ["LONGBRIDGE_OBSERVATION_UNAVAILABLE phase=save"]
+    assert "private-error" not in caplog.text

@@ -2871,3 +2871,98 @@ async def test_cycle_member_refresh_preserves_order_and_stops_at_first_missing(
                     assert reads == 3
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_formal_authorization_refusal_stops_peers_before_their_next_input(
+    migrated_database_url, monkeypatch
+):
+    """Two headers sent, then a sibling refused, then two valid stage-one responses."""
+    import asyncio
+
+    from integration.test_sol_native_preparation_pg import (
+        test_formal_root_preserves_cycle_owner_and_freezes_native_sol_routes as prepare,
+    )
+    from nexus.agents.research_dispatch import ResearchDispatch
+    from nexus.agents.research_stages.protocol import ProtocolRejected
+    from nexus.monitoring import durable_sec_permission
+    from nexus.ops.agent_paper_loop import _read_portfolio_security_job
+    from nexus.ops.manual_paper_host import dispatch_research_members
+    from nexus.persistence.models.paper import AgentPaperCycleRecord
+
+    async def validate(factory, settings, cycle_id):
+        async with factory() as session:
+            cycle = await session.get(AgentPaperCycleRecord, cycle_id)
+            _, manifest, by_count = await _read_portfolio_security_job(session, cycle)
+        assert by_count and len(manifest.members) == 3
+        state = ResearchDispatch(
+            cycle_id, manifest, by_manifest=True, formal=True, formal_by_count=True
+        )
+        refused = manifest.members[-1]
+        sent, stopped = asyncio.Event(), asyncio.Event()
+        authorize = StagedProtocol.authorize
+        require_new_send = durable_sec_permission.require_new_send
+
+        async def ordered_authorization(protocol, claim, **options):
+            if claim.job_id != refused.job_id:
+                return await authorize(protocol, claim, **options)
+            # Wait outside the real authorization transaction and account lock.
+            await asyncio.wait_for(sent.wait(), timeout=20)
+            try:
+                return await authorize(protocol, claim, **options)
+            except ProtocolRejected:
+                if state.stopped and state.first_failure_run == refused.run_id:
+                    stopped.set()
+                raise
+
+        async def refuse_one(session, run_id):
+            if run_id == refused.run_id:
+                raise ValueError("SEC_RESEARCH_PERMISSION_INVALID")
+            await require_new_send(session, run_id)
+
+        async def hold_first_responses(payload):
+            if len(requests) == 2:
+                sent.set()
+            await asyncio.wait_for(stopped.wait(), timeout=20)
+
+        monkeypatch.setattr(StagedProtocol, "authorize", ordered_authorization)
+        monkeypatch.setattr(durable_sec_permission, "require_new_send", refuse_one)
+        requests, clients = install_sol_http(
+            monkeypatch, None, before_headers=send_mock_headers, on_request=hold_first_responses
+        )
+        # This direct cycle fixture has no scheduler claim. The uncalled member's
+        # unknown hold still blocks the host after all in-flight workers finish.
+        with pytest.raises(ValueError, match="^MANUAL_ACCOUNT_BUSY_OR_UNKNOWN$"):
+            await dispatch_research_members(settings, state)
+        assert stopped.is_set() and requests == ["research", "research"]
+        assert all(client.is_closed for client in clients)
+        async with factory() as session:
+            failures = (
+                await session.scalars(
+                    text(
+                        "SELECT payload FROM audit_events WHERE action='research.stage_failure' "
+                        "AND payload->>'scope_id'=:scope"
+                    ),
+                    {"scope": str(cycle_id)},
+                )
+            ).all()
+            assert len(failures) == 3
+            by_run = {f["run_id"]: f for f in failures}
+            first = by_run[str(refused.run_id)]
+            assert first["stage"] == 1 and first["failure_phase"] == "authorization"
+            assert first["failure_code"] == "SEC_RESEARCH_PERMISSION_INVALID"
+            assert not await stage_evidence(session, refused.run_id)
+            uncalled = await session.get(AgentResearchRunRecord, refused.run_id)
+            assert uncalled.settled_cost_usd is None
+            for peer in manifest.members[:-1]:
+                rows = await stage_evidence(session, peer.run_id)
+                assert len(rows) == 1 and rows[0]["verified"] and rows[0]["confirmed"]
+                assert rows[0]["valid"]
+                run = await session.get(AgentResearchRunRecord, peer.run_id)
+                assert run.settled_cost_usd == Decimal("0.0299")
+                failure = by_run[str(peer.run_id)]
+                assert failure["stage"] == 2 and failure["failure_phase"] == "input_preparation"
+                assert failure["failure_code"] == "CODEX_RESEARCH_STOPPED"
+                assert failure["exception_kind"] == "dispatch_stopped"
+
+    await prepare(migrated_database_url, monkeypatch, after_prepared=validate)

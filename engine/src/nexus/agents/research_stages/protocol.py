@@ -6,6 +6,7 @@ Jobs, create schema, retry a request or release unknown reservations.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
@@ -194,6 +195,7 @@ class StagedProtocol:
         self.clock = clock
         self.claims: dict[UUID, ClaimedJob] = {}
         self.local_stopped = False
+        self._formal_deadline: datetime | None = None
         self.comparison_stop_binding: tuple[UUID, UUID] | None = None
 
     def _now(self, supplied: datetime) -> datetime:
@@ -276,6 +278,9 @@ class StagedProtocol:
         # constructed reader does not acquire send rights by loading old rows.
         self._turn_settings = turn_settings
         self.claims = {claim.job_id: claim for claim in claims}
+        self._formal_deadline = (
+            work_deadline if not (increment or independent or comparison) else None
+        )
         self.comparison_stop_binding = (
             (scope_id, UUID(str(claims[0].payload["run_id"]))) if comparison else None
         )
@@ -323,7 +328,10 @@ class StagedProtocol:
         # The monitor may own the account lock for its complete scan. Queue
         # before opening a transaction or holding scope/claim locks; the normal
         # authorization rechecks origin, deadlines and every DB gate afterward.
-        async with account_transaction_turn(self._turn_settings):
+        async with AsyncExitStack() as turn:
+            await turn.enter_async_context(account_transaction_turn(self._turn_settings))
+            async with dispatch_failure_boundary():
+                await self._queue_formal_refresh(turn, claim, now=now, not_after=not_after)
             return await self._authorize(
                 claim,
                 stage=stage,
@@ -332,6 +340,61 @@ class StagedProtocol:
                 not_after=not_after,
                 platform_wire=platform_wire,
             )
+
+    async def _queue_formal_refresh(
+        self,
+        turn: AsyncExitStack,
+        claim: ClaimedJob,
+        *,
+        now: datetime,
+        not_after: datetime | None,
+    ) -> None:
+        account = getattr(self._turn_settings, "agent_paper_account_id", None)
+        if (
+            self._formal_deadline is None
+            or self.clock is None
+            or not isinstance(account, UUID)
+            or self.claims.get(claim.job_id) != claim
+            or self.local_stopped
+        ):
+            return
+        from nexus.monitoring.durable_sec_send_inputs import INVALID
+        from nexus.monitoring.formal_sec_refresh import expired_formal_index, wait_for_refresh
+        from nexus.paper.account_transaction_turn import account_transaction_turn, owns_account_turn
+
+        cutoff = min(self._formal_deadline, not_after or self._formal_deadline)
+
+        def remaining() -> float:
+            dispatch = current_dispatch()
+            if dispatch is not None:
+                dispatch.guard()
+            seconds = (cutoff - self._now(now)).total_seconds()
+            if self.local_stopped or seconds <= 0:
+                raise ProtocolRejected("STOPPED_OR_DEADLINE")
+            return seconds
+
+        remaining()
+        async with self.factory.begin() as session:
+            index = await expired_formal_index(
+                session, run_id=UUID(str(claim.payload["run_id"])), account_id=account
+            )
+        if index is None:
+            return
+        # No transaction, lease lock or local turn spans the wait. A nested
+        # caller cannot yield its enclosing turn, so it may not wait here.
+        await turn.aclose()
+        task = asyncio.current_task()
+        if task is None or owns_account_turn(self._turn_settings, task):
+            raise ProtocolRejected(INVALID)
+        try:
+            if not await wait_for_refresh(self.factory, index, remaining=remaining):
+                raise ProtocolRejected(INVALID)
+            async with asyncio.timeout(remaining()):
+                await turn.enter_async_context(account_transaction_turn(self._turn_settings))
+            remaining()
+        except TimeoutError:
+            remaining()
+            raise ProtocolRejected(INVALID) from None
 
     async def _authorize(
         self,

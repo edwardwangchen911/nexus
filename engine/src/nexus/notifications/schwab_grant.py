@@ -246,5 +246,8 @@ async def require_live(
         or grant.issued_at > await _clock(session)
     ):
         raise ValueError(INACTIVE)
-    await _require_host(session, grant.account_id)
+    from nexus.notifications.fault_grant import covers_auth
+
+    if not await covers_auth(session, grant):
+        await _require_host(session, grant.account_id)
     return grant

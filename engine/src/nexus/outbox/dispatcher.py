@@ -57,11 +57,14 @@ async def _reclaim_expired(
     *,
     now: datetime,
     limit: int = 100,
+    condition: ColumnElement[bool] | None = None,
 ) -> int:
+    query = select(OutboxEvent)
+    if condition is not None:
+        query = query.where(condition)
     events = tuple(
         await session.scalars(
-            select(OutboxEvent)
-            .where(
+            query.where(
                 OutboxEvent.status == "delivering",
                 OutboxEvent.available_at <= now,
             )
