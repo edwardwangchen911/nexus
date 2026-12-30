@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
+from itertools import batched
 from typing import TYPE_CHECKING, Literal, cast
 from uuid import UUID
 
@@ -605,12 +606,9 @@ async def require_manual_request_history(
             select(ManualPaperRequest).where(ManualPaperRequest.account_id == account_id)
         )
     ).all()
-    rows = {}
-    if _batch_snapshot and _snapshot_observation:
-        from nexus.workbench.manual_rows import load_manual_rows, use_manual_rows
-
-        rows = await load_manual_rows(session, {row.id: row for row in requests})
+    from nexus.agents.research_stages.proof_rows import terminal_proof_rows
     from nexus.paper.recovery_history_inputs import pinned_inputs_active
+    from nexus.workbench.manual_rows import MANUAL_ROW_LIMIT, load_manual_rows, use_manual_rows
 
     events = (
         await _account_events(session, account_id)
@@ -631,59 +629,69 @@ async def require_manual_request_history(
         and events[req.id][-1].status == "completed"
     ]
     manifests = await _joined_manifests(session, completed) if completed else {}
-    for request in requests:
-        if request.id == excluding_request_id:
-            continue
-        if events is not None:
-            view = await _manual_view(
-                session, request, events[request.id], history=manifests.get(request.id)
-            )
-        else:
-            with use_manual_rows(rows[request.id]) if request.id in rows else nullcontext():
-                view = await read_manual_request(session, request)
-        if request.contract_version == 5 or (
-            request.contract_version in {3, 4} and view.status == "unknown"
-        ):
-            from nexus.paper.independent_unknown_acceptance import (
-                _independent_unknown_snapshot_accepted,
-                independent_unknown_accepted,
-            )
+    # Keep the existing bound even when the whole account no longer fits one
+    # page. Share rows only inside this read-only snapshot, never between checks.
+    snapshot = _batch_snapshot and _snapshot_observation
+    for page in batched(requests, MANUAL_ROW_LIMIT) if snapshot else (requests,):
+        rows = await load_manual_rows(session, {r.id: r for r in page}) if snapshot else {}
+        runs = {member.run_id for row in rows.values() for member, *_ in row.members}
+        async with terminal_proof_rows(session, runs) if runs else nullcontext():
+            for request in page:
+                if request.id == excluding_request_id:
+                    continue
+                if events is not None:
+                    view = await _manual_view(
+                        session, request, events[request.id], history=manifests.get(request.id)
+                    )
+                else:
+                    with use_manual_rows(rows[request.id]) if request.id in rows else nullcontext():
+                        view = await read_manual_request(session, request)
+                if request.contract_version == 5 or (
+                    request.contract_version in {3, 4} and view.status == "unknown"
+                ):
+                    from nexus.paper.independent_unknown_acceptance import (
+                        _independent_unknown_snapshot_accepted,
+                        independent_unknown_accepted,
+                    )
 
-            reader = (
-                _independent_unknown_snapshot_accepted
-                if _snapshot_observation
-                else independent_unknown_accepted
-            )
-            if await reader(session, request, now=now):
-                continue
-        if (
-            _monitor_stopped_manual_execution
-            and view.status == "unknown"
-            and view.research is not None
-            and any(not member.usage_known for member in view.research.members)
-        ):
-            await _require_stopped_manual_monitor_execution(session, request, view, now=now)
-            continue
-        if (
-            request.contract_version in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}
-            and view.research is not None
-        ):
-            from nexus.paper.research_request import require_research_jobs_settled
+                    reader = (
+                        _independent_unknown_snapshot_accepted
+                        if _snapshot_observation
+                        else independent_unknown_accepted
+                    )
+                    if await reader(session, request, now=now):
+                        continue
+                if (
+                    _monitor_stopped_manual_execution
+                    and view.status == "unknown"
+                    and view.research is not None
+                    and any(not member.usage_known for member in view.research.members)
+                ):
+                    await _require_stopped_manual_monitor_execution(session, request, view, now=now)
+                    continue
+                if (
+                    request.contract_version in {2, 3, 4, 5, 6, OFF_SESSION_VERSION}
+                    and view.research is not None
+                ):
+                    from nexus.paper.research_request import require_research_jobs_settled
 
-            await require_research_jobs_settled(session, row=request, view=view.research, now=now)
-        if view.code == "MANUAL_PREPARATION_CANCELLED":
-            from nexus.paper.current_preparation_recovery import read_preparation_recovery
+                    with use_manual_rows(rows[request.id]) if request.id in rows else nullcontext():
+                        await require_research_jobs_settled(
+                            session, row=request, view=view.research, now=now
+                        )
+                if view.code == "MANUAL_PREPARATION_CANCELLED":
+                    from nexus.paper.current_preparation_recovery import read_preparation_recovery
 
-            recovery = await read_preparation_recovery(session, request)
-            if recovery is None or recovery.disposition != "cancelled_before_call":
-                raise ValueError("MANUAL_PREPARATION_RECOVERY_BLOCKED")
-        if view.status == "unknown":
-            from nexus.paper.manual_preparation_close import preparation_closed
+                    recovery = await read_preparation_recovery(session, request)
+                    if recovery is None or recovery.disposition != "cancelled_before_call":
+                        raise ValueError("MANUAL_PREPARATION_RECOVERY_BLOCKED")
+                if view.status == "unknown":
+                    from nexus.paper.manual_preparation_close import preparation_closed
 
-            if await preparation_closed(session, request, now=now):
-                continue
-        if view.status not in _TERMINAL or view.status == "unknown":
-            raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
+                    if await preparation_closed(session, request, now=now):
+                        continue
+                if view.status not in _TERMINAL or view.status == "unknown":
+                    raise ValueError("MANUAL_ACCOUNT_BUSY_OR_UNKNOWN")
 
 
 async def _require_stopped_manual_monitor_execution(

@@ -147,6 +147,7 @@ def test_postgres_runner_selects_group_and_propagates_failure(tmp_path: Path, gr
     args = json.loads((tmp_path / "args.json").read_text())
     assert args[:5] == ["-q", "--import-mode=importlib", "-m", "not performance", "--durations=30"]
     assert "-vv" in args
+    assert not any(a.startswith("--ignore") for a in args)
     assert f"--junitxml=test-results/engine-{group}.xml" in args
     assert args[-len(selectors_for(group)) :] == list(selectors_for(group))
     assert (tmp_path / "group.txt").read_text() == group
@@ -170,6 +171,13 @@ def test_runner_preserves_pytest_exit_code(tmp_path: Path, exit_code: int) -> No
     assert result.returncode == exit_code
     args = json.loads((tmp_path / "args.json").read_text())
     assert args[:5] == ["-q", "--import-mode=importlib", "-m", "not performance", "--durations=30"]
+    moved = {
+        "engine/tests/unit/ops/test_agent_paper_recovery_control.py": "pg-a",
+        "engine/tests/unit/ops/test_managed_exit_reconciliation_control.py": "pg-g",
+    }
+    assert [a for a in args if a.startswith("--ignore")] == [f"--ignore={path}" for path in moved]
+    for path, group in moved.items():
+        assert path in selectors_for(group)
     assert args[-5:] == [
         "engine/tests/unit",
         "engine/tests/contract",
@@ -193,6 +201,7 @@ def test_manual_full_suite_keeps_performance_tests(tmp_path: Path) -> None:
     assert result.returncode == 0
     args = json.loads((tmp_path / "args.json").read_text())
     assert "-m" not in args
+    assert not any(a.startswith("--ignore") for a in args)
     assert args[-1] == "engine/tests"
 
 

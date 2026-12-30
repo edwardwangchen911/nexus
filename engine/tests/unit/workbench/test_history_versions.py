@@ -175,3 +175,35 @@ def test_prior_utc_budget_day_for_sealed_research_before_ny_midnight(closed_stat
     assert not eligible()
     cycle.decision_session = decision.date()
     assert eligible(rollover + timedelta(hours=5))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("display", "route_without_member", "known", "evidence", "queried"),
+    [
+        (True, True, None, None, False),
+        (True, False, None, None, False),
+        (True, None, True, [], False),
+        (True, None, False, [{}], False),
+        (True, None, False, [], True),
+        (False, None, True, [], True),
+    ],
+)
+async def test_only_display_can_rule_out_empty_terminal_from_batch(
+    monkeypatch, display, route_without_member, known, evidence, queried
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from nexus.agents.research_stages import proof_rows
+    from nexus.paper.history_seal import _empty_stopped_terminal
+
+    session = AsyncMock()
+    session.scalar.return_value = 1
+    row = SimpleNamespace(terminal={"known": known, "evidence": evidence})
+    monkeypatch.setattr(proof_rows, "display_owner", lambda s: s if display else None)
+    monkeypatch.setattr(proof_rows, "member_rows", lambda s, r: row if known is not None else None)
+    monkeypatch.setattr(proof_rows, "unstaged_route", lambda s, r: route_without_member)
+    assert await _empty_stopped_terminal(session, cycle_id=uuid4(), run_id=uuid4()) is queried
+    assert session.scalar.await_count == int(queried)

@@ -2712,7 +2712,8 @@ class PaperReadService:
             ),
         )
 
-    async def portfolio(self) -> PaperPortfolioResponse:
+    async def portfolio(self, *, include_comparison: bool = True) -> PaperPortfolioResponse:
+        """The workbench needs the same verified balances, without strategy comparisons."""
         account, portfolio = await self.account()
         snapshot = await self._session.scalar(
             select(PaperPerformanceSnapshotRecord)
@@ -2865,7 +2866,9 @@ class PaperReadService:
                 account=account,
                 snapshot=snapshot,
                 data_state=state,
-            ),
+            )
+            if include_comparison
+            else None,
             positions=positions,
             attributions=attributions,
         )

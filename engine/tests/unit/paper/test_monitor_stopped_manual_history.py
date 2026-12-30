@@ -173,3 +173,41 @@ async def test_manual_hold_rejects_other_contracts_before_reading_proof(monkeypa
         )
     session.get.assert_awaited_once_with(hold.AgentPaperCycleRecord, UUID(int=2))
     read_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("snapshot", [False, True])
+async def test_snapshot_pages_still_check_the_last_unsettled_request(monkeypatch, snapshot):
+    from nexus.paper import independent_unknown_acceptance
+    from nexus.workbench import manual_rows
+
+    rows = [SimpleNamespace(id=UUID(int=i), contract_version=1) for i in range(1, 44)]
+    session = _history_session(rows)
+    checked = []
+    pages = []
+
+    async def read(db, row):
+        checked.append(row.id)
+        return SimpleNamespace(status="active" if row is rows[-1] else "completed", code=None)
+
+    async def load(db, requests):
+        pages.append(len(requests))
+        return {}
+
+    guard = AsyncMock()
+    monkeypatch.setattr(
+        independent_unknown_acceptance, "_require_snapshot_observation_transaction", guard
+    )
+    monkeypatch.setattr(manual_request, "read_manual_request", read)
+    monkeypatch.setattr(manual_rows, "load_manual_rows", load)
+    with pytest.raises(ValueError, match="MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"):
+        await manual_request.require_manual_request_history(
+            session,
+            account_id=UUID(int=3),
+            now=datetime(2026, 12, 30, tzinfo=UTC),
+            _batch_snapshot=True,
+            _snapshot_observation=snapshot,
+        )
+    assert guard.await_count == int(snapshot)
+    assert checked == [row.id for row in rows]
+    assert pages == ([21, 21, 1] if snapshot else [])

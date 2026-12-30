@@ -461,7 +461,9 @@ def _require_research_processes_quiescent(
                     executable,
                     pinned_identity=identity,
                     release_independent=native_research_intake or monitor_replacement,
-                    parallel_signatures=native_research_intake or monitor_replacement,
+                    # Research already checks distinct PIDs concurrently. Keep one
+                    # signature command per PID in flight, live first, then file.
+                    parallel_signatures=monitor_replacement,
                 ),
             )
 
@@ -1297,20 +1299,28 @@ async def _legacy_proof(
         or reservation.reserved_usd != run.reserved_cost_usd
     ):
         raise ValueError(_BLOCKED)
+    from nexus.agents.paper_context import current_daily_sec_parses
     from nexus.agents.platform_native import native_platform_semantics, read_native_allocation
     from nexus.agents.platform_profile import sol_business_model_matches
+    from nexus.agents.research_stages.catalog import uses_current_stage_schema
 
+    # A frozen read checks the exact formal owner, job and live route in the
+    # mandatory terminal proof below. Writers keep their independent observations.
+    native = sol_business_model_matches(model)
+    bind_at_terminal = (
+        read_only
+        and native
+        and current_daily_sec_parses(session) is not None
+        and await uses_current_stage_schema(session)
+    )
     try:
-        if _empty_monitor_account is None or read_only:
-            platform = await native_platform_semantics(session, run, model)
-        else:
-            # _read_empty_formal_hold below binds this exact job, route and full
-            # owner on each observation. Check the original allocation here
-            # without reconstructing that same owner twice per observation.
-            if not sol_business_model_matches(model):
+        if bind_at_terminal or (_empty_monitor_account is not None and not read_only):
+            if not native:
                 raise ValueError(_BLOCKED)
             await read_native_allocation(session, run=run)
             platform = True
+        else:
+            platform = await native_platform_semantics(session, run, model)
     except ValueError:
         raise ValueError(_BLOCKED) from None
     if platform:
@@ -1425,7 +1435,15 @@ async def _legacy_proof(
     from nexus.agents.research_stages.protocol import ProtocolRejected
 
     try:
-        if _empty_monitor_account is None:
+        if _empty_monitor_account is None and bind_at_terminal:
+            stage_proof = await read_terminal_proof(
+                session,
+                run_id=run.id,
+                now=now,
+                expected_owner=(cycle_id, "formal"),
+                expected_job_id=job.id,
+            )
+        elif _empty_monitor_account is None:
             stage_proof = await read_terminal_proof(session, run_id=run.id, now=now)
         else:
             from nexus.agents.research_stages.proof import _read_empty_formal_hold
@@ -1983,6 +2001,17 @@ async def _proof(
 
 
 async def _empty_stopped_terminal(session: AsyncSession, *, cycle_id: UUID, run_id: UUID) -> bool:
+    from nexus.agents.research_stages.proof_rows import display_owner, member_rows, unstaged_route
+
+    # An immutable workbench snapshot may already disprove an empty terminal.
+    # A possible match still needs the exact stopped scope and inflight check.
+    if display_owner(session) is not None:
+        member = member_rows(session, run_id)
+        if unstaged_route(session, run_id) is not None or (
+            member is not None
+            and (member.terminal["known"] is True or member.terminal["evidence"] != [])
+        ):
+            return False
     return bool(
         await session.scalar(
             text("""

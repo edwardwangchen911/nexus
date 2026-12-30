@@ -1,5 +1,7 @@
 "use client";
 
+import { useWorkspaceIntegrations } from "../../lib/integrations/browser";
+import { WORKBENCH_OVERVIEW_TIMEOUT_MS } from "../../lib/request-timeouts";
 import { astraPause, astraPauseReasons, validAstraHeartbeat } from "../../lib/astra-research-pause";
 import { EconomicContextBoundary } from "../../components/paper/economic-context-boundary";
 
@@ -50,6 +52,7 @@ const readPaths = { overview: "/api/v1/workbench/overview", verify: "/api/v1/wor
 
 function DefaultWorkspacePage(): React.ReactElement {
   const [state, setState] = useState<ReadState>("loading");
+  useWorkspaceIntegrations(state !== "loading" && state !== "forbidden");
   const [payload, setPayload] = useState<WorkbenchPayload | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [activityCheck, setActivityCheck] = useState<ActivityCheck>("unchecked");
@@ -77,7 +80,7 @@ function DefaultWorkspacePage(): React.ReactElement {
     previous?.controller.abort();
     const controller = new AbortController();
     activeRead.current = { kind, controller };
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(overview ? 3_000 : LOAD_TIMEOUT_MS)]);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(overview ? WORKBENCH_OVERVIEW_TIMEOUT_MS : LOAD_TIMEOUT_MS)]);
     // Revoke the preceding check immediately, even if this refresh later fails.
     setActivityCheck(overview ? "unchecked" : review ? "reviewing" : "checking");
     if (payload?.data.activity || payload?.data.research_preview) {

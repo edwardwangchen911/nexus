@@ -132,7 +132,7 @@ class WorkbenchReadService:
     async def _project(self, *, include_activity: bool) -> WorkbenchResponse:
         paper = PaperReadService(self._session, self._request_time)
         account_id, cycles, summary = await paper.workbench_cycles()
-        portfolio = await paper.portfolio()
+        portfolio = await paper.portfolio(include_comparison=False)
         active_orders = await paper.active_orders(limit=20)
         latest = cycles[0] if cycles else None
         loop, compatibility = await self._loop_status(account_id)

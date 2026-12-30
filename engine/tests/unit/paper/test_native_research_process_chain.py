@@ -269,3 +269,30 @@ def test_bridge_does_not_extend_other_entry_points(monkeypatch, gate):
     Desktop(monkeypatch)
     with pytest.raises(seal.ResearchProcessDiagnosticError):
         gate()
+
+
+@pytest.mark.parametrize("phase", [0, 1])
+def test_live_signature_timeout_never_starts_same_pid_file_or_retries(monkeypatch, phase):
+    host = Desktop(monkeypatch)
+    original = host.run
+
+    def timeout(command, **kwargs):
+        if (
+            command[0] == "/usr/bin/codesign"
+            and command[-1] == str(host.target)
+            and host.phase == phase
+        ):
+            assert kwargs["timeout"] == 5
+            raise subprocess.TimeoutExpired("private", 5)
+        return original(command, **kwargs)
+
+    monkeypatch.setattr(seal.subprocess, "run", timeout)
+    with pytest.raises(seal.ResearchProcessDiagnosticError) as failure:
+        seal.require_research_intake_processes_quiescent(_settings())
+    details = failure.value.safe_diagnostics()
+    assert failure.value.code == "HOST_SIGNATURE_UNCONFIRMED"
+    assert details["diagnostic_signature"] == "running_process"
+    assert details["diagnostic_issue"] == "timeout"
+    assert host.phase == phase
+    assert host.calls[phase, host.target, "live"] == 1
+    assert host.calls[phase, host.target, "disk"] == 0

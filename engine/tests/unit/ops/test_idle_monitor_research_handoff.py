@@ -675,3 +675,34 @@ def test_paid_research_rechecks_consumed_monitor_seal_without_second_preflight(
         assert case.commands == [("bootstrap", "research_only"), ("kickstart", "research_only")]
     assert all(s["desired"] == "disabled" or s["attempt"] for s in case.writes)
     assert case.checks == ["--service-research-only-check"]
+
+
+@pytest.mark.parametrize("elapsed", [5184, 8648])
+def test_running_signature_deadline_stays_before_attempt_registration(handoff, elapsed):
+    case = handoff
+    before = deepcopy(case.state)
+    check = case.api["engine_check"]
+    diagnostic = dict(
+        failed_stage="research_processes",
+        safe_code="HOST_SIGNATURE_UNCONFIRMED",
+        stage_elapsed_ms=elapsed,
+        diagnostic_stage="research_processes",
+        diagnostic_code="HOST_SIGNATURE_UNCONFIRMED",
+        diagnostic_command="codesign",
+        diagnostic_issue="timeout",
+        diagnostic_signature="running_process",
+        blocking_codes=["AGENT_PAPER_RECOVERY_PROCESS_UNCONFIRMED"],
+    )
+
+    def inspect(*args):
+        check(*args)
+        return dict(status="blocked", **diagnostic)
+
+    case.api["engine_check"] = inspect
+    with pytest.raises(case.api["StartDependencyBlocked"]) as failure:
+        case.enable()
+    assert failure.value.diagnostic == dict(
+        check="engine_readiness", inspection="initial", **diagnostic
+    )
+    assert case.checks == ["--service-research-only-check"]
+    assert not case.commands and case.state == before
