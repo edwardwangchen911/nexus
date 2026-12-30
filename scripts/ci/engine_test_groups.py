@@ -14,6 +14,7 @@ MERGE_SELECTORS = (
     "engine/tests/evals",
     "engine/tests/property",
     "engine/tests/test_health.py",
+    "engine/tests/unit/ops/test_agent_paper_recovery_control.py",
     "engine/tests/integration/test_temporary_database_lifecycle.py",
     "engine/tests/integration/test_job_checkpoint.py",
     "engine/tests/integration/test_job_worker.py",
@@ -235,6 +236,7 @@ MERGE_SELECTORS = (
     "engine/tests/integration/test_research_stages_dispatch_pg.py",
     "engine/tests/integration/test_research_unknown_closeout_pg.py",
     "engine/tests/integration/test_independent_unknown_acceptance_pg.py",
+    "engine/tests/unit/ops/test_managed_exit_reconciliation_control.py",
 )
 
 # Run 52663153052 finished pg-f tests in 39m25s but timed out during cleanup.
@@ -277,6 +279,14 @@ def main() -> int:
         command += ["-m", "not performance"]
     command += ["--durations=30", "--durations-min=1"]
     command += ["-p", "scripts.ci.engine_test_progress"]
+    if args.group == "fast":
+        # The two subprocess-heavy control modules run whole in pg-a and pg-g.
+        # Derive exclusions from those selectors so moving one back restores it.
+        command.extend(
+            f"--ignore={path}"
+            for path in MERGE_SELECTORS[5:]
+            if path.startswith("engine/tests/unit/")
+        )
     if args.group.startswith("pg-"):
         command.append("-vv")
     if args.collect_only:
