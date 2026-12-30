@@ -24,6 +24,8 @@ from nexus.persistence.models.paper import AgentPaperCandidateBatchRecord
 from nexus.persistence.models.runtime import Job
 from nexus.workbench.history_inputs import prefetch_history
 
+MANUAL_ROW_LIMIT = 21
+
 
 @dataclass(slots=True)
 class _Rows:
@@ -105,7 +107,7 @@ async def load_manual_rows(
     owner = current_daily_sec_parses(session)
     if (
         owner is None
-        or not 2 <= len(requests) <= 21
+        or not 2 <= len(requests) <= MANUAL_ROW_LIMIT
         or _pending_reader.get() is session
         or any(
             not isinstance(row, ManualPaperRequest) or not _loaded(session, row) or row.id != key

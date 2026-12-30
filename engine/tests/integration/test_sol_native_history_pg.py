@@ -199,6 +199,41 @@ async def test_native_formal_unknown_public_acceptance_preserves_paid_hold(
                     await require_manual_account_available(
                         session, account_id=cycle.account_id, now=seal_now
                     )
+        if accept and same_day and stage == "research" and not orphan:
+            from nexus.agents.paper_context import verified_paper_context_scope
+            from nexus.agents.research_stages import proof
+            from nexus.paper.manual_request import account_history_evidence_scope
+
+            async with factory.begin() as db:
+                await db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+                with (
+                    account_history_evidence_scope(db),
+                    history_seal.terminal_proof_read_scope(db),
+                    monkeypatch.context() as patch,
+                ):
+                    async with verified_paper_context_scope(db, reuse_daily_sec_parses=True):
+                        original = proof.read_terminal_proof
+                        valid = True
+
+                        async def inspect(session, **kwargs):
+                            assert kwargs["expected_owner"] == (cycle_id, "formal")
+                            assert kwargs["expected_job_id"] is not None
+                            if not valid:
+                                kwargs["expected_job_id"] = cycle_id
+                            return await original(session, **kwargs)
+
+                        patch.setattr(proof, "read_terminal_proof", inspect)
+                        args = dict(
+                            account_id=cycle.account_id,
+                            cycle_id=cycle_id,
+                            run_id=run.id,
+                            now=seal_now,
+                        )
+                        assert await history_seal.read_verified_terminal_seal(db, **args)
+                        valid = False
+                        with pytest.raises(ValueError):
+                            await history_seal.read_verified_terminal_seal(db, **args)
+                        assert await accounting_facts(db, run.id) == before
         stages = ["research", "critique", "synthesis"]
         assert calls == stages[: stages.index(stage) + 1] and all(c.is_closed for c in clients)
 
