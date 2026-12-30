@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+from asyncio import get_running_loop
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -57,6 +58,9 @@ SCHEMA = "monitor_disclosure_refresh_v1"
 FEED = "sec_disclosure_index"
 OBSERVATION_WRITE_UNCONFIRMED = "SEC_OBSERVATION_WRITE_UNCONFIRMED"
 TOTAL_TIMEOUT_SECONDS = 90
+# Leave room for one normal collection and its receipt. Never cancel a
+# committed operation early or extend the batch deadline to finish it.
+_MIN_CLAIM_REMAINING_SECONDS = 10
 # SEC observation refresh runs before the remaining host preparation and scan.
 # The coordinator caps combined preparation/scan work at 285s, preserving
 # the unchanged 300s source window even when reconciliation needs extra time.
@@ -135,10 +139,18 @@ async def _scope(
     return now, tuple(sorted(candidate.instrument_ids, key=str))
 
 
+def _require_claim_time(deadline: asyncio.Timeout | None) -> None:
+    end = deadline.when() if deadline is not None else None
+    if end is not None and end - get_running_loop().time() <= _MIN_CLAIM_REMAINING_SECONDS:
+        raise TimeoutError
+
+
 async def _refresh_transaction[T](
     factory: async_sessionmaker[AsyncSession],
     settings: EngineSettings,
     operation: Callable[[AsyncSession], Awaitable[T]],
+    *,
+    claim_deadline: asyncio.Timeout | None = None,
 ) -> T:
     # The enclosing refresh deadline still applies. Only a confirmed pre-write
     # lock miss can wait; errors from executing or committing a claim propagate.
@@ -147,7 +159,12 @@ async def _refresh_transaction[T](
         try:
             async with account_transaction_turn(settings), factory() as session, session.begin():
                 try:
-                    return await operation(session)
+                    _require_claim_time(claim_deadline)
+                    result = await operation(session)
+                    # Scope validation or an audit lock may have consumed the
+                    # remaining time. Roll back here, before publishing a claim.
+                    _require_claim_time(claim_deadline)
+                    return result
                 except ValueError as error:
                     operation_rejection = error
                     raise
@@ -622,7 +639,7 @@ async def refresh_disclosure_observations(
     point: _RefreshPoint = "scope"
     collection: _CollectionTiming | None = None
     try:
-        async with asyncio.timeout(TOTAL_TIMEOUT_SECONDS):
+        async with asyncio.timeout(TOTAL_TIMEOUT_SECONDS) as deadline:
             _, instruments = await _refresh_transaction(
                 factory,
                 settings,
@@ -666,6 +683,7 @@ async def refresh_disclosure_observations(
                             managed_attempt=managed_attempt,
                             wait_for_account=True,
                         ),
+                        claim_deadline=deadline,
                     )
                 except ValueError as error:
                     _report_refresh_failure(scheduled_at, point, error)
