@@ -308,6 +308,7 @@ async def accept_fixture_notices(database_url, day, event_ids, *, event_at):
         "current_daily_run_after_claim",
         "missing_index",
         "late_content",
+        "late_refresh",
         "legacy_batch_gap",
     ),
 )
@@ -333,7 +334,8 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
     missing_index = resolution == "missing_index"
     late_content = resolution == "late_content"
     legacy_batch_gap = resolution == "legacy_batch_gap"
-    if adopted_graphic or collected or legacy_batch_gap:
+    late_refresh = resolution == "late_refresh"
+    if adopted_graphic or collected or legacy_batch_gap or late_refresh:
         resolution = "addressed"
     from helpers import disclosure_observations as reader
 
@@ -508,6 +510,10 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
         )
         # Keep discovery in the previous bucket with time for the staged daily readback.
         event_at = day - timedelta(minutes=2) if automatic else day
+        if late_refresh:
+            event_at = day - timedelta(seconds=247.581)
+            async with factory.begin() as db:
+                await controller.set(db, event_at, running=False, refresh_defaults=True)
         if automatic:
             from nexus.ops.filing_collection_once import _record_values
             from nexus.ops.unbound_sec_content import POLICY
@@ -559,11 +565,11 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
         directory = (tmp_path / "baseline/directory.json").read_bytes()
         raw = json.dumps(document).encode()
 
-        def receipt(body, url):
+        def receipt(body, url, received_at=event_at):
             return json.dumps(
                 dict(
                     source_url=url,
-                    received_at=event_at.isoformat(),
+                    received_at=received_at.isoformat(),
                     sha256=sha256(body).hexdigest(),
                     byte_length=len(body),
                     http_status=200,
@@ -614,7 +620,7 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 if collected
                 else None
             )
-        if automatic:
+        if automatic or late_refresh:
             async with factory.begin() as db:
                 await controller.set(db, day, running=False, refresh_defaults=True)
         if resolution == "addressed":
@@ -1105,6 +1111,88 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
             return await normal_mock(self, request)
 
         monkeypatch.setattr(httpx.MockTransport, "handle_async_request", headers)
+        if late_refresh:
+            import asyncio
+
+            from nexus.audit.service import append_audit_event
+            from nexus.monitoring import formal_sec_refresh
+            from nexus.ops.monitor_disclosure_refresh import RESULT, SCHEMA
+            from nexus.paper.account_transaction_turn import (
+                account_transaction_turn,
+                owns_account_turn,
+            )
+
+            normal_wait = formal_sec_refresh.wait_for_refresh
+            waits = []
+            async with factory.begin() as db:
+                await controller.set(db, day + timedelta(seconds=139.787), running=False)
+
+            async def publish_after_probe(reader, index, *, remaining):
+                # At the first preflight the previous issuer is done but ours
+                # has not even been claimed. No stage ticket can precede it.
+                assert not owns_account_turn(settings, asyncio.current_task())
+                assert index.instrument_id == rule.instrument_id and not waits
+                assert index.checked_at - capture.observed_at >= timedelta(seconds=387.368)
+                waits.append(index)
+                async with account_transaction_turn(settings), factory.begin() as db:
+                    assert not await db.scalar(
+                        text("SELECT 1 FROM research_stage_authorization WHERE run_id=:run"),
+                        {"run": target.id},
+                    )
+                    claim = await host.claim_refresh(
+                        db,
+                        rule=rule,
+                        now=index.checked_at,
+                        scheduled=day,
+                        repo_root=tmp_path,
+                        contact="fixture@example.invalid",
+                    )
+                    assert claim and claim.get("durable_sec") is True
+                received = index.checked_at + timedelta(seconds=6.168)
+                available = index.checked_at + timedelta(seconds=7.276)
+                async with factory.begin() as db:
+                    await controller.set(db, available, running=True)
+                    fresh, _ = await persist_durable_index_archive(
+                        db,
+                        store,
+                        identity_snapshot_id=rule.identity_snapshot_id,
+                        directory=(
+                            directory,
+                            receipt(
+                                directory,
+                                "https://www.sec.gov/files/company_tickers_exchange.json",
+                                received,
+                            ),
+                        ),
+                        submissions=(
+                            raw,
+                            receipt(
+                                raw,
+                                f"https://data.sec.gov/submissions/CIK{rule.issuer_cik}.json",
+                                received,
+                            ),
+                        ),
+                        now=available,
+                    )
+                    assert fresh.id != capture.id
+                async with account_transaction_turn(settings), factory.begin() as db:
+                    await append_audit_event(
+                        db,
+                        actor_id="research-monitor",
+                        action=RESULT,
+                        schema_version=SCHEMA,
+                        occurred_at=controller.now(),
+                        payload={
+                            **claim,
+                            "status": "refreshed",
+                            "snapshot_id": str(fresh.id),
+                            "snapshot_hash": fresh.revision,
+                            "provider_requests": 0,
+                        },
+                    )
+                return await normal_wait(reader, index, remaining=remaining)
+
+            monkeypatch.setattr(formal_sec_refresh, "wait_for_refresh", publish_after_probe)
         try:
             for job in jobs:
                 assert await synchronized_worker(
@@ -1404,6 +1492,8 @@ async def test_unbound_foundation_normal_sol_daily_addressed_receipt(
                 await application.state.session_factory.kw["bind"].dispose()
 
         stages = ["research", "critique", "synthesis"]
+        if late_refresh:
+            assert len(waits) == 1
         assert calls == stages * 3
         assert seen == ([] if missing_index or late_content else stages)
         if second_event is None and resolution in {"addressed", "unresolved"}:
