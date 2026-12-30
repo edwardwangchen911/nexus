@@ -679,6 +679,9 @@ async def _monitor_only_origin_hash(
     from nexus.paper.sec_capture_close import exact_claim, has_pending_capture, read_capture_close
     from nexus.paper.sec_capture_quiescence import quiescences_for_origin
 
+    if clean_stop_hash is not None and source_exit_hash is not None:
+        raise ValueError(INVALID)
+
     claim = await exact_claim(session, account_id, heartbeat)
     closed_capture = None
     if claim is not None:
@@ -693,9 +696,20 @@ async def _monitor_only_origin_hash(
             until=exited_at if historical else None,
             worker=worker if historical else None,
         )
-        if source_is_research and exited_at is not None and clean_stop_hash is None
+        if source_is_research and exited_at is not None
         else ()
     )
+    # A normal exit is witnessed by the existing clean stop, never an
+    # abnormal-exit receipt. Only a projected capture by this exact host qualifies.
+    if capture_quiescences and clean_stop_hash is not None:
+        from nexus.paper.sec_capture_quiescence import require_no_capture_after_owner_exits
+
+        if type(state) is not ResearchOnlyState or state.pause_outcome or exited_at is None:
+            raise ValueError(INVALID)
+        await require_no_capture_after_owner_exits(
+            session, account_id, ((worker, operation_id, exited_at),)
+        )
+    exit_digest = clean_stop_hash if clean_stop_hash is not None else source_exit_hash
     for original, close in capture_quiescences:
         evidence = close.payload.get("evidence")
         if (
@@ -706,8 +720,19 @@ async def _monitor_only_origin_hash(
             or evidence.get("source_attempt") != str(operation_id)
             or evidence.get("exit_at") != exited_at.astimezone(UTC).isoformat()
             or evidence.get("source_seal") != source_seal
-            or source_exit_hash is None
-            or evidence.get("exit_hash") != source_exit_hash
+            or exit_digest is None
+            or evidence.get("exit_hash") != exit_digest
+            or clean_stop_hash is not None
+            and (
+                "check_id" not in evidence
+                or evidence.get("producer")
+                != {
+                    "activation": str(operation_id),
+                    "worker": worker,
+                    "started_at": state.started,
+                    "process_version": version,
+                }
+            )
         ):
             raise ValueError(INVALID)
     outstanding_capture = await has_pending_capture(

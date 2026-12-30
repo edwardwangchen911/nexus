@@ -28,6 +28,7 @@ from nexus.paper.sec_capture_quiescence import (
     ordinary_capture_bucket,
     original_markers,
     read_quiescence,
+    require_no_capture_after_owner_exits,
     unique_unprojected_snapshot,
 )
 from nexus.paper.target_service import try_lock_portfolio_account
@@ -162,6 +163,8 @@ async def _source(
     attempt: dict[str, object],
     exited: datetime,
     operation: UUID,
+    *,
+    clean_stop: bool = False,
 ) -> tuple[AuditEvent, AuditEvent | None, SecMonitorRule, SecDiscoveryCheck | None]:
     from nexus.ops.agent_paper_loop import agent_paper_host_identity
 
@@ -195,6 +198,12 @@ async def _source(
         or not heartbeat.started_at <= heartbeat.seen_at < exited
     ):
         raise ValueError(BLOCKED)
+    if clean_stop and (
+        type(state) is not ResearchOnlyState
+        or state.pause_outcome
+        or "managed_capture" not in claim.payload
+    ):
+        raise ValueError(BLOCKED)
     if "managed_capture" in claim.payload and claim.payload["managed_capture"] != {
         "activation": attempt_id,
         "worker": worker,
@@ -208,6 +217,8 @@ async def _source(
         claim.payload["instrument_id"],
         claim.payload["issuer_cik"],
     ):
+        raise ValueError(BLOCKED)
+    if clean_stop and result is not None:
         raise ValueError(BLOCKED)
     if result is not None:
         now = await session.scalar(text("SELECT clock_timestamp()"))
@@ -225,6 +236,8 @@ async def _source(
         )
         .execution_options(populate_existing=True)
     )
+    if clean_stop and check is None:
+        raise ValueError(BLOCKED)
     if check is not None and (
         check.capture_id is None
         or not (claim.occurred_at <= check.checked_at < min(slot + timedelta(minutes=5), exited))
@@ -259,6 +272,7 @@ async def quiesce_capture(
     exit_hash: str,
     revalidate: Callable[[], None],
     check_only: bool,
+    clean_stop: bool = False,
 ) -> dict[str, object]:
     """Valid only with continuous local maintenance and lifecycle locks."""
     account = settings.agent_paper_account_id
@@ -283,7 +297,7 @@ async def quiesce_capture(
         async with asyncio.timeout(15), factory.begin() as reader:
             await reader.execute(text("SET TRANSACTION READ ONLY"))
             claim, result, rule, check = await _source(
-                reader, settings, account, attempt, exited, operation
+                reader, settings, account, attempt, exited, operation, clean_stop=clean_stop
             )
             if result is None:
                 if check is not None and (
@@ -390,7 +404,7 @@ async def quiesce_capture(
             await lock_security(session, account_id=account, instrument_id=rule.instrument_id)
             await lock_capture_outcome(session, str(operation))
             current, terminal, _, current_check = await _source(
-                session, settings, account, attempt, exited, operation
+                session, settings, account, attempt, exited, operation, clean_stop=clean_stop
             )
             if current.event_hash != claim.event_hash:
                 raise ValueError(BLOCKED)
@@ -412,7 +426,7 @@ async def quiesce_capture(
             # Re-read after the final source locks: the earlier ORM object may
             # predate a writer that committed while these locks were acquired.
             current, terminal, _, current_check = await _source(
-                session, settings, account, attempt, exited, operation
+                session, settings, account, attempt, exited, operation, clean_stop=clean_stop
             )
             if terminal is not None or current.event_hash != claim.event_hash:
                 raise ValueError(BLOCKED)
@@ -426,6 +440,13 @@ async def quiesce_capture(
             stored = await session.get(DataSnapshot, snapshot_id, populate_existing=True)
             if stored is None or stored.revision != snapshot_rev:
                 raise ValueError(BLOCKED)
+            if clean_stop:
+                managed = current.payload["managed_capture"]
+                if not isinstance(managed, dict):
+                    raise ValueError(BLOCKED)
+                await require_no_capture_after_owner_exits(
+                    session, account, ((managed["worker"], UUID(managed["activation"]), exited),)
+                )
             await _no_other_writes(session)
             _verify_archive_state(folder, identities)
             now = await session.scalar(text("SELECT clock_timestamp()"))

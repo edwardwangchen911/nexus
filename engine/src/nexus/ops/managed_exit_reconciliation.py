@@ -725,6 +725,91 @@ def reconcile_managed_exit(
             elif old_attempt is None:
                 recovery.require_recovery_process_quiescence()
             failure = _PREFIX + "UNAVAILABLE"
+            if quiesce_sec_capture_id is not None:
+                from nexus.ops.quiesced_sec_capture import (
+                    quiesce_capture,
+                    require_capture_processes_quiescent,
+                )
+
+                assert old_attempt is not None
+                config = hashlib.sha256(env_file.read_bytes()).hexdigest()
+                clean = state.get("stopped_confirmed") is True
+                failure = _PREFIX + "PROCESS_UNCONFIRMED"
+                recovery.require_monitor_replacement_process_quiescence()
+
+                def capture_binding() -> tuple[str, datetime, object]:
+                    require_capture_processes_quiescent()
+                    recovery.require_research_bark_disabled(env_file)
+                    if hashlib.sha256(env_file.read_bytes()).hexdigest() != config:
+                        raise ValueError(CAPTURE_CLOSE_BLOCKED)
+                    if clean:
+                        service._private_directory(repo_root)
+                        proof = read_clean_monitor_stop(
+                            repo_root, env_file, same_boot=True, checked_config_hash=config
+                        )
+                        if (
+                            proof is None
+                            or proof[1] != old_attempt
+                            or proof[2] != CURRENT_MIGRATION_HEAD
+                            or manager.read(repo_root) != state
+                            or state.get("schema") != CURRENT_MIGRATION_HEAD
+                            or state.get("desired") != "disabled"
+                            or state.get("project") != project
+                            or state.get("config_hash") != config
+                            or state.get("revision") != proof[1]["revision"]
+                            or state.get("research_profile_transition") is not None
+                            or state["stop_proof"]["generation"] != state["generation"]
+                            or state["generation"] == proof[1]["generation"]
+                            or service._checkout_revision(repo_root) != settings.release_revision
+                        ):
+                            raise ValueError(CAPTURE_CLOSE_BLOCKED)
+                        return proof[0], proof[3], proof
+
+                    old_exit = helper.capture_exit(service, manager, repo_root, env_file, project)
+                    producer = old_exit["producer"]
+                    if (
+                        old_exit.get("exit_code") == 75
+                        or producer.get("active_attempt") != old_attempt
+                        or producer.get("schema") != CURRENT_MIGRATION_HEAD
+                        or old_exit.get("reconciliation_revision") != settings.release_revision
+                    ):
+                        raise ValueError(CAPTURE_CLOSE_BLOCKED)
+                    timestamp = helper.monitor_replacement_exited_at(
+                        repo_root, old_exit, research_exit=True
+                    )
+                    return (
+                        str(producer["receipt_sha256"]),
+                        datetime.fromtimestamp(timestamp, UTC),
+                        (old_exit, timestamp),
+                    )
+
+                binding = capture_binding()
+
+                def revalidate_capture() -> None:
+                    if capture_binding() != binding:
+                        raise ValueError(CAPTURE_CLOSE_BLOCKED)
+
+                failure = _PREFIX + "BUSINESS_BLOCKED"
+                disposition = asyncio.run(
+                    quiesce_capture(
+                        settings,
+                        repo_root,
+                        quiesce_sec_capture_id,
+                        attempt=old_attempt,
+                        exited=binding[1],
+                        exit_hash=binding[0],
+                        revalidate=revalidate_capture,
+                        check_only=check_only,
+                        clean_stop=clean,
+                    )
+                )
+                return {
+                    **disposition,
+                    "execution_locked": True,
+                    "external_requests": 0,
+                    "check_only": check_only,
+                    "current_eligible": False,
+                }
             request = (
                 {"research_attempt": str(monitor_research_exit_attempt_id)}
                 if research_exit and sdk and quiesce_sec_capture_id is None
@@ -778,51 +863,6 @@ def reconcile_managed_exit(
                     recovery.require_research_bark_disabled(env_file)
                     recovery.require_monitor_replacement_process_quiescence()
                     failure = _PREFIX + "BUSINESS_BLOCKED"
-                    if quiesce_sec_capture_id is not None:
-                        from nexus.ops.quiesced_sec_capture import (
-                            quiesce_capture,
-                            require_capture_processes_quiescent,
-                        )
-
-                        old_exit = capture
-                        config = hashlib.sha256(env_file.read_bytes()).hexdigest()
-
-                        def revalidate_capture() -> None:
-                            require_capture_processes_quiescent()
-                            if hashlib.sha256(env_file.read_bytes()).hexdigest() != config:
-                                raise ValueError(CAPTURE_CLOSE_BLOCKED)
-                            recovery.require_research_bark_disabled(env_file)
-                            current_exit = helper.capture_exit(
-                                service, manager, repo_root, env_file, project
-                            )
-                            if (
-                                current_exit != old_exit
-                                or helper.monitor_replacement_exited_at(
-                                    repo_root, current_exit, research_exit=True
-                                )
-                                != source_exit_at
-                            ):
-                                raise ValueError(CAPTURE_CLOSE_BLOCKED)
-
-                        disposition = asyncio.run(
-                            quiesce_capture(
-                                settings,
-                                repo_root,
-                                quiesce_sec_capture_id,
-                                attempt=old_attempt,
-                                exited=exited_at,
-                                exit_hash=str(capture["producer"]["receipt_sha256"]),
-                                revalidate=revalidate_capture,
-                                check_only=check_only,
-                            )
-                        )
-                        return {
-                            **disposition,
-                            "execution_locked": True,
-                            "external_requests": 0,
-                            "check_only": check_only,
-                            "current_eligible": False,
-                        }
                     sealed_monitor = asyncio.run(
                         recovery.inspect_monitor_replacement(
                             settings,
