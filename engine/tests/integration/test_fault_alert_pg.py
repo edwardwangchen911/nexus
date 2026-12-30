@@ -655,3 +655,81 @@ async def test_offline_host_skips_discovery_and_cannot_confirm_pending_gap(disco
     publish.assert_not_awaited()
     async with factory() as db:
         assert (await db.get(OutboxEvent, gap)).attempt_count == 0
+
+
+async def test_three_rules_read_only_discovery_projection(granted, monkeypatch):
+    """Feed the real SQL projection synthetic rows without inserting unsigned SEC facts."""
+    from nexus.notifications import fault_discovery
+    from sqlalchemy import text
+
+    factory, grant = granted
+    # Only the three instruments from the actual isolated candidate batch are visible.
+    seed = """
+    WITH samples AS (
+      SELECT account_id, unnest(candidate_instrument_ids) AS instrument_id,
+             cast(:slot AS timestamptz) AS t FROM agent_paper_candidate_batches WHERE id=:batch
+    ), issuers AS (
+      SELECT samples.*, row_number() OVER(ORDER BY instrument_id) AS n FROM samples
+    ), sec_monitor_rules AS (
+      SELECT instrument_id AS id,instrument_id,account_id,n::text issuer_cik,
+             'durable_sec_v1' policy_version, t effective_at,t created_at FROM issuers
+    ), sec_monitor_rule_states AS (
+      SELECT instrument_id id,instrument_id rule_id,0 sequence,
+          CASE WHEN :scenario='paused' AND n=3 THEN 'paused' ELSE 'active' END state,
+          t effective_at,t created_at FROM issuers
+      UNION ALL SELECT instrument_id,instrument_id,1,'active',t+interval '1 minute',
+            t+interval '1 minute' FROM issuers WHERE :scenario='mid_window' AND n=3
+    ), sec_discovery_checks AS (
+      SELECT instrument_id id,instrument_id rule_id,instrument_id capture_id,
+        t scheduled_at,t+interval '15 seconds' checked_at,t+interval '15 seconds' created_at,
+        CASE WHEN :scenario='stale' AND n=3 THEN 'unknown' ELSE 'partial' END coverage,
+        CASE WHEN :scenario='stale' AND n=3 THEN 'DURABLE_SEC_SOURCE_STALE'
+          ELSE 'DURABLE_SEC_ACCEPTED_CUTOFF_UNPROVEN' END reason
+      FROM issuers WHERE :scenario<>'absent' AND (:scenario<>'two' OR n<>3)
+    ), data_snapshots AS (
+      SELECT instrument_id id,'sec_durable_disclosure_index' source,t available_at,
+        jsonb_build_object('index',jsonb_build_object('issuer_cik',n::text,
+          'instrument_id',instrument_id,'received_at',CASE WHEN :scenario='stale' AND n=3
+          THEN t-interval '412 seconds' ELSE t END)) payload FROM issuers
+    ), bindings(kind,id,at_time,binding) AS (
+        SELECT 'sec_monitor_rules',id,created_at,to_jsonb(r)-'created_at' FROM sec_monitor_rules r
+        UNION ALL SELECT 'sec_monitor_rule_states',id,created_at,to_jsonb(s)-'created_at'
+          FROM sec_monitor_rule_states s
+        UNION ALL SELECT 'sec_discovery_checks',id,created_at,to_jsonb(c)-'created_at'
+          FROM sec_discovery_checks c WHERE :scenario<>'unverified'
+    ), audit_events AS (
+      SELECT 'research-monitor' actor_id,'research.monitor.durable_fact' action,
+        'durable_sec_v1' schema_version,at_time occurred_at,at_time created_at,
+        jsonb_build_object('table',kind,'row_id',id,'binding',binding) payload FROM bindings
+    ),
+    """
+    sql = fault_discovery._ROWS.text.lstrip()
+    assert sql.startswith("WITH rules")
+    async with factory.begin() as db:
+        permit = await fault_grant.require_live(db, grant["grant_id"], grant["consumer"])
+        start = await db.scalar(select(func.clock_timestamp()))
+        original = db.execute
+
+        async def synthetic(statement, *args, **kwargs):
+            if statement is fault_discovery._ROWS:
+                return await original(
+                    text(seed + sql.removeprefix("WITH ")), {**args[0], "scenario": scenario}
+                )
+            return await original(statement, *args, **kwargs)
+
+        monkeypatch.setattr(db, "execute", synthetic)
+        for scenario, expected in (
+            ("absent", "gap"),
+            ("two", "gap"),
+            ("three", "closed"),
+            ("stale", "gap"),
+            ("paused", None),
+            ("mid_window", None),
+            ("unverified", None),
+        ):
+            assert (
+                await fault_discovery.discovery(db, permit, start, start + timedelta(seconds=299))
+                is None
+            )
+            value = await fault_discovery.discovery(db, permit, start, start + timedelta(minutes=6))
+            assert value == expected, scenario
