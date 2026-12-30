@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
 import pytest
-from helpers.paper_api import settings
+from helpers.paper_api import seed_ready_paper_api, settings
 from helpers.paper_batch import (
     EXECUTION_SESSION,
     UNIVERSE_ID,
@@ -28,6 +28,40 @@ from sqlalchemy import select
 
 ACTIVE_DECISION_TIME = datetime(2026, 8, 27, 14, 0, tzinfo=UTC)
 RELEASE_REVISION = "a" * 40
+
+
+@pytest.mark.asyncio
+async def test_workbench_skips_only_comparison_queries(
+    migrated_database_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nexus.api.errors import NexusError
+    from nexus.paper import read_service
+    from nexus.workbench.read_service import _account_summary
+
+    seed = await seed_ready_paper_api(migrated_database_url)
+    factory = session_factory(settings(migrated_database_url))
+    async with factory() as session:
+        full = await PaperReadService(session, seed.as_of).portfolio()
+        assert full.comparison is not None and full.positions and full.attributions
+
+        async def unexpected(*args: object, **kwargs: object) -> None:
+            pytest.fail("workbench read a strategy comparison")
+
+        monkeypatch.setattr(PaperReadService, "_paper_comparison", unexpected)
+        for active in (False, True):
+            result = await WorkbenchReadService(session, seed.as_of).read(include_activity=active)
+            assert result.account == _account_summary(full)
+            assert result.execution_locked
+        stale = await WorkbenchReadService(session, seed.as_of + timedelta(days=2)).read(
+            include_activity=False
+        )
+        assert stale.account is not None and stale.account.data_state == "STALE"
+        for bound in ("_MAX_POSITIONS", "_MAX_ATTRIBUTIONS"):
+            with monkeypatch.context() as scoped:
+                scoped.setattr(read_service, bound, 0)
+                with pytest.raises(NexusError) as exc:
+                    await WorkbenchReadService(session, seed.as_of).read(include_activity=False)
+                assert exc.value.status_code == 409
 
 
 @pytest.mark.asyncio
