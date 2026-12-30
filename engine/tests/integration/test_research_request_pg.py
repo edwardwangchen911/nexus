@@ -1052,13 +1052,13 @@ async def test_preclaim_refusal_records_safe_reason_and_only_continues_after_nat
             from nexus.ops import agent_paper_loop as loop
             from nexus.ops.manual_paper_host import dispatch_manual_request, inspect_manual_queue
 
-            # A v3 host prepares quotes before the capacity rejection under test.
-            # This isolated queue has no live calendar or quote provider.
-            async def no_quotes(_factory, _settings, row, **kwargs):
+            # Isolate the queue and capacity rejection from external source preparation.
+            async def no_sources(_factory, _settings, row, **kwargs):
                 assert row.id == receipt.request_id and row.contract_version == 3
-                return {}
 
-            monkeypatch.setattr("nexus.ops.manual_paper_host._collect_research_quotes", no_quotes)
+            monkeypatch.setattr(
+                "nexus.ops.manual_paper_host._prepare_independent_sources", no_sources
+            )
             inspections, heartbeats, dispatched = [], [], []
             host_task = asyncio.current_task()
 

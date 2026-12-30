@@ -41,6 +41,7 @@ from nexus.persistence.models.manual_paper import (
 from nexus.persistence.models.monitoring import MonitorPlan
 from nexus.persistence.models.research import ResearchEvidenceRef
 from nexus.persistence.models.sec_conflicts import SecDisclosureKeyConflict
+from nexus.research.longbridge_observation import latest_observation, verify_observation
 from nexus.research.sec_disclosure_index import SecDisclosureIndex
 
 
@@ -138,7 +139,7 @@ async def _decision_quote(
     as_of: datetime,
     binding: tuple[UUID, UUID],
 ) -> PriceObservation | None:
-    """Only this claim's capture, still in regular hours at the common cutoff."""
+    """Revalidate the original Schwab binding only when reading a legacy snapshot."""
     if request.contract_version != CONTRACT_VERSION:
         return None
     calendar = await select_agent_paper_service_calendar_authority(session, now=as_of)
@@ -161,7 +162,6 @@ async def freeze_independent_snapshot(
     *,
     request: ManualPaperRequest,
     base: DataSnapshot,
-    quote_binding: tuple[UUID, UUID] | None = None,
 ) -> DataSnapshot:
     invalid = "INDEPENDENT_MONITOR_CONTEXT_INVALID"
     require_research_only_snapshot(base)
@@ -187,6 +187,11 @@ async def freeze_independent_snapshot(
         session, instrument_id=instrument_id, as_of=base.observed_at
     )
     release = await archived_release(session, disclosure)
+    observation = (
+        await latest_observation(session, instrument_id=instrument_id, as_of=base.observed_at)
+        if request.contract_version == CONTRACT_VERSION
+        else None
+    )
     context = IndependentMonitorContext(
         request_id=request.id,
         request_hash=request.request_hash,
@@ -196,10 +201,9 @@ async def freeze_independent_snapshot(
         candidate_ids=batch.instrument_ids,
         instrument_id=instrument_id,
         decision_time=base.observed_at,
-        decision_quote=await _decision_quote(
-            session, request, instrument_id, base.observed_at, quote_binding
-        )
-        if quote_binding is not None
+        longbridge_observation=observation,
+        longbridge_observation_status=("observed" if observation is not None else "unknown")
+        if request.contract_version == CONTRACT_VERSION
         else None,
         source_snapshot_id=base.id,
         source_snapshot_hash=base.revision,
@@ -345,6 +349,21 @@ async def read_independent_context(
         session, request, instrument_id, as_of, (quote.quote_id, quote.artifact_id)
     ):
         return None
+    if (
+        context.longbridge_observation_status is not None
+        and request.contract_version != CONTRACT_VERSION
+    ):
+        return None
+    if context.longbridge_observation is not None:
+        try:
+            await verify_observation(
+                session,
+                observation=context.longbridge_observation,
+                instrument_id=instrument_id,
+                as_of=as_of,
+            )
+        except ValueError:
+            return None
     if request.contract_version == 6:
         from nexus.paper.single_sol_owner import binding_for
 

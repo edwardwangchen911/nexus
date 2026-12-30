@@ -64,6 +64,11 @@ from nexus.persistence.models.data import (
 from nexus.persistence.models.market import LatestQuote
 from nexus.persistence.models.paper import AgentPaperCycleEventRecord, AgentPaperCycleRecord
 from nexus.persistence.models.research import ResearchEvidenceRef
+from nexus.research.longbridge_observation import (
+    LongbridgeObservation,
+    latest_observation,
+    verify_observation,
+)
 from nexus.risk.canonical import canonical_paper_projection_hash
 from nexus.risk.models import PaperPortfolioProjection
 
@@ -119,6 +124,9 @@ class AgentPaperResearchContext(BaseModel):
     instrument_id: UUID
     decision_time: datetime
     decision_quote: AgentPaperDecisionQuote
+    longbridge_observation: LongbridgeObservation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     prior_daily: AgentPaperPriorDaily
     paper_portfolio: AgentPaperPortfolioContext
     execution_locked: Literal[True] = True
@@ -138,7 +146,13 @@ class AgentPaperResearchContext(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _pending_gap(self) -> "AgentPaperResearchContext":
+    def _validate_frozen_context(self) -> "AgentPaperResearchContext":
+        observation = self.longbridge_observation
+        if observation is not None and (
+            observation.instrument_id != self.instrument_id
+            or not observation.cutoff <= observation.received_at <= self.decision_time
+        ):
+            raise ValueError("AGENT_PAPER_RESEARCH_CONTEXT_INVALID")
         if sum(
             value is not None
             for value in (
@@ -412,6 +426,9 @@ async def prepare_agent_paper_research_snapshot(
         cycle_id=cycle_id,
         instrument_id=candidate.instrument_id,
         decision_time=decision_time,
+        longbridge_observation=await latest_observation(
+            session, instrument_id=candidate.instrument_id, as_of=decision_time
+        ),
         decision_quote=AgentPaperDecisionQuote(
             bid=_decimal(quote.bid),
             ask=_decimal(quote.ask),
@@ -882,6 +899,16 @@ async def _read_agent_paper_research_context(
     context = _parse_frozen_snapshot_context(snapshot, instrument_id=instrument_id, as_of=as_of)
     if context is None:
         return None
+    if context.longbridge_observation is not None:
+        try:
+            await verify_observation(
+                session,
+                observation=context.longbridge_observation,
+                instrument_id=instrument_id,
+                as_of=as_of,
+            )
+        except ValueError:
+            return None
     if context.pending_durable_sec is not None:
         from nexus.monitoring.durable_sec_daily import validate_durable_sec_pending
 

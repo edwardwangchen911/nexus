@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -164,7 +164,7 @@ async def dispatch_manual_request(
                     await dispatch_pure_research_request(
                         settings,
                         request_id=request_id,
-                        collect_quotes=lambda claimed: _collect_research_quotes(
+                        prepare_sources=lambda claimed: _prepare_independent_sources(
                             factory,
                             trigger_settings,
                             claimed,
@@ -1041,7 +1041,7 @@ async def finish_configured_manual_request(
     return await read_manual_request(session, row)
 
 
-QuoteCollector = Callable[[ManualPaperRequest], Awaitable[dict[UUID, tuple[UUID, UUID]]]]
+ResearchSourcePreparer = Callable[[ManualPaperRequest], Awaitable[None]]
 
 
 async def _prepare_research_prices(
@@ -1106,7 +1106,7 @@ async def _prepare_research_prices(
             )
 
 
-async def _collect_research_quotes(
+async def _prepare_independent_sources(
     factory: async_sessionmaker[AsyncSession],
     settings: "AgentPaperTriggerSettings",
     row: ManualPaperRequest,
@@ -1114,17 +1114,13 @@ async def _collect_research_quotes(
     repo_root: Path,
     environment: dict[str, str],
     calendar_authority_id: UUID | None,
-) -> dict[UUID, tuple[UUID, UUID]]:
-    from nexus.ops.monitor_price_refresh import (
-        PRICE_REFRESH_SECONDS,
-        _configured,
-        capture_price_batch,
-    )
+) -> None:
+    """Prepare existing slow inputs. The snapshot reads shared research observations."""
     from nexus.paper.candidate_batch import validate_agent_paper_candidate_batch
     from nexus.paper.research_request import database_now
 
     if row.contract_version != 3 or row.mode != "research_and_monitor":
-        return {}
+        return
     async with factory.begin() as session:
         now = await database_now(session)
         calendar = await select_agent_paper_service_calendar_authority(session, now=now)
@@ -1132,7 +1128,7 @@ async def _collect_research_quotes(
             calendar_authority_id is not None
             and calendar.calendar_authority_id != calendar_authority_id
         ):
-            return {}
+            return
         batch, identities = await validate_agent_paper_candidate_batch(
             session,
             batch_id=row.candidate_batch_id,
@@ -1147,7 +1143,7 @@ async def _collect_research_quotes(
             or len(bindings) != len(identities)
             or tuple(item.instrument_id for item in identities) != tuple(batch.instrument_ids)
         ):
-            return {}
+            return
     from nexus.ops.formal_research_preparation import prepare_research_sources
 
     await prepare_research_sources(
@@ -1160,30 +1156,6 @@ async def _collect_research_quotes(
     await _prepare_research_prices(
         factory, settings, row, repo_root, calendar, tuple(identities), now
     )
-    if not calendar.market_open_at <= now < calendar.market_close_at:
-        return {}
-    # Commit the claim before a single bounded capture. Never hold account locks over I/O.
-    _configured(settings, environment, repo_root)
-    async with (
-        asyncio.timeout(PRICE_REFRESH_SECONDS),
-        AsyncExitStack() as publication,
-        factory.begin() as session,
-    ):
-        if not calendar.market_open_at <= await database_now(session) < calendar.market_close_at:
-            return {}
-        imported = await capture_price_batch(
-            session,
-            publication,
-            settings,
-            environment=environment,
-            repo_root=repo_root,
-            bindings=bindings,
-            max_instruments=settings.intraday_max_symbols,
-        )
-        return {
-            iid: (imported.quote_ids[symbol], imported.artifact_id)
-            for symbol, iid in bindings.items()
-        }
 
 
 async def dispatch_pure_research_request(
@@ -1191,7 +1163,7 @@ async def dispatch_pure_research_request(
     *,
     request_id: UUID,
     calendar_authority_id: UUID | None = None,
-    collect_quotes: QuoteCollector | None = None,
+    prepare_sources: ResearchSourcePreparer | None = None,
 ) -> bool:
     from nexus.agents.research_maintenance import require_research_open
 
@@ -1203,7 +1175,7 @@ async def dispatch_pure_research_request(
             settings,
             request_id=request_id,
             calendar_authority_id=calendar_authority_id,
-            collect_quotes=collect_quotes,
+            prepare_sources=prepare_sources,
         )
 
 
@@ -1247,7 +1219,7 @@ async def _dispatch_pure_research_request(
     *,
     request_id: UUID,
     calendar_authority_id: UUID | None = None,
-    collect_quotes: QuoteCollector | None = None,
+    prepare_sources: ResearchSourcePreparer | None = None,
 ) -> bool:
     """Execute a new claimed manifest once. Restart only closes; it never replays."""
     from nexus.ops.agent_paper_once import run_cycle_job_once
@@ -1283,20 +1255,17 @@ async def _dispatch_pure_research_request(
             return True
         preparation_complete = False
         try:
-            quotes = (
-                await collect_quotes(row) if row.contract_version == 3 and collect_quotes else None
-            )
+            if row.contract_version == 3 and prepare_sources is not None:
+                await prepare_sources(row)
             async with factory.begin() as session:
-                view = await prepare_research_request(
-                    session, settings, request_id=request_id, quote_bindings=quotes
-                )
+                view = await prepare_research_request(session, settings, request_id=request_id)
                 preparation_complete = True
         except Exception as error:
             if row.contract_version == OFF_SESSION_VERSION and preparation_complete:
                 # The final transaction exit may have lost a successful commit
                 # acknowledgement. Leave the original identity for readback.
                 raise
-            # A quote capture may have happened. No model starts before preparation commits.
+            # Source preparation may have happened. No model starts before preparation commits.
             # A secondary receipt write must not replace the preparation failure.
             primary = error
             from nexus.paper.research_failure import record_research_failure

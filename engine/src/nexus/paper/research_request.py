@@ -388,13 +388,10 @@ async def prepare_research_request(
     settings: EngineSettings,
     *,
     request_id: UUID,
-    quote_bindings: dict[UUID, tuple[UUID, UUID]] | None = None,
 ) -> ManualRequestView:
     """All members roll back even if the host catches a refusal and commits its receipt."""
     async with session.begin_nested():
-        return await _prepare_research_request(
-            session, settings, request_id=request_id, quote_bindings=quote_bindings
-        )
+        return await _prepare_research_request(session, settings, request_id=request_id)
 
 
 async def _prepare_research_request(
@@ -402,7 +399,6 @@ async def _prepare_research_request(
     settings: EngineSettings,
     *,
     request_id: UUID,
-    quote_bindings: dict[UUID, tuple[UUID, UUID]] | None = None,
 ) -> ManualRequestView:
     row = await session.get(ManualPaperRequest, request_id)
     if (
@@ -454,7 +450,7 @@ async def _prepare_research_request(
         )
 
         async with asyncio.timeout(BATCH_PREPARATION_HEADROOM_SECONDS):
-            prepared = await _prepare_members(session, settings, row, quote_bindings)
+            prepared = await _prepare_members(session, settings, row)
             assert prepared.research is not None
             now = await database_now(session)
             await recheck(
@@ -467,14 +463,13 @@ async def _prepare_research_request(
                 ),
             )
             return prepared
-    return await _prepare_members(session, settings, row, quote_bindings)
+    return await _prepare_members(session, settings, row)
 
 
 async def _prepare_members(
     session: AsyncSession,
     settings: EngineSettings,
     row: ManualPaperRequest,
-    quote_bindings: dict[UUID, tuple[UUID, UUID]] | None = None,
 ) -> ManualRequestView:
     from nexus.agents.research_maintenance import require_research_open
     from nexus.agents.snapshots import prepare_research_snapshot
@@ -535,7 +530,6 @@ async def _prepare_members(
                     session,
                     request=row,
                     base=snapshot,
-                    quote_binding=quote_bindings.get(instrument_id) if quote_bindings else None,
                 )
             request = ResearchRequest(
                 instrument_id=instrument_id, data_snapshot_id=snapshot.id, decision_time=at
