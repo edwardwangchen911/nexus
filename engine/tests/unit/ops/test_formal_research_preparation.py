@@ -1,8 +1,9 @@
 """The formal trigger prepares once under its committed native execution."""
 
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
@@ -387,3 +388,66 @@ async def test_manual_scope_requires_exact_native_claim_and_execution(monkeypatc
     else:
         assert await preparation.require_preparation_scope(session, context, now=now) is calendar
         assert len(checked) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["scope", "freeze", "identity", "indexes"])
+async def test_preparation_waits_for_claimed_scan_before_opening_session(monkeypatch, phase):
+    from nexus.ops import agent_paper_identity, agent_paper_loop, agent_paper_sec_index
+    from nexus.paper.account_transaction_turn import (
+        account_transaction_turn,
+        begin_disclosure_receipt,
+        begin_disclosure_scan,
+    )
+
+    account = UUID(int=1)
+    settings = SimpleNamespace(
+        database_url="postgresql+asyncpg://localhost/nexus_test", agent_paper_account_id=account
+    )
+    now = datetime(2026, 12, 29, 15, tzinfo=UTC)
+    context = SimpleNamespace(
+        account_id=account,
+        reservation=SimpleNamespace(trigger_mode="scheduled", decision_session=now.date()),
+    )
+    scope = SimpleNamespace(now=now, candidates=(SimpleNamespace(instrument_id=UUID(int=2)),))
+    factory = Mock(kw={"bind": SimpleNamespace(dispose=AsyncMock())})
+    factory.side_effect = factory.begin.side_effect = ValueError("session opened")
+    for module in (preparation, agent_paper_identity, agent_paper_sec_index):
+        monkeypatch.setattr(module, "session_factory", lambda _: factory)
+    if phase == "scope":
+        work = preparation.read_preparation_scope(settings, context)
+    elif phase == "freeze":
+        monkeypatch.setattr(preparation, "read_preparation_scope", AsyncMock(return_value=scope))
+        monkeypatch.setattr(
+            agent_paper_loop, "_prepare_current_trends_research_snapshot", AsyncMock()
+        )
+        work = preparation.freeze_prepared_snapshots(settings, context, scope)
+    elif phase == "identity":
+        work = agent_paper_identity._read_scope(
+            settings,
+            account_id=account,
+            batch_id=UUID(int=3),
+            calendar_id=UUID(int=4),
+            execution=context,
+        )
+    else:
+        work = agent_paper_sec_index.prepare_identity_indexes(
+            settings, scope.candidates, day=now.date(), cutoff=now, execution=context
+        )
+
+    finish_scan = begin_disclosure_scan(settings)
+    finish_receipt = begin_disclosure_receipt(settings)
+    task = asyncio.create_task(work)
+    await asyncio.sleep(0)
+    finish_receipt()
+    await asyncio.sleep(0)
+    async with account_transaction_turn(settings):
+        waiting = not task.done() and not factory.called and not factory.begin.called
+        finish_scan()
+    if phase == "indexes":
+        await task  # Optional index import records its own failure.
+        factory.begin.assert_called_once()
+    else:
+        with pytest.raises(ValueError, match="session opened"):
+            await task
+    assert waiting

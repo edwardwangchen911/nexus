@@ -630,6 +630,52 @@ async def test_failed_claim_never_replayed_but_new_bucket_is_independent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("late_at", ["scope", "claim"])
+async def test_too_late_to_collect_never_commits_a_claim(
+    migrated_database_url, monkeypatch, tmp_path, late_at
+):
+    from types import SimpleNamespace
+
+    factory, _, captured, _, calls, client, invoke = await setup(
+        migrated_database_url, monkeypatch, tmp_path
+    )
+    deadline = asyncio.timeout(refresh.TOTAL_TIMEOUT_SECONDS)
+    original_scope, original_append = refresh._scope, refresh.append_audit_event
+    attempts = []
+
+    async def scope(*args, **kwargs):
+        value = await original_scope(*args, **kwargs)
+        if late_at == "scope":
+            deadline.reschedule(asyncio.get_running_loop().time() + 9)
+        return value
+
+    async def append(*args, **kwargs):
+        event = await original_append(*args, **kwargs)
+        if kwargs["action"] == refresh.CLAIM:
+            attempts.append(event.id)
+            deadline.reschedule(asyncio.get_running_loop().time() + 9)
+        return event
+
+    monkeypatch.setattr(refresh, "asyncio", SimpleNamespace(timeout=lambda _: deadline))
+    monkeypatch.setattr(refresh, "_scope", scope)
+    monkeypatch.setattr(refresh, "append_audit_event", append)
+    try:
+        captured["clock"][0] = AT + timedelta(minutes=10)
+        await _set_test_insert_clock(factory, captured["clock"][0])
+        result = await invoke()
+        assert result["status"] == "unknown" and result["reason"] == "SEC_INDEX_REFRESH_TIMEOUT"
+        assert len(attempts) == (1 if late_at == "claim" else 0)
+        assert not calls and not result["items"]
+        async with factory() as session:
+            assert not await session.scalar(
+                select(AuditEvent.id).where(AuditEvent.action.in_((refresh.CLAIM, refresh.RESULT)))
+            )
+    finally:
+        await client.aclose()
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
 async def test_cancelled_collection_leaves_claim_without_replay(
     migrated_database_url, monkeypatch, tmp_path
 ):

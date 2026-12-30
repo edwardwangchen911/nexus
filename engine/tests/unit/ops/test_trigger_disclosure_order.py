@@ -16,7 +16,10 @@ from nexus.settings import EngineSettings
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["ok", "failed", "unknown_commit", "cancelled", "timeout"])
-async def test_root_cannot_overtake_third_disclosure_receipt(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize("ordinary", [True, False])
+async def test_root_cannot_overtake_third_disclosure_receipt(
+    tmp_path, monkeypatch, outcome, ordinary
+):
     account, identity, snapshot, model = (uuid4() for _ in range(4))
     issuers = tuple(uuid4() for _ in range(3))
     now = datetime(2026, 12, 14, 15, tzinfo=UTC)
@@ -65,6 +68,8 @@ async def test_root_cannot_overtake_third_disclosure_receipt(tmp_path, monkeypat
         "issuer_cik": "0000320193",
         "durable_sec": True,
     }
+    if ordinary:
+        claim["listed_history"] = False
     index = SimpleNamespace(
         instrument_id=issuers[-1],
         issuer_cik=claim["issuer_cik"],
@@ -142,7 +147,12 @@ async def test_root_cannot_overtake_third_disclosure_receipt(tmp_path, monkeypat
                     deadline.reschedule(asyncio.get_running_loop().time())
                 else:
                     release.set()
-                result = await monitor
+                # An unrelated account turn must not block an ordinary durable
+                # result. The root must still wait for the actual receipt exit.
+                async with account_transaction_turn(settings) if ordinary else nullcontext():
+                    result = await monitor
+                    if ordinary:
+                        assert "trigger" not in timeline
                 assert (
                     result["status"]
                     == {

@@ -40,7 +40,9 @@ async def prepare_identity_indexes(
         for binding in bindings:
             try:
                 async with (
-                    account_transaction_turn(settings, account_id=execution.account_id)
+                    account_transaction_turn(
+                        settings, account_id=execution.account_id, after_disclosure=True
+                    )
                     if execution is not None
                     else nullcontext(),
                     factory.begin() as session,

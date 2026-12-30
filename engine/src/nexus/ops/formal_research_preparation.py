@@ -157,7 +157,9 @@ async def read_preparation_scope(
     factory = session_factory(settings)
     try:
         async with (
-            account_transaction_turn(settings, account_id=context.account_id),
+            account_transaction_turn(
+                settings, account_id=context.account_id, after_disclosure=True
+            ),
             factory() as session,
             session.begin(),
         ):
@@ -193,7 +195,9 @@ async def freeze_prepared_snapshots(
         factory = session_factory(settings)
         try:
             async with (
-                account_transaction_turn(settings, account_id=context.account_id),
+                account_transaction_turn(
+                    settings, account_id=context.account_id, after_disclosure=True
+                ),
                 factory() as session,
                 session.begin(),
             ):
