@@ -1,10 +1,10 @@
 {
   "name": "@nexus/minimatch-compat",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "main": "index.cjs",
   "dependencies": {
-    "upstream-minimatch": "npm:minimatch@11.0.10"
+    "upstream-minimatch": "npm:minimatch@11.0.25"
   },
   "license": "UNLICENSED",
   "files": [

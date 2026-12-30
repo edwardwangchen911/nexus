@@ -186,6 +186,9 @@ MERGE_SELECTORS = (
     "engine/tests/integration/test_monitor_daily_v2_native_pg.py",
     "engine/tests/integration/test_monitor_mixed_increment_pg.py",
     "engine/tests/integration/test_sec_filing_collection_once_pg.py",
+    "engine/tests/integration/test_routine_successor_pg.py",
+    "engine/tests/integration/test_sdk_astra_budget_pg.py"
+    "::test_budget_migration_round_trip_restores_guard_bodies",
     "engine/tests/integration/test_monitor_mixed_host_pg.py",
     "engine/tests/integration/test_monitor_batch_prepare_pg.py",
     "engine/tests/integration/test_monitor_market_prepare_pg.py",
@@ -234,7 +237,8 @@ MERGE_SELECTORS = (
     "engine/tests/integration/test_independent_unknown_acceptance_pg.py",
 )
 
-# Run 41091864148 completed pg-g tests in 39m20s but hit the 40m job limit.
+# Run 52663153052 finished pg-f tests in 39m25s but timed out during cleanup.
+# Shift the first four modules to pg-e and the last five to pg-g (both ~20m).
 # Rebalance the seven existing lanes using all per-phase timings, retaining
 # whole modules, the selector inventory and its order. Recheck these boundaries
 # when the inventory grows; new modules must not silently overload the tail.
@@ -243,8 +247,8 @@ PG_SPLITS = (
     "engine/tests/integration/test_monitor_image_compat_pg.py",
     "engine/tests/integration/test_monitor_batches_pg.py",
     "engine/tests/integration/test_monitor_daily_v2_native_pg.py",
-    "engine/tests/integration/test_monitor_mixed_host_pg.py",
-    "engine/tests/integration/test_platform_execution_pg.py",
+    "engine/tests/integration/test_monitor_disclosure_refresh_pg.py",
+    "engine/tests/integration/test_monitor_reconciliation_pg.py",
 )
 MERGE_GROUPS = ("fast", "pg-a", "pg-b", "pg-c", "pg-d", "pg-e", "pg-f", "pg-g")
 

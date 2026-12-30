@@ -76,7 +76,7 @@
       "fflate": "0.7.5"
     },
     "@typescript-eslint/typescript-estree@8.59.3": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.25"
     },
     "minimatch@^3 || ^5": "$minimatch",
     "terser": "5.51.3",

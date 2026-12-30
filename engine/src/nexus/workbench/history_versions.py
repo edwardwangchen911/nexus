@@ -34,10 +34,11 @@ _CATALOG = text("""
     ORDER BY c.relname LIMIT 321
 """)
 # pg_locks cannot report reads rolled back by a PL/pgSQL EXCEPTION block.
-# Audited through 0168. The only non-trigger change since 0162 is the
-# 0165 route check. Both additional inputs must be stamped in full below.
+# Audited through 0169. Its two new proof functions and owner branch only
+# apply to paid succession. Both immutable relations are stamped in full.
+# The 0165 route inputs remain fully stamped as well.
 # Reaudit against a clean migration before changing this digest.
-_READER_DIGEST = "ebf8de8b743df7fda80d4939dcef6c2f647f0a6b5bf934c404e16910210493b8"
+_READER_DIGEST = "d7368fbd94fa51e2dbe712af47fbb496b83d5e445af0eb7217da42eac9aae3af"
 _READER_DEFINITIONS = """
     SELECT encode(sha256(convert_to(
         string_agg(signature, '' ORDER BY signature COLLATE "C"), 'UTF8')), 'hex')
@@ -118,6 +119,8 @@ _REQUIRED = (
         "price_bar_records",
         "research_request_manifests",
         "research_request_members",
+        "routine_budget_successions",
+        "routine_budget_replacements",
     }
 )
 
