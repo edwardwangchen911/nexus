@@ -1,6 +1,7 @@
 "use client";
 
-import { createContext, createElement, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { usePathname, useSearchParams } from "next/navigation";
+import { createContext, createElement, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import type { DataStateKind } from "../../components/data-state";
 import type { IntegrationListEnvelope, IntegrationStatus } from "./providers";
 
@@ -17,6 +18,7 @@ export type IntegrationStatusResource = {
   refreshing: boolean;
   notice: LoadNotice;
   refresh: () => Promise<DataStateKind>;
+  loadOnce: () => void;
   replaceStatus: (status: IntegrationStatus) => void;
 };
 
@@ -24,7 +26,23 @@ const IntegrationStatusContext = createContext<IntegrationStatusResource | null>
 
 export function IntegrationStatusProvider({ children }: { children: ReactNode }): ReactNode {
   const resource = useIntegrationStatusResource();
+  const pathname = usePathname();
+  const query = useSearchParams();
+  // Economic views do not request the default workspace overview.
+  const waitForOverview = (pathname === "/workspace" || pathname === "/workspace/")
+    && !query.has("pair_slot_id") && !query.has("lane");
+  const { loadOnce } = resource;
+  useEffect(() => {
+    if (!waitForOverview) loadOnce();
+  }, [loadOnce, waitForOverview]);
   return createElement(IntegrationStatusContext.Provider, { value: resource }, children);
+}
+
+export function useWorkspaceIntegrations(overviewSettled: boolean) {
+  const loadOnce = useContext(IntegrationStatusContext)?.loadOnce;
+  useEffect(() => {
+    if (overviewSettled) loadOnce?.();
+  }, [loadOnce, overviewSettled]);
 }
 
 export function useIntegrationStatuses(): IntegrationStatusResource {
@@ -39,7 +57,9 @@ function useIntegrationStatusResource(): IntegrationStatusResource {
   const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState<LoadNotice>(null);
 
+  const requested = useRef(false);
   const refresh = useCallback(async () => {
+    requested.current = true;
     setRefreshing(true);
     setNotice(null);
     const result = await loadIntegrationStatuses();
@@ -50,18 +70,9 @@ function useIntegrationStatusResource(): IntegrationStatusResource {
     return result.state;
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    void loadIntegrationStatuses().then((result) => {
-      if (!active) return;
-      setState(result.state);
-      setIntegrations(result.integrations ?? []);
-      setNotice(result.notice);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
+  const loadOnce = useCallback(() => {
+    if (!requested.current) void refresh();
+  }, [refresh]);
 
   const replaceStatus = useCallback((status: IntegrationStatus) => {
     setIntegrations((current) => {
@@ -71,7 +82,7 @@ function useIntegrationStatusResource(): IntegrationStatusResource {
     });
   }, []);
 
-  return { state, integrations, refreshing, notice, refresh, replaceStatus };
+  return { state, integrations, refreshing, notice, refresh, loadOnce, replaceStatus };
 }
 
 async function loadIntegrationStatuses(): Promise<IntegrationLoadResult> {

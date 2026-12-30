@@ -1109,6 +1109,11 @@ describe.each([
     load: () => import("../../../app/api/v1/workbench/route"),
     event: "nexus_workbench_read_failed",
   },
+  {
+    path: "/api/v1/workbench/overview",
+    load: () => import("../../../app/api/v1/workbench/overview/route"),
+    event: "nexus_workbench_overview_read_failed",
+  },
 ] as const)("$path failure diagnostics", ({ path, load, event }) => {
   const url = "https://nexus.test" + path;
 
@@ -1154,5 +1159,26 @@ describe.each([
       elapsed_ms: expect.any(Number),
       upstream_status: null,
     });
+  });
+});
+
+it.each([2999, 3000, 3540, 3730])("keeps overview HTTP 200 and reports only late timings at %i ms", async (elapsed) => {
+  const { GET } = await import("../../../app/api/v1/workbench/overview/route");
+  setEngineEnvironment();
+  let now = 0;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const outbound = vi.fn(async () => {
+    now = elapsed;
+    return jsonResponse(workbenchEnvelope(), 200, { "server-timing": "workbench;dur=224.6" });
+  });
+  vi.stubGlobal("fetch", outbound);
+  const response = await GET(new Request("https://nexus.test/api/v1/workbench/overview"));
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual(workbenchEnvelope());
+  expect(outbound).toHaveBeenCalledTimes(1);
+  expect(warn).toHaveBeenCalledTimes(elapsed < 3000 ? 0 : 1);
+  if (elapsed >= 3000) expect(JSON.parse(warn.mock.calls[0][0])).toEqual({
+    event: "nexus_workbench_overview_slow", elapsed_ms: elapsed, workbench_ms: 224.6, bff_ms: elapsed,
   });
 });

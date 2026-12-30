@@ -1,5 +1,6 @@
 import "server-only";
 
+import { WORKBENCH_OVERVIEW_TIMEOUT_MS } from "../request-timeouts";
 import { NexusApiAuthError, requireNexusApiActor, type NexusActor } from "../auth/nexus-user";
 import { NexusBffError, safeBffErrorResponse } from "./errors";
 import { sanitizeAuditExportResponse, sanitizeEngineResponse } from "./client";
@@ -10,7 +11,7 @@ export type NexusBffOptions = {
   requireIdempotencyKey?: boolean;
   requireVersion?: boolean;
   responseKind?: "json" | "audit-export";
-  diagnoseRead?: "nexus_portfolio_read_failed" | "nexus_workbench_read_failed";
+  diagnoseRead?: "nexus_portfolio_read_failed" | "nexus_workbench_read_failed" | "nexus_workbench_overview_read_failed";
   noStore?: true;
 };
 type NexusBffHandler = (request: Request, actor: NexusActor) => Promise<Response>;
@@ -43,6 +44,19 @@ export function withNexusBff(handler: NexusBffHandler, options: NexusBffOptions 
         elapsed_ms: Math.round(performance.now() - started),
         upstream_status: null,
       }));
+    }
+    // A successful response can still arrive after the browser stopped waiting.
+    if (started !== null && options.diagnoseRead === "nexus_workbench_overview_read_failed" && result.status === 200) {
+      const elapsed = performance.now() - started;
+      if (elapsed >= WORKBENCH_OVERVIEW_TIMEOUT_MS) {
+        const timing = result.headers.get("server-timing")?.match(/^(?:workbench;dur=([\d.]+), )?bff;dur=([\d.]+)$/);
+        console.warn(JSON.stringify({
+          event: "nexus_workbench_overview_slow",
+          elapsed_ms: Math.round(elapsed),
+          workbench_ms: timing?.[1] ? Number(timing[1]) : null,
+          bff_ms: timing ? Number(timing[2]) : null,
+        }));
+      }
     }
     if (options.noStore) result.headers.set("Cache-Control", "no-store");
     return result;

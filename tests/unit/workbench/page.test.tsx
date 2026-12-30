@@ -1,6 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { IntegrationStatusProvider } from "../../../app/lib/integrations/browser";
+import { GlobalSystemStatus } from "../../../app/components/global-system-status";
 import WorkspacePage, {
   WorkbenchPanel,
   type WorkbenchPageState,
@@ -1139,5 +1141,62 @@ describe("Longbridge research observations", () => {
     expect(panel).toHaveTextContent("暂无可核验的长桥观察记录");
     expect(screen.getByRole("region", { name: "最新决策" })).toBeVisible();
     await screen.findByText("内部模拟目标与计划摘要暂不可用");
+  });
+});
+
+describe("workspace first read", () => {
+  afterEach(() => window.history.replaceState({}, "", "/"));
+
+  it.each([200, 403, 500])("waits for overview %i before loading integrations and never repeats on refresh", async (status) => {
+    window.history.replaceState({}, "", "/workspace");
+    const first = Promise.withResolvers<Response>();
+    const overview = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValueOnce(Response.json(readyPayload()));
+    const integrations = vi.fn(async () => Response.json({ data: [] }));
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      if (input === "/api/v1/workbench/overview") return overview();
+      if (input === "/api/v1/integrations") return integrations();
+      return new Response(null, { status: 404 });
+    });
+    render(<IntegrationStatusProvider><WorkspacePage /></IntegrationStatusProvider>);
+    await waitFor(() => expect(overview).toHaveBeenCalledTimes(1));
+    expect(timeout).toHaveBeenCalledWith(3000);
+    expect(integrations).not.toHaveBeenCalled();
+    first.resolve(Response.json(readyPayload(), { status }));
+    await screen.findByText(status === 403 ? "无权访问工作台" : status === 500 ? "工作台加载失败" : "概览已就绪");
+    expect(integrations).toHaveBeenCalledTimes(status === 403 ? 0 : 1);
+    fireEvent.click(screen.getByRole("button", { name: "刷新工作台" }));
+    await waitFor(() => expect(overview).toHaveBeenCalledTimes(2));
+    await screen.findByText("概览已就绪");
+    expect(integrations).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves an explicit global refresh while the first overview is pending", async () => {
+    window.history.replaceState({}, "", "/workspace/");
+    const first = Promise.withResolvers<Response>();
+    const integrations = vi.fn(async () => new Response(null, { status: 403 }));
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      if (input === "/api/v1/workbench/overview") return first.promise;
+      if (input === "/api/v1/integrations") return integrations();
+      return new Response(null, { status: 404 });
+    });
+    render(<IntegrationStatusProvider><GlobalSystemStatus /><WorkspacePage /></IntegrationStatusProvider>);
+    fireEvent.click(screen.getByRole("button", { name: "刷新状态" }));
+    const global = screen.getByRole("status", { name: "全局系统状态" });
+    await waitFor(() => expect(global).toHaveAttribute("data-state", "forbidden"));
+    first.resolve(Response.json(readyPayload()));
+    await screen.findByText("概览已就绪");
+    expect(integrations).toHaveBeenCalledTimes(1);
+    expect(global).toHaveAttribute("data-state", "forbidden");
+  });
+
+  it("does not wait for a default overview on a paired workspace", async () => {
+    window.history.replaceState({}, "", "/workspace?lane=invalid");
+    const read = vi.fn(async () => Response.json({ data: [] }));
+    vi.stubGlobal("fetch", read);
+    render(<IntegrationStatusProvider><WorkspacePage /></IntegrationStatusProvider>);
+    await screen.findByText("配对上下文无效");
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith("/api/v1/integrations", expect.objectContaining({ method: "GET" }));
   });
 });
