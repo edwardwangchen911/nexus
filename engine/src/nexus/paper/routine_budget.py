@@ -20,6 +20,7 @@ from nexus.paper.native_budget import (
     require_compatible_budget_day,
 )
 from nexus.paper.research_request import database_now
+from nexus.paper.routine_successor import bind_successor, successor
 from nexus.paper.sdk_astra_budget import (
     closed_sdk_settlements,
     record_subscription_scope,
@@ -356,9 +357,10 @@ async def remaining(
         (
             await session.execute(
                 text("""SELECT c.*,
-      (pg_xact_status(c.xmin::text::xid8)='in progress') AS provisional,
+      (pg_xact_status(c.inserted_xid::text::xid8)='in progress') AS provisional,
       CASE WHEN c.task='synthesis' THEN s.state ELSE r.state END AS state
-      FROM routine_budget_credits c
+      FROM (SELECT *,xmin AS inserted_xid FROM routine_budget_credits
+            UNION ALL SELECT *,xmin FROM routine_budget_replacements) c
       LEFT JOIN agent_daily_budget_reservations r ON r.run_id=c.run_id
       AND r.business_date=c.budget_day
       AND r.reserved_usd=c.maximum
@@ -421,7 +423,14 @@ async def require_capacity(
         if amount == guard["maximum"] and guard["day_is_session"]
         else None
     )
-    credit = task is not None and task not in recorded
+    match = None
+    if task is None and amount == guard["maximum"] and guard["day_is_session"]:
+        match = await successor(
+            session, guard, kind=kind, run_id=run_id, now=now, recorded=recorded
+        )
+        if match is not None:
+            task = match.task
+    credit = task in left and (task not in recorded or match is not None)
     # No auxiliary runs or second increment can borrow a zero-cost SDK allocation.
     if guard["maximum"] == 0 and not credit:
         raise BudgetExhausted("ROUTINE_BUDGET_CREDIT_INVALID")
@@ -431,7 +440,23 @@ async def require_capacity(
     if (await database_now(session)).date() != now.date():
         raise BudgetExhausted("ROUTINE_BUDGET_WINDOW_CLOSED")
     if credit and task is not None:
-        await _insert_credit(session, guard, task, run_id, amount)
+        if match is not None and match.new_source is not None:
+            await bind_successor(session, guard, match)
+        if match is not None and match.replacing:
+            await session.execute(
+                text("""INSERT INTO routine_budget_replacements
+                    (budget_day,scope_id,task,run_id,maximum)
+                    VALUES(:day,:scope,:task,:run,:maximum)"""),
+                dict(
+                    day=guard["budget_day"],
+                    scope=guard["id"],
+                    task=task,
+                    run=run_id,
+                    maximum=amount,
+                ),
+            )
+        else:
+            await _insert_credit(session, guard, task, run_id, amount)
     return True
 
 
