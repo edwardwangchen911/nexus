@@ -227,3 +227,60 @@ def test_reject_unsafe_or_insufficient_requests_before_keychain(
     with pytest.raises(oauth.Rejected, match="tls_logging_enabled"):
         list(feed.fetch_minutes(_BINDINGS, count=12, deadline=_deadline()))
     assert not fake.calls
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://user:pw@127.0.0.1:8765",
+        "http://external.invalid:1234",
+        "http://127.0.0.1:8765/token",
+        "https://[::1]:1234",
+        "http://localhost:0",
+        "http://localhost:abc",
+        "http://localhost:3128?query",
+    ],
+)
+def test_only_existing_local_tunnel_without_credentials(value):
+    with pytest.raises(oauth.Rejected, match="unsupported_gateway"):
+        feed.local_gateway(value)
+
+
+def test_market_diagnostics_only_save_fixed_stages(fake):
+    fake.replies["AAA.US"] = httpx.ConnectError("private-text")
+    fake.replies["BBB.US"] = {"symbol": "BBB.US", "candlesticks": []}
+    errors = {}
+    result = list(feed.fetch_minutes(_BINDINGS, count=12, deadline=_deadline(), failures=errors))
+    assert errors == {"AAA": "market_connect", "BBB": "invalid_response"}
+    assert [r.symbol for r in result] == ["CCC"] and len(fake.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_isolated_child_uses_only_the_preconfigured_loopback_tunnel(monkeypatch):
+    from nexus.ops import longbridge_research as research
+
+    proxy = "http://127.0.0.1:7654"
+    for name in ("NO_PROXY", "no_proxy", "https_proxy", "SSLKEYLOGFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", proxy)
+    monkeypatch.setenv("PRIVATE_DATA", "private-text")
+
+    class Child:
+        returncode = 0
+
+        async def communicate(self, raw):
+            assert b"private-text" not in raw
+            assert json.loads(raw)[-1] == proxy
+            return b'[[],{"AAA":"market_tls"}]', b""
+
+    async def spawn(*args, **kwargs):
+        assert not {"PRIVATE_DATA", "HTTP_PROXY", "HTTPS_PROXY"} & kwargs["env"].keys()
+        return Child()
+
+    monkeypatch.setattr(research.asyncio, "create_subprocess_exec", spawn)
+    end = datetime.now(UTC)
+    slot = research.Window(end - timedelta(minutes=5), end, _deadline(), _deadline(), False, False)
+    results = await research.collect(_BINDINGS, slot)
+    assert results["AAA"].failure == "market_tls"
+    monkeypatch.setenv("NO_PROXY", "openapi.longbridge.com")
+    assert feed.configured_gateway() is None

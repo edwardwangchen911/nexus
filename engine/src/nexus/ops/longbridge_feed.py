@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic, sleep
 from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import proxy_bypass
 from uuid import UUID
 
 import httpx
@@ -83,8 +85,43 @@ class _TimedStore:
         self.store.put(value, create=create)
 
 
+def local_gateway(url: str | None) -> str | None:
+    """Honor an existing local HTTPS tunnel only. No credentials, PAC or endpoint discovery."""
+    if not url:
+        return None
+    try:
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme == "http"
+            and parsed.hostname in {"127.0.0.1", "::1", "localhost"}
+            and parsed.port
+            and parsed.path in ("", "/")
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.query
+            and not parsed.fragment
+            and not any(c.isspace() for c in url)
+        ):
+            host = "[::1]" if parsed.hostname == "::1" else parsed.hostname
+            return f"http://{host}:{parsed.port}"
+    except ValueError:
+        pass
+    raise oauth.Rejected("unsupported_gateway")
+
+
+def configured_gateway() -> str | None:
+    if proxy_bypass("openapi.longbridge.com"):
+        return None
+    return local_gateway(os.environ.get("https_proxy", os.environ.get("HTTPS_PROXY")))
+
+
 def fetch_minutes(
-    bindings: dict[str, UUID], *, count: int, deadline: datetime
+    bindings: dict[str, UUID],
+    *,
+    count: int,
+    deadline: datetime,
+    gateway: str | None = None,
+    failures: dict[str, str] | None = None,
 ) -> Iterator[MinuteResponse]:
     """Yield only successful symbols. Record the missing set without replaying it.
 
@@ -108,7 +145,10 @@ def fetch_minutes(
         with (
             exclusive(),
             httpx.Client(
-                timeout=httpx.Timeout(_TIMEOUT, connect=3), follow_redirects=False, trust_env=False
+                timeout=httpx.Timeout(_TIMEOUT, connect=3),
+                follow_redirects=False,
+                trust_env=False,
+                proxy=local_gateway(gateway),
             ) as client,
         ):
             if remaining() < _TIMEOUT:
@@ -134,7 +174,23 @@ def fetch_minutes(
                             "trade_session": 0,
                         },
                     )
-                except oauth.MarketFailure:
+                except oauth.MarketFailure as error:
+                    stage = error.details.get("http_stage")
+                    if (
+                        failures is not None
+                        and isinstance(stage, str)
+                        and stage
+                        in {
+                            "connect",
+                            "proxy_connect",
+                            "tls",
+                            "send",
+                            "headers",
+                            "body",
+                            "response",
+                        }
+                    ):
+                        failures[symbol] = "market_" + stage
                     continue
                 received = datetime.now(UTC)
                 if received >= cutoff or monotonic() >= end:
@@ -142,6 +198,8 @@ def fetch_minutes(
                 data = _market_data(raw, code, count)
                 if data is not None:
                     yield MinuteResponse(symbol, received, data)
+                elif failures is not None:
+                    failures[symbol] = "invalid_response"
     except oauth.Rejected:
         raise
     except BlockingIOError:

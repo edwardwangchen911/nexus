@@ -132,12 +132,16 @@ async def claim(session: AsyncSession, batch: UUID, span: Window, now: datetime)
 class Receipt:
     received_at: datetime
     data: dict[str, Any]
+    failure: str | None = None
 
 
 async def collect(bindings: dict[str, UUID], span: Window) -> dict[str, Receipt]:
     """Only the bounded child sees Keychain. It gets no app environment or database."""
+    from nexus.ops.longbridge_feed import configured_gateway
+
     if os.environ.get("SSLKEYLOGFILE"):
         return {}
+    gateway = configured_gateway()
     deadline = min(span.deadline, datetime.now(UTC) + timedelta(seconds=_CHILD_SECONDS))
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -154,7 +158,7 @@ async def collect(bindings: dict[str, UUID], span: Window) -> dict[str, Receipt]
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
     )
-    request = json.dumps([bindings, span.count, deadline], default=str).encode()
+    request = json.dumps([bindings, span.count, deadline, gateway], default=str).encode()
     try:
         stdout, _ = await asyncio.wait_for(
             process.communicate(request),
@@ -163,7 +167,8 @@ async def collect(bindings: dict[str, UUID], span: Window) -> dict[str, Receipt]
         if process.returncode or len(stdout) > 16_000_000:
             return {}
         result: dict[str, Receipt] = {}
-        for symbol, received, data in json.loads(stdout):
+        rows, failures = json.loads(stdout)
+        for symbol, received, data in rows:
             stamp = datetime.fromisoformat(received)
             if (
                 symbol not in bindings
@@ -174,6 +179,24 @@ async def collect(bindings: dict[str, UUID], span: Window) -> dict[str, Receipt]
             ):
                 return {}
             result[symbol] = Receipt(stamp, data)
+        for symbol, reason in failures.items():
+            if (
+                symbol not in bindings
+                or symbol in result
+                or reason
+                not in {
+                    "market_connect",
+                    "market_proxy_connect",
+                    "market_tls",
+                    "market_send",
+                    "market_headers",
+                    "market_body",
+                    "market_response",
+                    "invalid_response",
+                }
+            ):
+                return {}
+            result[symbol] = Receipt(datetime.now(UTC), {}, failure=reason)
         return result
     except (TimeoutError, ValueError, TypeError, AttributeError):
         return {}
@@ -193,10 +216,17 @@ def _feed_child() -> None:
     logging.disable(logging.CRITICAL)
     from nexus.ops.longbridge_feed import fetch_minutes
 
-    raw, count, deadline = json.load(sys.stdin)
+    raw, count, deadline, gateway = json.load(sys.stdin)
     bindings = {symbol: UUID(value) for symbol, value in raw.items()}
-    bars = fetch_minutes(bindings, count=count, deadline=datetime.fromisoformat(deadline))
-    json.dump([[r.symbol, r.received_at.isoformat(), r.data] for r in bars], sys.stdout)
+    failures: dict[str, str] = {}
+    bars = fetch_minutes(
+        bindings,
+        count=count,
+        deadline=datetime.fromisoformat(deadline),
+        gateway=gateway,
+        failures=failures,
+    )
+    json.dump([[[r.symbol, r.received_at.isoformat(), r.data] for r in bars], failures], sys.stdout)
 
 
 def analyze(
@@ -209,6 +239,9 @@ def analyze(
     previous: DataSnapshot | None,
     now: datetime,
 ) -> DataSnapshot:
+    failure = receipt.failure if receipt else None
+    if failure is not None:
+        receipt = None
     received = receipt.received_at if receipt else now
     payload: dict[str, object] = {
         "status": "unknown",
@@ -241,7 +274,7 @@ def analyze(
         payload=payload,
     )
     if receipt is None:
-        payload["reason"] = "feed_unavailable"
+        payload["reason"] = failure or "feed_unavailable"
         return row
     if received > now or now > span.deadline or receipt.data.get("symbol") != f"{symbol}.US":
         payload["reason"] = "timing_or_identity"
