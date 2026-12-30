@@ -1369,3 +1369,121 @@ def test_abnormal_exit_of_v8_successor_preserves_restricted_recovery(
     )
     assert result["status"] == "eligible_at_check", result
     assert events == ["sealed_readiness", "publish"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "check",
+        "apply",
+        "receipt_changed",
+        "missing",
+        "other_revision",
+        "enabled",
+        "other_schema",
+        "profile_change",
+        "wrong_generation",
+        "other_attempt",
+        "changed_config",
+    ],
+)
+def test_clean_research_stop_quiesces_only_bound_capture(boundaries, monkeypatch, tmp_path, fault):
+    from datetime import UTC, datetime
+    from hashlib import sha256
+
+    from nexus.ops import quiesced_sec_capture as capture
+
+    adapter, service, _, config, _, events = boundaries
+    config = config.model_copy(update={"agent_runtime_mode": AgentRuntimeMode.RESPONSES})
+    project = "nexus-fosun-live"
+    env = tmp_path / "env"
+    env.write_text("NEXUS_BARK_ENABLED=false\n")
+    attempt = {
+        "id": str(UUID(int=7)),
+        "runtime_mode": "research_only",
+        "revision": "b" * 40,
+        "generation": "active",
+    }
+    state = dict(
+        attempt=None,
+        active_attempt=attempt,
+        desired="disabled",
+        project=project,
+        schema=CURRENT_MIGRATION_HEAD,
+        revision=attempt["revision"],
+        stopped_confirmed=True,
+        stop_proof={"generation": "stopped"},
+        generation="stopped",
+        config_hash=sha256(env.read_bytes()).hexdigest(),
+    )
+    if fault == "wrong_generation":
+        state["stop_proof"]["generation"] = "other"
+    if fault == "profile_change":
+        state["research_profile_transition"] = {}
+    if fault == "enabled":
+        state["desired"] = "enabled"
+    manager = SimpleNamespace(read=lambda _: state)
+    monkeypatch.setattr(service, "_recovery_module", lambda: manager)
+    monkeypatch.setattr(
+        service,
+        "_checkout_revision",
+        lambda _: "c" * 40 if fault == "other_revision" else config.release_revision,
+    )
+    monkeypatch.setattr(recovery, "require_research_bark_disabled", lambda _: None)
+    monkeypatch.setattr(recovery, "require_monitor_replacement_process_quiescence", lambda: None)
+    monkeypatch.setattr(capture, "require_capture_processes_quiescent", lambda: None)
+    exited = datetime(2026, 12, 30, 0, 0, 0, 125139, tzinfo=UTC)
+    observations = []
+
+    def proof(root, file, *, same_boot, checked_config_hash):
+        assert (root, file) == (tmp_path, env)
+        assert same_boot and checked_config_hash == state["config_hash"]
+        observations.append(True)
+        if fault == "missing":
+            return None
+        return (
+            "e" * 64 if len(observations) > 1 and fault == "receipt_changed" else "d" * 64,
+            dict(attempt, id=str(UUID(int=9))) if fault == "other_attempt" else attempt,
+            "older" if fault == "other_schema" else CURRENT_MIGRATION_HEAD,
+            exited,
+        )
+
+    original = UUID(int=11)
+
+    async def close(settings, root, operation, *, revalidate, **kwargs):
+        assert settings is config and root == tmp_path and operation == original
+        assert kwargs == dict(
+            attempt=attempt,
+            exited=exited,
+            exit_hash="d" * 64,
+            clean_stop=True,
+            check_only=fault == "check",
+        )
+        if fault == "changed_config":
+            env.write_text("changed")
+        revalidate()
+        with pytest.raises(RuntimeError, match="AGENT_PAPER_SERVICE_CONTROL_BUSY"):
+            with service._service_control_lock():
+                pytest.fail("lost service lock")
+        with pytest.raises(RuntimeError, match="AGENT_PAPER_LOOP_ALREADY_RUNNING"):
+            with loop.acquire_agent_paper_lock():
+                pytest.fail("lost lifecycle lock")
+        return {"status": "capture_quiescence_eligible" if fault == "check" else "capture_quiesced"}
+
+    monkeypatch.setattr(adapter, "read_clean_monitor_stop", proof)
+    monkeypatch.setattr(capture, "quiesce_capture", close)
+    response = adapter.reconcile_managed_exit(
+        config,
+        repo_root=tmp_path,
+        env_file=env,
+        project=project,
+        check_only=fault == "check",
+        monitor_research_exit_attempt_id=UUID(attempt["id"]),
+        quiesce_sec_capture_id=original,
+    )
+    expected = {"check": "capture_quiescence_eligible", "apply": "capture_quiesced"}
+    assert response["status"] == expected.get(fault, "blocked")
+    assert response["execution_locked"] and response["external_requests"] == 0
+    assert not response["current_eligible"] and events == []
+    if fault in expected:
+        assert len(observations) == 2
