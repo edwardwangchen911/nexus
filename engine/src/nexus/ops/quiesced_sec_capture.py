@@ -442,6 +442,8 @@ async def quiesce_capture(
                 raise ValueError(BLOCKED)
             if clean_stop:
                 managed = current.payload["managed_capture"]
+                if not isinstance(managed, dict):
+                    raise ValueError(BLOCKED)
                 await require_no_capture_after_owner_exits(
                     session, account, ((managed["worker"], UUID(managed["activation"]), exited),)
                 )
