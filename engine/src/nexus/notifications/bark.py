@@ -440,6 +440,21 @@ class BarkPublisher:
             raise BarkPublishError("BARK_NOTIFICATION_INVALID") from None
         await self._send_encrypted(message, notification)
 
+    async def publish_fault_alert(self, message: OutboxMessage) -> None:
+        """Separate sender, never registered in the legacy or SEC registry."""
+        from nexus.notifications.fault_alert import EVENT, Notice
+
+        if (message.event_type, message.schema_version) != EVENT:
+            raise BarkPublishError("BARK_EVENT_UNSUPPORTED")
+        try:
+            notice = Notice.model_validate(message.payload)
+            if (notice.event_id, notice.incident_id) != (message.event_id, message.aggregate_id):
+                raise ValueError
+            notification = notice.render()
+        except ValueError:
+            raise BarkPublishError("BARK_NOTIFICATION_INVALID") from None
+        await self._send_encrypted(message, notification)
+
     async def _send_encrypted(self, message: OutboxMessage, notification: dict[str, str]) -> None:
         try:
             iv = self.iv_factory()

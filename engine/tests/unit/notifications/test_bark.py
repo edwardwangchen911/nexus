@@ -610,3 +610,54 @@ async def test_isolated_schwab_encrypted_content_and_registry(kind: str) -> None
     assert inner["message_id"] == str(_EVENT_ID)
     assert str(notice.grant_id) not in json.dumps(inner)
     assert "嘉信" in str(inner["title"])
+
+
+@pytest.mark.asyncio
+async def test_operations_publisher_is_typed_encrypted_and_separate():
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from nexus.notifications.fault_alert import EVENT, Notice
+
+    received = []
+
+    async def endpoint(request):
+        packet = json.loads(request.content)
+        received.append(_decrypt(packet["ciphertext"], packet["iv"]))
+        return httpx.Response(200, json={"code": 200, "message": "success"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(endpoint)) as client:
+        publisher = BarkPublisher(
+            client=client,
+            server_url="http://127.0.0.1:8080",
+            device_key="test-device",
+            encryption_key=_KEY,
+        )
+        n = Notice(
+            event_id=_EVENT_ID,
+            incident_id=_EVENT_ID,
+            grant_id=uuid4(),
+            cycle_id=uuid4(),
+            observed_at=datetime.now(UTC),
+            family="research",
+            kind="sec",
+        )
+        message = OutboxMessage(_EVENT_ID, EVENT[0], _EVENT_ID, EVENT[1], n.model_dump(mode="json"))
+        await publisher.publish_fault_alert(message)
+        # The generic adapter ignores envelopes without a legacy snapshot.
+        await publisher.publish(message)
+        with pytest.raises(BarkPublishError):
+            await publisher.publish_schwab_alert(message)
+        for change in (
+            dict(body="free text"),
+            dict(family="host"),
+            dict(kind="closed"),
+            dict(event_id=str(uuid4())),
+        ):
+            with pytest.raises(BarkPublishError):
+                await publisher.publish_fault_alert(
+                    replace(message, payload={**message.payload, **change})
+                )
+        assert received == [n.render()]
+        assert set(received[0]) == {"title", "body", "group", "message_id", "id"}
+        assert all(str(v) not in str(received) for v in (n.grant_id, n.cycle_id))

@@ -349,7 +349,7 @@ psql -X -v session_date=2025-02-07 -f docs/runbooks/sec-day-coverage.sql
 
 持续观察使用同一 `watch` 命令去掉 `--once`，由本机独立进程运行。它只读本机嘉信状态和行情，在本地数据库追加审计和通知。启动配置变化后暂停，核实后再启动。观察器无需 Bark 配置。不要向发送容器挂载券商文件、仓库或操作员配置。
 
-仅在已有 Bark Server 的同一 Compose 项目叠加 `infra/compose.schwab-alerts.yaml`。使用既有消费者目录和 UID、GID，显式指定已验证本地镜像的 `NEXUS_SCHWAB_ALERT_IMAGE` 与原 `NEXUS_SCHWAB_ALERT_GRANT_ID`。只启动 `schwab-alerts` 服务，使用 `--no-deps`。独立发送器每 5 秒按原事件 ID 检查，领取和发送前均核对权限、配置、禁发记录及健康的研究宿主。配置变化、暂停、宿主失联和权限冲突均停止发送。容器无自动重启。宿主、容器或 Mac 重启后先复核状态及配置，再单独恢复这两个进程。
+仅在已有 Bark Server 的同一 Compose 项目叠加 `infra/compose.schwab-alerts.yaml`。使用既有消费者目录和 UID、GID，显式指定已验证本地镜像的 `NEXUS_SCHWAB_ALERT_IMAGE` 与原 `NEXUS_SCHWAB_ALERT_GRANT_ID`。只启动 `schwab-alerts` 服务，使用 `--no-deps`。独立发送器每 5 秒按原事件 ID 检查，领取和发送前均核对权限、配置及禁发记录。默认还须研究宿主健康。只有下节独立许可生效时，嘉信授权故障提醒可在宿主暂停或失联期间继续。配置变化和权限冲突仍停止发送。容器无自动重启。宿主、容器或 Mac 重启后先复核状态及配置，再单独恢复这两个进程。
 
 核对 `status` 的许可、最新事件、投递状态和次数。许可显示 `issued` 仅证明登记成功。若出现 `operation_unconfirmed` 或 `check_unavailable`，先查原编号和进程状态，不创建新编号绕过。撤销与停用按以下顺序执行。
 
@@ -359,3 +359,24 @@ psql -X -v session_date=2025-02-07 -f docs/runbooks/sec-day-coverage.sql
 ```
 
 只有读回 `revoked` 才能确认撤销。若发送正在进行，待原操作结算再核对。停止本机观察器和专用容器即可回退，无需迁移。保留审计与原队列，不改通用开关、SEC 消费者、调度、额度或执行锁。
+
+## 研究宿主之外的故障提醒
+
+这项授权限已核对的原账户、设备和消费者，固定候选批次和交易日历。原嘉信许可、完整禁发记录和设备摘要须逐项匹配。两项许可分别撤销。撤销原许可、新增禁发记录或更换消费者都会阻断独立提醒。不得自动覆盖新的禁发记录。公告正文、研究内容和订单不进入此通道。
+
+在独立部署目录固定已经核验的版本。签发前确认通知无在途或未知结果，备份原启动配置和版本。用操作员私有配置生成并保存一个新编号。以下命令中的每个变量均来自本地已核对的记录，签发时逐项传入全部已获准的 `--cover-hold`。操作结果不明只能按原编号查状态。
+
+```sh
+.venv/bin/python -B -m nexus.ops.fault_alerts status --config "$OPERATOR" --grant-id "$FAULT"
+.venv/bin/python -B -m nexus.ops.fault_alerts issue --config "$OPERATOR" --grant-id "$FAULT" \
+  --schwab-id "$GRANT" --batch-id "$BATCH" --calendar-id "$CALENDAR" --cover-hold "$HOLD"
+```
+
+在同一 Compose 项目叠加 `infra/compose.fault-alerts.yaml`，设置 `NEXUS_FAULT_ALERT_IMAGE` 和 `NEXUS_FAULT_ALERT_GRANT_ID`。沿用原只读消费者目录、UID、GID 和 Bark 本机网络。仅启动 `--profile fault-alerts up -d --no-deps fault-alerts`。同步升级原嘉信观察器和发送器，复用同一嘉信许可及事件。不要启动第二份嘉信观察器。独立容器以 `unless-stopped` 重启。核对镜像、只读挂载、网络、服务日志、原事件投递状态及尝试次数。Bark 接受不等于手机实收。宿主交接后复核原设备、禁发清单及许可，检查有无未结束的投递。
+
+- 每 15 秒分开检查各类事件。无对应心跳或超过 90 秒告警。只有 30 秒内唯一有效匹配的心跳能确认恢复。计划短停前可用同一配置和故障许可调用 `maintenance`，仅抑制当前进程 10 分钟。已有停机凭证不能永久抑制告警。宿主在线但仅监控或暂停接单时另行告警。
+- 研究宿主正常接单时，常规交易时段的五分钟行情到原截止时间仍缺少认领、同批全部有效原件或发布凭证就告警。按交易日历处理提前收盘。未到截止、休市和状态不明都不能确认恢复。
+- 最近五分钟且在许可生效后写入的研究阶段失败、SEC 发送前复核失败和整批失败按周期合并。仅报告类别。首次启用不补发历史事件。已持续的停接或失联可以触发一次。
+- 按持久化故障去重，确认恢复后静默关闭。超过五分钟的旧消息不能直接发送。仅在能证明从未认领、无尝试、无接收记录且故障仍存在时允许按当前事实重新生成提醒。已尝试或回包未知均不重发。仅将本许可过期的一次性投递租约标为丢失。整机、数据库、Docker、Bark 或网络不可用时无法保证提醒。
+
+回滚先用同一操作员配置和故障编号执行 `revoke`，用 `status` 核对撤销。停用独立容器，按备份恢复嘉信发送器和观察器，不影响原研究宿主和公告许可。保留全部审计、投递及旧版读回能力，禁止重放。

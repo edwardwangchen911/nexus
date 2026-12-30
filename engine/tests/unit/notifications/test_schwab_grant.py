@@ -17,6 +17,8 @@ pytestmark = pytest.mark.asyncio
 @pytest.fixture
 def scope(monkeypatch):
     now = datetime(2026, 12, 29, 15, tzinfo=UTC)
+    # Default authorization still requires a healthy host without a separate opt-in.
+    monkeypatch.setattr("nexus.notifications.fault_grant._latest", AsyncMock(return_value=None))
     hold_id = uuid4()
     monkeypatch.setattr(grants, "_clock", AsyncMock(return_value=now))
     monkeypatch.setattr(grants, "_holds", AsyncMock(return_value={hold_id: "d" * 64}))

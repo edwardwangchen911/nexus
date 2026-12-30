@@ -1,7 +1,7 @@
 """Forward-only Schwab authorization incidents. Never consume SEC or legacy permits."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID
@@ -254,7 +254,7 @@ async def dispatch(
 ) -> bool:
     """Use an exact ID so neither the shared reclaim sweep nor an unrelated event can run."""
 
-    async def check(session: AsyncSession, *, lock: bool = False) -> OutboxEvent:
+    async def check(session: AsyncSession, lock: bool = False) -> OutboxEvent:
         grant = await require_live(session, grant_id=grant_id, consumer=consumer)
         notice = await latest(session, grant_id)
         if notice is None or notice.kind == "closed" or notice.event_id != event_id:
@@ -279,6 +279,31 @@ async def dispatch(
         verify_config()
         return row
 
+    return await deliver_once(
+        factory,
+        grant_id=grant_id,
+        event_id=event_id,
+        publisher=publisher,
+        check=check,
+        event_type=EVENT,
+        accepted=ACCEPTED,
+        worker="schwab-alert",
+    )
+
+
+async def deliver_once(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    grant_id: UUID,
+    event_id: UUID,
+    publisher: Publisher,
+    check: Callable[[AsyncSession, bool], Awaitable[OutboxEvent]],
+    event_type: tuple[str, str],
+    accepted: str,
+    worker: str,
+) -> bool:
+    """Both operational senders use the same exact-ID claim and single-attempt fence."""
+
     async def limit_wait(session: AsyncSession) -> None:
         await session.execute(text("SET LOCAL lock_timeout='1s'"))
         await session.execute(text("SET LOCAL statement_timeout='5s'"))
@@ -289,7 +314,7 @@ async def dispatch(
             return (
                 event.id == event_id
                 and event.attempt_count == 0
-                and (await check(session)).status == "queued"
+                and (await check(session, False)).status == "queued"
             )
         except ValueError:
             return False
@@ -301,7 +326,7 @@ async def dispatch(
         async with factory.begin() as session:
             await limit_wait(session)
             await _serialize(session, grant_id)
-            row = await check(session, lock=True)
+            row = await check(session, True)
             attempt = (
                 await session.scalars(
                     select(OutboxDeliveryAttempt)
@@ -321,7 +346,7 @@ async def dispatch(
                 or attempt.finished_at is not None
             ):
                 raise ValueError(INVALID)
-            await check(session)
+            await check(session, False)
             now = await _now(session)
             if (
                 now < attempt.started_at
@@ -332,18 +357,18 @@ async def dispatch(
                 await publisher(message)
             await append_audit_event(
                 session,
-                actor_id="schwab-alert-sender",
-                action=ACCEPTED,
-                schema_version=EVENT[1],
+                actor_id=f"{worker}-sender",
+                action=accepted,
+                schema_version=event_type[1],
                 payload={"event_id": str(event_id)},
                 occurred_at=await _now(session),
             )
 
     return await dispatch_outbox_once(
         factory,
-        registry=PublisherRegistry([PublisherSpec(*EVENT, True, publish)]),
+        registry=PublisherRegistry([PublisherSpec(*event_type, True, publish)]),
         clock=lambda: datetime.now(UTC),
-        worker_id=f"schwab-alert-{new_uuid7()}",
+        worker_id=f"{worker}-{new_uuid7()}",
         event_id=event_id,
         claim_registered_only=True,
         claim_guard=guard,
