@@ -14,6 +14,7 @@ from helpers.paper_batch import seed_paper_batch
 from helpers.research_snapshots import seed_filing
 from integration.test_research_identity_context import seed, source_archive
 from nexus.market.object_store import S3ProviderEvidenceStore
+from nexus.ops import longbridge_research as lb
 from nexus.ops.openai_local import prepare_database
 from nexus.paper.candidate_batch import create_agent_paper_candidate_batch
 from nexus.paper.manual_request import (
@@ -23,6 +24,7 @@ from nexus.paper.manual_request import (
 )
 from nexus.paper.research_request import finish_research_request, prepare_research_request
 from nexus.persistence.models.agents import AgentModelConfigRecord, AgentResearchRunRecord
+from nexus.persistence.models.data import DataSnapshot
 from nexus.persistence.models.manual_paper import (
     ManualPaperRequest,
     ResearchRequestManifest,
@@ -33,6 +35,11 @@ from nexus.persistence.models.paper import AgentPaperCycleRecord, PaperOrderReco
 from nexus.persistence.models.runtime import Job
 from nexus.persistence.session import session_factory
 from nexus.research.current_identity_storage import import_identity_binding
+from nexus.research.longbridge_observation import (
+    latest_observation,
+    verify_observation,
+    workbench_observations,
+)
 from nexus.settings import EngineSettings
 from sqlalchemy import func, select
 from unit.market.test_object_store import FakeS3Client
@@ -1176,5 +1183,110 @@ async def test_shared_clock_snapshot_guard_still_rejects_future(migrated_databas
                 await snapshots.prepare_research_snapshot(
                     session, uuid4(), as_of=now + timedelta(minutes=1), research_only=True
                 )
+    finally:
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_research_without_pricing_and_exactly_once(
+    migrated_database_url, tmp_path, monkeypatch
+):
+    factory, settings, _, ids = await prepare_scope(migrated_database_url, tmp_path)
+    account = settings.agent_paper_account_id
+    batch = settings.agent_paper_candidate_batch_id
+    calendar = uuid4()
+    activation = uuid4()
+    day = datetime.now(UTC).astimezone(lb.EASTERN).date() + timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    start = datetime(day.year, day.month, day.day, 9, 30, tzinfo=lb.EASTERN).astimezone(UTC)
+    calls = []
+
+    async def window(session, authority, at):
+        assert authority == calendar
+        return lb.Window(start, end, end + lb.GRACE, end + lb.GRACE + lb.INTERVAL, False, False)
+
+    async def clock(session):
+        return end + timedelta(seconds=15)
+
+    async def feed(bindings, span):
+        calls.append(span.cutoff)
+        assert set(bindings.values()) == set(ids)
+        if len(calls) == 3:
+            raise TimeoutError
+        rows = [
+            {
+                "timestamp": int((start + timedelta(minutes=i)).timestamp()),
+                "open": "10",
+                "low": "9",
+                "high": "30",
+                "close": str(10 + i),
+                "volume": 100 if len(calls) == 1 or i else 102,
+            }
+            for i in range((span.cutoff - start) // timedelta(minutes=1))
+        ]
+        return {
+            symbol: lb.Receipt(
+                end + timedelta(seconds=10), {"symbol": symbol + ".US", "candlesticks": rows}
+            )
+            for symbol in bindings
+        }
+
+    async def authorize(session, target, operation):
+        assert (target, operation) == (account, activation)
+
+    monkeypatch.setattr(lb, "_authorize", authorize)
+    monkeypatch.setattr(lb, "window", window)
+    monkeypatch.setattr(lb, "_clock", clock)
+    try:
+        for n in range(1, 4):
+            end = start + n * lb.INTERVAL
+            await asyncio.gather(
+                *(
+                    lb.run_due(settings, account, batch, calendar, activation, lambda: True, feed)
+                    for _ in range(2)
+                )
+            )
+            assert len(calls) == n
+            async with factory.begin() as session:
+                session.info["engine_settings"] = settings
+                now = await clock(session)
+                cards = await workbench_observations(session, account, now)
+                assert len(cards) == 3
+                for card in cards:
+                    assert card.status == ("unknown" if n == 3 else "observed")
+                    assert card.volume_revisions == (1 if n == 2 else None)
+                    assert bool(card.change) == (n == 2)
+                for instrument in ids:
+                    obs = await latest_observation(session, instrument_id=instrument, as_of=now)
+                    if n == 3:
+                        assert obs is None
+                        continue
+                    assert obs and not obs.pricing_eligible and not obs.volume_signal_eligible
+                    assert obs.close == 9 + 5 * n
+                    await verify_observation(
+                        session, observation=obs, instrument_id=instrument, as_of=now
+                    )
+                    with pytest.raises(ValueError):
+                        await verify_observation(
+                            session, observation=obs, instrument_id=instrument, as_of=end
+                        )
+                    with pytest.raises(ValueError):
+                        await verify_observation(
+                            session,
+                            observation=obs.model_copy(update={"summary": "corrupt"}),
+                            instrument_id=instrument,
+                            as_of=now,
+                        )
+                assert (
+                    await session.scalar(
+                        select(func.count())
+                        .select_from(DataSnapshot)
+                        .where(DataSnapshot.source == lb.SOURCE)
+                    )
+                    == 3 * n
+                )
+                for record in (AgentPaperCycleRecord, PaperOrderRecord):
+                    assert not await session.scalar(select(func.count()).select_from(record))
     finally:
         await factory.kw["bind"].dispose()
