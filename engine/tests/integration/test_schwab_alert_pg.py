@@ -498,3 +498,31 @@ async def test_reauthorization_after_claim_blocks_stale_send(granted, monkeypatc
     publish.assert_not_awaited()
     async with factory() as db:
         assert (await schwab_alert.latest(db, grant["grant_id"])).kind == "closed"
+
+
+async def test_another_rejection_before_full_quotes_opens_one_new_incident(granted):
+    factory, grant, _ = granted
+    publish = AsyncMock()
+    first_at = await _now(factory)
+    first = await _observe(factory, grant, "rejected", first_at)
+    assert await _send(factory, grant, first, publish)
+    obtained = await _now(factory)
+    assert await _observe(factory, grant, "pending", obtained) is None
+    assert await _observe(factory, grant, "rejected", first_at) is None
+    assert await _events(factory) == [first]
+
+    # A separate credential has its own immutable refusal, even if no quote arrived yet.
+    second_at = await _now(factory)
+    second = await _observe(factory, grant, "rejected", second_at)
+    assert isinstance(second, UUID) and second != first
+    assert await _observe(factory, grant, "rejected", second_at) == second
+    assert await _observe(factory, grant, "recovered", obtained) is None
+    assert await _send(factory, grant, second, publish)
+    assert not await _send(factory, grant, second, publish)
+    for at in (first_at, second_at):
+        assert await _observe(factory, grant, "rejected", at) is None
+    assert set(await _events(factory)) == {first, second}
+    assert [
+        (call.args[0].aggregate_id, call.args[0].payload["kind"])
+        for call in publish.await_args_list
+    ] == [(first, "rejected"), (second, "rejected")]

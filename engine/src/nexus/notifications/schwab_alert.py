@@ -171,11 +171,19 @@ async def record(
             if previous.kind == "closed":
                 return None
             row = await _read(session, previous, lock=True)
-            if row.status != "queued" or row.attempt_count:
-                return None
-            # A new, confirmed refusal supersedes an unsent ambiguous warning.
-            if not (kind == "rejected" and previous.kind in {"invalid", "uncertain"}):
-                return row.id if now - previous.observed_at < LIFETIME else None
+            # Each credential version has one create-only rejection receipt. Another
+            # credential can fail before the first full quote proves a recovery.
+            distinct_refusal = (
+                kind == previous.kind == "rejected"
+                and evidence_at is not None
+                and evidence_at > previous.observed_at
+            )
+            if not distinct_refusal:
+                if row.status != "queued" or row.attempt_count:
+                    return None
+                # A confirmed refusal supersedes an unsent ambiguous warning.
+                if not (kind == "rejected" and previous.kind in {"invalid", "uncertain"}):
+                    return row.id if now - previous.observed_at < LIFETIME else None
         if evidence_at is not None and evidence_at <= previous.observed_at:
             return None
     event_id = new_uuid7()
