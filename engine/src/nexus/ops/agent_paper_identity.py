@@ -73,7 +73,7 @@ async def _read_scope(
     factory = session_factory(settings)
     try:
         async with (
-            account_transaction_turn(settings, account_id=account_id)
+            account_transaction_turn(settings, account_id=account_id, after_disclosure=True)
             if execution is not None
             else nullcontext(),
             factory() as session,
@@ -376,7 +376,7 @@ async def prepare_agent_paper_identity_once(
         try:
             with preparation_step("research_identity", "import"):
                 async with (
-                    account_transaction_turn(settings, account_id=account_id)
+                    account_transaction_turn(settings, account_id=account_id, after_disclosure=True)
                     if execution is not None
                     else nullcontext(),
                     factory() as session,
