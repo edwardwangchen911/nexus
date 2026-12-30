@@ -63,6 +63,7 @@ def sample(monkeypatch):
     context = Obj(
         cycle_id=cycle_id,
         decision_time=now,
+        longbridge_observation=None,
         pending_durable_sec=pending,
         pending_monitoring=None,
         pending_monitoring_v2=None,

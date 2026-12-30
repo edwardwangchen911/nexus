@@ -168,7 +168,31 @@ class ResearchBudgetPreview(_StrictSchema):
         return self
 
 
+class LongbridgeCard(_StrictSchema):
+    """Persisted research observations only. Never substitute them for a pricing source."""
+
+    symbol: str = Field(min_length=1)
+    cutoff: AwareDatetime
+    received_at: AwareDatetime | None
+    status: Literal["observed", "previous_close", "expired", "unknown"]
+    summary: str | None
+    change: str | None
+    volume_revisions: int | None = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _validate_observation(self) -> Self:
+        if self.status in {"unknown", "expired"}:
+            if any(
+                value is not None for value in (self.summary, self.change, self.volume_revisions)
+            ):
+                raise ValueError("LONGBRIDGE_CARD_UNAVAILABLE")
+        elif self.received_at is None or self.received_at < self.cutoff or not self.summary:
+            raise ValueError("LONGBRIDGE_CARD_INVALID")
+        return self
+
+
 class WorkbenchResponse(_StrictSchema):
+    longbridge_observations: tuple[LongbridgeCard, ...] | None = None
     recent_requests: tuple[SavedRequestSummary, ...] | None = Field(default=None, max_length=6)
     research_preview: ResearchBudgetPreview | None = None
     activity: WorkbenchActivityResponse | None = None

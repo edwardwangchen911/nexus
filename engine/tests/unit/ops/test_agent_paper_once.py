@@ -1948,7 +1948,7 @@ async def test_individual_dispatch_requires_formal_job_before_database_access():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("count", [1, 2, 3, 4, 5])
-async def test_independent_quote_capture_only_in_regular_session(monkeypatch, count):
+async def test_independent_research_never_requires_schwab_capture(monkeypatch, count):
     from contextlib import asynccontextmanager
 
     from nexus.ops import alpaca_actions_import as actions
@@ -1987,12 +1987,8 @@ async def test_independent_quote_capture_only_in_regular_session(monkeypatch, co
     async def validate(session, **kwargs):
         return row, items
 
-    async def capture(*args, **kwargs):
-        calls.append(kwargs["bindings"])
-        return SimpleNamespace(
-            quote_ids={i.symbol: UUID(int=i.instrument_id.int + 10) for i in items},
-            artifact_id=UUID(int=7),
-        )
+    def reject_schwab(*args, **kwargs):
+        pytest.fail("Independent research must not configure or call Schwab")
 
     monkeypatch.setattr(host, "select_agent_paper_service_calendar_authority", select_calendar)
     monkeypatch.setattr(candidate_batch, "validate_agent_paper_candidate_batch", validate)
@@ -2013,15 +2009,15 @@ async def test_independent_quote_capture_only_in_regular_session(monkeypatch, co
     monkeypatch.setattr(host, "_prepare_research_prices", prices)
     monkeypatch.setattr(sec_local, "prepare_research_filings", filings)
     monkeypatch.setattr(actions, "prepare_research_actions", observe)
-    monkeypatch.setattr(refresh, "_configured", lambda *_: calls.append("configured"))
-    monkeypatch.setattr(refresh, "capture_price_batch", capture)
+    monkeypatch.setattr(refresh, "_configured", reject_schwab)
+    monkeypatch.setattr(refresh, "capture_price_batch", reject_schwab)
 
     async def collect(at):
         async def clock(session):
             return at
 
         monkeypatch.setattr(research_request, "database_now", clock)
-        return await host._collect_research_quotes(
+        return await host._prepare_independent_sources(
             SimpleNamespace(begin=begin),
             SimpleNamespace(intraday_max_symbols=3),
             row,
@@ -2030,20 +2026,10 @@ async def test_independent_quote_capture_only_in_regular_session(monkeypatch, co
             calendar_authority_id=calendar.calendar_authority_id,
         )
 
-    assert await collect(start - timedelta(seconds=1)) == {}
-    assert await collect(calendar.market_close_at) == {}
-    assert calls == ["filings", "actions", "prices", "filings", "actions", "prices"]
-    calls.clear()
-    assert await collect(start) == {
-        i.instrument_id: (UUID(int=i.instrument_id.int + 10), UUID(int=7)) for i in items
-    }
-    assert calls == [
-        "filings",
-        "actions",
-        "prices",
-        "configured",
-        {i.symbol: i.instrument_id for i in items},
-    ]
+    for at in (start - timedelta(seconds=1), start, calendar.market_close_at):
+        await collect(at)
+        assert calls == ["filings", "actions", "prices"]
+        calls.clear()
 
 
 @pytest.mark.asyncio

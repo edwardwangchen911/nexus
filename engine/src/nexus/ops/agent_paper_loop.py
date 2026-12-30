@@ -4223,6 +4223,18 @@ async def _run_activated(
             else:
                 restricted_monitor.kick(seen_at, dispatched_at=clock())
 
+    from nexus.ops.longbridge_research import ResearchClock
+
+    research_clock = (
+        ResearchClock(settings, account_id, calendar_authority_id, research_operation_id, shutdown)
+        if runtime_mode == "research_only"
+        and supervisor is None
+        and research_operation_id is not None
+        and verify_research_activation is not None
+        and sys.platform == "darwin"
+        else None
+    )
+
     async def heartbeat(seen_at: datetime) -> None:
         if verify_research_activation is not None:
             with heartbeat_phase(HeartbeatPhase.ACTIVATION):
@@ -4245,6 +4257,11 @@ async def _run_activated(
                 # Let the owner independently witness the new floor in this
                 # bucket. It cannot use this hint as a collection request.
                 remote.link.send(b"F", int(seen_at.timestamp() * 1_000_000))
+
+        # The managed split owner does not emit a heartbeat. Only its verified
+        # research child (or an unsplit host) schedules this non-pricing read.
+        if research_clock is not None:
+            research_clock.pulse(seen_at, enabled=hold is None)
 
     def kick_monitor(seen_at: datetime) -> None:
         if settings.agent_paper_cycle_enabled and not shutdown.is_set():
@@ -4547,6 +4564,8 @@ async def _run_activated(
             return AgentPaperLoopAction.STOP_CALENDAR_AUTHORITY_MISMATCH
         raise
     finally:
+        if research_clock is not None:
+            await research_clock.close()
         if remote is None:
             try:
                 await monitor.close()

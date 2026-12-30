@@ -17,6 +17,7 @@ from nexus.monitoring.contracts import PriceObservation
 from nexus.monitoring.disclosure_context import DisclosureMonitoringContext
 from nexus.monitoring.evaluation import frozen_quote_midpoint
 from nexus.persistence.models.data import DataSnapshot
+from nexus.research.longbridge_observation import LongbridgeObservation
 
 PURPOSE: Literal["independent_monitor_research_v1"] = "independent_monitor_research_v1"
 SOURCE = "nexus_independent_monitor_research"
@@ -65,8 +66,14 @@ class IndependentMonitorContext(BaseModel):
     source_snapshot_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     predecessors: tuple[IndependentPredecessor, ...] = Field(min_length=2, max_length=2)
     disclosure_monitoring: DisclosureMonitoringContext
-    # Absent on closed sessions and historical manifests. Preserve their exact hashes.
+    # Only historical independent requests can have a decision quote.
     decision_quote: PriceObservation | None = Field(default=None, exclude_if=lambda q: q is None)
+    longbridge_observation: LongbridgeObservation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    longbridge_observation_status: Literal["observed", "unknown"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     archived_filing: tuple[UUID, Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -80,8 +87,18 @@ class IndependentMonitorContext(BaseModel):
 
     @model_validator(mode="after")
     def exact_scope(self) -> Self:
+        observation = self.longbridge_observation
         if (
             self.instrument_id not in self.candidate_ids
+            or (self.longbridge_observation_status == "observed") != (observation is not None)
+            or (self.longbridge_observation_status is not None and self.decision_quote is not None)
+            or (
+                observation is not None
+                and (
+                    observation.instrument_id != self.instrument_id
+                    or not observation.cutoff <= observation.received_at <= self.decision_time
+                )
+            )
             or len(set(self.candidate_ids)) != len(self.candidate_ids)
             or {p.kind for p in self.predecessors} != {"price", "disclosure"}
             or self.disclosure_monitoring.instrument_id != self.instrument_id

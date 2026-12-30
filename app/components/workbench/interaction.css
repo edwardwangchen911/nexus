@@ -67,3 +67,19 @@
   .workbench-check__actions { width: 100%; }
   .workbench-review ul, .workbench-review dl, .workbench-review dl div { grid-template-columns: minmax(0, 1fr); display: grid; }
 }
+
+.workbench-observations .workbench-panel__heading { flex-wrap: wrap; align-items: baseline; gap: 6px; }
+.workbench-observations p { margin: 8px 0 0; font-size: .875rem; line-height: 1.65; }
+.workbench-observations ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: var(--space-5);
+  list-style: none;
+  padding: 0;
+  margin: var(--space-4) 0 0;
+}
+.workbench-observations li { border-top: 1px solid var(--color-border); padding-top: var(--space-3); overflow-wrap: anywhere; }
+.workbench-observations h3 { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px; margin: 0; font-size: 1rem; }
+.workbench-observations h3 span { color: var(--color-text-muted); font-size: .8125rem; font-weight: 500; }
+.workbench-observations [data-status="observed"] { color: var(--color-info); }
+.workbench-observations small { display: block; color: var(--color-text-muted); font-variant-numeric: tabular-nums; font-size: .75rem; margin-top: .5em; }
