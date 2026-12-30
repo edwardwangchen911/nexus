@@ -105,7 +105,7 @@ async def test_five_tasks_share_original_cap_and_only_exact_owners_get_credit(
     limit = settings.agent_daily_budget_usd
     assert amount == Decimal(maximum)
     tasks = {f"research:{uuid4()}" for _ in range(3)} | {"synthesis", "increment"}
-    guard = {"day_is_session": True, "budget_day": AT.date(), "maximum": amount}
+    guard = {"day_is_session": True, "budget_day": AT.date(), "slot": AT, "maximum": amount}
     monkeypatch.setattr(routine_budget, "ensure_scope", AsyncMock(return_value=guard))
     monkeypatch.setattr(routine_budget, "database_now", AsyncMock(return_value=AT))
     monkeypatch.setattr(routine_budget, "remaining", AsyncMock(return_value=(tasks, set())))

@@ -45,6 +45,7 @@ REVIEW_MATERIAL_SCHEMA_REVISIONS = frozenset(
         "0161_sdk_astra_output",
         "0162_sdk_astra_budget",
         "0168_formal_manifest",
+        "0169_routine_successor",
     }
 )
 

@@ -827,8 +827,11 @@ async def test_budget_migration_round_trip_restores_guard_bodies(migrated_databa
             )
 
     try:
+        head = await definitions()
+        await asyncio.to_thread(command.downgrade, cfg, "0168_formal_manifest")
         current = await definitions()
         assert len(current) == 4
+        assert {k for k in head if head[k] != current[k]} == {"routine_budget_owner_valid"}
         await asyncio.to_thread(command.downgrade, cfg, "0161_sdk_astra_output")
         old = await definitions()
         assert all(
@@ -836,7 +839,12 @@ async def test_budget_migration_round_trip_restores_guard_bodies(migrated_databa
             for name, value in current.items()
         )
         await asyncio.to_thread(command.upgrade, cfg, "0162_sdk_astra_budget")
+        sdk = await definitions()
+        assert {k for k in current if current[k] != sdk[k]} == {"routine_budget_scope_guard"}
+        await asyncio.to_thread(command.upgrade, cfg, "0168_formal_manifest")
         assert await definitions() == current
+        await asyncio.to_thread(command.upgrade, cfg, "head")
+        assert await definitions() == head
     finally:
         await factory.kw["bind"].dispose()
 

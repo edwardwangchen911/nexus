@@ -103,6 +103,16 @@ def test_sec_filing_collection_once_guards_are_merge_required() -> None:
     assert path in selectors_for("pg-e")
 
 
+def test_budget_succession_and_migration_are_merge_required() -> None:
+    for selector in (
+        "engine/tests/integration/test_routine_successor_pg.py",
+        "engine/tests/integration/test_sdk_astra_budget_pg.py"
+        "::test_budget_migration_round_trip_restores_guard_bodies",
+    ):
+        assert MERGE_SELECTORS.count(selector) == 1
+        assert selector in selectors_for("pg-e")
+
+
 def test_durable_sec_natural_chain_cases_are_merge_required() -> None:
     test_file = "engine/tests/integration/test_durable_two_generation_pg.py"
     case = "test_two_ordinary_ny_sessions_complete_native_settlement_and_successor"

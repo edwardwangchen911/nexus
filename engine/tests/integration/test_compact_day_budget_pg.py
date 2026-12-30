@@ -109,7 +109,7 @@ async def test_compact_natural_cycle_consumes_existing_legacy_day_protection(
             assert getattr(credit.value.orig, "sqlstate", None) == "55P03"
             assert credit.value.statement == _BUDGET_LOCK
 
-            # 0168 now fences the full rollback before it can reach the 0158 lock.
+            # Check the earlier locks separately against this same live credit.
             owner = await session.scalar(text("SELECT pg_backend_pid()"))
             assert await accounting_locks(session, "agent-budget:accounting") == [(owner, True)]
             async with session.bind.connect() as connection:
@@ -120,13 +120,22 @@ async def test_compact_natural_cycle_consumes_existing_legacy_day_protection(
                 "SELECT pg_advisory_xact_lock(hashtext('agent-budget:accounting'))"
             )
 
+            async with session.bind.connect() as connection:
+                with pytest.raises(DBAPIError) as manifest:
+                    await connection.run_sync(_downgrade_budget_revision, "0168_formal_manifest")
+            assert getattr(manifest.value.orig, "sqlstate", None) == "55P03"
+            assert manifest.value.statement == (
+                "LOCK TABLE public.agent_paper_cycle_events IN SHARE MODE"
+            )
+
+            # 0169 must also wait for the in-flight claim before removing its trigger.
             with pytest.raises(DBAPIError) as blocked:
                 await asyncio.to_thread(
                     command.downgrade, Config("engine/alembic.ini"), "0118_compact_sol_profile"
                 )
             assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
             assert blocked.value.statement == (
-                "LOCK TABLE public.agent_paper_cycle_events IN SHARE MODE"
+                "DROP TRIGGER routine_budget_claim ON public.idempotency_records"
             )
             fenced.append(True)
 
