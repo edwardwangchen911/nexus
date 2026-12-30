@@ -1983,6 +1983,17 @@ async def _proof(
 
 
 async def _empty_stopped_terminal(session: AsyncSession, *, cycle_id: UUID, run_id: UUID) -> bool:
+    from nexus.agents.research_stages.proof_rows import display_owner, member_rows, unstaged_route
+
+    # An immutable workbench snapshot may already disprove an empty terminal.
+    # A possible match still needs the exact stopped scope and inflight check.
+    if display_owner(session) is not None:
+        member = member_rows(session, run_id)
+        if unstaged_route(session, run_id) is not None or (
+            member is not None
+            and (member.terminal["known"] is True or member.terminal["evidence"] != [])
+        ):
+            return False
     return bool(
         await session.scalar(
             text("""

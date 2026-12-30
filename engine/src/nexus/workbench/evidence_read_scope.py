@@ -412,6 +412,8 @@ async def prefetch_bound_originals(
     session: AsyncSession,
     store: ExhibitStore,
     bindings: tuple[tuple[str, str, int], ...],
+    *,
+    kind: Literal["raw", "evidence"] = "raw",
 ) -> None:
     """Read only the required, registered versioned originals of one frozen group.
 
@@ -429,14 +431,15 @@ async def prefetch_bound_originals(
     owner = current_daily_sec_parses(session)
     remaining = []
     size = 0
+    prefix = f"/{kind}/"
     for uri, digest, length in bindings:
         try:
             path = urlsplit(uri).path
         except ValueError:
             return
-        if "/raw/" not in path or type(length) is not int or length <= 0:
+        if prefix not in path or type(length) is not int or length <= 0:
             return
-        key: _Identity = ("raw", "raw/" + path.split("/raw/", 1)[1], uri)
+        key: _Identity = (kind, f"{kind}/" + path.split(prefix, 1)[1], uri)
         if key not in store.cache:
             remaining.append(_Object(key, digest))
             size += length

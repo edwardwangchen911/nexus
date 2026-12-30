@@ -22,6 +22,7 @@ from nexus.market.current_identity_storage import ArtifactBinding, CurrentIdenti
 from nexus.persistence.models.data import DataArtifact, DataSnapshot
 from nexus.persistence.models.market import Instrument, InstrumentAlias
 from nexus.persistence.models.research import ResearchEvidenceRef
+from nexus.research.artifact_read_scope import ArtifactRegistration, read_artifact
 from nexus.research.current_identity_archive import POLICY_HASH as CURRENT_POLICY_HASH
 from nexus.research.current_identity_archive import RECEIPT_SCHEMA
 from nexus.research.current_identity_storage import (
@@ -194,19 +195,17 @@ class _OriginalChecks:
         self.sources.add(key)
 
 
-async def _verify_document(
+async def _document_artifact(
     checks: _OriginalChecks,
     snapshot: DataSnapshot,
     evidence: ResearchEvidenceRef,
     document: ResearchIdentityBinding | ResearchObservationIdentityBinding,
-) -> None:
-    session, store, cutoff = checks.session, checks.store, checks.cutoff
+) -> tuple[DataArtifact | ArtifactRegistration, bytes]:
+    session, cutoff = checks.session, checks.cutoff
     if evidence is None:
         raise ValueError("RESEARCH_OBSERVATION_ORIGINAL_MISSING")
     content = document.canonical_bytes()
     digest = sha256(content).hexdigest()
-    from nexus.research.artifact_read_scope import read_artifact
-
     canonical = await read_artifact(session, digest)
     if (
         canonical is None
@@ -233,8 +232,22 @@ async def _verify_document(
             canonical.observed_at,
         )
         != (document.available_at,) * 7
-        or await _read_registered_artifact(
-            store, canonical, _binding(canonical), cutoff, canonical=True
+        or canonical.created_at > cutoff
+        or canonical.byte_size != len(content)
+    ):
+        raise ValueError("RESEARCH_OBSERVATION_DOCUMENT_INVALID")
+    return canonical, content
+
+
+async def _verify_document(
+    checks: _OriginalChecks,
+    document: ResearchIdentityBinding | ResearchObservationIdentityBinding,
+    canonical: DataArtifact | ArtifactRegistration,
+    content: bytes,
+) -> None:
+    if (
+        await _read_registered_artifact(
+            checks.store, canonical, _binding(canonical), checks.cutoff, canonical=True
         )
         != content
     ):
@@ -361,13 +374,29 @@ async def _known_originals(
     await _prefetch_documents(session, rows)
     if not rows:
         raise ValueError("RESEARCH_OBSERVATION_ORIGINAL_MISSING")
+    from nexus.workbench.evidence_read_scope import can_group_originals, prefetch_bound_originals
+
     verified = []
-    for snapshot, evidence in rows:
-        document = ResearchIdentityBinding.model_validate(snapshot.payload)
-        if document.policy_hash != CURRENT_POLICY_HASH:
-            raise ValueError("RESEARCH_OBSERVATION_ORIGINAL_INVALID")
-        await _verify_document(checks, snapshot, evidence, document)
-        verified.append((snapshot, evidence, document))
+    # Only the bytes of already bound documents may be fetched together.
+    # Keep database access and all original, alias and issuer checks ordered.
+    for group in batched(rows, 4 if can_group_originals(session, store) else 1):
+        pending = []
+        for snapshot, evidence in group:
+            document = ResearchIdentityBinding.model_validate(snapshot.payload)
+            if document.policy_hash != CURRENT_POLICY_HASH:
+                raise ValueError("RESEARCH_OBSERVATION_ORIGINAL_INVALID")
+            row, content = await _document_artifact(checks, snapshot, evidence, document)
+            pending.append((snapshot, evidence, document, row, content))
+        if len(pending) > 1:
+            await prefetch_bound_originals(
+                session,
+                store,
+                tuple((r.uri, r.sha256, r.byte_size) for _, _, _, r, _ in pending),
+                kind="evidence",
+            )
+        for snapshot, evidence, document, row, content in pending:
+            await _verify_document(checks, document, row, content)
+            verified.append((snapshot, evidence, document))
     mappings = {
         (d.instrument_id, d.alias_id, d.symbol, d.issuer_cik, d.exchange) for _, _, d in verified
     }
@@ -569,7 +598,8 @@ async def read_observation_identity_bindings(
                 }
                 if any(getattr(document, key) != getattr(old, key) for key in shared):
                     raise ValueError("RESEARCH_OBSERVATION_ORIGINAL_INVALID")
-                await _verify_document(checks, snapshot, evidence, document)
+                row, content = await _document_artifact(checks, snapshot, evidence, document)
+                await _verify_document(checks, document, row, content)
                 verified[evidence.id] = document
         if evidence_ids is not None:
             return (

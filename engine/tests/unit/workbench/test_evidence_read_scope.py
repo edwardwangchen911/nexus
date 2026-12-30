@@ -874,3 +874,30 @@ async def test_checked_receipt_group_revalidates_every_receipt_and_cutoff(cold_g
         with pytest.raises(ValueError, match="RESEARCH_IDENTITY_ARTIFACT_INVALID"):
             await storage._check_known_sources(session, reader, document, now)
         assert len(source.calls) == 4
+
+
+@pytest.mark.asyncio
+async def test_grouped_identity_documents_verify_exact_versions_and_never_retry(cold_group):
+    from nexus.paper.history_seal import terminal_proof_read_scope
+    from nexus.workbench.evidence_read_scope import prefetch_bound_originals
+
+    session, source, group, _, _ = cold_group
+    bindings = tuple((_uri(f"evidence/{i}"), b.sha256, b.byte_size) for i, b in enumerate(group))
+    with terminal_proof_read_scope(session), evidence_read_scope(session):
+        reader = session.info["sec_exhibit_store"]
+        await prefetch_bound_originals(session, reader, bindings)
+        assert not source.calls
+        await prefetch_bound_originals(session, reader, bindings, kind="evidence")
+        assert source.peak == 4
+        for i, (uri, _, _) in enumerate(bindings):
+            assert await reader.read_evidence(f"evidence/{i}", uri=uri) == b"original"
+        assert len(source.calls) == len(evidence_manifest(session)) == 4
+    source.fail = "evidence/0"
+    with terminal_proof_read_scope(session), evidence_read_scope(session):
+        reader = session.info["sec_exhibit_store"]
+        with pytest.raises(ValueError, match="WORKBENCH_ACTIVITY_UNVERIFIED"):
+            await prefetch_bound_originals(session, reader, bindings, kind="evidence")
+        with pytest.raises(ValueError, match="WORKBENCH_ACTIVITY_UNVERIFIED"):
+            await reader.read_evidence(source.fail, uri=bindings[0][0])
+        assert source.calls.count((source.fail, bindings[0][0])) == 2
+        assert evidence_manifest(session) is None
