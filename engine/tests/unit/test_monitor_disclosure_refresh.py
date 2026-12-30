@@ -525,3 +525,25 @@ async def test_sec_reuse_boundary_never_reclaims_existing_bucket(
     )
     assert result == (None if reuse else {"status": "already_claimed"})
     assert session.scalar.await_count == (0 if reuse else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "claim,worker",
+    [
+        ({}, None),
+        ({"durable_sec": True}, None),
+        ({"durable_sec": True, "listed_history": True}, None),
+        ({"durable_sec": True, "listed_history": False}, "restricted"),
+        ({"durable_sec": True, "listed_history": False, "restricted_worker": "held"}, None),
+    ],
+)
+async def test_other_receipts_keep_the_account_turn(claim, worker):
+    from nexus.paper.account_transaction_turn import owns_account_turn
+
+    settings = EngineSettings(
+        database_url="postgresql+asyncpg://localhost/nexus_test_monitor",
+        agent_paper_account_id=uuid4(),
+    )
+    async with refresh._timed_receipt_turn(settings, refresh._ReceiptTiming(), claim, worker):
+        assert owns_account_turn(settings, asyncio.current_task())

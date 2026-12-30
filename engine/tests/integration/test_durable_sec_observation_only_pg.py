@@ -85,7 +85,7 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     import json
     from asyncio import create_task, sleep, timeout, to_thread
     from contextlib import asynccontextmanager
-    from datetime import datetime, timedelta
+    from datetime import UTC, datetime, timedelta
     from functools import partial
     from hashlib import sha256
     from pathlib import Path
@@ -272,11 +272,12 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
     try:
         async with factory.begin() as session:
             db_now = await session.scalar(select(func.clock_timestamp()))
-            await clock.set(
-                session,
-                refresh._bucket(db_now) + timedelta(minutes=6),
-                running=not frozen,
+            # All simulated buckets belong to one New York session. Starting
+            # near local midnight would leave only one of the two calendar rows.
+            start_at = (db_now.astimezone(UTC) + timedelta(days=1)).replace(
+                hour=15, minute=1, second=0, microsecond=0
             )
+            await clock.set(session, start_at, running=not frozen)
 
         class ScenarioClock(datetime):
             @classmethod
