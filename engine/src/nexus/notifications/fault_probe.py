@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from nexus.audit.service import append_audit_event
 from nexus.notifications.bark_sec_permits import _clock
+from nexus.notifications.fault_discovery import discovery, discovery_slot
 from nexus.notifications.fault_grant import ACTOR, Permit
 from nexus.paper.host_probe_state import (
     MonitorOnlyState,
@@ -35,9 +36,9 @@ from nexus.research.longbridge_observation import (
     project,
 )
 
-Family = Literal["host", "intake", "longbridge", "research"]
-Kind = Literal["offline", "monitor", "paused", "missing", "sec", "stage", "cycle", "closed"]
-FAMILIES: tuple[Family, ...] = ("host", "intake", "longbridge", "research")
+Family = Literal["host", "intake", "longbridge", "research", "discovery"]
+Kind = Literal["offline", "monitor", "paused", "missing", "sec", "stage", "cycle", "gap", "closed"]
+FAMILIES: tuple[Family, ...] = ("host", "intake", "longbridge", "research", "discovery")
 STALE = timedelta(seconds=90)
 
 
@@ -228,9 +229,15 @@ async def read(
         if isinstance(state, MonitorOnlyState):
             return ("monitor", None)
         return ("closed", None) if ready else ("paused", None)
-    if not ready:
+    if not ready and not (family == "discovery" and isinstance(state, MonitorOnlyState)):
         return None
     day = await session.get(TradingDay, (permit.calendar_id, now.astimezone(EASTERN).date()))
+    if family == "discovery":
+        slot = await discovery_slot(session, permit, day, started, now)
+        if slot is None:
+            return None
+        result = await discovery(session, permit, slot, now)
+        return (result, None) if result else None
     if not day:
         return None
     cutoff = mature_slot(day, max(started, permit.issued_at), now)

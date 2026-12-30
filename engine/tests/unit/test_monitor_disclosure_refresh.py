@@ -547,3 +547,44 @@ async def test_other_receipts_keep_the_account_turn(claim, worker):
     )
     async with refresh._timed_receipt_turn(settings, refresh._ReceiptTiming(), claim, worker):
         assert owns_account_turn(settings, asyncio.current_task())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True])
+async def test_no_account_turn_for_a_claim_without_its_minimum_window(monkeypatch, busy):
+    clock = [79 if busy else 80]
+    deadline = SimpleNamespace(when=lambda: 90)
+    turns = []
+    timing = refresh._ClaimTiming(refresh.monotonic_ns(), ordinal=3)
+
+    @asynccontextmanager
+    async def turn(_):
+        turns.append("enter")
+        try:
+            yield
+        finally:
+            turns.append("exit")
+
+    async def miss(_):
+        raise refresh._RefreshAccountLockBusy
+
+    async def pause(seconds):
+        assert seconds == 1 and turns == ["enter", "exit"]
+        clock[0] += seconds
+
+    monkeypatch.setattr(refresh, "account_transaction_turn", turn)
+    monkeypatch.setattr(refresh, "get_running_loop", lambda: SimpleNamespace(time=lambda: clock[0]))
+    monkeypatch.setattr(refresh, "asyncio", SimpleNamespace(sleep=pause))
+    with pytest.raises(TimeoutError):
+        await refresh._refresh_transaction(
+            lambda: nullcontext(SimpleNamespace(begin=nullcontext)),
+            EngineSettings.for_test(),
+            miss,
+            claim_deadline=deadline,
+            timing=timing,
+        )
+    assert turns == (["enter", "exit"] if busy else [])
+    report = timing.diagnostic()
+    assert report["account_lock_misses"] == int(busy)
+    assert report["claim_ordinal"] == 3 and report["claim_phase"] == "before_queue"
+    assert report["batch_elapsed_ms"] >= report["claim_elapsed_ms"] >= 0

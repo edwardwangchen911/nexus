@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.audit.service import append_audit_event
 from nexus.domain.time import require_utc
+from nexus.market.current_identity import identity_parse_scope
 from nexus.market.object_store import ProviderObjectIOUnavailable
 from nexus.monitoring.batches import disclosure_source_current
 from nexus.monitoring.disclosure_observations import (
@@ -45,8 +46,10 @@ from nexus.persistence.models.monitoring import MonitorPlan
 from nexus.persistence.models.paper import PaperAccountRecord
 from nexus.persistence.models.runtime import AuditEvent
 from nexus.persistence.session import session_factory
+from nexus.research.artifact_read_scope import artifact_read_scope
 from nexus.research.sec_exhibit_storage import configured_exhibit_store
 from nexus.settings import EngineSettings
+from nexus.workbench.evidence_read_scope import evidence_read_scope
 
 if TYPE_CHECKING:
     from nexus.paper.host_probe_state import ResearchOnlyState
@@ -145,30 +148,76 @@ def _require_claim_time(deadline: asyncio.Timeout | None) -> None:
         raise TimeoutError
 
 
+@dataclass
+class _ClaimTiming:
+    batch_ns: int
+    ordinal: int
+    started_ns: int = field(default_factory=monotonic_ns)
+    phase: Literal[
+        "before_queue",
+        "account_turn",
+        "before_claim",
+        "claim",
+        "before_commit",
+        "commit",
+        "account_busy",
+    ] = "before_queue"
+    lock_misses: int = 0
+
+    def diagnostic(self) -> dict[str, str | int]:
+        now = monotonic_ns()
+        return {
+            "claim_phase": self.phase,
+            "claim_ordinal": self.ordinal,
+            "account_lock_misses": self.lock_misses,
+            "batch_elapsed_ms": (now - self.batch_ns) // 1_000_000,
+            "claim_elapsed_ms": (now - self.started_ns) // 1_000_000,
+        }
+
+
 async def _refresh_transaction[T](
     factory: async_sessionmaker[AsyncSession],
     settings: EngineSettings,
     operation: Callable[[AsyncSession], Awaitable[T]],
     *,
     claim_deadline: asyncio.Timeout | None = None,
+    timing: _ClaimTiming | None = None,
 ) -> T:
     # The enclosing refresh deadline still applies. Only a confirmed pre-write
     # lock miss can wait; errors from executing or committing a claim propagate.
     while True:
         operation_rejection: ValueError | None = None
+        # Do not queue behind another account operation if a previous issuer
+        # already consumed the minimum time for a new claim and its receipt.
+        if timing is not None:
+            timing.phase = "before_queue"
+        _require_claim_time(claim_deadline)
+        if timing is not None:
+            timing.phase = "account_turn"
         try:
             async with account_transaction_turn(settings), factory() as session, session.begin():
                 try:
+                    if timing is not None:
+                        timing.phase = "before_claim"
                     _require_claim_time(claim_deadline)
+                    if timing is not None:
+                        timing.phase = "claim"
                     result = await operation(session)
                     # Scope validation or an audit lock may have consumed the
                     # remaining time. Roll back here, before publishing a claim.
+                    if timing is not None:
+                        timing.phase = "before_commit"
                     _require_claim_time(claim_deadline)
+                    if timing is not None:
+                        timing.phase = "commit"
                     return result
                 except ValueError as error:
                     operation_rejection = error
                     raise
         except _RefreshAccountLockBusy:
+            if timing is not None:
+                timing.phase = "account_busy"
+                timing.lock_misses += 1
             # Release both the database transaction and the local scheduling turn.
             await asyncio.sleep(1)
         except ValueError as error:
@@ -311,19 +360,27 @@ async def _claim(
 
     rule = await registered_rule(session, account_id, instrument_id)
     if rule is not None:
-        return await claim_refresh(
-            session,
-            rule=rule,
-            now=now,
-            scheduled=scheduled,
-            repo_root=repo_root,
-            contact=contact,
-            candidate_keys=candidate_keys,
-            restricted_scope=(restricted_worker, calendar_id) if restricted_worker else None,
-            restricted_probe_total=expected_probe.total if expected_probe is not None else None,
-            reviewed_closure=reviewed_closure,
-            managed_source=managed_source,
-        )
+        # The bound issuer, current identity and prior index often reference
+        # the same originals. Scope versioned bytes and registrations to this
+        # one claim. Every reader still validates aliases, receipts and time.
+        with (
+            identity_parse_scope(reuse_cover_parses=True),
+            evidence_read_scope(session),
+            artifact_read_scope(session),
+        ):
+            return await claim_refresh(
+                session,
+                rule=rule,
+                now=now,
+                scheduled=scheduled,
+                repo_root=repo_root,
+                contact=contact,
+                candidate_keys=candidate_keys,
+                restricted_scope=(restricted_worker, calendar_id) if restricted_worker else None,
+                restricted_probe_total=expected_probe.total if expected_probe is not None else None,
+                reviewed_closure=reviewed_closure,
+                managed_source=managed_source,
+            )
     if restricted_worker is not None:
         return None
     plan = await session.scalar(
@@ -526,6 +583,7 @@ def _report_refresh_failure(
     collection: _CollectionTiming | None = None,
     *,
     receipt_timing: _ReceiptTiming | None = None,
+    claim_timing: _ClaimTiming | None = None,
     operation_id: str | None = None,
 ) -> None:
     try:
@@ -541,6 +599,8 @@ def _report_refresh_failure(
         }
         if operation_id is not None:
             payload["operation_id"] = operation_id
+        if point == "claim" and claim_timing is not None:
+            payload.update(claim_timing.diagnostic())
         if point in {"receipt", "failure_receipt"} and receipt_timing is not None:
             payload.update(receipt_timing.diagnostic())
         if point == "collect" and collection is not None:
@@ -638,6 +698,8 @@ async def refresh_disclosure_observations(
     operation_id: str | None = None
     point: _RefreshPoint = "scope"
     collection: _CollectionTiming | None = None
+    claim_timing: _ClaimTiming | None = None
+    batch_ns = monotonic_ns()
     try:
         async with asyncio.timeout(TOTAL_TIMEOUT_SECONDS) as deadline:
             _, instruments = await _refresh_transaction(
@@ -661,8 +723,9 @@ async def refresh_disclosure_observations(
             directory_in_bucket = (
                 SecDirectoryInBucket(scheduled_at) if len(instruments) > 1 else None
             )
-            for instrument in instruments:
+            for ordinal, instrument in enumerate(instruments, start=1):
                 point = "claim"
+                claim_timing = _ClaimTiming(batch_ns, ordinal)
                 try:
                     claim = await _refresh_transaction(
                         factory,
@@ -684,6 +747,7 @@ async def refresh_disclosure_observations(
                             wait_for_account=True,
                         ),
                         claim_deadline=deadline,
+                        timing=claim_timing,
                     )
                 except ValueError as error:
                     _report_refresh_failure(scheduled_at, point, error)
@@ -708,15 +772,16 @@ async def refresh_disclosure_observations(
                         if collection is not None:
                             from nexus.ops.durable_sec_index_local import collect_durable_index
 
-                            collected = await collect_durable_index(
-                                settings,
-                                identity_snapshot_id=UUID(str(claim["identity_snapshot_id"])),
-                                archive_dir=archive,
-                                contact=contact or "",
-                                client=client,
-                                directory_in_bucket=directory_in_bucket,
-                                on_phase=collection.enter,
-                            )
+                            with identity_parse_scope(reuse_cover_parses=True):
+                                collected = await collect_durable_index(
+                                    settings,
+                                    identity_snapshot_id=UUID(str(claim["identity_snapshot_id"])),
+                                    archive_dir=archive,
+                                    contact=contact or "",
+                                    client=client,
+                                    directory_in_bucket=directory_in_bucket,
+                                    on_phase=collection.enter,
+                                )
                             collection.enter("client_close")
                         else:
                             collected = await collect_index(
@@ -745,12 +810,13 @@ async def refresh_disclosure_observations(
                                 read_durable_index_capture,
                             )
 
-                            row, durable_capture = await read_durable_index_capture(
-                                session,
-                                configured_exhibit_store(session),
-                                snapshot_id=UUID(str(collected["snapshot_id"])),
-                                as_of=now,
-                            )
+                            with identity_parse_scope(reuse_cover_parses=True):
+                                row, durable_capture = await read_durable_index_capture(
+                                    session,
+                                    configured_exhibit_store(session),
+                                    snapshot_id=UUID(str(collected["snapshot_id"])),
+                                    as_of=now,
+                                )
                             index = durable_capture.index
                         else:
                             reader = (
@@ -921,6 +987,7 @@ async def refresh_disclosure_observations(
             error,
             collection,
             receipt_timing=receipt_timing,
+            claim_timing=claim_timing,
             operation_id=operation_id if in_flight else None,
         )
         return _result(

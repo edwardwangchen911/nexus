@@ -632,8 +632,9 @@ async def test_failed_claim_never_replayed_but_new_bucket_is_independent(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("late_at", ["scope", "claim"])
 async def test_too_late_to_collect_never_commits_a_claim(
-    migrated_database_url, monkeypatch, tmp_path, late_at
+    migrated_database_url, monkeypatch, tmp_path, late_at, capsys
 ):
+    import json
     from types import SimpleNamespace
 
     factory, _, captured, _, calls, client, invoke = await setup(
@@ -665,6 +666,14 @@ async def test_too_late_to_collect_never_commits_a_claim(
         result = await invoke()
         assert result["status"] == "unknown" and result["reason"] == "SEC_INDEX_REFRESH_TIMEOUT"
         assert len(attempts) == (1 if late_at == "claim" else 0)
+        (failure,) = [
+            json.loads(line)
+            for line in capsys.readouterr().err.splitlines()
+            if "research.monitor.disclosure_refresh_failed" in line
+        ]
+        assert failure["claim_phase"] == ("before_queue" if late_at == "scope" else "before_commit")
+        assert failure["claim_ordinal"] >= 1 and failure["account_lock_misses"] == 0
+        assert failure["batch_elapsed_ms"] >= failure["claim_elapsed_ms"] >= 0
         assert not calls and not result["items"]
         async with factory() as session:
             assert not await session.scalar(
@@ -1153,4 +1162,78 @@ async def test_reuse_keeps_full_host_preparation_and_scan_freshness_budget(
         assert len(calls) == expected_requests
     finally:
         await client.aclose()
+        await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_durable_claim_reuses_versioned_identity_only_within_one_transaction(
+    migrated_database_url, monkeypatch, tmp_path
+):
+    from unittest.mock import AsyncMock, Mock
+
+    from nexus.market import current_identity
+    from nexus.monitoring import durable_sec_host as host
+    from nexus.monitoring import durable_sec_storage as durable
+    from nexus.persistence.models.monitoring import MonitorPlan
+
+    factory, settings, store, captured, pointer = await installed(
+        migrated_database_url, monkeypatch, tmp_path, kinds=("disclosure",), independent=True
+    )
+    monkeypatch.setattr(durable, "configured_exhibit_store", lambda _: store)
+    try:
+        async with factory.begin() as db:
+            plan = await db.scalar(select(MonitorPlan).where(MonitorPlan.kind == "disclosure"))
+            rule = await durable.enable_rule(db, account_id=pointer.account_id, plan_id=plan.id)
+        original_scope = refresh._scope
+
+        async def scope_at_business_time(session, *args, **kwargs):
+            # The fixture freezes its market calendar, but durable rule publication
+            # and eligibility use the database clock.
+            _, instruments = await original_scope(session, *args, **kwargs)
+            now = await session.scalar(text("SELECT pg_catalog.clock_timestamp()"))
+            return now, instruments
+
+        monkeypatch.setattr(refresh, "_scope", scope_at_business_time)
+        read = AsyncMock(wraps=store.read_raw)
+        parse = Mock(wraps=current_identity._parse_current_common_stock)
+        identity = AsyncMock(wraps=host._read_identity)
+        monkeypatch.setattr(store, "read_raw", read)
+        monkeypatch.setattr(current_identity, "_parse_current_common_stock", parse)
+        monkeypatch.setattr(host, "_read_identity", identity)
+
+        async def claim():
+            async with factory.begin() as db:
+                db.info["sec_exhibit_store"] = store
+                result = await refresh._claim(
+                    db,
+                    settings,
+                    account_id=pointer.account_id,
+                    calendar_id=CALENDAR_ID,
+                    instrument_id=rule.instrument_id,
+                    scheduled=refresh._bucket(captured["clock"][0]),
+                    repo_root=tmp_path,
+                    contact=None,
+                )
+                assert db.info["sec_exhibit_store"] is store
+                return result
+
+        for iteration in (1, 2):
+            assert await claim() == {"status": "blocked", "reason": "SEC_MONITOR_CONTACT_REQUIRED"}
+            # Anchor and latest still revalidate independently, even if identical.
+            assert identity.await_count == 2 * iteration
+            assert all(
+                c.kwargs["snapshot_id"] == rule.identity_snapshot_id
+                for c in identity.await_args_list
+            )
+            assert read.await_count == 4 * iteration
+            assert parse.call_count == iteration
+        read.return_value = b"tampered"
+        with pytest.raises(ValueError):
+            await claim()
+        assert read.await_count == 9
+        async with factory() as db:
+            assert not await db.scalar(
+                select(AuditEvent.id).where(AuditEvent.action.in_((refresh.CLAIM, refresh.RESULT)))
+            )
+    finally:
         await factory.kw["bind"].dispose()

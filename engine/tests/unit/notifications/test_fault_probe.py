@@ -93,3 +93,25 @@ async def test_research_only_looks_forward_from_grant_and_current_window(kind):
     execute.return_value = SimpleNamespace(first=lambda: None)
     assert await probe.read(db, permit, now, "research") is None
     assert execute.await_args.args[1]["since"] == now - lb.INTERVAL
+
+
+@pytest.mark.asyncio
+async def test_discovery_is_prospective_and_waits_for_the_complete_regular_bucket(monkeypatch):
+    from nexus.notifications import fault_discovery as monitor
+
+    async def slot(now, enabled=START, host=START, day=DAY):
+        p = SimpleNamespace(issued_at=START)
+        monkeypatch.setattr(monitor, "started_at", AsyncMock(return_value=enabled))
+        return await monitor.discovery_slot(None, p, day, host, now)
+
+    grace = timedelta(seconds=30)
+    tick = FIRST + grace
+    assert await slot(tick, day=None) is None
+    assert await slot(tick, enabled=None) is None
+    assert await slot(tick - timedelta(microseconds=1)) is None
+    assert await slot(tick, enabled=START + timedelta(seconds=1)) is None
+    assert await slot(tick, host=START + timedelta(seconds=1)) is None
+    assert await slot(tick) == START
+    assert await slot(tick + lb.INTERVAL, enabled=FIRST) == FIRST
+    assert await slot(END + grace) == END - lb.INTERVAL
+    assert await slot(END + lb.INTERVAL + grace) is None

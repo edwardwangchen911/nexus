@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.audit.service import append_audit_event
 from nexus.domain.ids import new_uuid7
-from nexus.notifications import fault_grant, fault_probe
+from nexus.notifications import fault_discovery, fault_grant, fault_probe
 from nexus.notifications.bark_sec_permits import BarkSecConsumer, _clock
 from nexus.notifications.fault_probe import Family, Kind
 from nexus.notifications.schwab_alert import LIFETIME, _serialize, deliver_once
@@ -23,6 +23,7 @@ ACCEPTED = "notification.operations.provider_accepted"
 ACTOR = "operations-observer"
 INVALID = "OPERATIONAL_NOTICE_INVALID"
 _COPY = {
+    ("discovery", "gap"): ("公告监控有缺口", "本轮公告检查记录缺失或原件已过期，请核对采集状态。"),
     ("host", "offline"): (
         "研究宿主失联",
         "未检测到研究宿主的有效心跳。请在 Mac 上检查宿主和研究任务。",
@@ -202,6 +203,10 @@ async def inspect_family(
         await session.execute(text("SET LOCAL statement_timeout='5s'"))
         await _serialize(session, grant_id)
         permit = await fault_grant.inspect_live(session, grant_id, consumer)
+        if family == "discovery" and await fault_discovery.started_at(session, permit) is None:
+            current = await fault_grant.require_live(session, grant_id, consumer)
+            await fault_discovery.start(session, current, await _clock(session))
+            return None
         return await _record(session, permit, family, consumer)
 
 
