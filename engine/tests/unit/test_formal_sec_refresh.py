@@ -1,13 +1,14 @@
 """A formal stage waits for a receipt without granting or replaying a send."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
+from nexus.agents.research_dispatch import ResearchDispatch, dispatch_member
 from nexus.agents.research_stages import protocol as stages
 from nexus.monitoring import formal_sec_refresh as refresh
 from nexus.paper.account_transaction_turn import account_transaction_turn, owns_account_turn
@@ -29,6 +30,7 @@ INDEX = refresh.ExpiredIndex(ACCOUNT, INSTRUMENT, AT)
         "independent",
         "failed",
         "stopped",
+        "sibling_stopped",
         "cancelled",
         "stage_expired",
         "work_expired",
@@ -103,9 +105,17 @@ async def test_receipt_only_wakes_original_authorization(monkeypatch, outcome):
     monkeypatch.setattr(refresh, "expired_formal_index", probe)
     monkeypatch.setattr(refresh, "wait_for_refresh", wait)
     monkeypatch.setattr(protocol, "_authorize", authorize)
-    task = asyncio.create_task(
-        protocol.authorize(claim, stage=1, now=AT, wire=b"original", not_after=stage_deadline)
+    sibling = UUID(int=6)
+    dispatch = ResearchDispatch(
+        CYCLE, Mock(members=[Mock(run_id=RUN), Mock(run_id=sibling)]), formal=True
     )
+    if outcome == "sibling_stopped":
+        dispatch.start(RUN)
+        dispatch.start(sibling)
+    with dispatch_member(dispatch, RUN) if outcome == "sibling_stopped" else nullcontext():
+        task = asyncio.create_task(
+            protocol.authorize(claim, stage=1, now=AT, wire=b"original", not_after=stage_deadline)
+        )
     if outcome in ("no_dependency", "increment", "independent"):
         assert (await task).run_id == RUN
         assert probe.await_count == int(outcome == "no_dependency")
@@ -118,6 +128,8 @@ async def test_receipt_only_wakes_original_authorization(monkeypatch, outcome):
             task.cancel()
         if outcome == "stopped":
             protocol.local_stopped = True
+        if outcome == "sibling_stopped":
+            dispatch.stop(sibling)
         now += timedelta(seconds={"stage_expired": 30, "work_expired": 135}.get(outcome, 8))
         result.set()
         await asyncio.sleep(0)
@@ -127,6 +139,10 @@ async def test_receipt_only_wakes_original_authorization(monkeypatch, outcome):
             await task
     elif outcome in ("ready", "sdk"):
         assert (await task).run_id == RUN
+    elif outcome == "sibling_stopped":
+        with pytest.raises(stages.ProtocolRejected, match="STOPPED_OR_DEADLINE"):
+            await task
+        assert dispatch.first_failure_run == sibling
     else:
         with pytest.raises(stages.ProtocolRejected):
             await task

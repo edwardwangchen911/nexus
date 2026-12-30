@@ -366,8 +366,10 @@ class StagedProtocol:
 
         def remaining() -> float:
             dispatch = current_dispatch()
-            if dispatch is not None:
-                dispatch.guard()
+            # The authorization transaction has not started. A sibling stop
+            # here is a definite rejection, even while the local flag is stale.
+            if dispatch is not None and dispatch.stopped:
+                raise ProtocolRejected("STOPPED_OR_DEADLINE")
             seconds = (cutoff - self._now(now)).total_seconds()
             if self.local_stopped or seconds <= 0:
                 raise ProtocolRejected("STOPPED_OR_DEADLINE")
