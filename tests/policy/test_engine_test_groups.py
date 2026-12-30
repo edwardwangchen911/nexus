@@ -72,6 +72,7 @@ def test_compact_profile_normal_paths_and_migration_are_merge_required() -> None
     [
         ("bark_sec_permits", "pg-d"),
         ("bark_standing_permits", "pg-d"),
+        ("schwab_alert", "pg-d"),
         ("manual_unknown_hold", "pg-f"),
     ],
 )
