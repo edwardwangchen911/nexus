@@ -508,6 +508,7 @@ async def test_independent_worker_delivers_encrypted_host_alert_when_another_che
     granted, worker, tmp_path, monkeypatch
 ):
     factory, grant = granted
+    assert await _observe(factory, grant) == []
     await _activate(factory, grant)
     monkeypatch.setattr(fault_alerts, "load_config", lambda *_: worker)
     received = []
@@ -536,7 +537,8 @@ async def test_independent_worker_delivers_encrypted_host_alert_when_another_che
             )
 
         with monkeypatch.context() as broken:
-            broken.setattr(fault_probe, "FAMILIES", ("longbridge", "host", "intake", "research"))
+            ordered = sorted(fault_probe.FAMILIES, key=lambda family: family != "longbridge")
+            broken.setattr(fault_probe, "FAMILIES", tuple(ordered))
             broken.setattr(fault_probe, "read", failing_check)
             assert await run() == "unconfirmed"
         assert checked[0] == "longbridge" and set(checked) == set(fault_probe.FAMILIES)
@@ -550,3 +552,106 @@ async def test_independent_worker_delivers_encrypted_host_alert_when_another_che
     async with factory() as db:
         row = await db.get(OutboxEvent, event)
         assert (row.payload["kind"], row.status, row.attempt_count) == ("offline", "published", 1)
+
+
+@pytest_asyncio.fixture
+async def discovery_gap(granted, monkeypatch):
+    # Isolate SEC window and rule evidence. Leave host selection, authorization,
+    # database serialization, audit transitions and dispatch on their real paths.
+    factory, grant = granted
+    slot = AsyncMock()
+    check = AsyncMock(return_value="gap")
+    monkeypatch.setattr(fault_probe, "discovery_slot", slot)
+    monkeypatch.setattr(fault_probe, "discovery", check)
+    # The first observation only persists the prospective start marker.
+    assert await _observe(factory, grant) == []
+    slot.assert_not_awaited()
+    check.assert_not_awaited()
+    async with factory() as db:
+        slot.return_value = await db.scalar(select(func.clock_timestamp()))
+    return factory, grant, check
+
+
+@pytest.mark.parametrize("mode", ["ready", "monitor"])
+async def test_sec_discovery_gap_notifies_once_until_a_confirmed_complete_round(
+    discovery_gap, mode
+):
+    factory, grant, check = discovery_gap
+    publish = AsyncMock()
+    await _activate(factory, grant, heartbeat=0, mode=mode)
+    left, right = await asyncio.gather(_observe(factory, grant), _observe(factory, grant))
+    async with factory() as db:
+        (first,) = await fault_alert.pending(db, grant["grant_id"], ("discovery",))
+        record = await fault_alert.latest(db, grant["grant_id"], "discovery")
+        assert (record.event_id, record.kind) == (first, "gap")
+    # Monitor-only intake has its own incident, separate from SEC discovery.
+    assert (left + right).count(first) == 1
+    assert len(left + right) == (2 if mode == "monitor" else 1)
+    original = await _events(factory)
+    assert sorted(
+        await asyncio.gather(*(_send(factory, grant, first, publish) for _ in range(2)))
+    ) == [False, True]
+    publish.assert_awaited_once()
+    message = publish.await_args.args[0]
+    assert (message.payload["family"], message.payload["kind"]) == ("discovery", "gap")
+    for result in ("gap", None, "gap"):
+        check.return_value = result
+        assert await _observe(factory, grant) == []
+    check.return_value = "closed"
+    assert await _observe(factory, grant) == []
+    assert await _events(factory) == original
+    async with factory() as db:
+        closed = await fault_alert.latest(db, grant["grant_id"], "discovery")
+        assert (closed.kind, closed.incident_id) == ("closed", first)
+    check.return_value = "gap"
+    (new,) = await _observe(factory, grant)
+    assert new not in original
+    assert await _send(factory, grant, new, publish)
+    assert [call.args[0].event_id for call in publish.await_args_list] == [first, new]
+
+
+@pytest.mark.parametrize("after_claim", [False, True])
+async def test_late_sec_check_blocks_stale_discovery_notification(discovery_gap, after_claim):
+    factory, grant, check = discovery_gap
+    publish = AsyncMock()
+    (event,) = await _observe(factory, grant)
+
+    def commit_late_result():
+        # The initial claim check has already read a gap. The publishing
+        # transaction must query again even without an intervening observer.
+        check.return_value = "closed"
+
+    if not after_claim:
+        commit_late_result()
+    claimed = await _send(factory, grant, event, publish, verify=commit_late_result)
+    assert claimed is after_claim
+    publish.assert_not_awaited()
+    assert await _observe(factory, grant) == []
+    assert await _events(factory) == {event}
+    async with factory() as db:
+        row = await db.get(OutboxEvent, event)
+        assert row.attempt_count == int(after_claim)
+        assert await fault_alert.pending(db, grant["grant_id"], ("discovery",)) == []
+        closed = await fault_alert.latest(db, grant["grant_id"], "discovery")
+        assert (closed.kind, closed.incident_id) == ("closed", event)
+
+
+async def test_offline_host_skips_discovery_and_cannot_confirm_pending_gap(discovery_gap):
+    factory, grant, check = discovery_gap
+    publish = AsyncMock()
+    await _activate(factory, grant, heartbeat=120)
+    (offline,) = await _observe(factory, grant)
+    check.assert_not_awaited()
+    async with factory() as db:
+        assert (await db.get(OutboxEvent, offline)).payload["family"] == "host"
+        assert await fault_alert.latest(db, grant["grant_id"], "discovery") is None
+    await _activate(factory, grant, heartbeat=0)
+    (gap,) = await _observe(factory, grant)
+    check.assert_awaited()
+    check.reset_mock()
+    await _activate(factory, grant)
+    assert not await _send(factory, grant, gap, publish)
+    check.assert_not_awaited()
+    publish.assert_not_awaited()
+    async with factory() as db:
+        assert (await db.get(OutboxEvent, gap)).attempt_count == 0
