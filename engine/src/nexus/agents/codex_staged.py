@@ -1461,6 +1461,16 @@ class StagedCodexCommittee(CodexCommittee):
         )
         return payload, output_model
 
+    def _check_stage_dispatch(self) -> None:
+        if self.dispatch_guard is None:
+            return
+        try:
+            self.dispatch_guard()
+        except CodexInvocationError as error:
+            if error.reason == "CODEX_RESEARCH_STOPPED" and error.provider_call_started is False:
+                self.failure_reason = "model_research_stopped"
+            raise
+
     async def analyze(
         self,
         role: AgentRole,
@@ -1502,6 +1512,10 @@ class StagedCodexCommittee(CodexCommittee):
         self.failure_reason = "model_execution_failed"
         self.last_stage_input = None
         self.failure_diagnostic = None
+        if prior_roles:
+            # A peer can stop this dispatch while our previous response is in flight.
+            # Keep cached roles and measured usage, but don't build another request.
+            self._check_stage_dispatch()
         preparation_started = asyncio.get_running_loop().time() if self._stage_time_budget else None
         previous: list[dict[str, object]] = [
             {
@@ -1624,16 +1638,7 @@ class StagedCodexCommittee(CodexCommittee):
         if allowance_reason is not None:
             self.failure_reason = allowance_reason
             raise ValueError("CODEX_AGGREGATE_ALLOWANCE_EXHAUSTED")
-        if self.dispatch_guard is not None:
-            try:
-                self.dispatch_guard()
-            except CodexInvocationError as error:
-                if (
-                    error.reason == "CODEX_RESEARCH_STOPPED"
-                    and error.provider_call_started is False
-                ):
-                    self.failure_reason = "model_research_stopped"
-                raise
+        self._check_stage_dispatch()
         self.failure_reason = "model_usage_uncertain"
         self.last_stage_input = StageInputIdentity(
             stage=stage,

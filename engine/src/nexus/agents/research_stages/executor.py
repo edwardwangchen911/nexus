@@ -48,6 +48,13 @@ def stage_failure_code(error: Exception, *, phase: str) -> str:
     """Persist fixed local codes, never arbitrary provider or exception text."""
     from nexus.paper.research_failure import PRECLAIM_CODES
 
+    if (
+        phase == "input_preparation"
+        and type(error) is codex_sdk.CodexInvocationError
+        and error.reason == "CODEX_RESEARCH_STOPPED"
+        and error.provider_call_started is False
+    ):
+        return "CODEX_RESEARCH_STOPPED"
     if type(error) not in {ValueError, ProtocolRejected}:
         return "RESEARCH_FAILURE_UNCLASSIFIED"
     code = str(error)
@@ -743,6 +750,7 @@ async def execute_staged_claim(
             from nexus.agents.research_stages.http_lifecycle import HttpStageFailure
             from nexus.agents.responses_stream import ResponseUsageRejected
 
+            failure_code = stage_failure_code(error, phase=failure_phase)
             stage_failure = {
                 "run_id": str(run_id),
                 "job_id": str(claim.job_id),
@@ -751,8 +759,10 @@ async def execute_staged_claim(
                 "scope_id": str(scope),
                 "stage": expected_stage,
                 "failure_phase": failure_phase,
-                "failure_code": stage_failure_code(error, phase=failure_phase),
-                "exception_kind": "timeout"
+                "failure_code": failure_code,
+                "exception_kind": "dispatch_stopped"
+                if failure_code == "CODEX_RESEARCH_STOPPED"
+                else "timeout"
                 if isinstance(error, TimeoutError)
                 else "protocol_rejected"
                 if type(error) is ProtocolRejected

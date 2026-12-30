@@ -415,3 +415,39 @@ def test_frozen_dispatch_policy_binds_manifest_and_retains_legacy_ceiling():
     ):
         with pytest.raises(ValueError, match="MANUAL_CONFIGURATION_UNAVAILABLE"):
             uses_dispatch(dict(runtime_mode=runtime, execution_policy=policy))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completed_roles", [5, 7])
+async def test_stop_preserves_cached_roles_and_skips_next_stage_input(monkeypatch, completed_roles):
+    request, evidence, prompts = _authority()
+    sent = []
+
+    async def invoke(payload, **kwargs):
+        sent.append(payload["stage"])
+        return json.dumps(
+            _staged_batch(payload["stage"], payload["requested_roles"])
+        ), UsageSnapshot(input_tokens=300, output_tokens=80, provider_calls=1)
+
+    monkeypatch.setattr(codex_staged, "invoke_codex", invoke)
+    committee = codex_staged.StagedCodexCommittee(prompts=prompts, tools=_tools())
+    for role in ROLE_ORDER[: completed_roles - 1]:
+        await committee.analyze(role, request, evidence, prompts[role])
+    prior = committee.usage
+
+    def stopped():
+        raise codex_sdk.CodexInvocationError("CODEX_RESEARCH_STOPPED", provider_call_started=False)
+
+    def no_input(**kwargs):
+        pytest.fail("stopped dispatch must not construct the next input")
+
+    committee.dispatch_guard = stopped
+    monkeypatch.setattr(committee, "build_stage_request", no_input)
+    cached, next_role = ROLE_ORDER[completed_roles - 1 : completed_roles + 1]
+    assert await committee.analyze(cached, request, evidence, prompts[cached])
+    with pytest.raises(codex_sdk.CodexInvocationError) as caught:
+        await committee.analyze(next_role, request, evidence, prompts[next_role])
+    assert caught.value.provider_call_started is False
+    assert committee.failure_reason == "model_research_stopped"
+    assert committee.usage == prior
+    assert sent == (["research"] if completed_roles == 5 else ["research", "critique"])
