@@ -40,7 +40,7 @@ async def test_normal_refresh_registered_rule_never_reads_old_plan(monkeypatch, 
     claim = AsyncMock(return_value=outcome)
     monkeypatch.setattr(host, "claim_refresh", claim)
     session = SimpleNamespace(
-        scalar=AsyncMock(side_effect=AssertionError("old plan must not be read"))
+        info={}, scalar=AsyncMock(side_effect=AssertionError("old plan must not be read"))
     )
     got = await refresh._claim(
         session,

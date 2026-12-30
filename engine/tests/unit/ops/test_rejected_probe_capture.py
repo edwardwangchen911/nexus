@@ -70,6 +70,7 @@ def scope(monkeypatch, tmp_path):
         return False
 
     session = SimpleNamespace(
+        info={},
         scalar=scalar,
         stream_scalars=AsyncMock(return_value=SimpleNamespace(partitions=pages, close=AsyncMock())),
     )
