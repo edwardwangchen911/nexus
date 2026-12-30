@@ -1290,3 +1290,76 @@ async def test_research_without_pricing_and_exactly_once(
                     assert not await session.scalar(select(func.count()).select_from(record))
     finally:
         await factory.kw["bind"].dispose()
+
+
+@pytest.mark.asyncio
+async def test_longbridge_waits_for_split_owner_on_each_write_without_repeating_feed(
+    migrated_database_url, tmp_path, monkeypatch
+):
+    from nexus.paper.account_transaction_turn import owns_account_turn
+    from nexus.paper.target_service import try_lock_portfolio_account
+
+    factory, settings, _, ids = await prepare_scope(migrated_database_url, tmp_path)
+    account = settings.agent_paper_account_id
+    batch = settings.agent_paper_candidate_batch_id
+    activation = uuid4()
+    start = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=5, seconds=5)
+    cutoff = start + lb.INTERVAL
+    slot = lb.Window(start, cutoff, cutoff + lb.GRACE, cutoff + lb.INTERVAL, False, False)
+    attempts = []
+    requests = []
+    authorized = []
+    original = lb._try_account
+
+    async def window(session, calendar, now):
+        return slot
+
+    async def authorize(session, target, operation):
+        assert (target, operation) == (account, activation)
+        authorized.append(True)
+
+    async def conflict(session, target):
+        assert owns_account_turn(settings, asyncio.current_task())
+        # A different connection holds the real lock during the first attempt
+        # at each phase. The event-loop turn alone cannot serialize this owner.
+        if len(attempts) % 2 == 0:
+            async with factory.begin() as owner:
+                assert await try_lock_portfolio_account(owner, target)
+                acquired = await original(session, target)
+                assert not acquired
+        else:
+            acquired = await original(session, target)
+            assert acquired
+        attempts.append(acquired)
+        return acquired
+
+    async def feed(bindings, span):
+        assert set(bindings.values()) == set(ids) and span == slot
+        assert not owns_account_turn(settings, asyncio.current_task())
+        async with factory.begin() as other:
+            assert await try_lock_portfolio_account(other, account)
+            claims = select(func.count()).select_from(DataSnapshot)
+            assert await other.scalar(claims.where(DataSnapshot.source == lb.CLAIM)) == 1
+        # run_due converts collection errors to unknown. Count only after all checks.
+        requests.append(True)
+        # Simulate a failed collection. Even an unknown result must be persisted once.
+        return {}
+
+    monkeypatch.setattr(lb, "window", window)
+    monkeypatch.setattr(lb, "_authorize", authorize)
+    monkeypatch.setattr(lb, "_try_account", conflict)
+    try:
+        await asyncio.wait_for(
+            lb.run_due(settings, account, batch, uuid4(), activation, lambda: True, feed), 20
+        )
+        assert attempts == [False, True] * 3
+        assert len(authorized) == 3 and len(requests) == 1
+        async with factory.begin() as session:
+            counts = await session.execute(
+                select(DataSnapshot.source, func.count())
+                .where(DataSnapshot.source.in_([lb.CLAIM, lb.SOURCE, lb.PUBLICATION]))
+                .group_by(DataSnapshot.source)
+            )
+            assert dict(counts.all()) == {lb.CLAIM: 1, lb.SOURCE: 3, lb.PUBLICATION: 1}
+    finally:
+        await factory.kw["bind"].dispose()

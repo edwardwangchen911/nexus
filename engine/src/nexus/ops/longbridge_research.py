@@ -7,7 +7,8 @@ import json
 import logging
 import os
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,8 +17,9 @@ from uuid import UUID
 
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from nexus.paper.account_transaction_turn import account_transaction_turn
 from nexus.paper.candidate_batch import validate_agent_paper_candidate_batch
 from nexus.persistence.models.backtest import ExchangeCalendarSessionRecord as TradingDay
 from nexus.persistence.models.data import DataSnapshot
@@ -40,6 +42,7 @@ from nexus.settings import EngineSettings
 
 _LOG = logging.getLogger(__name__)
 _CHILD_SECONDS = 21
+_CLAIM_LIMIT = timedelta(seconds=55)
 
 
 @dataclass(frozen=True)
@@ -84,7 +87,7 @@ async def window(session: AsyncSession, calendar: UUID, now: datetime) -> Window
     if (
         cutoff <= start
         or cutoff > today.market_close_at
-        or not timedelta(seconds=3) <= now - cutoff <= timedelta(seconds=55)
+        or not timedelta(seconds=3) <= now - cutoff <= _CLAIM_LIMIT
     ):
         return None
     closing = cutoff == today.market_close_at
@@ -99,9 +102,12 @@ async def window(session: AsyncSession, calendar: UUID, now: datetime) -> Window
     return Window(start, cutoff, cutoff + GRACE, until, closing, False)
 
 
-async def _clock(session: AsyncSession) -> datetime:
+async def _limits(session: AsyncSession) -> None:
     await session.execute(text("SET LOCAL statement_timeout='5s'"))
     await session.execute(text("SET LOCAL lock_timeout='1s'"))
+
+
+async def _clock(session: AsyncSession) -> datetime:
     at = await session.scalar(select(func.clock_timestamp()))
     if not isinstance(at, datetime) or abs((datetime.now(UTC) - at).total_seconds()) > 3:
         raise ValueError("LONGBRIDGE_LOCAL_CLOCK")
@@ -321,15 +327,79 @@ def analyze(
     return row
 
 
+class _Paused(Exception):
+    pass
+
+
+class _FailedPhase(Exception):
+    """Only a fixed phase name may be reported to the host."""
+
+
+async def _try_account(session: AsyncSession, account: UUID) -> bool:
+    # Mirror monitor_price_refresh._locks in schema/account order. A split host's
+    # monitoring process cannot share the research child's asyncio turn.
+    from nexus.paper.target_service import try_lock_portfolio_account
+    from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD, SCHEMA_ADMISSION_LOCK_KEY
+
+    await session.execute(text("SET LOCAL lock_timeout='2s'"))
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock_shared(hashtextextended(:key, 0))"),
+        {"key": SCHEMA_ADMISSION_LOCK_KEY},
+    )
+    if (
+        await session.scalar(text("SELECT version_num FROM alembic_version"))
+        != CURRENT_MIGRATION_HEAD
+    ):
+        raise ValueError("LONGBRIDGE_SCHEMA_UNAVAILABLE")
+    return await try_lock_portfolio_account(session, account)
+
+
 async def _authorize(session: AsyncSession, account: UUID, activation: UUID) -> None:
-    # Same activation, schema and pause fence as the managed research host.
-    from nexus.ops.monitor_price_refresh import _locks
     from nexus.paper.host_probe_state import ResearchOnlyState, require_host_admitting
 
-    await _locks(session, account)
     state = await require_host_admitting(session, account)
     if not isinstance(state, ResearchOnlyState) or state.operation_id != str(activation):
         raise ValueError("LONGBRIDGE_HOST_NOT_ACTIVE")
+
+
+async def _check_open(
+    session: AsyncSession, active: Callable[[], bool], deadline: datetime
+) -> datetime:
+    now = await _clock(session)
+    if not active():
+        raise _Paused
+    if now > deadline:
+        raise TimeoutError
+    return now
+
+
+@asynccontextmanager
+async def _transaction(
+    factory: async_sessionmaker[AsyncSession],
+    settings: EngineSettings,
+    account: UUID,
+    activation: UUID,
+    active: Callable[[], bool],
+    deadline: datetime,
+) -> AsyncIterator[tuple[AsyncSession, datetime]]:
+    """Yield once at most. Only a confirmed pre-write lock miss may wait."""
+    while active():
+        async with account_transaction_turn(settings, account_id=account):
+            if not active():
+                raise _Paused
+            async with factory.begin() as session:
+                await _limits(session)
+                await _check_open(session, active, deadline)
+                if await _try_account(session, account):
+                    await _authorize(session, account, activation)
+                    yield session, await _check_open(session, active, deadline)
+                    await session.flush()
+                    await _check_open(session, active, deadline)
+                    return
+        # Neither the PostgreSQL transaction nor the local turn spans the wait.
+        # An exception from the operation or its commit never reaches this point.
+        await asyncio.sleep(1)
+    raise _Paused
 
 
 async def run_due(
@@ -342,12 +412,23 @@ async def run_due(
     fetch: Callable[[dict[str, UUID], Window], Awaitable[dict[str, Receipt]]] = collect,
 ) -> None:
     factory = session_factory(settings)
+    phase = "window"
     try:
-        async with factory.begin() as session:
-            now = await _clock(session)
-            span = await window(session, calendar, now)
-            if span is None or not active():
-                return
+        async with (
+            account_transaction_turn(settings, account_id=account),
+            factory.begin() as session,
+        ):
+            await _limits(session)
+            span = await window(session, calendar, await _clock(session))
+        if span is None or not active():
+            return
+        # Pin the original slot across contention. Never open a later slot on its behalf.
+        claim_until = span.deadline if span.historical else span.cutoff + _CLAIM_LIMIT
+        phase = "claim"
+        async with _transaction(factory, settings, account, activation, active, claim_until) as (
+            session,
+            now,
+        ):
             _, items = await validate_agent_paper_candidate_batch(
                 session,
                 batch_id=batch,
@@ -356,19 +437,20 @@ async def run_due(
                 independent_research=True,
             )
             bindings = {item.symbol: item.instrument_id for item in items}
-            await _authorize(session, account, activation)
             attempt = await claim(session, batch, span, now)
         if attempt is None or not active():
             return
+        if datetime.now(UTC) > claim_until:
+            raise TimeoutError
         try:
             receipts = await fetch(bindings, span)
         except Exception:
             receipts = {}
-        async with factory.begin() as session:
-            saved = await _clock(session)
-            if not active():
-                return
-            await _authorize(session, account, activation)
+        phase = "save"
+        async with _transaction(factory, settings, account, activation, active, span.deadline) as (
+            session,
+            saved,
+        ):
             for symbol, instrument in bindings.items():
                 previous = await latest_row(
                     session, instrument_id=instrument, as_of=span.cutoff, batch=batch
@@ -379,11 +461,11 @@ async def run_due(
                 session.add(row)
         # No model may bind the just-written snapshots to a freeze that
         # happened before the transaction actually committed.
-        async with factory.begin() as session:
-            published = await _clock(session)
-            if not active() or published > span.deadline:
-                return
-            await _authorize(session, account, activation)
+        phase = "publish"
+        async with _transaction(factory, settings, account, activation, active, span.deadline) as (
+            session,
+            published,
+        ):
             session.add(
                 DataSnapshot(
                     source=PUBLICATION,
@@ -396,6 +478,10 @@ async def run_due(
                     payload={"batch_id": str(batch), "count": len(bindings)},
                 )
             )
+    except _Paused:
+        return
+    except Exception:
+        raise _FailedPhase(phase) from None
     finally:
         await factory.kw["bind"].dispose()
 
@@ -456,8 +542,12 @@ class ResearchClock:
                 await run_due(
                     self.settings, self.account, batch, self.calendar, self.activation, self.active
                 )
+        except _FailedPhase as error:
+            _LOG.warning("LONGBRIDGE_OBSERVATION_UNAVAILABLE phase=%s", error)
+        except TimeoutError:
+            _LOG.warning("LONGBRIDGE_OBSERVATION_UNAVAILABLE phase=timeout")
         except Exception:
-            _LOG.warning("LONGBRIDGE_OBSERVATION_UNAVAILABLE")
+            _LOG.warning("LONGBRIDGE_OBSERVATION_UNAVAILABLE phase=host")
 
     async def close(self) -> None:
         self.allowed = False
