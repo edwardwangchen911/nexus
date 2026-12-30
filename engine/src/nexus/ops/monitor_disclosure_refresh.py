@@ -4,7 +4,7 @@ import asyncio
 import json
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
@@ -484,9 +484,20 @@ class _ReceiptTiming:
 
 @asynccontextmanager
 async def _timed_receipt_turn(
-    settings: EngineSettings, timing: _ReceiptTiming
+    settings: EngineSettings,
+    timing: _ReceiptTiming,
+    claim: dict[str, object],
+    restricted_worker: str | None,
 ) -> AsyncIterator[int]:
-    async with account_transaction_turn(settings):
+    # Ordinary durable receipts only verify originals and append under the
+    # capture and audit locks. Origin publication and restricted flows still queue.
+    ordinary = (
+        restricted_worker is None
+        and "restricted_worker" not in claim
+        and claim.get("durable_sec") is True
+        and claim.get("listed_history") is False
+    )
+    async with nullcontext() if ordinary else account_transaction_turn(settings):
         timing.enter("db_clock")
         yield timing.started_ns
 
@@ -701,7 +712,7 @@ async def refresh_disclosure_observations(
                     point = "receipt"
                     receipt_timing = _ReceiptTiming()
                     async with (
-                        _timed_receipt_turn(settings, receipt_timing),
+                        _timed_receipt_turn(settings, receipt_timing, claim, restricted_worker),
                         factory() as session,
                         session.begin(),
                     ):
@@ -807,7 +818,9 @@ async def refresh_disclosure_observations(
                     receipt_timing = _ReceiptTiming()
                     waiting_at_ns = receipt_timing.started_ns
                     async with (
-                        _timed_receipt_turn(settings, receipt_timing) as acquired_at_ns,
+                        _timed_receipt_turn(
+                            settings, receipt_timing, claim, restricted_worker
+                        ) as acquired_at_ns,
                         factory() as session,
                         session.begin(),
                     ):
