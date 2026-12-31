@@ -1,5 +1,7 @@
 # 本地备份恢复 runbook
 
+在正式服务所在机器上按[本机隔离验收](local-deployment-readiness.md#本机隔离验收)安排恢复演练。先确认其他临时数据库已退出，保留工具自身的隔离与清理校验。
+
 ## 数据库与已引用对象的完整本地备份
 
 `python -m nexus.ops.local_backup` 在一个**尚不存在**的受保护目录中创建数据库及其已引用对象备份。它只读现有本机 PostgreSQL/MinIO，不暂停业务服务，不覆盖旧备份；需要已缓存的固定 PostgreSQL 17 镜像。Mac 上容器内的只读 `pg_dump` 经 `host.docker.internal` 连接已配置的回环源数据库。
