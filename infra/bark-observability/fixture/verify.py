@@ -102,9 +102,16 @@ def validate_rows(rows, event_id, expectation, status):
         "event_id": event_id,
         "at": received["at"],
     }
-    expected_keys = {"event", "event_id", "at", "outcome", "elapsed_ms"}
+    expected_keys = {"event", "event_id", "at", "outcome", "elapsed_ms", "transport"}
     assert set(returned) == (expected_keys | {"apns_status"} if status else expected_keys)
     assert returned["event"] == EVENTS[1] and returned["event_id"] == event_id
+    transport = returned["transport"]
+    assert transport["connection"] in {"new", "reused"}
+    assert transport == {
+        "connection": transport["connection"],
+        "written": True,
+        "first_byte": status is not None,
+    }
     assert returned["outcome"] == expectation and returned.get("apns_status") == status
     assert (
         datetime.fromisoformat(received["at"]) <= datetime.fromisoformat(returned["at"])
