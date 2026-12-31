@@ -253,9 +253,11 @@ async def test_stopped_scheduled_zero_authorizations_need_verified_history_to_re
         StagedProtocol,
         stage_evidence,
     )
+    from nexus.monitoring.reconciliation import _native_finished, reconcile_account_results
     from nexus.ops.agent_paper_loop import _read_portfolio_security_job
     from nexus.ops.manual_paper_host import dispatch_research_members
     from nexus.paper.manual_request import inspect_recovery_terminal_holds
+    from nexus.persistence.models.monitoring import MonitorCoverageReceipt
 
     blocked = "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"
 
@@ -425,6 +427,10 @@ async def test_stopped_scheduled_zero_authorizations_need_verified_history_to_re
         async with factory() as db:
             with pytest.raises(ValueError, match=blocked):
                 await require_manual_account_available(db, account_id=cycle.account_id, now=checked)
+            target = await db.get(AgentResearchRunRecord, runs[1])
+            assert not await _native_finished(
+                db, target, checked, coverage_account_id=cycle.account_id
+            )
             for close_empty in (False, True):
                 with pytest.raises(ProtocolRejected, match="STAGED_TERMINAL_PROOF_INVALID"):
                     await read_terminal_proof(
@@ -523,6 +529,34 @@ async def test_stopped_scheduled_zero_authorizations_need_verified_history_to_re
                                 db, account_id=cycle.account_id, now=now
                             )
                         assert rejected == [runs[1]]
+        async with factory() as db:
+            # Acceptance permits only the original run's unknown coverage. It
+            # must never qualify as a normal completed job or consume an event.
+            target = await db.get(AgentResearchRunRecord, runs[1])
+            assert not await _native_finished(db, target, checked)
+            assert not await _native_finished(db, target, checked, coverage_account_id=runs[0])
+            scope = dict(
+                account_id=cycle.account_id, instrument_ids=(target.instrument_id,), now=checked
+            )
+            result = await reconcile_account_results(db, **scope)
+            assert result["recorded"] == result["unknown"] > 0
+            rows = tuple(
+                await db.scalars(
+                    select(MonitorCoverageReceipt).where(MonitorCoverageReceipt.run_id == target.id)
+                )
+            )
+            assert len(rows) == result["recorded"]
+            assert all(
+                row.status == "unknown"
+                and row.reason == "MONITOR_UNKNOWN_USAGE"
+                and row.active_plan_id is None
+                and row.output_id is None
+                for row in rows
+            )
+            assert (await reconcile_account_results(db, **scope))["recorded"] == 0
+            assert [await accounting_facts(db, r) for r in runs] == before
+            with pytest.raises(ProtocolRejected):
+                await read_terminal_proof(db, run_id=target.id, now=checked)
         assert calls == ["research"]
 
     await prepare_formal(

@@ -105,3 +105,50 @@ async def test_disclosure_check_reason_requires_a_receipt_for_exact_latest_run(
     params = query.compile().params
     assert latest in params.values() and plan.account_id in params.values()
     assert "disclosure" in params.values() and now in params.values()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [True, False])
+async def test_unknown_coverage_cannot_reactivate_a_prior_plan_from_an_empty_formal_hold(
+    monkeypatch, empty
+):
+    from datetime import timedelta
+    from unittest.mock import Mock
+
+    now = datetime.now(UTC)
+    run = SimpleNamespace(
+        id=uuid4(),
+        instrument_id=uuid4(),
+        decision_time=now,
+        status="failed",
+        actor_id="local-agent-paper-cycle",
+        settled_cost_usd=None,
+    )
+    prior = SimpleNamespace(id=uuid4(), source_run_id=uuid4(), valid_until=now + timedelta(days=1))
+    source = SimpleNamespace(id=prior.source_run_id, decision_time=now - timedelta(days=1))
+    fact = SimpleNamespace(source="daily_price", model_dump_json=lambda: "same")
+    session = SimpleNamespace(
+        scalar=AsyncMock(side_effect=[prior, None, empty]),
+        get=AsyncMock(return_value=source),
+        add=Mock(),
+        flush=AsyncMock(),
+    )
+    monkeypatch.setattr(reconciliation, "latest_coverage", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "nexus.monitoring.preclaim.preclaim_rejection_qualified", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(reconciliation, "load_frozen_evidence", AsyncMock(return_value=[fact]))
+    monkeypatch.setattr(reconciliation, "domain_evidence", lambda row: row)
+    monkeypatch.setattr(reconciliation, "append_audit_event", AsyncMock())
+    receipt = await reconciliation._record_validated_kind(
+        session,
+        account_id=uuid4(),
+        run=run,
+        now=now,
+        kind="price",
+        atomic_pair=False,
+        scope=((fact,), None),
+    )
+    assert receipt.status == "unknown" and receipt.reason == "MONITOR_UNKNOWN_USAGE"
+    assert receipt.prior_plan_id == prior.id
+    assert receipt.active_plan_id == (None if empty else prior.id)

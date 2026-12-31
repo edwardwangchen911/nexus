@@ -16,7 +16,9 @@ from nexus.persistence.models.runtime import AuditEvent
 def history(monkeypatch):
     now = datetime.now(UTC)
     account, instrument = uuid4(), uuid4()
-    run = SimpleNamespace(id=uuid4(), instrument_id=instrument, decision_time=now)
+    run = SimpleNamespace(
+        id=uuid4(), instrument_id=instrument, decision_time=now, status="completed"
+    )
     cycle = SimpleNamespace(id=uuid4(), account_id=account, decision_time=now)
     pending = SimpleNamespace(
         cycle_id=cycle.id, account_id=account, instrument_id=instrument, decision_time=now
