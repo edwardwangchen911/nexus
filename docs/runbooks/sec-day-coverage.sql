@@ -89,8 +89,55 @@ validity AS (
                ELSE h.prev<>'revoked' AND h.prev<>h.state AND h.prev_at<h.effective_at END) AS ok
     FROM history h JOIN rules r ON r.id=h.rule_id GROUP BY h.rule_id
 ),
+-- A fresh timestamp alone does not prove a new collection. Require one claim,
+-- the original index receipt, and its successful result for the checked snapshot.
+refresh_log AS MATERIALIZED (
+    SELECT id,event_seq,action,occurred_at,created_at,payload,
+           count(*) OVER (PARTITION BY payload->>'operation_id') AS n
+    FROM audit_events CROSS JOIN bounds b
+    WHERE occurred_at>=b.start_at AND occurred_at<b.end_at AND created_at<=current_timestamp
+      AND ((actor_id='research-monitor' AND schema_version='monitor_disclosure_refresh_v1'
+            AND action IN ('research.monitor.disclosure_refresh_claimed',
+                           'research.monitor.disclosure_refresh_result')
+            AND payload->>'operation_id'<>'')
+        OR (actor_id='sec-durable-index' AND action='research.monitor.sec_durable_index_received'
+            AND schema_version='sec_durable_index_v1'))
+),
+refreshed AS (
+    SELECT c.id
+    FROM checks c JOIN rules r ON r.id=c.rule_id
+    JOIN data_snapshots d ON d.id=c.capture_id AND d.source='sec_durable_disclosure_index'
+      AND d.schema_version='sec_durable_index_v1'
+    JOIN refresh_log f ON f.payload->>'snapshot_id'=c.capture_id::text
+      AND f.action='research.monitor.disclosure_refresh_result' AND f.n=2
+    JOIN refresh_log p ON p.payload->>'operation_id'=f.payload->>'operation_id'
+      AND p.action='research.monitor.disclosure_refresh_claimed'
+    JOIN refresh_log i ON i.payload->>'snapshot_id'=c.capture_id::text
+      AND i.action='research.monitor.sec_durable_index_received'
+      AND i.payload->>'instrument_id'=r.instrument_id::text
+      AND i.payload->>'raw_hash'=d.payload->>'raw_content_hash'
+    WHERE p.event_seq<i.event_seq AND i.event_seq<f.event_seq
+      AND c.scheduled_at<=p.occurred_at AND p.occurred_at<=d.observed_at
+      AND i.occurred_at=d.available_at AND d.observed_at<=i.occurred_at
+      AND greatest(d.created_at,d.received_at,i.created_at,p.created_at,i.occurred_at)<=f.occurred_at
+      AND greatest(f.occurred_at,f.created_at)<=c.checked_at
+      AND p.payload @> jsonb_build_object('account_id',r.account_id::text,'rule_id',r.id::text,
+          'instrument_id',r.instrument_id::text,'issuer_cik',r.issuer_cik,'scheduled_at',c.scheduled_at,
+          'feed','sec_disclosure_index','durable_sec',true)
+      AND d.payload->'index'->>'instrument_id'=r.instrument_id::text
+      AND d.payload->'index'->>'issuer_cik'=r.issuer_cik
+      AND d.payload->'index'->>'identity_snapshot_id'=p.payload->>'identity_snapshot_id'
+      AND f.payload-ARRAY['status','snapshot_id','snapshot_hash','provider_requests']=p.payload
+      AND f.payload->>'status'='refreshed' AND f.payload->>'snapshot_hash'=d.revision
+      AND jsonb_typeof(f.payload->'provider_requests')='number'
+      AND f.payload->>'provider_requests' ~ '^[1-9][0-9]*$'
+      AND CASE WHEN p.payload ? 'restricted_worker'
+               THEN c.observation->>'observation_receipt_id'=f.id::text
+               ELSE NOT (c.observation ? 'observation_receipt_id') END
+    GROUP BY c.id HAVING count(*)=1
+),
 grid AS (
-    SELECT t,c.coverage,c.result,c.reason,c.checked_at,
+    SELECT t,c.coverage,c.result,c.reason,c.checked_at,f.id IS NOT NULL AS same_bucket_refreshed,
        -- A verified v1 check can both detect a filing and lack a completeness cutoff.
        -- Count the saved observation, never infer collection success from its timestamp.
        c.capture_id IS NOT NULL AND c.coverage='partial'
@@ -112,6 +159,7 @@ grid AS (
     LEFT JOIN validity v ON v.rule_id=r.id
     LEFT JOIN history h ON v.ok AND h.rule_id=r.id AND h.effective_at<=t AND (h.next_at IS NULL OR t<h.next_at)
     LEFT JOIN checks c ON c.rule_id=r.id AND c.scheduled_at=t
+    LEFT JOIN refreshed f ON f.id=c.id
     LEFT JOIN proof cp ON cp.kind='sec_discovery_checks' AND cp.id=c.id
 ),
 -- Runs start inclusively and end exclusively. Adjacent slots require at least one
@@ -171,6 +219,10 @@ summary AS (
                AND reason='DURABLE_SEC_ACCEPTED_CUTOFF_UNPROVEN') AS cutoff_unproven_rule_slots,
            count(*) FILTER (WHERE grade='recorded' AND received_without_cutoff)
                AS received_without_cutoff_rule_slots,
+           count(*) FILTER (WHERE grade='recorded' AND same_bucket_refreshed)
+               AS same_bucket_refreshed_rule_slots,
+           count(*) FILTER (WHERE grade='recorded' AND result='unknown'
+               AND reason='DURABLE_SEC_SOURCE_STALE') AS stale_source_rule_slots,
            max(t) FILTER (WHERE grade='recorded') AS last_recorded_utc,
            min(t) FILTER (WHERE grade='missing') AS first_missing_utc,
            max(t) FILTER (WHERE grade='missing') AS last_missing_utc
