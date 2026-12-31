@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from math import isfinite
 from uuid import UUID
 
@@ -38,6 +38,7 @@ MONITOR_WORK_BUDGET_SECONDS = 285.0
 _MAX_PREPARATION_SECONDS = 240.0
 _MAX_SCAN_SECONDS = 90.0
 _OBSERVATION_SOURCES = ("disclosure", "research_bridge", "price")
+DISCLOSURE_PRECLAIM_PHASES = ("before_queue", "account_turn", "before_claim", "account_busy")
 CLOSED_RECONCILIATION_DEFERRED = "MONITOR_CLOSED_RECONCILIATION_DEFERRED"
 
 
@@ -70,6 +71,55 @@ def _verified_market_close(result: object) -> bool:
         and all(
             type(result.get(key)) is int and result[key] == 0
             for key in ("model_requests", "provider_requests")
+        )
+    )
+
+
+def _scanned_disclosure_gap(bucket: datetime, prepared: object, result: object) -> bool:
+    """A current scan committed after SEC stopped before the next claim."""
+    if not isinstance(prepared, dict) or not isinstance(result, dict):
+        return False
+    sources = prepared.get("sources")
+    if not isinstance(sources, dict):
+        return False
+    disclosure = sources.get("disclosure")
+    price = sources.get("price")
+    candidates = prepared.get("official_candidates")
+    try:
+        observed = require_utc(datetime.fromisoformat(result["observed_at"]))
+    except (KeyError, ValueError, TypeError):
+        return False
+    return (
+        prepared.get("status") == "partial"
+        and prepared.get("scheduled_at") == bucket.isoformat()
+        and prepared.get("incomplete_sources") == ("disclosure",)
+        and prepared.get("job_created") is False
+        and isinstance(candidates, dict)
+        and candidates.get("status") in ("observed", "skipped")
+        and isinstance(price, dict)
+        and price.get("status") in ("prepared", "skipped")
+        and isinstance(disclosure, dict)
+        and disclosure.get("status") == "unknown"
+        and disclosure.get("reason") == "SEC_INDEX_REFRESH_TIMEOUT"
+        and disclosure.get("claim_phase") in DISCLOSURE_PRECLAIM_PHASES
+        and isinstance(disclosure.get("items"), list)
+        and all(
+            isinstance(item, dict)
+            and item.get("status") == "refreshed"
+            and item.get("operation_id")
+            and item.get("receipt_id")
+            for item in disclosure["items"]
+        )
+        and result.get("status") == "scanned"
+        and bucket <= observed < bucket + timedelta(minutes=5)
+        and result.get("provider_requests") == 0
+        and all(
+            item.get("execution_locked") is True
+            and type(item.get("model_requests")) is int
+            and item["model_requests"] == 0
+            and type(item.get("provider_requests")) is int
+            and item["provider_requests"] >= 0
+            for item in (prepared, disclosure, result)
         )
     )
 
@@ -131,7 +181,7 @@ class PriceMonitorCoordinator:
         )
         self._scan = scan
         self._timeout_seconds = min(float(timeout_seconds), _MAX_SCAN_SECONDS)
-        self._task: Task[None] | None = None
+        self._task: Task[bool] | None = None
         self._local_scan: LocalScan | None = None
         self._closed = False
         self._scan_rollback_confirmed = False
@@ -153,6 +203,22 @@ class PriceMonitorCoordinator:
             self._last_diagnostic is None
             or self._last_diagnostic == CLOSED_RECONCILIATION_DEFERRED  # No scan started.
             or (self._last_diagnostic == "MONITOR_SCAN_TIMEOUT" and self._scan_rollback_confirmed)
+        )
+
+    @property
+    def can_verify_formal_hold(self) -> bool:
+        """Only permits the existing locked audit. Keep normal pause and coverage unchanged."""
+        task = self._task
+        return (
+            self._last_diagnostic == "MONITOR_OBSERVATIONS_INCOMPLETE"
+            and self._diagnostic_bucket == self._last_bucket
+            and self._deferred is None
+            and task is not None
+            and task.done()
+            and not task.cancelling()
+            and not task.cancelled()
+            and task.exception() is None
+            and task.result() is True
         )
 
     @property
@@ -263,7 +329,7 @@ class PriceMonitorCoordinator:
         work_deadline: float,
         bucket_end: float,
         confirmed_research_loss: bool,
-    ) -> None:
+    ) -> bool:
         self._scan_bucket = bucket
         clock = get_running_loop().time
         phase = "observations" if self._prepare is not None else "scan"
@@ -273,13 +339,13 @@ class PriceMonitorCoordinator:
         try:
             if clock() >= work_deadline:
                 self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
-                return
+                return False
             if self._prepare is not None:
                 # Local preparation verifies activation. A task still queued at
                 # that deadline cannot start the scan without that check.
                 if clock() >= deadline_at:
                     self._last_diagnostic = "MONITOR_OBSERVATIONS_TIMEOUT"
-                    return
+                    return False
                 if self._begin_scan_priority is not None and self._scan_turn is not None:
                     release_priority = self._begin_scan_priority()
                 try:
@@ -291,7 +357,7 @@ class PriceMonitorCoordinator:
                             preparation_deadline.reset(token)
                     if isinstance(prepared, dict) and prepared.get("status") == "missed_bucket":
                         self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
-                        return
+                        return False
                     if isinstance(prepared, dict) and prepared.get("status") in {
                         "partial",
                         "unknown",
@@ -313,7 +379,7 @@ class PriceMonitorCoordinator:
             ready = clock()
             if ready >= work_deadline:
                 self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
-                return
+                return False
             # Reconciliation can own the account lock for the entire scan.
             # After losing the research child the parent's next held heartbeat
             # needs that same lock. Leave this no-capture turn for the next
@@ -328,7 +394,7 @@ class PriceMonitorCoordinator:
                 late_close and ready + self._timeout_seconds > bucket_end
             ):
                 self._last_diagnostic = CLOSED_RECONCILIATION_DEFERRED
-                return
+                return False
             async with AsyncExitStack() as stack:
                 if self._scan_turn is not None:
                     phase = "observations"
@@ -338,7 +404,7 @@ class PriceMonitorCoordinator:
                             await stack.enter_async_context(self._scan_turn())
                     except TimeoutError:
                         self._last_diagnostic = "MONITOR_OBSERVATIONS_TIMEOUT"
-                        return
+                        return False
                 # The account turn now protects the scan through transaction
                 # cleanup. No optional post-scan work can hold up the trigger.
                 if release_priority is not None:
@@ -350,10 +416,10 @@ class PriceMonitorCoordinator:
                 # Do not even enter a callback when the budget is exhausted.
                 if scan_start >= work_deadline:
                     self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
-                    return
+                    return False
                 if late_close and scan_start + self._timeout_seconds > bucket_end:
                     self._last_diagnostic = CLOSED_RECONCILIATION_DEFERRED
-                    return
+                    return False
                 scan_end = min(scan_start + self._timeout_seconds, work_deadline)
                 scan_timeout = timeout_at(scan_end)
                 task = current_task()
@@ -378,6 +444,10 @@ class PriceMonitorCoordinator:
                     self._local_scan = None
             if isinstance(result, dict) and result.get("status") == "missed_bucket":
                 self._last_diagnostic = "MONITOR_SCAN_MISSED_BUCKET"
+            if self._last_diagnostic == "MONITOR_OBSERVATIONS_INCOMPLETE":
+                return not scan_timeout.expired() and _scanned_disclosure_gap(
+                    bucket, prepared, result
+                )
             if (
                 self._after_scan is not None
                 and isinstance(result, dict)
@@ -408,7 +478,7 @@ class PriceMonitorCoordinator:
                         self._preparation_unconfirmed = True
                         self._report(bucket, self._last_diagnostic, self.diagnostic_sources)
                     self._last_diagnostic = WITHDRAWN
-                    return
+                    return False
             self._last_diagnostic = (
                 "MONITOR_OBSERVATIONS_CANCELLED"
                 if phase == "observations"
@@ -424,6 +494,7 @@ class PriceMonitorCoordinator:
             if self._last_diagnostic is not None:
                 self._diagnostic_bucket = bucket
                 self._report(bucket, self._last_diagnostic, self.diagnostic_sources)
+        return False
 
     async def close(self) -> None:
         """Stop admissions and collect the owned scan, including on cancellation."""

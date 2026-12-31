@@ -30,6 +30,7 @@ from nexus.monitoring.disclosure_observations import (
     _capture,
     read_disclosure_observation,
 )
+from nexus.monitoring.host import DISCLOSURE_PRECLAIM_PHASES
 from nexus.monitoring.storage import lock_security
 from nexus.ops.agent_paper_once import _validate_local_database
 from nexus.ops.monitor_batch_prepare import _archive_root
@@ -990,6 +991,24 @@ async def refresh_disclosure_observations(
             claim_timing=claim_timing,
             operation_id=operation_id if in_flight else None,
         )
+        # Only a managed pre-write miss can account for the earlier receipts.
+        # A timeout inside the claim or its commit is never a negative receipt.
+        if (
+            managed_attempt is not None
+            and restricted_worker is None
+            and point == "claim"
+            and not in_flight
+            and claim_timing is not None
+            and claim_timing.phase in DISCLOSURE_PRECLAIM_PHASES
+            and all(item.get("status") == "refreshed" and item.get("receipt_id") for item in items)
+        ):
+            return _result(
+                "unknown",
+                reason="SEC_INDEX_REFRESH_TIMEOUT",
+                claim_phase=claim_timing.phase,
+                provider_requests=requests,
+                items=items,
+            )
         return _result(
             "unknown",
             reason=OBSERVATION_WRITE_UNCONFIRMED

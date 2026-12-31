@@ -2734,6 +2734,7 @@ async def run_foreground_loop(
     release_settled_synthesis_hold: Callable[[], Awaitable[bool]] | None = None,
     read_initial_pause: Callable[[], Awaitable[bool]] | None = None,
     monitor_confirmed: Callable[[], bool] = lambda: True,
+    can_verify_formal_hold: Callable[[], bool] = lambda: False,
     deferred_lease_remaining: Callable[[FormalStageGrantBusy], Awaitable[float]] | None = None,
     heartbeat: Callable[[datetime], Awaitable[None]],
     shutdown_requested: Callable[[], bool] = lambda: False,
@@ -2851,12 +2852,16 @@ async def run_foreground_loop(
         await (wait_sleep or sleep)(delay)
         return not shutdown_requested()
 
-    async def hold_closed_research(identity: UUID | None) -> AgentPaperLoopAction:
+    async def hold_closed_research(
+        identity: UUID | None, *, formal: bool = False
+    ) -> AgentPaperLoopAction:
         nonlocal restricted_hold_confirmed, paused
         if record_manual_unknown_hold is None or identity is None:
             return stop_unknown("planner")
         try:
-            if monitor_busy() or not monitor_confirmed():
+            if monitor_busy() or not (
+                monitor_confirmed() or (formal and not supervised and can_verify_formal_hold())
+            ):
                 raise ValueError("HOST_READ_PROBE_STATE_INVALID")
             seen_at = await persist_heartbeat()
             async with asyncio.timeout(interval_seconds):
@@ -3370,7 +3375,7 @@ async def run_foreground_loop(
             action == AgentPaperLoopAction.RESUME
             and stop == AgentPaperLoopAction.HOLD_MANUAL_UNKNOWN
         ):
-            return await hold_closed_research(snapshot.cycle_id)
+            return await hold_closed_research(snapshot.cycle_id, formal=True)
         if action == AgentPaperLoopAction.PREPARE_INPUTS and stop is None:
             prepared_market_open_at = _preparation_at(snapshot)
         try:
@@ -4540,6 +4545,7 @@ async def _run_activated(
             else None,
             read_initial_pause=lambda: read_initial_probe_pause(settings, account_id),
             monitor_confirmed=lambda: observed.pause_confirmed,
+            can_verify_formal_hold=lambda: remote is None and monitor.can_verify_formal_hold,
             execute=execute,
             sleep=sleep,
             wait_sleep=wait_sleep,

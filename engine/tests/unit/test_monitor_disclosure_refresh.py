@@ -588,3 +588,151 @@ async def test_no_account_turn_for_a_claim_without_its_minimum_window(monkeypatc
     assert report["account_lock_misses"] == int(busy)
     assert report["claim_ordinal"] == 3 and report["claim_phase"] == "before_queue"
     assert report["batch_elapsed_ms"] >= report["claim_elapsed_ms"] >= 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "preclaim",
+        "skipped",
+        "candidate_unknown",
+        "claim",
+        "commit",
+        "no_receipt",
+        "other_gap",
+        "next_bucket",
+        "scan_exit",
+    ],
+)
+async def test_formal_hold_checks_only_quiet_disclosure_gap(tmp_path, monkeypatch, case):
+    """Dec 30 15:05 UTC: two receipts, then a timeout at issuer three."""
+    from unittest.mock import AsyncMock
+
+    from nexus.monitoring.host import PriceMonitorCoordinator
+
+    bucket = datetime(2026, 12, 30, 15, 5, tzinfo=UTC)
+    account, calendar, identity = uuid4(), uuid4(), uuid4()
+    issuers = (uuid4(), uuid4(), uuid4())
+    claims, receipts = [], []
+    settings = EngineSettings(
+        agent_paper_cycle_enabled=True,
+        agent_paper_account_id=account,
+        agent_paper_formal_model_config_id=uuid4(),
+        database_url="postgresql+asyncpg://localhost/nexus_test_monitor",
+        object_store_endpoint="http://127.0.0.1:9000",
+    )
+
+    @asynccontextmanager
+    async def begin():
+        yield
+        if len(claims) == 3 and case == "commit":
+            raise TimeoutError
+
+    class Factory:
+        kw = {"bind": SimpleNamespace(dispose=AsyncMock())}
+
+        def __call__(self):
+            return nullcontext(SimpleNamespace(begin=begin, scalar=AsyncMock(return_value=bucket)))
+
+    def require_time(_deadline):
+        if len(receipts) == 2 and case not in ("claim", "commit"):
+            raise TimeoutError
+
+    async def claim(_session, *, instrument_id, **kwargs):
+        claims.append(instrument_id)
+        if len(claims) == 3 and case == "claim":
+            raise TimeoutError
+        return {
+            "operation_id": str(uuid4()),
+            "identity_snapshot_id": str(identity),
+            "archive_dir": str(tmp_path),
+            "issuer_cik": "0000000001",
+            "durable_sec": True,
+            "listed_history": False,
+        }
+
+    async def read_capture(*args, snapshot_id, **kwargs):
+        index = SimpleNamespace(
+            instrument_id=claims[-1],
+            issuer_cik="0000000001",
+            identity_snapshot_id=identity,
+            received_at=bucket,
+        )
+        return SimpleNamespace(id=snapshot_id, revision="hash"), SimpleNamespace(index=index)
+
+    async def receipt(*args, **kwargs):
+        receipts.append(uuid4())
+        return SimpleNamespace(id=receipts[-1])
+
+    monkeypatch.setattr(refresh, "session_factory", lambda _: Factory())
+    monkeypatch.setattr(refresh, "account_transaction_turn", lambda _: nullcontext())
+    monkeypatch.setattr(refresh, "_scope", AsyncMock(return_value=(bucket, issuers)))
+    monkeypatch.setattr(refresh, "_require_claim_time", require_time)
+    monkeypatch.setattr(refresh, "_claim", claim)
+    monkeypatch.setattr(refresh, "_client", nullcontext)
+    monkeypatch.setattr(refresh, "configured_exhibit_store", lambda _: None)
+    monkeypatch.setattr(refresh, "append_audit_event", receipt)
+    monkeypatch.setattr(
+        "nexus.ops.durable_sec_index_local.collect_durable_index",
+        AsyncMock(return_value={"snapshot_id": str(uuid4()), "provider_requests": 1}),
+    )
+    monkeypatch.setattr(
+        "nexus.research.durable_sec_index_storage.read_durable_index_capture", read_capture
+    )
+    disclosure = await refresh_disclosure_observations(
+        settings,
+        account_id=account,
+        calendar_authority_id=calendar,
+        scheduled_at=bucket,
+        environment={},
+        repo_root=tmp_path,
+        managed_attempt=uuid4(),
+    )
+    assert disclosure["status"] == "unknown" and disclosure["reason"] == "SEC_INDEX_REFRESH_TIMEOUT"
+    assert len(receipts) == 2
+    assert [item["receipt_id"] for item in disclosure["items"]] == list(map(str, receipts))
+    if case in ("claim", "commit"):
+        assert claims == list(issuers)
+        assert "claim_phase" not in disclosure and disclosure["provider_requests"] is None
+    else:
+        assert claims == list(issuers[:2])
+        assert disclosure["claim_phase"] == "before_queue" and disclosure["provider_requests"] == 2
+    if case == "no_receipt":
+        del disclosure["items"][1]["receipt_id"]
+
+    async def prepare(at):
+        return refresh._result(
+            "partial",
+            scheduled_at=at.isoformat(),
+            sources={"disclosure": disclosure, "price": {"status": "prepared"}},
+            incomplete_sources=("disclosure", "price") if case == "other_gap" else ("disclosure",),
+            official_candidates={
+                "status": {"skipped": "skipped", "candidate_unknown": "unknown"}.get(
+                    case, "observed"
+                )
+            },
+            provider_requests=None
+            if case == "candidate_unknown"
+            else disclosure["provider_requests"],
+        )
+
+    @asynccontextmanager
+    async def turn():
+        yield
+        if case == "scan_exit":
+            raise TimeoutError
+
+    async def scan():
+        assert monitor.busy and not monitor.can_verify_formal_hold
+        observed = bucket + timedelta(seconds=300 if case == "next_bucket" else 174)
+        return refresh._result("scanned", observed_at=observed.isoformat())
+
+    monitor = PriceMonitorCoordinator(scan, prepare=prepare, scan_turn=turn)
+    assert monitor.kick(bucket)
+    await monitor.close()
+    assert not monitor.pause_confirmed
+    assert monitor.can_verify_formal_hold is (case in ("preclaim", "skipped"))
+    assert monitor.last_diagnostic == (
+        "MONITOR_SCAN_TIMEOUT" if case == "scan_exit" else "MONITOR_OBSERVATIONS_INCOMPLETE"
+    )
