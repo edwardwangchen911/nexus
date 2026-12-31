@@ -147,7 +147,11 @@ async def plan_covered(session: AsyncSession, *, plan: MonitorPlan, now: datetim
 
 
 async def _native_finished(
-    session: AsyncSession, run: AgentResearchRunRecord, now: datetime
+    session: AsyncSession,
+    run: AgentResearchRunRecord,
+    now: datetime,
+    *,
+    coverage_account_id: UUID | None = None,
 ) -> bool:
     from nexus.agents.codex_formal_stage import _formal_stage_job_hash
     from nexus.monitoring.admission import _monitor_job_finished
@@ -190,6 +194,33 @@ async def _native_finished(
         )
         if not staged:
             return True
+    # Under the existing account lock, a verified zero-authorization seal
+    # permits unknown coverage only. It never qualifies a consumable source.
+    if (
+        coverage_account_id is not None
+        and run.status == "failed"
+        and job.status == "failed"
+        and run.settled_cost_usd is None
+    ):
+        from nexus.paper.history_seal import _empty_stopped_terminal, legacy_research_sealed
+        from nexus.paper.manual_request import _locked_admission_inputs
+
+        cycle_id = await session.scalar(
+            text("""
+                SELECT c.id FROM research_stage_member m
+                JOIN agent_paper_cycles c ON c.id=m.scope_id
+                WHERE m.run_id=:run AND m.job_id=:job AND c.account_id=:account
+            """),
+            {"run": run.id, "job": job.id, "account": coverage_account_id},
+        )
+        if cycle_id is not None and await _empty_stopped_terminal(
+            session, cycle_id=cycle_id, run_id=run.id
+        ):
+            # The daily event savepoint must own its own catalog and original inputs.
+            with _locked_admission_inputs(session):
+                return await legacy_research_sealed(
+                    session, cycle_id=cycle_id, run_id=run.id, now=now
+                )
     return await _monitor_job_finished(
         session,
         run=run,
@@ -577,7 +608,7 @@ async def _reconcile_candidates(
             is not None
         ):
             continue
-        if not await _native_finished(session, run, now):
+        if not await _native_finished(session, run, now, coverage_account_id=account_id):
             counts["awaiting_native_finish"] += 1
             continue
         receipts = []
@@ -842,6 +873,21 @@ async def _record_validated_kind(
         status, reason = "superseded", "MONITOR_SOURCE_SUPERSEDED"
     elif not known:
         status, reason = "unknown", "MONITOR_UNKNOWN_USAGE"
+        # A sealed empty formal attempt can report the gap, never re-enable
+        # a predecessor, even if the frozen evidence would otherwise match.
+        if (
+            prior is not None
+            and run.status == "failed"
+            and run.actor_id == "local-agent-paper-cycle"
+        ):
+            vetoed = bool(
+                await session.scalar(
+                    text(
+                        "SELECT evidence='[]'::jsonb FROM research_stage_terminal WHERE run_id=:run"
+                    ),
+                    {"run": run.id},
+                )
+            )
     elif run.status == "completed":
         from nexus.monitoring.source_qualification import load_qualified_source
 

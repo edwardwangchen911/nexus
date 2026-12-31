@@ -160,6 +160,7 @@ async def test_formal_root_preserves_cycle_owner_and_freezes_native_sol_routes(
     after_prepared=None,
     monitoring=False,
     natural_time=False,
+    scheduled_trigger=False,
     count=3,
     daily_limit=Decimal("10"),
 ):
@@ -185,6 +186,28 @@ async def test_formal_root_preserves_cycle_owner_and_freezes_native_sol_routes(
         )
     monkeypatch.setattr(candidates, "AT", target)
     native_start = candidates.start_schwab_agent_paper_cycle
+    if scheduled_trigger:
+        from nexus.paper import agent_cycle
+
+        start = native_start
+
+        async def scheduled(db, **kwargs):
+            ticket = await agent_cycle.reserve_schwab_agent_paper_trigger(
+                db,
+                account_id=kwargs["authority"].account_id,
+                client_idempotency_key=kwargs["idempotency_key"],
+                now=kwargs["decision_slot_at"],
+                candidate_batch_id=kwargs["candidate_batch_id"],
+                formal_stage_capacity=True,
+                formal_model_config_id=kwargs["formal_model_config_id"],
+            )
+            result = await start(db, **kwargs)
+            await agent_cycle.finish_schwab_agent_paper_trigger(
+                db, reservation=ticket, result=result
+            )
+            return result
+
+        native_start = scheduled
     captured = {}
 
     class Prepared(BaseException):

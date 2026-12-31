@@ -54,10 +54,17 @@ _FORMAL_FACTS = {
 
 
 async def stopped_formal_failure(
-    session: AsyncSession, cycle: AgentPaperCycleRecord, run_id: UUID, job_id: UUID, now: datetime
+    session: AsyncSession,
+    cycle: AgentPaperCycleRecord,
+    run_id: UUID,
+    job_id: UUID,
+    now: datetime,
+    *,
+    usage_known: bool = False,
 ) -> None:
     """An already consumed attempt can stop dispatch, never settle money or grant a send."""
     from nexus.agents.research_stages.proof import _read_empty_formal_hold, read_terminal_proof
+    from nexus.agents.research_stages.public import _require_stopped_terminal
     from nexus.paper.history_seal import _require_stopped_native_cycle_scope
     from nexus.paper.manual_request import manual_request_for_cycle
     from nexus.paper.synthesis_usage_acceptance import _require_original_scheduled_claim
@@ -71,7 +78,7 @@ async def stopped_formal_failure(
     await _require_stopped_native_cycle_scope(
         session, cycle_id=cycle.id, run_id=run_id, read_only=True
     )
-    if await session.scalar(
+    if not usage_known and await session.scalar(
         text("SELECT evidence='[]'::jsonb FROM research_stage_terminal WHERE run_id=:run"),
         {"run": run_id},
     ):
@@ -87,14 +94,7 @@ async def stopped_formal_failure(
     proof = await read_terminal_proof(
         session, run_id=run_id, expected_owner=(cycle.id, "formal"), expected_job_id=job_id, now=now
     )
-    if (
-        proof is None
-        or proof.orphan
-        or proof.known
-        or proof.budget_settled
-        or not proof.cleanup_confirmed
-    ):
-        raise ValueError(INVALID)
+    await _require_stopped_terminal(session, cycle.id, usage_known, proof)
 
 
 async def closed_manual_proof(
@@ -169,9 +169,18 @@ async def closed_manual_proof(
             _, manifest, _ = await _read_portfolio_security_job(session, cycle)
             unknown = False
             for member in manifest.members:
-                if not member.usage_known:
-                    await stopped_formal_failure(session, cycle, member.run_id, member.job_id, now)
-                    unknown = True
+                # A failed member may have settled earlier stages. Settlement proves
+                # usage, not a completed research result.
+                if member.status == "failed":
+                    await stopped_formal_failure(
+                        session,
+                        cycle,
+                        member.run_id,
+                        member.job_id,
+                        now,
+                        usage_known=member.usage_known,
+                    )
+                    unknown |= not member.usage_known
                 else:
                     from nexus.agents.research_stages.closed_formal import (
                         read_closed_formal_execution,

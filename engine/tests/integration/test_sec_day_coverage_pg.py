@@ -26,7 +26,8 @@ async def test_elapsed_only_audited_windows_and_runs(migrated_database_url):
                 '2025-12-01'::date session, '2025-11-01'::timestamptz created_at,
                 '2025-12-01 14:30'::timestamptz market_open_at,
                 '2025-12-01 15:00'::timestamptz market_close_at;
-            CREATE TEMP TABLE sec_monitor_rules AS SELECT n id,
+            CREATE TEMP TABLE sec_monitor_rules AS SELECT n id, 1 account_id, n instrument_id,
+                lpad(n::text,10,'0') issuer_cik,
                 '2025-11-02'::timestamptz created_at,'2025-11-02'::timestamptz effective_at
                 FROM generate_series(1,2) n;
             CREATE TEMP TABLE sec_monitor_rule_states AS SELECT *,id rule_id,0 sequence,
@@ -47,7 +48,16 @@ async def test_elapsed_only_audited_windows_and_runs(migrated_database_url):
                 FROM (VALUES ('agent_paper','14:30'), ('agent_paper','14:40'),
                              ('general','14:47'), ('agent_paper','14:50')) w(queue,seen);
             CREATE TEMP TABLE audit_events(actor_id text,action text,schema_version text,
-                occurred_at timestamptz,created_at timestamptz,payload jsonb)
+                occurred_at timestamptz,created_at timestamptz,payload jsonb, id int,event_seq int);
+            CREATE TEMP TABLE data_snapshots AS SELECT 1 id,'sec_durable_disclosure_index' source,
+                'sec_durable_index_v1' schema_version,'revision' revision,
+                '2025-12-01 14:40:35'::timestamptz observed_at,
+                '2025-12-01 14:40:36'::timestamptz available_at,
+                '2025-12-01 14:40:36'::timestamptz received_at,
+                '2025-12-01 14:40:36'::timestamptz created_at,
+                jsonb_build_object('raw_content_hash','raw','index',jsonb_build_object(
+                    'instrument_id','1','issuer_cik','0000000001','identity_snapshot_id','identity'
+                )) payload
             """.split(";"):
                 await db.exec_driver_sql(stmt)
             for name in ("sec_monitor_rules", "sec_monitor_rule_states", "sec_discovery_checks"):
@@ -74,6 +84,7 @@ async def test_elapsed_only_audited_windows_and_runs(migrated_database_url):
             row = await assess("14:54")
             assert row.recorded_rule_slots == row.cutoff_unproven_rule_slots == 2
             assert row.received_without_cutoff_rule_slots == 2
+            assert row.same_bucket_refreshed_rule_slots == row.stale_source_rule_slots == 0
             assert row.unknown_rule_slots == 2 and row.unknown_other_rule_slots == 0
             assert row.missing_rule_slots == 6 and row.missing_distinct_slots == 3
             assert row.missing_runs == row.longest_missing_slots == 2
@@ -103,6 +114,81 @@ async def test_elapsed_only_audited_windows_and_runs(migrated_database_url):
             assert closed.missing_intervals[1]["agent_paper_last_seen_in_gap_utc"] == (
                 "2025-12-01T14:50:00+00:00"
             )
+            async with db.begin_nested() as sample:
+                await db.exec_driver_sql("""
+                    UPDATE sec_discovery_checks SET reason='DURABLE_SEC_SOURCE_STALE',
+                        coverage='unknown',observation='{"interval_end":null}' WHERE id=2
+                """)
+                bind_checks = """
+                    UPDATE audit_events a
+                    SET payload=jsonb_set(a.payload,'{binding}',to_jsonb(c)-'created_at')
+                    FROM sec_discovery_checks c WHERE a.payload->>'table'='sec_discovery_checks'
+                        AND a.payload->>'row_id'=c.id::text
+                """
+                await db.exec_driver_sql(bind_checks)
+                await db.exec_driver_sql("""
+                    INSERT INTO audit_events
+                    SELECT 'research-monitor','research.monitor.disclosure_refresh_claimed',
+                        'monitor_disclosure_refresh_v1',scheduled_at,scheduled_at,
+                        jsonb_build_object('operation_id','op','rule_id','1','account_id','1',
+                            'instrument_id','1','issuer_cik','0000000001','scheduled_at',scheduled_at,
+                            'feed','sec_disclosure_index','durable_sec',true,
+                            'identity_snapshot_id','identity'),1,1
+                    FROM sec_discovery_checks WHERE id=1
+                """)
+                await db.exec_driver_sql("""
+                    INSERT INTO audit_events
+                    SELECT actor_id,'research.monitor.disclosure_refresh_result',schema_version,
+                        occurred_at+interval '40 seconds',occurred_at+interval '40 seconds',
+                        payload || jsonb_build_object('status','refreshed','snapshot_id','1',
+                            'snapshot_hash','revision','provider_requests',1),3,3
+                    FROM audit_events WHERE id=1
+                """)
+                # A matching capture time and even a refresh result cannot replace its receipt.
+                assert (await assess("15:00")).same_bucket_refreshed_rule_slots == 0
+                await db.exec_driver_sql("""
+                    INSERT INTO audit_events
+                    SELECT 'sec-durable-index','research.monitor.sec_durable_index_received',
+                        schema_version,available_at,created_at,jsonb_build_object(
+                            'snapshot_id','1','instrument_id','1','raw_hash','raw'),2,2
+                    FROM data_snapshots
+                """)
+                proved = await assess("15:00")
+                assert (
+                    proved.same_bucket_refreshed_rule_slots == proved.stale_source_rule_slots == 1
+                )
+                assert (
+                    proved.cutoff_unproven_rule_slots
+                    == proved.received_without_cutoff_rule_slots
+                    == 1
+                )
+                assert proved.recorded_rule_slots == proved.unknown_rule_slots == 2
+                assert proved.missing_rule_slots == closed.missing_rule_slots
+                for invalid in (
+                    "UPDATE data_snapshots SET revision='different'",
+                    "UPDATE audit_events SET payload=payload || "
+                    "jsonb_build_object('operation_id','other') WHERE id=3",
+                    "UPDATE audit_events SET occurred_at=occurred_at-interval '5 min' WHERE id=1",
+                    "INSERT INTO audit_events SELECT * FROM audit_events WHERE id=3",
+                    "DELETE FROM audit_events WHERE payload->>'table'='sec_discovery_checks'",
+                ):
+                    async with db.begin_nested() as changed:
+                        await db.exec_driver_sql(invalid)
+                        assert (await assess("15:00")).same_bucket_refreshed_rule_slots == 0
+                        await changed.rollback()
+                await db.exec_driver_sql("""
+                    UPDATE audit_events SET payload=payload || jsonb_build_object(
+                        'restricted_worker','w') WHERE id IN (1,3)
+                """)
+                for receipt_id, expected in (("2", 0), ("3", 1)):
+                    await db.exec_driver_sql(
+                        "UPDATE sec_discovery_checks SET observation=observation || "
+                        "jsonb_build_object('observation_receipt_id',$1::text) WHERE id=1",
+                        (receipt_id,),
+                    )
+                    await db.exec_driver_sql(bind_checks)
+                    assert (await assess("15:00")).same_bucket_refreshed_rule_slots == expected
+                await sample.rollback()
             await db.exec_driver_sql("""
                 UPDATE sec_discovery_checks SET reason='DURABLE_SEC_COVERAGE_CONFLICT' WHERE id=2
             """)

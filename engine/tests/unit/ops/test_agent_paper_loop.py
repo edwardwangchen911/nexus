@@ -7056,7 +7056,20 @@ def test_pending_work_failure_has_safe_inspection_site(capsys, failure):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case", ["closed", "proof_rejected", "preparing", "monitor_busy", "formal", "formal_rejected"]
+    "case",
+    [
+        "closed",
+        "proof_rejected",
+        "preparing",
+        "monitor_busy",
+        "formal",
+        "formal_rejected",
+        "manual_gap",
+        "formal_gap",
+        "formal_gap_rejected",
+        "formal_gap_busy",
+        "formal_unconfirmed",
+    ],
 )
 async def test_closed_manual_unknown_keeps_only_restricted_monitoring(case):
     request = UUID(int=55)
@@ -7088,7 +7101,7 @@ async def test_closed_manual_unknown_keeps_only_restricted_monitoring(case):
 
     async def hold(identity):
         holds.append(identity)
-        if case in ("proof_rejected", "formal_rejected"):
+        if case.endswith("_rejected"):
             raise ValueError("HOST_READ_PROBE_STATE_INVALID")
 
     async def heartbeat(seen_at):
@@ -7107,17 +7120,19 @@ async def test_closed_manual_unknown_keeps_only_restricted_monitoring(case):
         kick_monitor=ordinary.append,
         kick_restricted_monitor=restricted.append,
         record_manual_unknown_hold=hold,
-        monitor_busy=lambda: case == "monitor_busy",
+        monitor_busy=lambda: case in ("monitor_busy", "formal_gap_busy"),
+        monitor_confirmed=lambda: "gap" not in case and case != "formal_unconfirmed",
+        can_verify_formal_hold=lambda: "gap" in case,
         shutdown_requested=lambda: len(restricted) == 3,
     )
     assert len(dispatched) == int(case.startswith("formal")) and ordinary == [NOW]
-    if case in ("closed", "formal"):
+    if case in ("closed", "formal", "formal_gap"):
         assert result == A.STOP_REQUESTED and holds == [request]
         assert len(pulses) >= 5 and len(restricted) == 3
         assert pulses == sorted(pulses)
     else:
         assert result == A.STOP_RESULT_UNKNOWN and not restricted
-        assert holds == ([request] if case in ("proof_rejected", "formal_rejected") else [])
+        assert holds == ([request] if case.endswith("_rejected") else [])
 
 
 def test_unrelated_monitor_unknown_keeps_priority_over_manual_hold():

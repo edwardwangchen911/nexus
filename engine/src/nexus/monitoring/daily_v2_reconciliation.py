@@ -188,17 +188,28 @@ async def reconcile_daily_event_run(
     existing = await _read_result(session, run=run, account_id=account_id)
     if existing:
         return () if new_receipts_only else existing
-    await _scope_evidence(session, run=run, account_id=account_id)
-    paper = await read_agent_paper_research_context(
-        session,
-        snapshot_id=run.data_snapshot_id,
-        instrument_id=run.instrument_id,
-        as_of=run.decision_time,
-    )
+    # Share only immutable inputs within the locked daily savepoint. Keep the
+    # seal's independent owner, budget and terminal observations below.
+    from contextlib import nullcontext
+
+    from nexus.paper.manual_request import _locked_admission_inputs
+
+    with (
+        _locked_admission_inputs(session)
+        if run.status == "failed" and run.settled_cost_usd is None
+        else nullcontext()
+    ):
+        await _scope_evidence(session, run=run, account_id=account_id)
+        paper = await read_agent_paper_research_context(
+            session,
+            snapshot_id=run.data_snapshot_id,
+            instrument_id=run.instrument_id,
+            as_of=run.decision_time,
+        )
     if paper is None or paper[0].pending_monitoring_v2 is None:
         raise ValueError("MONITOR_DAILY_EVENT_CONTEXT_INVALID")
     context = paper[0].pending_monitoring_v2
-    if not await _native_finished(session, run, now):
+    if not await _native_finished(session, run, now, coverage_account_id=account_id):
         return None
     reservation = await session.scalar(
         select(AgentDailyBudgetReservationRecord).where(
