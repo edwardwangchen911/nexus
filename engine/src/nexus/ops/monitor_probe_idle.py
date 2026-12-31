@@ -123,33 +123,41 @@ def _original_directory_failure_binding(
 
 async def require_held_disclosure_closed(session: AsyncSession, account: UUID) -> None:
     """An observation under a durable hold closes only with its exact persisted check."""
+    # A matching receipt necessarily has the same restricted_probe_total key.
+    # Select this small set once, even when the planner lacks JSON statistics.
     incomplete = await session.scalar(
         text("""
+        WITH held AS MATERIALIZED (
+          SELECT id, event_seq, actor_id, action, schema_version, payload
+          FROM public.audit_events
+          WHERE action IN (:claim, :result)
+            AND payload->>'account_id'=:account
+            AND payload ? 'restricted_probe_total'
+        ), checked_receipts AS MATERIALIZED (
+          SELECT receipt.id, receipt.event_seq, receipt.payload
+          FROM held receipt
+          JOIN public.sec_discovery_checks checked
+            ON checked.observation->>'observation_receipt_id'=receipt.id::text
+           AND checked.rule_id::text=receipt.payload->>'rule_id'
+          JOIN public.sec_monitor_rules rule
+            ON rule.id=checked.rule_id AND rule.account_id::text=:account
+          WHERE receipt.actor_id='research-monitor' AND receipt.schema_version=:schema
+            AND receipt.action=:result
+            AND jsonb_typeof(receipt.payload->'provider_requests')='number'
+            AND receipt.payload->>'provider_requests' ~ '^[0-9]+$'
+            AND checked.scheduled_at=(receipt.payload->>'scheduled_at')::timestamptz
+        )
         SELECT EXISTS (
-          SELECT FROM public.audit_events fact
-          WHERE fact.action IN (:claim, :result)
-            AND fact.payload->>'account_id'=:account
-            AND fact.payload ? 'restricted_probe_total'
-            AND NOT EXISTS (
-              SELECT FROM public.audit_events receipt
-              JOIN public.sec_discovery_checks checked
-                ON checked.observation->>'observation_receipt_id'=receipt.id::text
-               AND checked.rule_id::text=receipt.payload->>'rule_id'
-              JOIN public.sec_monitor_rules rule
-                ON rule.id=checked.rule_id AND rule.account_id::text=:account
-              WHERE receipt.actor_id='research-monitor' AND receipt.schema_version=:schema
-                AND receipt.action=:result
-                AND receipt.payload->>'account_id'=:account
-                AND receipt.payload->>'operation_id'=fact.payload->>'operation_id'
-                AND jsonb_typeof(receipt.payload->'provider_requests')='number'
-                AND receipt.payload->>'provider_requests' ~ '^[0-9]+$'
-                AND checked.scheduled_at=(receipt.payload->>'scheduled_at')::timestamptz
-                AND ((fact.action=:result AND receipt.id=fact.id)
-                  OR (fact.action=:claim AND receipt.event_seq>fact.event_seq
-                    AND receipt.payload-ARRAY[
-                      'status','snapshot_id','snapshot_hash','reason','provider_requests'
-                    ]=fact.payload))
-            )
+          SELECT FROM held fact
+          WHERE NOT EXISTS (
+            SELECT FROM checked_receipts receipt
+            WHERE receipt.payload->>'operation_id'=fact.payload->>'operation_id'
+              AND ((fact.action=:result AND receipt.id=fact.id)
+                OR (fact.action=:claim AND receipt.event_seq>fact.event_seq
+                  AND receipt.payload-ARRAY[
+                    'status','snapshot_id','snapshot_hash','reason','provider_requests'
+                  ]=fact.payload))
+          )
         )
         """),
         {

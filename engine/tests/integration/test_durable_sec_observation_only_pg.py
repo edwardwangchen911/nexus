@@ -1306,6 +1306,11 @@ async def test_restricted_refresh_publishes_only_its_own_check_and_observation(
                     is not None
                 )
                 assert await session.scalar(select(OutboxEvent)) is None
+                from nexus.ops.monitor_probe_idle import require_held_disclosure_closed
+
+                # A collection receipt alone never closes a restricted observation.
+                with pytest.raises(ValueError, match="^HOST_READ_PROBE_STATE_INVALID$"):
+                    await require_held_disclosure_closed(session, pointer.account_id)
             # Even a fresh caller without the process-local latch cannot start
             # another capture from the raw receipt alone.
             repeated = await invoke(
