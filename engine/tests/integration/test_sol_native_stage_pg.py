@@ -2874,8 +2874,9 @@ async def test_cycle_member_refresh_preserves_order_and_stops_at_first_missing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scheduled", [False, True])
 async def test_formal_authorization_refusal_stops_peers_before_their_next_input(
-    migrated_database_url, monkeypatch
+    migrated_database_url, monkeypatch, scheduled
 ):
     """Two headers sent, then a sibling refused, then two valid stage-one responses."""
     import asyncio
@@ -2888,6 +2889,8 @@ async def test_formal_authorization_refusal_stops_peers_before_their_next_input(
     from nexus.monitoring import durable_sec_permission
     from nexus.ops.agent_paper_loop import _read_portfolio_security_job
     from nexus.ops.manual_paper_host import dispatch_research_members
+    from nexus.paper import agent_cycle
+    from nexus.paper.manual_unknown_hold import closed_manual_proof
     from nexus.persistence.models.paper import AgentPaperCycleRecord
 
     async def validate(factory, settings, cycle_id):
@@ -2930,10 +2933,12 @@ async def test_formal_authorization_refusal_stops_peers_before_their_next_input(
         requests, clients = install_sol_http(
             monkeypatch, None, before_headers=send_mock_headers, on_request=hold_first_responses
         )
-        # This direct cycle fixture has no scheduler claim. The uncalled member's
-        # unknown hold still blocks the host after all in-flight workers finish.
-        with pytest.raises(ValueError, match="^MANUAL_ACCOUNT_BUSY_OR_UNKNOWN$"):
+        if scheduled:
             await dispatch_research_members(settings, state)
+        else:
+            # A direct cycle without the original scheduler claim cannot enter a hold.
+            with pytest.raises(ValueError, match="^MANUAL_ACCOUNT_BUSY_OR_UNKNOWN$"):
+                await dispatch_research_members(settings, state)
         assert stopped.is_set() and requests == ["research", "research"]
         assert all(client.is_closed for client in clients)
         async with factory() as session:
@@ -2965,4 +2970,38 @@ async def test_formal_authorization_refusal_stops_peers_before_their_next_input(
                 assert failure["failure_code"] == "CODEX_RESEARCH_STOPPED"
                 assert failure["exception_kind"] == "dispatch_stopped"
 
-    await prepare(migrated_database_url, monkeypatch, after_prepared=validate)
+        if scheduled:
+            async with factory.begin() as session:
+                result = await agent_cycle.resume_schwab_agent_paper_cycle(
+                    session,
+                    cycle_id=cycle_id,
+                    idempotency_key="mixed-failure-close",
+                    now=await session.scalar(text("select clock_timestamp()")),
+                    formal_stage_capacity=True,
+                    daily_limit_usd=settings.agent_daily_budget_usd,
+                )
+                assert result.status == "unavailable"
+            async with factory.begin() as session:
+                await session.execute(text("SET TRANSACTION READ ONLY"))
+                digest = await closed_manual_proof(
+                    session,
+                    account_id=cycle.account_id,
+                    request_id=cycle_id,
+                    now=await session.scalar(text("select clock_timestamp()")),
+                )
+                assert len(digest) == 64
+                held = await session.scalar(
+                    select(AgentDailyBudgetReservationRecord).where(
+                        AgentDailyBudgetReservationRecord.run_id == refused.run_id
+                    )
+                )
+                assert held.state == "reserved" and held.settled_usd is None
+
+    await prepare(
+        migrated_database_url,
+        monkeypatch,
+        after_prepared=validate,
+        natural_time=scheduled,
+        monitoring=scheduled,
+        scheduled_trigger=scheduled,
+    )

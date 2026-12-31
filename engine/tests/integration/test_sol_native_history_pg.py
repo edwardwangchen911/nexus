@@ -246,7 +246,6 @@ async def test_stopped_scheduled_zero_authorizations_need_verified_history_to_re
 ):
     import asyncio
 
-    from integration import test_candidate_multistock_path as candidates
     from nexus.agents.research_dispatch import ResearchDispatch
     from nexus.agents.research_stages.proof import read_terminal_proof
     from nexus.agents.research_stages.protocol import (
@@ -258,22 +257,7 @@ async def test_stopped_scheduled_zero_authorizations_need_verified_history_to_re
     from nexus.ops.manual_paper_host import dispatch_research_members
     from nexus.paper.manual_request import inspect_recovery_terminal_holds
 
-    start = candidates.start_schwab_agent_paper_cycle
     blocked = "MANUAL_ACCOUNT_BUSY_OR_UNKNOWN"
-
-    async def scheduled(db, **kwargs):
-        ticket = await agent_cycle.reserve_schwab_agent_paper_trigger(
-            db,
-            account_id=kwargs["authority"].account_id,
-            client_idempotency_key=kwargs["idempotency_key"],
-            now=kwargs["decision_slot_at"],
-            candidate_batch_id=kwargs["candidate_batch_id"],
-            formal_stage_capacity=True,
-            formal_model_config_id=kwargs["formal_model_config_id"],
-        )
-        result = await start(db, **kwargs)
-        await agent_cycle.finish_schwab_agent_paper_trigger(db, reservation=ticket, result=result)
-        return result
 
     async def validate(factory, settings, cycle_id):
         async with factory() as db:
@@ -541,13 +525,13 @@ async def test_stopped_scheduled_zero_authorizations_need_verified_history_to_re
                         assert rejected == [runs[1]]
         assert calls == ["research"]
 
-    monkeypatch.setattr(candidates, "start_schwab_agent_paper_cycle", scheduled)
     await prepare_formal(
         migrated_database_url,
         monkeypatch,
         after_prepared=validate,
         monitoring=True,
         natural_time=True,
+        scheduled_trigger=True,
     )
 
 
