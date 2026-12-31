@@ -597,6 +597,7 @@ async def test_no_account_turn_for_a_claim_without_its_minimum_window(monkeypatc
         "preclaim",
         "skipped",
         "candidate_unknown",
+        "restricted",
         "claim",
         "commit",
         "no_receipt",
@@ -611,7 +612,12 @@ async def test_formal_hold_checks_only_quiet_disclosure_gap(tmp_path, monkeypatc
 
     from nexus.monitoring.host import PriceMonitorCoordinator
 
-    bucket = datetime(2026, 12, 30, 15, 5, tzinfo=UTC)
+    restricted = case == "restricted"
+    bucket = (
+        datetime(2026, 12, 30, 16, 50, tzinfo=UTC)
+        if restricted
+        else datetime(2026, 12, 30, 15, 5, tzinfo=UTC)
+    )
     account, calendar, identity = uuid4(), uuid4(), uuid4()
     issuers = (uuid4(), uuid4(), uuid4())
     claims, receipts = [], []
@@ -680,6 +686,10 @@ async def test_formal_hold_checks_only_quiet_disclosure_gap(tmp_path, monkeypatc
     monkeypatch.setattr(
         "nexus.research.durable_sec_index_storage.read_durable_index_capture", read_capture
     )
+    discoveries = AsyncMock(return_value=SimpleNamespace(id=uuid4()))
+    monkeypatch.setattr(
+        "nexus.monitoring.durable_sec_host.record_restricted_discovery", discoveries
+    )
     disclosure = await refresh_disclosure_observations(
         settings,
         account_id=account,
@@ -687,10 +697,28 @@ async def test_formal_hold_checks_only_quiet_disclosure_gap(tmp_path, monkeypatc
         scheduled_at=bucket,
         environment={},
         repo_root=tmp_path,
-        managed_attempt=uuid4(),
+        managed_attempt=None if restricted else uuid4(),
+        restricted_worker="monitor" if restricted else None,
     )
-    assert disclosure["status"] == "unknown" and disclosure["reason"] == "SEC_INDEX_REFRESH_TIMEOUT"
+    assert disclosure["reason"] == "SEC_INDEX_REFRESH_TIMEOUT"
     assert len(receipts) == 2
+    if restricted:
+        assert disclosure["status"] == "unknown" and discoveries.await_count == 2
+        assert claims == list(issuers[:2])
+        assert all(
+            item.get("check_id") and "receipt_id" not in item for item in disclosure["items"]
+        )
+        return
+    discoveries.assert_not_awaited()
+    from nexus.ops.research_monitor import _confirmed_sec_refreshes
+
+    if case in ("claim", "commit"):
+        assert disclosure["status"] == "unknown"
+    else:
+        assert disclosure["status"] == "partial"
+        proofs = _confirmed_sec_refreshes(disclosure)
+        assert [proof.instrument_id for proof in proofs] == list(issuers[:2])
+        assert [proof.receipt_id for proof in proofs] == receipts
     assert [item["receipt_id"] for item in disclosure["items"]] == list(map(str, receipts))
     if case in ("claim", "commit"):
         assert claims == list(issuers)

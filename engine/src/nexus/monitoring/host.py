@@ -99,10 +99,10 @@ def _scanned_disclosure_gap(bucket: datetime, prepared: object, result: object) 
         and isinstance(price, dict)
         and price.get("status") in ("prepared", "skipped")
         and isinstance(disclosure, dict)
-        and disclosure.get("status") == "unknown"
         and disclosure.get("reason") == "SEC_INDEX_REFRESH_TIMEOUT"
         and disclosure.get("claim_phase") in DISCLOSURE_PRECLAIM_PHASES
         and isinstance(disclosure.get("items"), list)
+        and disclosure.get("status") == ("partial" if disclosure["items"] else "unknown")
         and all(
             isinstance(item, dict)
             and item.get("status") == "refreshed"

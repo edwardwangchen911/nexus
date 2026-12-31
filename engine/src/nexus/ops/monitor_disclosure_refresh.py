@@ -1003,7 +1003,9 @@ async def refresh_disclosure_observations(
             and all(item.get("status") == "refreshed" and item.get("receipt_id") for item in items)
         ):
             return _result(
-                "unknown",
+                # The existing partial bridge rechecks just these same-bucket
+                # receipts. No receipt or unconfirmed commit can enter it.
+                "partial" if items else "unknown",
                 reason="SEC_INDEX_REFRESH_TIMEOUT",
                 claim_phase=claim_timing.phase,
                 provider_requests=requests,
