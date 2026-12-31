@@ -240,6 +240,8 @@ Vinext Web / BFF ── HMAC ──► Python Engine ──► PostgreSQL
 
 ## 开发与验证
 
+在正式服务所在机器上遵守[本机隔离验收](docs/runbooks/local-deployment-readiness.md#本机隔离验收)。普通检查不开测试库，历史案例和空库回归逐项运行，释放临时库后再做全量类型检查和构建。
+
 前端与合同：
 
 ```bash
