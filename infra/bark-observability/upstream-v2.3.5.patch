@@ -1,22 +1,48 @@
 diff --git a/apns/apns.go b/apns/apns.go
-index 6d845b4..5257966 100644
+index 6d845b47..8ec0383d 100644
 --- a/apns/apns.go
 +++ b/apns/apns.go
+@@ -4 +4 @@ import (
+-	"crypto/tls"
++	"context"
 @@ -5,0 +6 @@ import (
 +	"errors"
 @@ -6,0 +8 @@ import (
 +	"net"
-@@ -107 +109,6 @@ func ReCreateAPNS(maxClientCount int) error {
+@@ -7,0 +10 @@ import (
++	"net/http/httptrace"
+@@ -16 +18,0 @@ import (
+-	"golang.org/x/net/http2"
+@@ -89,7 +91,2 @@ func ReCreateAPNS(maxClientCount int) error {
+-				Transport: &http2.Transport{
+-					DialTLS: apns2.DialTLS,
+-					TLSClientConfig: &tls.Config{
+-						RootCAs: rootCAs,
+-					},
+-				},
+-				Timeout: apns2.HTTPClientTimeout,
++				Transport: newAPNSTransport(rootCAs),
++				Timeout:   apns2.HTTPClientTimeout,
+@@ -107 +104,6 @@ func ReCreateAPNS(maxClientCount int) error {
 -func Push(msg *PushMessage) (code int, err error) {
 +func Push(msg *PushMessage) (int, error) {
 +	return PushObserved(msg, nil)
 +}
 +
 +// PushObserved reports only bounded outcome facts from the original APNs call.
-+func PushObserved(msg *PushMessage, observe func(int, string, time.Duration)) (code int, err error) {
-@@ -134,0 +142 @@ func Push(msg *PushMessage) (code int, err error) {
++func PushObserved(msg *PushMessage, observe func(int, string, time.Duration, PushTrace)) (code int, err error) {
+@@ -135 +137,9 @@ func Push(msg *PushMessage) (code int, err error) {
+-	resp, err := client.Push(&apns2.Notification{
++	ctx := context.Background()
++	var snapshot func() PushTrace
++	if observe != nil {
++		trace, readTrace := newPushTrace()
++		snapshot = readTrace
++		ctx = httptrace.WithClientTrace(ctx, trace)
++	}
 +	started := time.Now()
-@@ -142,0 +151,15 @@ func Push(msg *PushMessage) (code int, err error) {
++	resp, err := client.PushWithContext(ctx, &apns2.Notification{
+@@ -142,0 +153,15 @@ func Push(msg *PushMessage) (code int, err error) {
 +	if observe != nil {
 +		status, outcome := 0, "no_confirmed_response"
 +		if err == nil {
@@ -30,14 +56,80 @@ index 6d845b4..5257966 100644
 +				outcome = "no_confirmed_response_timeout"
 +			}
 +		}
-+		observe(status, outcome, time.Since(started))
++		observe(status, outcome, time.Since(started), snapshot())
 +	}
+diff --git a/apns/nexus_transport.go b/apns/nexus_transport.go
+new file mode 100644
+index 00000000..92c987d6
+--- /dev/null
++++ b/apns/nexus_transport.go
+@@ -0,0 +1,60 @@
++package apns
++
++import (
++	"crypto/tls"
++	"crypto/x509"
++	"net/http/httptrace"
++	"sync"
++	"time"
++
++	"github.com/sideshow/apns2"
++	"golang.org/x/net/http2"
++)
++
++// Keep burst reuse, but expire quiet sockets before the next monitoring cycle.
++// Use the library's HTTP/2 health check while the connection is still open.
++func newAPNSTransport(roots *x509.CertPool) *http2.Transport {
++	return &http2.Transport{
++		DialTLS:         apns2.DialTLS,
++		TLSClientConfig: &tls.Config{RootCAs: roots},
++		IdleConnTimeout: time.Minute,
++		ReadIdleTimeout: apns2.ReadIdleTimeout,
++	}
++}
++
++// PushTrace records only milestones. Callbacks can overlap and can run after
++// the request returns. Never retain connection, URL, header or error data.
++type PushTrace struct {
++	Connection string `json:"connection"`
++	Written    bool   `json:"written"`
++	FirstByte  bool   `json:"first_byte"`
++}
++
++func newPushTrace() (*httptrace.ClientTrace, func() PushTrace) {
++	var mu sync.Mutex
++	state := PushTrace{Connection: "not_acquired"}
++	return &httptrace.ClientTrace{
++			GotConn: func(info httptrace.GotConnInfo) {
++				mu.Lock()
++				defer mu.Unlock()
++				state = PushTrace{Connection: "new"}
++				if info.Reused {
++					state.Connection = "reused"
++				}
++			},
++			WroteRequest: func(info httptrace.WroteRequestInfo) {
++				mu.Lock()
++				defer mu.Unlock()
++				state.Written = info.Err == nil
++			},
++			GotFirstResponseByte: func() {
++				mu.Lock()
++				defer mu.Unlock()
++				state.FirstByte = true
++			},
++		}, func() PushTrace {
++			mu.Lock()
++			defer mu.Unlock()
++			return state
++		}
++}
 diff --git a/nexus_bark_observability.go b/nexus_bark_observability.go
 new file mode 100644
-index 0000000..89ff083
+index 00000000..9ae6434c
 --- /dev/null
 +++ b/nexus_bark_observability.go
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,64 @@
 +package main
 +
 +import (
@@ -46,6 +138,7 @@ index 0000000..89ff083
 +	"regexp"
 +	"time"
 +
++	"github.com/finb/bark-server/v2/apns"
 +	"github.com/gofiber/fiber/v2"
 +)
 +
@@ -54,12 +147,13 @@ index 0000000..89ff083
 +var nexusBarkEventID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 +
 +type nexusBarkLog struct {
-+	Event      string    `json:"event"`
-+	EventID    string    `json:"event_id"`
-+	At         time.Time `json:"at"`
-+	Outcome    string    `json:"outcome,omitempty"`
-+	APNsStatus *int      `json:"apns_status,omitempty"`
-+	ElapsedMS  *int64    `json:"elapsed_ms,omitempty"`
++	Event      string          `json:"event"`
++	EventID    string          `json:"event_id"`
++	At         time.Time       `json:"at"`
++	Outcome    string          `json:"outcome,omitempty"`
++	APNsStatus *int            `json:"apns_status,omitempty"`
++	Trace      *apns.PushTrace `json:"transport,omitempty"`
++	ElapsedMS  *int64          `json:"elapsed_ms,omitempty"`
 +}
 +
 +func emitNexusBarkLog(event nexusBarkLog) {
@@ -83,14 +177,14 @@ index 0000000..89ff083
 +	return eventID
 +}
 +
-+func nexusBarkAPNsObserver(eventID string) func(int, string, time.Duration) {
++func nexusBarkAPNsObserver(eventID string) func(int, string, time.Duration, apns.PushTrace) {
 +	if eventID == "" {
 +		return nil
 +	}
-+	return func(status int, outcome string, elapsed time.Duration) {
++	return func(status int, outcome string, elapsed time.Duration, trace apns.PushTrace) {
 +		event := nexusBarkLog{
 +			Event: "bark_apns_result", EventID: eventID,
-+			At: time.Now().UTC(), Outcome: outcome,
++			At: time.Now().UTC(), Outcome: outcome, Trace: &trace,
 +		}
 +		if status != 0 {
 +			event.APNsStatus = &status
@@ -101,7 +195,7 @@ index 0000000..89ff083
 +	}
 +}
 diff --git a/route_push.go b/route_push.go
-index 8da18f4..748dee3 100644
+index 8da18f46..4eb5835f 100644
 --- a/route_push.go
 +++ b/route_push.go
 @@ -51 +51 @@ func routeDoPush(c *fiber.Ctx) error {
@@ -130,7 +224,7 @@ index 8da18f4..748dee3 100644
 -	code, err := apns.Push(&msg)
 +	code, err := apns.PushObserved(&msg, nexusBarkAPNsObserver(eventID))
 diff --git a/router.go b/router.go
-index 56f0730..a662ce8 100644
+index 56f07304..a662ce8c 100644
 --- a/router.go
 +++ b/router.go
 @@ -5 +4,0 @@ import (

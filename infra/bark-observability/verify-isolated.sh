@@ -30,11 +30,22 @@ curl --fail --silent --show-error --location --max-time 30 --proto '=https' \
 printf '%s  %s\n' "$source_sha" "$source_archive" | shasum -a 256 -c
 tar -xzf "$source_archive" -C "$proof_dir/source" --strip-components=1
 cd "$proof_dir/source"
+# A TMPDIR inside a checkout must not redirect git apply into its parent.
+export GIT_CEILING_DIRECTORIES="$(CDPATH='' cd -- .. && pwd -P)"
 git apply --unidiff-zero --check "$fixture_dir/../upstream-v2.3.5.patch"
 git apply --unidiff-zero "$fixture_dir/../upstream-v2.3.5.patch"
-go mod download
+if [ "${GOPROXY:-}" != off ]; then go mod download; fi
 export CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" GOPROXY=off
 go build -mod=readonly -o "$proof_dir/bark-candidate" .
+# Use the production transport, a trusted loopback TLS server and no device.
+cp "$fixture_dir/apns/nexus_transport_test.go" apns/nexus_transport_test.go
+go test -c -mod=readonly -o "$proof_dir/idle.test" \
+    apns/nexus_transport.go apns/nexus_transport_test.go
+docker run --pull never --rm --network none --entrypoint /idle.test \
+    --mount "type=bind,src=$proof_dir/idle.test,dst=/idle.test,readonly" "$image" \
+    -test.v -test.timeout=30s > "$proof_dir/idle-proof.log"
+cat "$proof_dir/idle-proof.log"
+
 cp "$fixture_dir/apns/transport.go" apns/nexus_fixture_transport.go
 cp "$fixture_dir/route_test.go" nexus_fixture_route_test.go
 
