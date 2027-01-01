@@ -32,7 +32,9 @@ MANIFEST_ID = UUID("018f75b4-4d86-7c36-bc4c-cd71f2f64521")
 OBSERVED_AT = datetime(2026, 8, 24, 20, tzinfo=UTC)
 AVAILABLE_AT = datetime(2026, 8, 24, 20, 15, tzinfo=UTC)
 RECEIVED_AT = datetime(2026, 8, 24, 20, 15, 1, tzinfo=UTC)
-FOSUN_AUTHORIZED_AT = RECEIVED_AT + timedelta(days=1)
+# Make both revisions available before the next close. The runtime rejects
+# selection of a previous session's bar once a newer session has closed.
+FOSUN_AUTHORIZED_AT = RECEIVED_AT + timedelta(hours=2)
 FOSUN_CAPABILITY_ID = UUID("018f75b4-4d86-7c36-bc4c-cd71f2f64530")
 FOSUN_STATUS_ID = UUID("018f75b4-4d86-7c36-bc4c-cd71f2f64531")
 FOSUN_CONTRACT_HASH = "f" * 64
@@ -153,8 +155,9 @@ async def seed_fosun_price_candidate(
                 created_at=datetime(2026, 1, 1, tzinfo=UTC),
             )
         )
-        for index in range(1):
-            observed_at = OBSERVED_AT - timedelta(days=index)
+        # Monday's completed session plus the two upcoming trading sessions.
+        for index in range(3):
+            observed_at = OBSERVED_AT + timedelta(days=index)
             session.add(
                 ExchangeCalendarSessionRecord(
                     calendar_authority_id=calendar_authority_id,
