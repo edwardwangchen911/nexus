@@ -10,7 +10,7 @@ from uuid import UUID
 
 import httpx
 import pytest
-from helpers.fosun_lineage import seed_fosun_daily_lineage
+from helpers.fosun_lineage import live_fixture_expiry, seed_fosun_daily_lineage
 from helpers.portfolio_api import app, headers
 from nexus.agents.codex_staged import StagedCodexCommittee
 from nexus.agents.codex_versions import ACTIONABLE_CONFIG_VERSION
@@ -4103,7 +4103,7 @@ async def _seed_database_tool_authority(
                         provider="fosun",
                         capability="READ_ONLY",
                         contract_hash=fosun_contract_hash,
-                        expires_at=datetime(2027, 1, 1, tzinfo=UTC),
+                        expires_at=live_fixture_expiry(),
                         schema_version="1",
                         payload={
                             "operation": "fosun_get_bars",

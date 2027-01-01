@@ -7,6 +7,7 @@ from decimal import Decimal
 from hashlib import sha256
 from uuid import UUID
 
+from helpers.fosun_lineage import live_fixture_expiry
 from nexus.domain.ids import new_uuid7
 from nexus.market.price_bar_authority import finalize_price_bar_set
 from nexus.persistence.models.backtest import (
@@ -98,7 +99,7 @@ async def seed_fosun_price_candidate(
                     provider="fosun",
                     capability="READ_ONLY",
                     contract_hash=FOSUN_CONTRACT_HASH,
-                    expires_at=datetime(2027, 1, 1, tzinfo=UTC),
+                    expires_at=live_fixture_expiry(),
                     schema_version="1",
                     payload={
                         "operation": "fosun_get_bars",

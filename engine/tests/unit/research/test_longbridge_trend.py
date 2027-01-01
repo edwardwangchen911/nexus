@@ -179,3 +179,16 @@ def test_decimal_precision_does_not_turn_a_small_move_into_flat() -> None:
         result = _analyze(rows, previous=_bars(5))
     assert result.close == Decimal(rows[-1]["close"])
     assert result.change is not None and "下跌不足0.01%" in result.change
+
+
+def test_hour_boundary_requires_the_last_closed_minute_even_with_full_count() -> None:
+    # A full 33-bar response can include three older bars and 10:00 but omit 09:59.
+    older = _bars(3, _OPEN - timedelta(days=1))
+    current = _bars(31)
+    current[-1]["close"] = "unfinished"
+    without_last_closed = older + current[:29] + current[30:]
+    assert len(without_last_closed) == 33
+    with pytest.raises(ValueError, match="^LONGBRIDGE_TREND_MINUTE_GAP$"):
+        _analyze(without_last_closed, minutes=30, delay=40)
+    complete = _analyze(older[1:] + current, minutes=30, delay=40)
+    assert complete.minutes == 30 and complete.close == Decimal("100")

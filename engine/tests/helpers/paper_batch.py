@@ -4,7 +4,7 @@ from decimal import Decimal
 from unittest.mock import patch
 from uuid import UUID
 
-from helpers.fosun_lineage import seed_fosun_daily_lineage
+from helpers.fosun_lineage import live_fixture_expiry, seed_fosun_daily_lineage
 from nexus.market.price_bar_authority import SOURCE_POLICY_V2_ID, finalize_price_bar_set
 from nexus.paper.projection import load_paper_projection
 from nexus.persistence.models.backtest import (
@@ -128,7 +128,7 @@ async def seed_paper_batch(
                         provider="fosun",
                         capability="READ_ONLY",
                         contract_hash=FOSUN_CONTRACT_HASH,
-                        expires_at=datetime(2027, 1, 1, tzinfo=UTC),
+                        expires_at=live_fixture_expiry(),
                         schema_version="1",
                         payload={
                             "operation": "fosun_get_bars",

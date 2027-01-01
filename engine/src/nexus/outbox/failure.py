@@ -58,6 +58,10 @@ class PublisherFailure(RuntimeError):
         return {"stage": _STAGES[reason], "reason": reason.value}
 
 
+class ProviderAcceptedAuditBusy(RuntimeError):
+    """Confirmed by the provider, but the local audit lock remained busy. Never replay."""
+
+
 class PublisherSendHeld(RuntimeError):
     """This claim reached a local send guard before any provider call."""
 

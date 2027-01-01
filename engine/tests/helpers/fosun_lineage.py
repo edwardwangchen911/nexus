@@ -15,6 +15,11 @@ from nexus.persistence.models.data import DataArtifact
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
+def live_fixture_expiry() -> datetime:
+    """Manifest inserts check the actual DB clock, even with historical fixture dates."""
+    return max(datetime(2027, 1, 1, tzinfo=UTC), datetime.now(UTC) + timedelta(days=7))
+
+
 @dataclass(frozen=True)
 class FosunDailyLineage:
     raw_artifact: DataArtifact
