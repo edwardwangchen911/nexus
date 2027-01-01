@@ -27,10 +27,16 @@ from nexus.paper.host_probe_state import (
 from nexus.paper.manual_host_exit import record_host_exit
 from nexus.persistence.migrations import CURRENT_MIGRATION_HEAD
 from nexus.persistence.models.paper import AgentPaperCandidateBatchRecord as Batch
-from nexus.persistence.models.runtime import OutboxDeliveryAttempt, OutboxEvent, WorkerHeartbeat
+from nexus.persistence.models.runtime import (
+    AuditEvent,
+    OutboxDeliveryAttempt,
+    OutboxEvent,
+    WorkerHeartbeat,
+)
 from nexus.persistence.session import session_factory
 from nexus.settings import EngineSettings
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
+from sqlalchemy.exc import DBAPIError
 
 pytestmark = pytest.mark.asyncio
 
@@ -354,6 +360,72 @@ async def test_queued_notice_loses_permission_while_host_is_down(granted, revoca
     publish.assert_not_awaited()
     async with factory() as db:
         assert (await db.get(OutboxEvent, event)).attempt_count == 0
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_confirmed_alert_retries_only_local_audit_after_lock_timeout(
+    granted, monkeypatch, persistent
+):
+    factory, grant = granted
+    await _activate(factory, grant, heartbeat=120)
+    (event,) = await _observe(factory, grant)
+    original = schwab_alert.append_audit_event
+    writes = []
+    async with factory() as blocker:
+
+        async def accept(message):
+            # A different transaction can still take the chain lock during transport.
+            assert message.event_id == event
+            assert await blocker.scalar(
+                text(
+                    "SELECT pg_try_advisory_xact_lock(hashtextextended('nexus:audit-chain', 2020))"
+                )
+            )
+
+        async def write_receipt(db, **kwargs):
+            writes.append(kwargs["occurred_at"])
+            try:
+                return await original(db, **kwargs)
+            except DBAPIError as error:
+                assert error.orig.sqlstate == "55P03"
+                if not persistent:
+                    await blocker.rollback()
+                raise
+
+        monkeypatch.setattr(schwab_alert, "append_audit_event", write_receipt)
+        publish = AsyncMock(side_effect=accept)
+        async with asyncio.timeout(15):
+            assert await _send(factory, grant, event, publish)
+    assert not await _send(factory, grant, event, publish)
+    assert await _observe(factory, grant) == []
+    publish.assert_awaited_once()
+    assert len(writes) == (3 if persistent else 2)
+    assert len(set(writes)) == 1
+    async with factory() as db:
+        row = await db.get(OutboxEvent, event)
+        attempt = (
+            await db.scalars(
+                select(OutboxDeliveryAttempt).where(OutboxDeliveryAttempt.outbox_event_id == event)
+            )
+        ).one()
+        assert row.attempt_count == row.max_attempts == attempt.attempt_no == 1
+        receipts = list(
+            await db.scalars(
+                select(AuditEvent).where(
+                    AuditEvent.action == fault_alert.ACCEPTED,
+                    AuditEvent.payload["event_id"].astext == str(event),
+                )
+            )
+        )
+        if persistent:
+            assert (row.status, attempt.outcome) == ("dead_letter", "failed")
+            assert row.last_error_code == attempt.error_code == "PROVIDER_ACCEPTED_AUDIT_BUSY"
+            assert row.published_at is None and not receipts
+        else:
+            assert row.status == attempt.outcome == "published"
+            assert row.last_error_code is attempt.error_code is None
+            (receipt,) = receipts
+            assert receipt.occurred_at == writes[0] < row.published_at
 
 
 @pytest.mark.parametrize("failure", ["transport_timeout", "config_changed_after_claim"])

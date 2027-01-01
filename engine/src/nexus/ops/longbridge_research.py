@@ -43,6 +43,9 @@ from nexus.settings import EngineSettings
 _LOG = logging.getLogger(__name__)
 _CHILD_SECONDS = 21
 _CLAIM_LIMIT = timedelta(seconds=55)
+# At the hour we saw :00 before :59, even 34.51s into the new bar.
+# Schedule one later sample inside the same original claim window.
+_HOUR_SETTLE = timedelta(seconds=40)
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,7 @@ class Window:
     valid_until: datetime
     session_close: bool
     historical: bool
+    claim_after: datetime | None = None
 
     @property
     def count(self) -> int:
@@ -99,7 +103,8 @@ async def window(session: AsyncSession, calendar: UUID, now: datetime) -> Window
         if following is None:
             return None
         until = following.market_open_at
-    return Window(start, cutoff, cutoff + GRACE, until, closing, False)
+    claim_after = cutoff + _HOUR_SETTLE if not closing and cutoff.minute == 0 else None
+    return Window(start, cutoff, cutoff + GRACE, until, closing, False, claim_after)
 
 
 async def _limits(session: AsyncSession) -> None:
@@ -425,6 +430,13 @@ async def run_due(
         # Pin the original slot across contention. Never open a later slot on its behalf.
         claim_until = span.deadline if span.historical else span.cutoff + _CLAIM_LIMIT
         phase = "claim"
+        # The first heartbeat pins the slot. Wait off the account turn and DB,
+        # not for another pulse that could arrive after the original deadline.
+        if span.claim_after is not None:
+            while (remaining := (span.claim_after - datetime.now(UTC)).total_seconds()) > 0:
+                if not active():
+                    return
+                await asyncio.sleep(min(1.0, remaining))
         async with _transaction(factory, settings, account, activation, active, claim_until) as (
             session,
             now,

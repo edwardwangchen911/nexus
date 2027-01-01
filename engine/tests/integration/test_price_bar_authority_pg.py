@@ -94,7 +94,7 @@ async def _selected_price_manifest(
     allow_fixture: bool,
     selected_at: datetime | None = None,
 ) -> UUID:
-    selected_at = selected_at or RECEIVED_AT + timedelta(days=2)
+    selected_at = selected_at or FOSUN_AUTHORIZED_AT + timedelta(hours=2)
     async with factory() as session, session.begin():
         snapshot = DataSnapshot(
             id=SELECTION_SNAPSHOT_ID,

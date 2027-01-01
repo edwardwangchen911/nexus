@@ -8,6 +8,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from nexus.audit.service import append_audit_event
@@ -16,6 +17,7 @@ from nexus.domain.time import require_utc
 from nexus.notifications.bark_sec_permits import BarkSecConsumer
 from nexus.notifications.schwab_grant import require_live
 from nexus.outbox.dispatcher import dispatch_outbox_once
+from nexus.outbox.failure import ProviderAcceptedAuditBusy
 from nexus.outbox.models import OutboxMessage, Publisher, PublisherSpec
 from nexus.outbox.registry import PublisherRegistry
 from nexus.persistence.models.runtime import AuditEvent, OutboxDeliveryAttempt, OutboxEvent
@@ -26,6 +28,7 @@ ACCEPTED = "notification.schwab.provider_accepted"
 INVALID = "SCHWAB_NOTICE_INVALID"
 LIFETIME = timedelta(minutes=5)
 SEND_LIMIT = 10
+_RECEIPT_WRITES = 3
 _COPY = {
     "rejected": (
         "嘉信需要重新授权",
@@ -291,6 +294,46 @@ async def dispatch(
     )
 
 
+async def _record_acceptance(
+    session: AsyncSession,
+    *,
+    worker: str,
+    accepted: str,
+    schema: str,
+    event_id: UUID,
+    deadline: datetime,
+) -> None:
+    """Retry only the local append after a confirmed send, under the original incident lock."""
+    received_at = await _now(session)
+    for write in range(_RECEIPT_WRITES):
+        try:
+            # A PostgreSQL lock timeout aborts its transaction. Roll back only the
+            # receipt, preserving ownership, claim checks and the original acknowledgement.
+            async with session.begin_nested():
+                await append_audit_event(
+                    session,
+                    actor_id=f"{worker}-sender",
+                    action=accepted,
+                    schema_version=schema,
+                    payload={"event_id": str(event_id)},
+                    occurred_at=received_at,
+                )
+            return
+        except DBAPIError as error:
+            if (
+                error.connection_invalidated
+                or not session.is_active
+                or getattr(error.orig, "sqlstate", None) != "55P03"
+            ):
+                raise
+            # Only start another write if its one-second lock wait still fits.
+            if (
+                write + 1 == _RECEIPT_WRITES
+                or await _now(session) + timedelta(seconds=1) >= deadline
+            ):
+                raise ProviderAcceptedAuditBusy from None
+
+
 async def deliver_once(
     factory: async_sessionmaker[AsyncSession],
     *,
@@ -355,13 +398,13 @@ async def deliver_once(
                 raise ValueError(INVALID)
             async with asyncio.timeout(SEND_LIMIT):
                 await publisher(message)
-            await append_audit_event(
+            await _record_acceptance(
                 session,
-                actor_id=f"{worker}-sender",
-                action=accepted,
-                schema_version=event_type[1],
-                payload={"event_id": str(event_id)},
-                occurred_at=await _now(session),
+                worker=worker,
+                accepted=accepted,
+                schema=event_type[1],
+                event_id=event_id,
+                deadline=now + timedelta(seconds=SEND_LIMIT),
             )
 
     return await dispatch_outbox_once(

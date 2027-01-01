@@ -29,6 +29,7 @@ async def test_holiday_premarket_and_early_close():
     )
     historical = await lb.window(session(DAY, previous), uuid4(), START - timedelta(hours=2))
     assert historical.historical and historical.valid_until == START
+    assert historical.claim_after is None
     assert historical.cutoff == previous.market_close_at and historical.count == 393
     short = SimpleNamespace(market_open_at=START, market_close_at=START + timedelta(minutes=210))
     following = SimpleNamespace(market_open_at=START + timedelta(days=3))
@@ -36,6 +37,7 @@ async def test_holiday_premarket_and_early_close():
         session(short, following), uuid4(), short.market_close_at + timedelta(seconds=15)
     )
     assert closing.session_close and closing.valid_until == following.market_open_at
+    assert closing.claim_after is None
     assert await lb.window(session(short), uuid4(), END) is None
 
 
@@ -52,6 +54,7 @@ async def test_price_source_and_clock_are_bound():
     span = await lb.window(session(DAY), uuid4(), now)
     assert span.cutoff == cutoff and span.count == 12
     assert not span.session_close and not span.historical
+    assert span.claim_after is None
     rows = [
         {
             "timestamp": int((START + timedelta(minutes=i)).timestamp()),
@@ -286,3 +289,89 @@ async def test_clock_reports_only_the_failed_phase(monkeypatch, caplog):
     await worker._run(uuid4())
     assert caplog.messages == ["LONGBRIDGE_OBSERVATION_UNAVAILABLE phase=save"]
     assert "private-error" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seconds", [3, 34.51, 40, 54.9, 55])
+async def test_intraday_hour_schedules_one_later_claim_without_moving_bounds(seconds):
+    cutoff = START + timedelta(minutes=30)
+    span = await lb.window(session(DAY), uuid4(), cutoff + timedelta(seconds=seconds))
+    assert span.claim_after == cutoff + timedelta(seconds=40)
+    assert span.cutoff == cutoff and span.count == 33
+    assert span.deadline == cutoff + timedelta(seconds=90)
+    assert span.valid_until == cutoff + lb.INTERVAL + lb.GRACE
+    assert await lb.window(session(DAY), uuid4(), cutoff + timedelta(seconds=55.1)) is None
+
+
+@pytest.fixture
+def hourly(stage):
+    cutoff = START + timedelta(minutes=30)
+    stage.cutoff = cutoff
+    stage.now = cutoff + timedelta(seconds=8)
+    lb.window.return_value = lb.Window(
+        START,
+        cutoff,
+        cutoff + lb.GRACE,
+        cutoff + lb.INTERVAL + lb.GRACE,
+        False,
+        False,
+        claim_after=cutoff + timedelta(seconds=40),
+    )
+    return stage
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_pulse", [3, 34.51, 40, 52])
+async def test_one_hourly_request_without_holding_account_or_database(hourly, first_pulse):
+    hourly.now = hourly.cutoff + timedelta(seconds=first_pulse)
+
+    async def wait(seconds):
+        assert not hourly.open and not owns_account_turn(hourly.settings, asyncio.current_task())
+        assert 0 < seconds <= 1
+        hourly.now += timedelta(seconds=seconds)
+
+    lb.asyncio.sleep = wait
+    await hourly.run()
+    lb.claim.assert_awaited_once()
+    assert lb.claim.await_args.args[-1] == hourly.cutoff + timedelta(seconds=max(40, first_pulse))
+    assert hourly.fetches == 1
+    assert hourly.committed == ["window", "claim", "save", "publish"]
+
+
+@pytest.mark.asyncio
+async def test_hourly_late_start_and_account_contention_keep_the_original_claim_limit(hourly):
+    hourly.now = hourly.cutoff + timedelta(seconds=53)
+    hourly.busy = "claim"
+
+    async def release(seconds):
+        assert not hourly.open and not owns_account_turn(hourly.settings, asyncio.current_task())
+        assert seconds == 1 and hourly.entered == ["window", "claim"]
+        hourly.now += timedelta(seconds=seconds)
+        hourly.busy = None
+
+    lb.asyncio.sleep = release
+    await hourly.run()
+    lb.claim.assert_awaited_once()
+    assert lb.claim.await_args.args[-1] == hourly.cutoff + timedelta(seconds=54)
+    assert hourly.fetches == 1
+    assert hourly.entered == ["window", "claim", "claim", "save", "publish"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [False, True])
+async def test_hourly_pause_or_missed_claim_does_not_call_feed(hourly, stop):
+    async def wait(seconds):
+        if stop:
+            hourly.active = False
+        else:
+            hourly.now = hourly.cutoff + timedelta(seconds=56)
+
+    lb.asyncio.sleep = wait
+    if stop:
+        await asyncio.wait_for(hourly.run(), timeout=1)
+    else:
+        with pytest.raises(lb._FailedPhase, match="^claim$"):
+            await hourly.run()
+    lb.claim.assert_not_awaited()
+    assert hourly.fetches == 0
+    assert hourly.committed == ["window"]

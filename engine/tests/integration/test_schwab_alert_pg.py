@@ -13,7 +13,7 @@ from nexus.notifications import schwab_alert
 from nexus.notifications.diagnostic import enqueue_diagnostic_notification
 from nexus.notifications.schwab_alert import EVENT, dispatch, record
 from nexus.notifications.schwab_grant import issue, require_live, revoke
-from nexus.outbox.failure import FailureReason, PublisherFailure
+from nexus.outbox.failure import FailureReason, ProviderAcceptedAuditBusy, PublisherFailure
 from nexus.persistence.models.runtime import OutboxDeliveryAttempt, OutboxEvent, WorkerHeartbeat
 from sqlalchemy import func, select, update
 
@@ -256,6 +256,25 @@ async def test_recheck_config_after_claim_cannot_retry_on_change(granted):
     assert reads >= 2
     assert not await _send(factory, grant, event, publish)
     publish.assert_not_awaited()
+
+
+async def test_unrecorded_acceptance_cannot_authorize_recovery(granted, monkeypatch):
+    factory, grant, _ = granted
+    event = await _observe(factory, grant, "invalid")
+    publish = AsyncMock()
+    receipt = AsyncMock(side_effect=ProviderAcceptedAuditBusy("do not persist exception text"))
+    monkeypatch.setattr(schwab_alert, "_record_acceptance", receipt)
+    assert await _send(factory, grant, event, publish)
+    assert not await _send(factory, grant, event, publish)
+    assert await _observe(factory, grant, "recovered", await _now(factory)) is None
+    assert await _events(factory) == [event]
+    receipt.assert_awaited_once()
+    publish.assert_awaited_once()
+    async with factory() as db:
+        row = await db.get(OutboxEvent, event)
+        assert row.status == "dead_letter" and row.attempt_count == 1
+        assert row.last_error_code == "PROVIDER_ACCEPTED_AUDIT_BUSY"
+        assert (await schwab_alert.latest(db, grant["grant_id"])).kind == "closed"
 
 
 @pytest.mark.parametrize("lost_completion", [False, True])

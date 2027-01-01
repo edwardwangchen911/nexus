@@ -5,7 +5,7 @@ from typing import Literal
 from uuid import UUID
 
 import pytest
-from helpers.fosun_lineage import seed_fosun_daily_lineage
+from helpers.fosun_lineage import live_fixture_expiry, seed_fosun_daily_lineage
 from nexus.integrations.service import IntegrationStatusService
 from nexus.market.price_bar_authority import (
     SOURCE_POLICY_ID,
@@ -115,7 +115,7 @@ async def _seed_authority(
     adjustment: str = "raw",
     query_kinds: tuple[str, ...] = ("corporate_action", "suspension", "delisting"),
     price_source: str = "fixture",
-    capability_expires_at: datetime = datetime(2027, 1, 1, tzinfo=UTC),
+    capability_expires_at: datetime | None = None,
     decision_time: datetime = DECISION_TIME,
     exchange: str = "NASDAQ",
     sector_as_of: date = DECISION_SESSION,
@@ -140,7 +140,7 @@ async def _seed_authority(
                             provider="fosun",
                             capability="READ_ONLY",
                             contract_hash=contract_hash,
-                            expires_at=capability_expires_at,
+                            expires_at=capability_expires_at or live_fixture_expiry(),
                             schema_version="1",
                             payload={
                                 "operation": "fosun_get_bars",
@@ -644,12 +644,13 @@ def test_pg_loader_replays_frozen_fosun_after_current_status_changes(
 def test_pg_loader_rejects_fosun_price_outside_calendar_freshness(
     migrated_database_url: str,
 ) -> None:
+    expires_at = live_fixture_expiry()
     decision = asyncio.run(
         _seed_authority(
             migrated_database_url,
             price_source="fosun",
-            capability_expires_at=datetime(2027, 1, 1, tzinfo=UTC),
-            decision_time=datetime(2027, 1, 2, tzinfo=UTC),
+            capability_expires_at=expires_at,
+            decision_time=expires_at + timedelta(days=1),
         )
     )
 

@@ -13,7 +13,13 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from nexus.audit.service import append_audit_event
 from nexus.domain.ids import new_uuid7
-from nexus.outbox.failure import FAILURE_ACTION, FAILURE_SCHEMA, PublisherFailure, PublisherSendHeld
+from nexus.outbox.failure import (
+    FAILURE_ACTION,
+    FAILURE_SCHEMA,
+    ProviderAcceptedAuditBusy,
+    PublisherFailure,
+    PublisherSendHeld,
+)
 from nexus.outbox.models import OutboxDeliveryIdentity, OutboxMessage
 from nexus.outbox.registry import PublisherRegistry
 from nexus.persistence.models.runtime import OutboxDeliveryAttempt, OutboxEvent
@@ -356,16 +362,20 @@ async def dispatch_outbox_once(
     try:
         await spec.publisher(message)
     except Exception as error:
+        code = "PUBLISHER_FAILED"
+        if isinstance(error, PublisherSendHeld):
+            code = "PUBLISHER_SEND_HELD"
+        elif isinstance(error, ProviderAcceptedAuditBusy):
+            # Preserve this local failure without re-entering the blocked audit writer.
+            code = "PROVIDER_ACCEPTED_AUDIT_BUSY"
         try:
             async with factory() as session, session.begin():
                 await _fail(
                     session,
                     claim=claim,
                     now=_utc(clock(), field="clock"),
-                    error_code="PUBLISHER_SEND_HELD"
-                    if isinstance(error, PublisherSendHeld)
-                    else "PUBLISHER_FAILED",
-                    retryable=True,
+                    error_code=code,
+                    retryable=not isinstance(error, ProviderAcceptedAuditBusy),
                     failure=error
                     if isinstance(error, PublisherFailure | PublisherSendHeld)
                     else None,

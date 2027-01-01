@@ -2,8 +2,10 @@ import asyncio
 import gzip
 import json
 import stat
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from email.utils import format_datetime
+from hashlib import sha256
 from urllib.parse import urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -48,6 +50,173 @@ def _responses(published_at: datetime, *, directory_session: date | None = None)
         }
     ).encode()
     return action, halt, directory
+
+
+def _cash_payment(day):
+    prior = (day - timedelta(days=10)).isoformat()
+    return {
+        "id": "synthetic-payment",
+        "symbol": "AAPL",
+        "cusip": "123456789",
+        "special": False,
+        "foreign": False,
+        "rate": 0.25,
+        "ex_date": prior,
+        "record_date": prior,
+        "process_date": day.isoformat(),
+        "payable_date": day.isoformat(),
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "payment",
+        "empty",
+        "wrong_symbol",
+        "no_symbol",
+        "split",
+        "mixed",
+        "duplicate",
+        "unbound",
+        "special",
+        "foreign",
+        "flag_missing",
+        "numeric_flag",
+        "foreign_missing",
+        "currency",
+        "unknown_field",
+        "today_ex",
+        "today_record",
+        "reversed",
+        "future_record",
+        "late_declaration",
+        "rate_missing",
+        "zero",
+        "negative",
+        "cusip_missing",
+        "no_ex",
+        "no_record",
+        "no_process",
+        "no_pay",
+        "different_pay",
+        "different_process",
+        "old_symbol",
+    ],
+)
+def test_only_verified_us_ordinary_cash_payment_is_exempt(tmp_path, monkeypatch, case):
+    published = datetime.now(UTC) - timedelta(seconds=5)
+    day = published.astimezone(ZoneInfo("America/New_York")).date()
+    _, halt, directory = _responses(published)
+    event = _cash_payment(day)
+    buckets = {"cash_dividends": [event]}
+    if case == "empty":
+        buckets.clear()
+    elif case == "no_symbol":
+        del event["symbol"]
+    elif case == "wrong_symbol":
+        event["symbol"] = "OTHER"
+    if case in {"split", "mixed"}:
+        if case == "split":
+            buckets.clear()
+        buckets["forward_splits"] = [{"id": "split", "symbol": "AAPL"}]
+    if case in {"duplicate", "unbound"}:
+        buckets["cash_dividends"].append(
+            dict(event, symbol="AAPL" if case == "duplicate" else "OTHER")
+        )
+    past = (day - timedelta(days=12)).isoformat()
+    edits = {
+        "special": {"special": True},
+        "foreign": {"foreign": True},
+        "numeric_flag": {"special": 0},
+        "currency": {"currency": "EUR"},
+        "unknown_field": {"replacement": True},
+        "today_ex": {"ex_date": day.isoformat(), "record_date": day.isoformat()},
+        "today_record": {"record_date": day.isoformat()},
+        "reversed": {"record_date": past},
+        "future_record": {"record_date": (day + timedelta(days=1)).isoformat()},
+        "late_declaration": {"declaration_date": day.isoformat()},
+        "zero": {"rate": 0},
+        "negative": {"rate": -1},
+        "different_pay": {"payable_date": past},
+        "different_process": {"process_date": past},
+        "old_symbol": {"symbol": "OTHER", "old_symbol": "AAPL"},
+    }
+    event.update(edits.get(case, {}))
+    missing = {
+        "flag_missing": "special",
+        "foreign_missing": "foreign",
+        "rate_missing": "rate",
+        "cusip_missing": "cusip",
+        "no_ex": "ex_date",
+        "no_record": "record_date",
+        "no_process": "process_date",
+        "no_pay": "payable_date",
+    }
+    if case in missing:
+        del event[missing[case]]
+    requests = []
+
+    async def respond(request):
+        requests.append(request.url.path)
+        if request.url.host == "data.alpaca.markets":
+            return httpx.Response(200, json={"corporate_actions": buckets, "next_page_token": None})
+        return httpx.Response(200, content=halt if request.url.path == "/rss.aspx" else directory)
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        cli.httpx,
+        "AsyncClient",
+        lambda **kwargs: original(**kwargs, transport=httpx.MockTransport(respond)),
+    )
+    output = tmp_path / "payment"
+    proofs = asyncio.run(
+        cli.collect_source_proofs(
+            symbol="AAPL",
+            instrument_id=UUID(int=1),
+            decision_session=day,
+            key_id=SecretStr("test"),
+            secret=SecretStr("test"),
+            output_dir=output,
+            cutoff_at=None,
+        )
+    )
+    assert [(p.kind, p.blocked) for p in proofs] == [
+        ("corporate_action", case not in {"payment", "empty"}),
+        ("delisting", False),
+        ("suspension", False),
+    ]
+    assert len(requests) == 3
+    archive = cli.load_action_collection(
+        output / "actions", instrument_id=UUID(int=1), symbol="AAPL"
+    )
+    assert archive.document.total_event_count == sum(map(len, buckets.values()))
+    if case != "payment":
+        assert proofs[0].source_watermark_hash == archive.document.manifest_content_hash
+        return
+    assert archive.document.events[0].currency is None
+    assert (
+        proofs[0].source_watermark_hash
+        == sha256(b"ordinary-us-cash-payment-v1\0" + archive.document.canonical_bytes()).hexdigest()
+    )
+    for identity in [
+        dict(symbol="MSFT", instrument_id=UUID(int=1), session=day),
+        dict(symbol="AAPL", instrument_id=UUID(int=2), session=day),
+        dict(symbol="AAPL", instrument_id=UUID(int=1), session=day + timedelta(days=1)),
+    ]:
+        with pytest.raises(ValueError, match="AGENT_RISK_ACTION_SCOPE_INVALID"):
+            cli._action_proof(archive, **identity)
+    original_page = archive.originals[0]
+    tampered = replace(
+        archive,
+        originals=(
+            replace(original_page, content=original_page.content + b" "),
+            *archive.originals[1:],
+        ),
+    )
+    assert cli._action_proof(
+        tampered, symbol="AAPL", instrument_id=UUID(int=1), session=day
+    ).blocked
 
 
 @pytest.mark.parametrize("proxy_port", [None, "8080"])

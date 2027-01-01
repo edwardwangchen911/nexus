@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -32,7 +33,10 @@ from nexus.persistence.models.paper import (
     PAPER_DECISION_SOURCE_POLICY_ID,
     PAPER_SCHWAB_DECISION_SOURCE_POLICY_ID,
 )
-from nexus.providers.corporate_actions.alpaca_http import CorporateActionsRequest
+from nexus.providers.corporate_actions.alpaca_http import (
+    CorporateActionsRequest,
+    parse_corporate_actions_page,
+)
 from nexus.providers.http import (
     AllowedOrigin,
     FixedOriginHttpClient,
@@ -40,7 +44,7 @@ from nexus.providers.http import (
     HttpRequestPolicy,
 )
 from nexus.providers.news import validate_symbol
-from nexus.research.alpaca_actions_archive import load_action_collection
+from nexus.research.alpaca_actions_archive import ValidatedActionArchive, load_action_collection
 from nexus.risk.authority import (
     canonical_query_authority_hash,
     require_schwab_execution_scope_capacity,
@@ -145,10 +149,9 @@ async def collect_source_proofs_batch(
         tuple(candidate.instrument_id for candidate in candidates),
         max_instruments=max_instruments,
     )
-    if (
-        len({c.instrument_id for c in candidates}) != len(candidates)
-        or len({c.symbol for c in candidates}) != len(candidates)
-    ):
+    if len({c.instrument_id for c in candidates}) != len(candidates) or len(
+        {c.symbol for c in candidates}
+    ) != len(candidates):
         raise ValueError("AGENT_RISK_CANDIDATE_INVALID")
     try:
         output_dir.mkdir(mode=0o700)
@@ -286,6 +289,92 @@ def _receipt(*, source: str, path: str, raw: bytes, received_at: datetime, trans
     )
 
 
+# Additional event fields may change the meaning of a payment. Inspect the
+# provider bytes from the validated archive, never a later fetch or a default.
+_PAYMENT_FIELDS = frozenset(
+    {
+        "id",
+        "symbol",
+        "cusip",
+        "special",
+        "foreign",
+        "rate",
+        "currency",
+        "process_date",
+        "ex_date",
+        "record_date",
+        "payable_date",
+        "declaration_date",
+    }
+)
+
+
+def _ordinary_payment(archive: ValidatedActionArchive, session: date) -> bool:
+    doc = archive.document
+    if doc.total_event_count != 1 or len(doc.events) != 1 or doc.unbound_event_count:
+        return False
+    event = doc.events[0]
+    if not (
+        event.category == "cash_dividends"
+        and event.symbol == doc.symbol
+        and event.ex_date is not None
+        and event.record_date is not None
+        and event.ex_date <= event.record_date < session
+        and (event.declaration_date is None or event.declaration_date <= event.ex_date)
+        and event.process_date == event.payable_date == session
+        and event.rate is not None
+        and event.rate.is_finite()
+        and event.rate > 0
+        and event.currency in (None, "USD")
+    ):
+        return False
+    page = doc.pages[event.page_number - 1]
+    original = next(
+        (o for o in archive.originals if o.name == f"page-{event.page_number:03}.json"), None
+    )
+    if original is None or sha256(original.content).hexdigest() != page.raw_content_hash:
+        return False
+    raw_events = parse_corporate_actions_page(original.content).events
+    if len(raw_events) != 1 or raw_events[0].category != event.category:
+        return False
+    fields = raw_events[0].fields
+    cusip = fields.get("cusip")
+    return (
+        fields.keys() <= _PAYMENT_FIELDS
+        and fields.get("id") == event.provider_event_id
+        and bool(event.provider_event_id.strip())
+        and fields.get("symbol") == event.symbol
+        and isinstance(cusip, str)
+        and re.fullmatch(r"[0-9A-Z]{9}", cusip) is not None
+        and fields.get("special") is False
+        and fields.get("foreign") is False
+    )
+
+
+def _action_proof(
+    archive: ValidatedActionArchive, *, symbol: str, instrument_id: UUID, session: date
+) -> RiskSourceProof:
+    doc = archive.document
+    if (
+        doc.symbol != symbol
+        or doc.instrument_id != instrument_id
+        or doc.query_start != session
+        or doc.query_end != session
+    ):
+        raise ValueError("AGENT_RISK_ACTION_SCOPE_INVALID")
+    paid_only = _ordinary_payment(archive, session)
+    # The collection manifest only names its files. Bind the exception to the
+    # rule version and the canonical document including raw and receipt hashes.
+    watermark = (
+        sha256(b"ordinary-us-cash-payment-v1\0" + doc.canonical_bytes()).hexdigest()
+        if paid_only
+        else doc.manifest_content_hash
+    )
+    return RiskSourceProof(
+        "corporate_action", doc.total_event_count > 0 and not paid_only, watermark, doc.available_at
+    )
+
+
 async def collect_source_proofs(
     *,
     symbol: str,
@@ -336,11 +425,8 @@ async def collect_source_proofs(
         if cutoff_at is not None and action_archive.document.available_at > cutoff_at:
             raise ValueError("AGENT_RISK_COLLECTION_WINDOW_INVALID")
         proofs.append(
-            RiskSourceProof(
-                "corporate_action",
-                bool(action_archive.document.events),
-                action_archive.document.manifest_content_hash,
-                action_archive.document.available_at,
+            _action_proof(
+                action_archive, symbol=symbol, instrument_id=instrument_id, session=decision_session
             )
         )
 
